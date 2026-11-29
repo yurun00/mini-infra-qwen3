@@ -12,12 +12,12 @@ from mini_infra.device import StepTimer
 from mini_infra.model import DenseAttentionMetadata
 from mini_infra.worker.base_runner import (
     BaseModelRunner,
-    PrefillOutput,
     _left_pad_sequences,
 )
-from mini_infra.worker.dense_slot_cache import DenseSlotCache
 from mini_infra.worker.kv_cache import KVCache
 from mini_infra.worker.sampler import greedy_sample
+from mini_infra.worker.scheduled.dense_slot_cache import DenseSlotCache
+from mini_infra.worker.scheduled.types import PrefillOutput
 
 
 class SlotDecodeOutput(NamedTuple):

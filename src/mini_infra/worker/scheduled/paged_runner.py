@@ -13,10 +13,11 @@ from mini_infra.model.qwen3 import (
     DenseAttentionMetadata,
     PagedAttentionMetadata,
 )
-from mini_infra.worker.base_runner import BaseModelRunner, PrefillOutput
+from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.kv_cache import KVCache
-from mini_infra.worker.paged_block_cache import PagedBlockCache
 from mini_infra.worker.sampler import greedy_sample
+from mini_infra.worker.scheduled.paged_block_cache import PagedBlockCache
+from mini_infra.worker.scheduled.types import PrefillOutput
 
 # 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于 block table 右侧补齐。
 _NULL_BLOCK_ID = 0
