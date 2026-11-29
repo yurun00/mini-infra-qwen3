@@ -5,7 +5,6 @@ from collections.abc import Sequence
 import pytest
 
 from mini_infra.core import (
-    NULL_KV_CACHE_MANAGER,
     ArrivalQueue,
     BaseKVCacheManager,
     BatchingMethod,
@@ -27,6 +26,7 @@ from mini_infra.core import (
     prepare_schedule,
     validate_requests,
 )
+from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER
 
 
 def make_states(arrivals: list[float]) -> list[RequestState]:
@@ -213,13 +213,18 @@ CONTINUOUS = BatchingMethod.CONTINUOUS
 
 def test_scheduler_requires_resolved_max_running_requests():
     with pytest.raises(ValueError, match="max_running_requests"):
-        IterationScheduler(SchedulerConfig(max_running_requests=None), CONTINUOUS)
+        IterationScheduler(
+            SchedulerConfig(max_running_requests=None),
+            CONTINUOUS,
+            NULL_KV_CACHE_MANAGER,
+        )
 
 
 def test_scheduler_prefill_first_decisions():
     scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     states = make_states([0.0, 0.0, 0.0])
     scheduler.add_requests(states)
@@ -263,6 +268,7 @@ def test_scheduler_wave_barrier_blocks_admission_until_running_queue_drains(
     scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
         batching_method,
+        NULL_KV_CACHE_MANAGER,
     )
     states = make_states([0.0, 0.0, 0.0])
     scheduler.add_requests(states[:1])
@@ -368,6 +374,7 @@ def test_scheduler_prefill_first_has_no_decode_protection():
     scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=4, batching_policy=PrefillFirstConfig()),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     states = make_states_with_prompt_lens([3, 5, 9])
     scheduler.add_requests(states[:1])
@@ -388,6 +395,7 @@ def test_scheduler_token_budget_decisions():
     pf_scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=4, batching_policy=PrefillFirstConfig()),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     pf_scheduler.running_queue.admit(
         [RequestState(Request(99, (11, 12), 4), cache_length=2)], clock_ms=0.0
@@ -402,6 +410,7 @@ def test_scheduler_token_budget_decisions():
     budgeted = IterationScheduler(
         SchedulerConfig(max_running_requests=4, batching_policy=TokenBudgetConfig(6)),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     budgeted.running_queue.admit(
         [RequestState(Request(99, (11, 12), 4), cache_length=2)], clock_ms=0.0
@@ -424,6 +433,7 @@ def test_scheduler_token_budget_decisions():
     oversize = IterationScheduler(
         SchedulerConfig(max_running_requests=4, batching_policy=TokenBudgetConfig(6)),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     oversize.add_requests(make_states_with_prompt_lens([3, 5, 9])[2:])
     decision = oversize.schedule(clock_ms=0.0)
@@ -457,6 +467,7 @@ def test_scheduler_token_budget_selects_fcfs_prefix(
             batching_policy=TokenBudgetConfig(token_budget),
         ),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     scheduler.add_requests(make_states_with_prompt_lens(prompt_lens))
     out = scheduler.schedule(clock_ms=0.0)
@@ -487,6 +498,7 @@ def test_scheduler_token_budget_decode_protection_lifecycle():
     scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=2, batching_policy=TokenBudgetConfig(2)),
         CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
     )
     scheduler.add_requests(make_states_with_prompt_lens([2, 2, 2]))
 

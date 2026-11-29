@@ -5,6 +5,7 @@ from collections.abc import Sequence
 
 import torch
 
+from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER
 from mini_infra.core.request import RequestState
 from mini_infra.core.scheduler import PrefillChunk
 from mini_infra.core.types import (
@@ -35,6 +36,7 @@ class DenseScheduleBackend(ScheduleBackend):
         attention_backend: AttentionBackendKind = "eager",
     ) -> None:
         super().__init__(model, max_running_requests, batching_method)
+        self.kv_cache_manager = NULL_KV_CACHE_MANAGER
         self.is_continuous = batching_method is BatchingMethod.CONTINUOUS
         self.runner = SlotRunner(model, pad_token_id, attention_backend)
         self.dense_slot_cache = DenseSlotCache(max_running_requests, self.device)

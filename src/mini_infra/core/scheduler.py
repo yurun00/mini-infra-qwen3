@@ -25,10 +25,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
-from mini_infra.core.block_manager import (
-    NULL_KV_CACHE_MANAGER,
-    BaseKVCacheManager,
-)
+from mini_infra.core.block_manager import BaseKVCacheManager
 from mini_infra.core.request import (
     Request,
     RequestState,
@@ -338,7 +335,7 @@ class IterationScheduler:
         self,
         scheduler_config: SchedulerConfig,
         batching_method: BatchingMethod,
-        kv_cache_manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
+        kv_cache_manager: BaseKVCacheManager,
     ) -> None:
         if scheduler_config.max_running_requests is None:
             raise ValueError("scheduler_config.max_running_requests 必须为已解析的正整数")
@@ -346,7 +343,7 @@ class IterationScheduler:
         self.batching_method = batching_method
         self.waiting_queue = WaitingQueue()
         self.running_queue = RunningQueue(scheduler_config.max_running_requests)
-        # 逻辑块管理器（Paged 为 KVCacheManager，Dense 默认为无操作的 NullKVCacheManager）
+        # 逻辑块管理器（Paged 注入 KVCacheManager，Dense 基线注入 NullKVCacheManager）
         self.kv_cache_manager = kv_cache_manager
         self._last_phase: SchedulePhase | None = None
 

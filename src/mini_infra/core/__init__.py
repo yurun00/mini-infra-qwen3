@@ -2,7 +2,6 @@
 
 from mini_infra.core.block_manager import (
     NULL_BLOCK_ID,
-    NULL_KV_CACHE_MANAGER,
     BaseKVCacheManager,
     BlockHash,
     BlockPool,
@@ -10,7 +9,6 @@ from mini_infra.core.block_manager import (
     KVCacheBlock,
     KVCacheManager,
     KVCacheStats,
-    NullKVCacheManager,
     hash_block_tokens,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
@@ -63,7 +61,6 @@ __all__ = [
     "BATCHING_POLICY_KINDS",
     "KV_CACHE_KINDS",
     "NULL_BLOCK_ID",
-    "NULL_KV_CACHE_MANAGER",
     "ArrivalQueue",
     "BaseKVCacheManager",
     "BatchingMethod",
@@ -83,7 +80,6 @@ __all__ = [
     "KVCacheStats",
     "LogitsCaptureMode",
     "NoCacheConfig",
-    "NullKVCacheManager",
     "PagedCacheConfig",
     "PrefillChunk",
     "PrefillFirstConfig",

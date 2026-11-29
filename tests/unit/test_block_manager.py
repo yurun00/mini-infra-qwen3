@@ -6,14 +6,12 @@ import pytest
 
 from mini_infra.core import (
     NULL_BLOCK_ID,
-    NULL_KV_CACHE_MANAGER,
     BaseKVCacheManager,
     BatchingMethod,
     FreeKVCacheBlockQueue,
     IterationScheduler,
     KVCacheManager,
     KVCacheStats,
-    NullKVCacheManager,
     PagedCacheConfig,
     Request,
     RequestState,
@@ -22,6 +20,7 @@ from mini_infra.core import (
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
 )
+from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER, NullKVCacheManager
 
 
 def test_num_blocks_for_tokens_rounds_up():
@@ -181,7 +180,9 @@ def test_null_kv_cache_manager_contract():
     assert null_mgr.free(0) is None
     assert (
         IterationScheduler(
-            SchedulerConfig(max_running_requests=2), BatchingMethod.CONTINUOUS
+            SchedulerConfig(max_running_requests=2),
+            BatchingMethod.CONTINUOUS,
+            null_mgr,
         ).kv_cache_manager
         is null_mgr
     )
