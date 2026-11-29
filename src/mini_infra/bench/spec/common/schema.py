@@ -24,6 +24,7 @@ from mini_infra.core import (
     TokenBudgetConfig,
 )
 from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.model.attention import AttentionBackendKind
 
 SuiteEngine = Literal["scheduler", "lockstep"]
 
@@ -435,6 +436,7 @@ class SystemSpec(_Strict):
     batching_method: BatchingMethod
     caching_spec: CachingSpec = DenseCacheSpec()
     scheduler_spec: SchedulerSpec = SchedulerSpec()
+    attention_backend: AttentionBackendKind = "eager"
 
     @property
     def default_engine_config(self) -> EngineConfig:
@@ -443,6 +445,7 @@ class SystemSpec(_Strict):
             self.caching_spec.kv_cache_config,
             batching_method=self.batching_method,
             scheduler_config=self.scheduler_spec.scheduler_config,
+            attention_backend=self.attention_backend,
         )
 
 

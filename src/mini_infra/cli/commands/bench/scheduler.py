@@ -34,7 +34,12 @@ from mini_infra.engine import (
     Qwen3Tokenizer,
     validate_engine_config,
 )
-from mini_infra.model import load_model, resolve_model_directory
+from mini_infra.model import (
+    ATTENTION_BACKEND_KINDS,
+    load_model,
+    parse_attention_backend_kind,
+    resolve_model_directory,
+)
 
 
 def _add_scheduler_case_args(
@@ -91,6 +96,12 @@ def _add_scheduler_case_args(
         type=int,
         default=None,
         help="token-budget / chunked-prefill 策略下单次 Prefill 的 padded token 上限，须不小于 --max-running-requests",
+    )
+    p.add_argument(
+        "--attention-backend",
+        choices=list(ATTENTION_BACKEND_KINDS),
+        default="eager",
+        help="Attention 核心计算后端（默认: %(default)s）",
     )
     p.add_argument(
         "--prompt-length",
@@ -172,10 +183,14 @@ def handle_case(args: argparse.Namespace) -> int:
         max_running_requests=max_running,
         token_budget=args.token_budget,
     )
+    attention_backend = parse_attention_backend_kind(
+        getattr(args, "attention_backend", "eager")
+    )
     target_config = EngineConfig(
         kv_cache_config,
         batching_method=method,
         scheduler_config=scheduler_config,
+        attention_backend=attention_backend,
     )
     validate_engine_config(target_config)
 
@@ -232,6 +247,7 @@ def handle_case(args: argparse.Namespace) -> int:
         batching_method=method,
         kv_cache_config=kv_cache_config,
         scheduler_config=scheduler_config,
+        attention_backend=attention_backend,
         suite_name=case_name,
         engine="scheduler",
     )

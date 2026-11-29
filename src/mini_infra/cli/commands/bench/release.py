@@ -77,6 +77,7 @@ from mini_infra.engine import (
     EngineConfig,
     validate_engine_config,
 )
+from mini_infra.model import ATTENTION_BACKEND_KINDS, parse_attention_backend_kind
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,8 @@ def _build_lockstep_case_cmd(
         "--kv-cache" if config.has_kv_cache else "--no-kv-cache",
         "--batching-method",
         config.batching_method.value,
+        "--attention-backend",
+        config.attention_backend,
         "--batch-size",
         str(workload.num_total_requests),
         "--prompt-lens",
@@ -167,6 +170,8 @@ def _build_scheduler_case_cmd(
         config.kv_cache_config.kind,
         "--batching-method",
         config.batching_method.value,
+        "--attention-backend",
+        config.attention_backend,
         "--request-count",
         str(workload.num_total_requests),
         "--max-running-requests",
@@ -308,6 +313,12 @@ def _add_release_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="token-budget / chunked-prefill 策略下单次 Prefill 的 padded token 上限（仅 scheduler 引擎生效）",
     )
     p.add_argument(
+        "--attention-backend",
+        choices=list(ATTENTION_BACKEND_KINDS),
+        default=None,
+        help="覆盖 Attention 核心计算后端（默认: eager）",
+    )
+    p.add_argument(
         "--profiling-mode",
         choices=["dedicated-pass", "all-repeats", "none"],
         default=None,
@@ -360,7 +371,15 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
         loaded = get_release_spec("lockstep")
         default_bm = loaded.default_engine_config.batching_method
         bm = BatchingMethod(args.batching_method) if args.batching_method else default_bm
-        config = EngineConfig(kv_cache_config, batching_method=bm)
+        raw_attn = getattr(args, "attention_backend", None)
+        attn_backend = (
+            parse_attention_backend_kind(raw_attn)
+            if raw_attn is not None
+            else loaded.default_engine_config.attention_backend
+        )
+        config = EngineConfig(
+            kv_cache_config, batching_method=bm, attention_backend=attn_backend
+        )
         prof = (
             args.profiling_mode if args.profiling_mode is not None else "dedicated-pass"
         )
@@ -416,10 +435,17 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             max_running_requests=max_running,
             token_budget=getattr(args, "token_budget", None),
         )
+        raw_attn = getattr(args, "attention_backend", None)
+        attn_backend = (
+            parse_attention_backend_kind(raw_attn)
+            if raw_attn is not None
+            else loaded.default_engine_config.attention_backend
+        )
         target_config = EngineConfig(
             kv_cache_config,
             batching_method=bm,
             scheduler_config=scheduler_config,
+            attention_backend=attn_backend,
         )
         validate_engine_config(target_config)
         block_size = getattr(args, "block_size", None)

@@ -27,6 +27,7 @@ from mini_infra.core import (
     scheduler_config_from_str,
 )
 from mini_infra.engine.config import BatchingMethod, EngineConfig, FeatureFlag
+from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
 
 DEFAULT_WARMUP = 3
 DEFAULT_REPEATS = 10
@@ -62,6 +63,7 @@ class CaseDimension(str, Enum):
     PREFIX_CACHING = "prefix_caching"
     BATCHING_POLICY = "batching_policy"
     TOKEN_BUDGET = "token_budget"
+    ATTENTION_BACKEND = "attention_backend"
     # TODO: 后续引入正交调度维度时在此平铺扩展（严禁塞入 BATCHING_POLICY）：
     # QUEUE_POLICY = "queue_policy"        # "fcfs" | "priority" | "srtf"
     # PREEMPTION_MODE = "preemption_mode"  # "recompute" | "swap"
@@ -115,6 +117,7 @@ class CaseKey:
     prefix_caching: bool = False
     batching_policy: BatchingPolicyKind = PrefillFirstConfig.kind
     token_budget: int | None = None
+    attention_backend: AttentionBackendKind = "eager"
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -133,11 +136,16 @@ class CaseKey:
                 max_running_requests=self.max_running_requests,
                 token_budget=self.token_budget,
             ),
+            attention_backend=self.attention_backend,
         )
 
     @property
     def _is_default_batching_policy(self) -> bool:
         return self.batching_policy == PrefillFirstConfig.kind
+
+    @property
+    def _is_default_attention_backend(self) -> bool:
+        return self.attention_backend == "eager"
 
     def value(self, dim: CaseDimension | str) -> CaseDimensionValue:
         """基于正交维度枚举的零分支反射提取。"""
@@ -176,6 +184,8 @@ class CaseKey:
             parts.append(f"sched={self.batching_policy}")
         if self.token_budget is not None:
             parts.append(f"budget={self.token_budget}")
+        if not self._is_default_attention_backend:
+            parts.append(f"attn={self.attention_backend}")
         return "/".join(parts)
 
     @property
@@ -203,6 +213,8 @@ class CaseKey:
             parts.append(self.batching_method.value)
         if not self._is_default_batching_policy:
             parts.append(self.batching_policy)
+        if not self._is_default_attention_backend:
+            parts.append(f"{self.attention_backend}-attention")
         return "+".join(
             "".join(w[0] for w in part.replace("_", "-").split("-") if w)
             for part in parts
@@ -251,6 +263,8 @@ class CaseKey:
             data["batching_policy"] = self.batching_policy
         if self.token_budget is not None:
             data["token_budget"] = self.token_budget
+        if not self._is_default_attention_backend:
+            data["attention_backend"] = self.attention_backend
         return data
 
     @classmethod
@@ -280,6 +294,11 @@ class CaseKey:
             token_budget=int(data["token_budget"])
             if data.get("token_budget") is not None
             else None,
+            attention_backend=(
+                parse_attention_backend_kind(str(data["attention_backend"]))
+                if data.get("attention_backend") is not None
+                else "eager"
+            ),
         )
 
 
@@ -393,6 +412,7 @@ class BenchmarkCase:
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     flags: frozenset[FeatureFlag] = frozenset()
     scheduler_config: SchedulerConfig = SchedulerConfig()
+    attention_backend: AttentionBackendKind = "eager"
     suite_name: str | None = None
     engine: Literal["scheduler", "lockstep"] = "scheduler"
 
@@ -416,6 +436,7 @@ class BenchmarkCase:
             batching_method=self.batching_method,
             flags=self.flags,
             scheduler_config=self.scheduler_config,
+            attention_backend=self.attention_backend,
         )
 
     @property
@@ -442,6 +463,7 @@ class BenchmarkCase:
             prefix_caching=paged is not None and paged.is_prefix_caching_enabled,
             batching_policy=policy.kind,
             token_budget=budget.token_budget if budget is not None else None,
+            attention_backend=self.attention_backend,
         )
 
     def format_summary(self) -> str:

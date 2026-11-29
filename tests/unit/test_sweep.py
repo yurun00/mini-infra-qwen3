@@ -623,6 +623,8 @@ def test_release_cli_dry_run_forwards_chunked_prefill_and_validates(capsys):
                 "chunked-prefill",
                 "--token-budget",
                 "512",
+                "--attention-backend",
+                "flash",
                 "--dry-run",
             ]
         )
@@ -630,6 +632,7 @@ def test_release_cli_dry_run_forwards_chunked_prefill_and_validates(capsys):
     )
     out = capsys.readouterr().out
     assert "--batching-policy chunked-prefill --token-budget 512" in out
+    assert "--attention-backend flash" in out
 
     with pytest.raises(ValueError, match="paged-kv-cache"):
         main(

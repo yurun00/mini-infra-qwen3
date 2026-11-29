@@ -38,6 +38,7 @@ from mini_infra.bench.spec.common.schema import (
     _Strict,
 )
 from mini_infra.engine import BatchingMethod
+from mini_infra.model.attention import AttentionBackendKind
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -62,6 +63,9 @@ class SystemSweepSpec(_Strict):
     batching_method: Annotated[list[BatchingMethod], Field(min_length=1)] | None = None
     caching_spec: Annotated[list[CachingSpec], Field(min_length=1)] | None = None
     scheduler_spec: Annotated[list[SchedulerSpec], Field(min_length=1)] | None = None
+    attention_backend: (
+        Annotated[list[AttentionBackendKind], Field(min_length=1)] | None
+    ) = None
 
 
 class SweepSpec(_Strict):
@@ -142,6 +146,13 @@ class SuiteSpec(_Strict):
             s.inherit_from(self.system.scheduler_spec)
             for s in self.sweep.system.scheduler_spec
         ]
+
+    @property
+    def effective_sweep_attention_backends(self) -> list[AttentionBackendKind]:
+        """计算 sweep 展开实际生效的 AttentionBackendKind 列表：未配置 sweep 时取 system.attention_backend。"""
+        if self.sweep.system.attention_backend is None:
+            return [self.system.attention_backend]
+        return list(self.sweep.system.attention_backend)
 
     @field_validator("name")
     @classmethod

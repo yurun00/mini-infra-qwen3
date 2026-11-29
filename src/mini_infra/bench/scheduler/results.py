@@ -238,11 +238,13 @@ class SchedulerCaseResult:
         repeat_samples = [
             {
                 "makespan_ms": r.schedule_metrics.makespan_ms,
+                "e2e_model_ms": r.metrics.e2e_model_ms,
                 "throughput_req_s": r.metrics.throughput_req_s,
                 "throughput_tok_s": r.metrics.throughput_tok_s,
                 "slot_utilization": (
                     r.batch_info.slot_utilization if r.batch_info is not None else 0.0
                 ),
+                "prefill_ms_p50": r.schedule_metrics.prefill_ms_p50,
                 "ttft_ms_p95": r.schedule_metrics.ttft_ms_p95,
                 "itl_ms_p95": r.schedule_metrics.itl_ms_p95,
                 "cache_management_fraction": r.schedule_metrics.cache_management_fraction,

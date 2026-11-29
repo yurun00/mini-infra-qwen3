@@ -22,7 +22,8 @@
         "num_blocks",
         "prefix_caching",
         "batching_policy",
-        "token_budget"
+        "token_budget",
+        "attention_backend"
       ],
       "title": "CaseDimension",
       "type": "string"
@@ -436,6 +437,15 @@
               "kind": "prefill-first"
             }
           }
+        },
+        "attention_backend": {
+          "default": "eager",
+          "enum": [
+            "eager",
+            "flash"
+          ],
+          "title": "Attention Backend",
+          "type": "string"
         }
       },
       "required": [
@@ -514,6 +524,26 @@
           ],
           "default": null,
           "title": "Scheduler Spec"
+        },
+        "attention_backend": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "eager",
+                  "flash"
+                ],
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attention Backend"
         }
       },
       "title": "SystemSweepSpec",
@@ -942,6 +972,7 @@
       "default": {
         "workload": {},
         "system": {
+          "attention_backend": null,
           "batching_method": null,
           "caching_spec": null,
           "scheduler_spec": null

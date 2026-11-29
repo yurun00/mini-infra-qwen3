@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from mini_infra.bench.cases import CaseDimension, CaseDimensionValue, CaseKey
 from mini_infra.core import parse_batching_policy_kind, parse_kv_cache_kind
 from mini_infra.engine import BatchingMethod
+from mini_infra.model.attention import parse_attention_backend_kind
 
 if TYPE_CHECKING:
     from mini_infra.bench.spec.suite.schema import ComparisonSpec
@@ -94,6 +95,8 @@ class Comparison:
                 if not isinstance(raw, int) and raw is not None:
                     raise ValueError("baseline.token_budget 必须是整数或 null")
                 baseline[dim] = raw
+            elif dim is CaseDimension.ATTENTION_BACKEND:
+                baseline[dim] = parse_attention_backend_kind(str(raw))
             else:
                 raise ValueError(f"baseline 不支持维度 {dim.value}")
         return cls(

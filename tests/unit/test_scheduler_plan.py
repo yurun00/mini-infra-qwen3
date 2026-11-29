@@ -52,6 +52,8 @@ def test_parse_interleave_dimension():
         == CaseDimension.MAX_RUNNING_REQUESTS
     )
     assert CaseDimension.from_str("workload_id") == CaseDimension.WORKLOAD_ID
+    assert CaseDimension.from_str("attention_backend") == CaseDimension.ATTENTION_BACKEND
+    assert CaseDimension.from_str("attention_backend") == CaseDimension.ATTENTION_BACKEND
 
     with pytest.raises(ValueError, match="未知的 interleave 特征维度"):
         CaseDimension.from_str("batch_method")

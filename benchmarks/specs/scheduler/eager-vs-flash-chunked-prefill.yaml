@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: eager-vs-flash-chunked-prefill
+description: >-
+  真实 Qwen3-0.6B Chunked Prefill 与 Decode 端到端对照实验（对应 chapter_09 benchmark_engine.py）：
+  单请求 2048-token 合成定长 Prompt、token_budget=256 硬预算（8 次 Chunked Prefill）+ 16-token 固定输出预算
+  （15 次后续 Decode）、Paged KV Cache（block_size=16，prefix caching 关闭），奇偶轮次交替运行 eager 与 flash
+  attention backend，对比模型前向总耗时（e2e_model_ms）、makespan、service TTFT（prefill_ms_p50）、输出吞吐与峰值显存。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [attention_backend]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 1
+    batching_policy: {kind: chunked-prefill, token_budget: 256}
+  attention_backend: eager
+sweep:
+  system:
+    attention_backend: [eager, flash]
+workload:
+  vars:
+    prompt_len: 2048
+    output_len: 16
+  id: chunked_prefill_${prompt_len}
+  count: 1
+  prompt_len: "${prompt_len}"
+  output_len: "${output_len}"
+comparison:
+  group_by: [workload_id]
+  baseline: {attention_backend: eager}
+  metrics:
+    - {path: metrics.e2e_model_ms, kind: speedup, name: model-time}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: schedule_metrics.prefill_ms_p50, kind: speedup, name: service-ttft}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: memory.peak_allocated_mb, kind: reduction, name: peak-mem}

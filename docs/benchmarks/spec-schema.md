@@ -57,7 +57,8 @@ release_exec_spec = "{" [ "warmup:" non_neg_int ]
 system_spec       = "{" "engine_mode:" engine_mode_spec ","
                         "batching_method:" batching_method
                         [ "," "caching_spec:" caching_spec ]
-                        [ "," "scheduler_spec:" scheduler_spec ] "}" ;
+                        [ "," "scheduler_spec:" scheduler_spec ]
+                        [ "," "attention_backend:" attention_backend ] "}" ;
 
 engine_mode_spec  = "lockstep"
                   | "scheduler"
@@ -84,6 +85,8 @@ batching_policy_spec
                   | "{" "kind:" ("token-budget" | "chunked-prefill") "," "token_budget:" pos_int "}" ;
 
 batching_policy   = "prefill-first" | "token-budget" | "chunked-prefill" ;
+
+attention_backend = "eager" | "flash" ;
 
 (* ========================================================================== *)
 (* 4. 负载模板与请求组 (Workload & Distributions)                              *)
@@ -143,7 +146,8 @@ workload_sweep    = "{" { var_name ":" "[" yaml_value { "," yaml_value } "]" } "
 
 system_sweep      = "{" [ "batching_method:" "[" batching_method { "," batching_method } "]" ]
                         [ "caching_spec:" "[" caching_spec { "," caching_spec } "]" ]
-                        [ "scheduler_spec:" "[" scheduler_spec { "," scheduler_spec } "]" ] "}" ;
+                        [ "scheduler_spec:" "[" scheduler_spec { "," scheduler_spec } "]" ]
+                        [ "attention_backend:" "[" attention_backend { "," attention_backend } "]" ] "}" ;
 
 (* ========================================================================== *)
 (* 6. 对比规约与语义守卫 (Comparison & Checks)                                 *)
@@ -167,7 +171,8 @@ check_spec        = "free_batch_slot_at_t0"
 
 case_dim          = "workload_id" | "caching_method" | "batching_method" | "flags"
                   | "max_running_requests" | "block_size" | "num_blocks"
-                  | "prefix_caching" | "batching_policy" | "token_budget" ;
+                  | "prefix_caching" | "batching_policy" | "token_budget"
+                  | "attention_backend" ;
 suite_name        = /^[a-z0-9][a-z0-9-]*$/ ;             (* 必须与 YAML 文件名 stem 一致 *)
 group_name        = /^[a-zA-Z_][a-zA-Z0-9_-]*$/ ;        (* 具名请求组标识符，不含 '.' *)
 pos_int           = /^[1-9][0-9]*$/ ;                    (* 严格 int > 0，拒绝 bool 与 float *)
@@ -221,6 +226,7 @@ sweep.workload（外层场景）
   └── batching_method
         └── caching_spec（元素为 CachingSpec，可包含不同 block_size 等变体配置）
               └── scheduler_spec（元素为 SchedulerSpec，可包含不同 max_running_requests、token_budget 等变体配置）
+                    └── attention_backend（eager / flash）
 ```
 
 ---

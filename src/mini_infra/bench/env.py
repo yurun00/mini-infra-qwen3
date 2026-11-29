@@ -69,13 +69,24 @@ def _system_memory_mb() -> float | None:
     return None
 
 
+def _triton_version() -> str | None:
+    """获取已安装的 Triton 版本；未安装时返回 None。"""
+    try:
+        import triton  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return str(triton.__version__)
+
+
 def gpu_info(device: torch.device | int = 0) -> dict[str, str | float | None]:
     """获取测试机 GPU 与宿主机环境参数。"""
     props = torch.cuda.get_device_properties(device)
     info: dict[str, str | float | None] = {
         "gpu": props.name,
         "total_memory_mb": props.total_memory / 1024**2,
+        "compute_capability": f"{props.major}.{props.minor}",
         "torch": torch.__version__,
+        "triton": _triton_version(),
         "cuda": torch.version.cuda,
         "python": platform.python_version(),
         "cpu": _cpu_model_name(),

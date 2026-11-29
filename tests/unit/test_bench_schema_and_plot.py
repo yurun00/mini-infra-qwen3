@@ -362,6 +362,7 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
                 "max_running_requests": 8,
                 "block_size": 16,
                 "num_blocks": 100,
+                "attention_backend": "flash",
             },
             "metric_path": "schedule_metrics.makespan_ms",
             "metric_name": "makespan",
@@ -390,6 +391,7 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
     assert comp.speedup == 1.1667
     assert comp.metric_name == "makespan"
     assert comp.candidate_key.block_size == 16
+    assert comp.candidate_key.attention_backend == "flash"
 
     wide_df = records_to_wide_df([rec])
     assert "workload_id" in wide_df.columns
@@ -409,13 +411,17 @@ def test_gpu_info_includes_host_environment_fields(
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _device=0: SimpleNamespace(name="Fake GPU", total_memory=24 * 1024**3),
+        lambda _device=0: SimpleNamespace(
+            name="Fake GPU", total_memory=24 * 1024**3, major=8, minor=9
+        ),
     )
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     info = gpu_info(0)
     assert info["gpu"] == "Fake GPU"
     assert info["total_memory_mb"] == 24 * 1024.0
+    assert info["compute_capability"] == "8.9"
+    assert "triton" in info
     assert isinstance(info["cpu"], str) and len(info["cpu"]) > 0
     assert info["system_memory_mb"] is None or info["system_memory_mb"] > 0
     assert isinstance(info["platform"], str) and len(info["platform"]) > 0

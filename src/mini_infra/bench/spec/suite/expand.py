@@ -17,6 +17,7 @@ from mini_infra.bench.spec.common.workload import (
 )
 from mini_infra.bench.spec.suite.schema import SuiteSpec
 from mini_infra.engine import BatchingMethod
+from mini_infra.model.attention import AttentionBackendKind
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class CaseSpec:
     batching_method: BatchingMethod
     caching_spec: CachingSpec
     scheduler_spec: SchedulerSpec
+    attention_backend: AttentionBackendKind = "eager"
 
 
 def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:
@@ -53,15 +55,16 @@ def expand_workload(spec: SuiteSpec) -> list[ResolvedWorkloadSpec]:
     return [_resolve_workload(spec, point) for point in _expand_workload_points(spec)]
 
 
-_SystemCase = tuple[BatchingMethod, CachingSpec, SchedulerSpec]
+_SystemCase = tuple[BatchingMethod, CachingSpec, SchedulerSpec, AttentionBackendKind]
 
 
 def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
-    """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec)。"""
+    """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec, attention_backend)。"""
     yield from itertools.product(
         spec.effective_sweep_batching_methods,
         spec.effective_sweep_caching_specs,
         spec.effective_sweep_scheduler_specs,
+        spec.effective_sweep_attention_backends,
     )
 
 
@@ -73,7 +76,7 @@ def _validate_checks(
     if not spec.checks:
         return
     mrr_axis = list(
-        dict.fromkeys(sched.max_running_requests for _, _, sched in sys_cases)
+        dict.fromkeys(sched.max_running_requests for _, _, sched, _ in sys_cases)
     )
     for workload, mrr in itertools.product(workloads, mrr_axis):
         for check in spec.checks:
@@ -100,9 +103,10 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             batching_method=batch,
             caching_spec=caching_spec,
             scheduler_spec=scheduler_spec,
+            attention_backend=attention_backend,
         )
         for workload in workloads
-        for batch, caching_spec, scheduler_spec in sys_cases
+        for batch, caching_spec, scheduler_spec, attention_backend in sys_cases
     ]
 
 

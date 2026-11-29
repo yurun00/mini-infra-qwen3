@@ -22,7 +22,8 @@
         "num_blocks",
         "prefix_caching",
         "batching_policy",
-        "token_budget"
+        "token_budget",
+        "attention_backend"
       ],
       "title": "CaseDimension",
       "type": "string"
@@ -343,6 +344,15 @@
               "kind": "prefill-first"
             }
           }
+        },
+        "attention_backend": {
+          "default": "eager",
+          "enum": [
+            "eager",
+            "flash"
+          ],
+          "title": "Attention Backend",
+          "type": "string"
         }
       },
       "required": [

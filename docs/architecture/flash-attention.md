@@ -84,6 +84,12 @@ mini-infra run --compare-feature attention-backend eager flash \
 # 正确性（对应 compare_attention.py + compare_model.py）
 mini-infra verify flash-attention --output tmp/parity_flash_attention.json
 
+# 真实模型 Chunked Prefill + Decode 端到端评测套件（对应 benchmark_engine.py）
+mini-infra bench sweep --engine scheduler \
+  --tag dev \
+  --suite eager-vs-flash-chunked-prefill \
+  --output tmp/benchmark_engine.local.json
+
 # 独立进程长序列微基准（对应 benchmark_attention.py）
 python scripts/benchmark/attention_kernel.py --lengths 256 1024 4096 8192 \
   --output tmp/attention_kernel_prefill.local.json
@@ -121,6 +127,16 @@ bfloat16 下 Kernel 最大误差约 1e-2（输出本身的 bf16 舍入量级）�
 | 16384 | 11.299 ms | 2.326 ms | 4.86x | 1044.2 MiB | 0.0 MiB |
 
 eager 的增量显存包含 GQA 展开的 K/V 副本与加性 `attn_bias`，二者都是真实 baseline 路径的开销。
+
+### 真实模型端到端评测（`eager-vs-flash-chunked-prefill`，2048 Prompt / 256 硬预算 / 16 输出）
+
+| 指标 | eager | flash | 对比 |
+|---|---:|---:|---:|
+| 模型前向时间（`e2e_model_ms`） | 1163.87 ms | 1027.12 ms | 1.13x |
+| Makespan（`makespan_ms`） | 1186.32 ms | 1048.23 ms | 1.13x |
+| Service TTFT（`prefill_ms_p50`） | 447.71 ms | 400.89 ms | 1.12x |
+| 输出吞吐（`throughput_tok_s`） | 13.55 tok/s | 15.29 tok/s | +12.8% |
+| 峰值显存（`peak_allocated_mb`） | 1896.2 MiB | 1871.8 MiB | -1.3% |
 
 ## 六、结论边界
 

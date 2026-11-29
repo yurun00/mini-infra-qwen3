@@ -237,6 +237,7 @@ class CaseKeyRecord(_RecordModel):
     prefix_caching: bool = False
     batching_policy: str | None = None  # 缺省即默认 prefill-first
     token_budget: int | None = None
+    attention_backend: str | None = None  # 缺省即默认 eager
     canonical_id: str | None = None
 
 

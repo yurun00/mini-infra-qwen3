@@ -58,10 +58,11 @@ def test_scheduler_suites_registry():
             "token-budget-vs-chunked-prefill-short-control",
             "token-budget-vs-chunked-prefill-no-decode-control",
             "prefix-caching-disabled-vs-enabled-shared-prefix",
+            "eager-vs-flash-chunked-prefill",
         ]
     )
     suites = get_all_benchmark_suites("scheduler")
-    assert len(suites) == 12
+    assert len(suites) == 13
     for suite in suites:
         assert isinstance(suite, BenchmarkSuite)
         assert isinstance(suite.cases, tuple)
@@ -904,3 +905,64 @@ comparison:
     assert enabled_rec.group_metrics is not None
     assert enabled_rec.group_metrics["warm"].request_count == 2
     assert validated.comparisons[0].candidate_key.prefix_caching
+
+
+def test_flash_attention_builtin_suite():
+    """验证 eager vs flash Chunked Prefill 端到端套件展开、用例身份键、奇偶交替排期与对比指标。"""
+    from mini_infra.bench.scheduler.plan import RunPhase, build_scheduler_run_plan
+
+    suite = get_benchmark_suite("scheduler", "eager-vs-flash-chunked-prefill")
+    assert suite.interleave == (CaseDimension.ATTENTION_BACKEND,)
+    assert (suite.warmup, suite.repeats) == (1, 3)
+    assert [c.key.attention_backend for c in suite.cases] == ["eager", "flash"]
+    eager_key, flash_key = (c.key for c in suite.cases)
+    assert (flash_key.max_running_requests, flash_key.block_size) == (1, 16)
+    assert (flash_key.batching_policy, flash_key.token_budget) == (
+        "chunked-prefill",
+        256,
+    )
+    assert "attn=" not in eager_key.canonical_id
+    assert flash_key.canonical_id.endswith(
+        "/block=16/sched=chunked-prefill/budget=256/attn=flash"
+    )
+    assert "attention_backend" not in eager_key.to_dict()
+    assert flash_key.to_dict()["attention_backend"] == "flash"
+    assert eager_key.abbreviated_engine_config == "pkc+cb+cp"
+    assert flash_key.abbreviated_engine_config == "pkc+cb+cp+fa"
+    assert CaseKey.from_dict(flash_key.to_dict()) == flash_key
+    assert flash_key.engine_config.attention_backend == "flash"
+
+    prof = suite.cases[0].profile
+    assert prof == suite.cases[1].profile
+    assert prof.workload_id == "chunked_prefill_2048"
+    assert prof.prompt_lens == (2048,)
+    assert prof.output_budgets == (16,)
+    assert prof.arrival_ms == (0.0,)
+
+    plan = build_scheduler_run_plan(
+        suite.cases,
+        warmup=suite.warmup,
+        repeats=suite.repeats,
+        interleave=suite.interleave,
+    )
+    assert [(p.phase, p.repeat_idx, p.case.key.attention_backend) for p in plan] == [
+        (RunPhase.WARMUP, None, "eager"),
+        (RunPhase.WARMUP, None, "flash"),
+        (RunPhase.MEASURE, 0, "eager"),
+        (RunPhase.MEASURE, 0, "flash"),
+        (RunPhase.MEASURE, 1, "flash"),
+        (RunPhase.MEASURE, 1, "eager"),
+        (RunPhase.MEASURE, 2, "eager"),
+        (RunPhase.MEASURE, 2, "flash"),
+    ]
+
+    assert suite.comparison is not None
+    assert suite.comparison.group_by == (CaseDimension.WORKLOAD_ID,)
+    assert suite.comparison.baseline == {CaseDimension.ATTENTION_BACKEND: "eager"}
+    assert [m._display_name for m in suite.comparison.metrics] == [
+        "model-time",
+        "makespan",
+        "service-ttft",
+        "throughput",
+        "peak-mem",
+    ]

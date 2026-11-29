@@ -23,7 +23,12 @@ from mini_infra.bench.result import (
 from mini_infra.cli.commands.bench.args import add_common_args
 from mini_infra.core import DenseCacheConfig, NoCacheConfig
 from mini_infra.engine import BatchingMethod, Qwen3Tokenizer
-from mini_infra.model import load_model, resolve_model_directory
+from mini_infra.model import (
+    ATTENTION_BACKEND_KINDS,
+    load_model,
+    parse_attention_backend_kind,
+    resolve_model_directory,
+)
 from mini_infra.profiling import TensorBoardOptions
 
 
@@ -43,6 +48,12 @@ def _add_lockstep_case_args(
         default=BatchingMethod.NONE.value,
         choices=[BatchingMethod.NONE.value, BatchingMethod.FIXED.value],
         help="指定齐步批处理策略（默认: none）",
+    )
+    p.add_argument(
+        "--attention-backend",
+        choices=list(ATTENTION_BACKEND_KINDS),
+        default="eager",
+        help="Attention 核心计算后端（默认: %(default)s）",
     )
     p.add_argument(
         "--batch-size",
@@ -127,6 +138,9 @@ def _handle_case(args: argparse.Namespace) -> int:
         profile=profile,
         batching_method=batching_method,
         kv_cache_config=kv_cache_config,
+        attention_backend=parse_attention_backend_kind(
+            getattr(args, "attention_backend", "eager")
+        ),
         suite_name="custom",
         engine="lockstep",
     )
