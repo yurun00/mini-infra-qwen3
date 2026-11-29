@@ -90,6 +90,7 @@ mini-infra-qwen3/
 │       │       └── bench/             # mini-infra bench (lockstep / scheduler / suites / sweep / plot / check-regression / release)
 │       ├── verification/              # 正确性验证与数值等价性核心库
 │       │   ├── smoke.py               # 快速自检算法实现（CPU）
+│       │   ├── numerics.py            # Logits 有限性、最大误差与动态容差对齐判定基础函数
 │       │   └── parity/                # 精度与等价性对齐核心库
 │       │       ├── _common.py         # 各比对模块共享的 CUDA 引导、环境元数据、logits 比对与 JSON 输出工具
 │       │       ├── compare_cache.py   # KV Cache 前后逐步 Logits 对齐
@@ -150,7 +151,7 @@ mini-infra-qwen3/
 │   └── reports/                       # 按 {lockstep,scheduler}/ 分域存储 SUMMARY.md 与演进/剖析图表（生成物）
 ├── docs/                              # 技术文档中心
 │   ├── index.md                       # 文档导航主页
-│   ├── architecture/                  # 系统架构原理（KV Cache、Fixed Batching、Continuous Batching、迭代级调度策略、Paged KV Cache）
+│   ├── architecture/                  # 系统架构原理（KV Cache、Fixed Batching、Continuous Batching、迭代级调度策略、Paged KV Cache、FlashAttention）
 │   ├── guides/                        # 实践指南（数值对齐验证、算子 Profiling 与 Trace）
 │   └── benchmarks/                    # 性能基准与评测全景指南
 ├── .github/workflows/

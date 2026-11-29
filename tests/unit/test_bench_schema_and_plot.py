@@ -502,3 +502,12 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     legacy_guidance = generate_optimization_guidance(rec_legacy)
     assert "**Prefill 延迟**" not in legacy_guidance
     assert "迭代调度步数" not in legacy_guidance
+
+    flash_dict = _make_single_case_scheduler_dict(
+        "v0.9.0",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+chunked-prefill(token_budget=512)+flash-attention",
+        2000.0,
+        40.0,
+    )
+    flash_guidance = generate_optimization_guidance(flash_dict)
+    assert "FlashAttention-Varlen" in flash_guidance

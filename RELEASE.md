@@ -114,6 +114,17 @@ mini-infra bench release \
   --prefix-caching enabled \
   --batching-policy chunked-prefill \
   --token-budget 512
+
+# 7) 若为 FlashAttention 算子融合特性（如 v0.9.0 Flash Attention）：
+mini-infra bench release \
+  --engine scheduler \
+  --tag "v0.9.0" \
+  --release-feature "flash attention" \
+  --caching-method paged-kv-cache \
+  --prefix-caching enabled \
+  --batching-policy chunked-prefill \
+  --token-budget 512 \
+  --attention-backend flash
 ```
 
 > 💡 **支持 `--dry-run` 预览**：在无 GPU 环境或执行前可附加 `--dry-run` 参数查看完整的子命令展开与预期生成的全部产物清单。

@@ -238,14 +238,22 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
             f"- 🔹 **峰值活跃 KV Cache 为 {kv_mb:.1f} MiB**，动态显存峰值增量为 **{dyn_mb:.1f} MiB**，"
             f"Allocator 预留碎片为 **{frag_mb:.1f} MiB**，Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**。"
         )
-        has_prefix_caching = "prefix_caching" in str(
-            w.get("engine_config", "")
-        ).lower() or bool((w.get("paged_cache_config") or {}).get("prefix_caching"))
+        engine_cfg_lower = str(w.get("engine_config", "")).lower()
+        has_flash_attention = "flash-attention" in engine_cfg_lower
+        has_prefix_caching = "prefix_caching" in engine_cfg_lower or bool(
+            (w.get("paged_cache_config") or {}).get("prefix_caching")
+        )
         is_paged = (
-            "paged" in str(w.get("engine_config", "")).lower()
+            "paged" in engine_cfg_lower
             or "paged" in str(getattr(validated_target, "release_feature", "")).lower()
         )
-        if has_prefix_caching:
+        if has_flash_attention:
+            lines.append(
+                "- 👉 **下一步核心演进方向**：引入 **FlashAttention-Varlen（变长无 Padding 前向与 P/D 混批）** 与 "
+                "**融合 Paged / Split-KV Attention Kernel**，"
+                "按 block table 直接寻址 physical block pool，消除变长 Padding 计算与 Paged Decode 跨层 gather 拷贝开销。"
+            )
+        elif has_prefix_caching:
             lines.append(
                 "- 👉 **下一步核心演进方向**：引入 **FlashAttention / SDPA 算子融合** 与 "
                 "**融合 Paged Attention Kernel**，"
