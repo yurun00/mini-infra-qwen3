@@ -49,7 +49,7 @@ mini-infra-qwen3/
 │       │   ├── loader.py              # 模型目录解析与 safetensors 权重加载（resolve_model_directory, load_model）
 │       │   └── qwen3.py               # RMSNorm, RotaryEmbedding, Attention, MLP, Qwen3ForCausalLM
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
-│       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备与左填充 Prefill）
+│       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend 与左填充辅助）
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
 │       │   ├── lockstep_runner.py     # LockstepRunner 与 LockstepInputBatch 齐步批处理执行器
 │       │   ├── slot_runner.py         # SlotRunner 连续批处理 batch slot 专职执行器（Prefill / Decode）

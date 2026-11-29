@@ -7,7 +7,7 @@ import torch
 
 from mini_infra.core import KVCacheManager
 from mini_infra.model import DenseAttentionMetadata
-from mini_infra.worker import KVCache, PagedBlockCache, PagedRunner
+from mini_infra.worker import KVCache, PagedBlockCache, PagedRunner, SlotRunner
 from mini_infra.worker.base_runner import _left_pad_sequences
 
 CPU = torch.device("cpu")
@@ -331,17 +331,18 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_first_token(model, bloc
 def test_chunk_prefill_with_no_history_is_identical_to_whole_prompt_prefill(
     model,
 ):
-    """全部行 start 为 0：与 BaseModelRunner.run_prefill_step 的整段 Prompt Prefill 逐位一致（baseline 路径不变）。"""
+    """全部行 start 为 0：与 SlotRunner.run_prefill_step 的整段 Prompt Prefill 逐位一致（baseline 路径不变）。"""
     prompts = [[3, 5, 7, 9, 11, 13], [17, 19, 23]]
-    runner = PagedRunner(model)
+    paged_runner = PagedRunner(model)
+    slot_runner = SlotRunner(model)
     block_cache = make_block_cache(model)
     block_tables = [[1, 2], [3]]
 
     with torch.inference_mode():
-        chunk_out = runner.run_prefill_chunk_step(
+        chunk_out = paged_runner.run_prefill_chunk_step(
             prompts, [0, 0], block_tables, block_cache
         )
-        whole_out = runner.run_prefill_step(prompts)
+        whole_out = slot_runner.run_prefill_step(prompts)
 
     assert chunk_out.next_tokens == whole_out.next_tokens
     for (chunk_key, chunk_value), (whole_key, whole_value) in zip(

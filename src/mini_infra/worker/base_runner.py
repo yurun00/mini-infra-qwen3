@@ -10,10 +10,8 @@ from typing import Any, NamedTuple
 
 import torch
 
-from mini_infra.device import StepTimer
 from mini_infra.model.attention import AttentionBackendKind, get_attn_backend
 from mini_infra.worker.kv_cache import KVCache
-from mini_infra.worker.sampler import greedy_sample
 
 
 class PrefillOutput(NamedTuple):
@@ -94,40 +92,6 @@ class BaseModelRunner:
         self.device = next(model.parameters()).device
         self.pad_token_id = pad_token_id
         self.attn_backend = get_attn_backend(attention_backend)
-
-    def run_prefill_step(
-        self,
-        prompt_sequences: Sequence[Sequence[int]],
-        *,
-        should_capture_logits: bool = False,
-    ) -> PrefillOutput:
-        """对一批新入场请求做左 Padding Prefill，返回各请求首个 Token 列表、Prefill Cache 与模型耗时。
-
-        prefill_cache: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype, contiguous
-        last_logits:   [B, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
-        """
-        input_ids, attention_mask, position_ids, _ = _left_pad_sequences(
-            prompt_sequences, self.pad_token_id, self.device
-        )
-        with StepTimer(self.device) as timer:
-            logits, present_key_values = self.model(
-                input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                attn_backend=self.attn_backend,
-            )
-            next_token, last_logits = greedy_sample(logits)
-        captured_logits = (
-            last_logits.to(device="cpu", dtype=torch.float32, copy=True)
-            if should_capture_logits
-            else None
-        )
-        return PrefillOutput(
-            next_tokens=next_token.squeeze(-1).tolist(),
-            prefill_cache=KVCache(present_key_values),
-            model_ms=timer.elapsed_ms,
-            last_logits=captured_logits,
-        )
 
 
 __all__ = [
