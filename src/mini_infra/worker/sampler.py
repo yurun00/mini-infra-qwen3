@@ -16,7 +16,7 @@ def greedy_sample(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     ```
 
     Returns:
-        (next_token, last_logits)；last_logits 供 capture_logits 路径留存，不参与采样以外的计算。
+        (next_token, last_logits)；last_logits 供 should_capture_logits 路径留存，不参与采样以外的计算。
     """
     last_logits = logits[:, -1, :]
     next_token = torch.argmax(last_logits, dim=-1, keepdim=True)

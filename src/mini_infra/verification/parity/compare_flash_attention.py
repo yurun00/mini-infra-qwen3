@@ -10,7 +10,7 @@
    逐步 Logits）与 Paged chunked-prefill（首 Token Logits），校验输出 Logits 有限性、Greedy Token 与 Logits 误差。
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -21,15 +21,11 @@ from mini_infra.core import (
     DenseCacheConfig,
     PagedCacheConfig,
     SchedulerConfig,
-    make_requests,
 )
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
     GenerationResult,
-    LockstepResult,
-    ScheduleResult,
-    run_scheduler,
 )
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
@@ -39,10 +35,16 @@ from mini_infra.model import (
     Qwen3Config,
     get_attn_backend,
 )
+from mini_infra.verification.numerics import (
+    are_tensors_finite,
+    first_token_logit_errors,
+    is_model_parity_passed,
+    logits_abs_error,
+    resolve_logits_atol,
+)
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    first_token_logit_errors,
     prepare_cuda_model,
 )
 
@@ -250,43 +252,30 @@ def run_kernel_cases(
     return rows
 
 
-def _are_tensors_finite(tensors: Sequence[torch.Tensor]) -> bool:
-    return all(bool(torch.isfinite(tensor).all().item()) for tensor in tensors)
-
-
-def _lockstep_logits_errors(
-    reference: LockstepResult, candidate: LockstepResult
-) -> tuple[bool, float, float]:
-    """返回 Lockstep 逐步 Logits 的 (全部有限, 首 Token 最大误差, 全部共同步最大误差)。"""
-    assert reference.trace.logits_trace is not None
-    assert candidate.trace.logits_trace is not None
-    is_finite = _are_tensors_finite(
-        (*reference.trace.logits_trace, *candidate.trace.logits_trace)
-    )
-    first_token_error = (
-        (reference.trace.logits_trace[0] - candidate.trace.logits_trace[0])
-        .abs()
-        .max()
-        .item()
-    )
-    all_steps_error = max(
-        (ref - cand).abs().max().item()
-        for ref, cand in zip(reference.trace.logits_trace, candidate.trace.logits_trace)
-    )
-    return is_finite, first_token_error, all_steps_error
-
-
-def _schedule_logits_errors(
-    reference: ScheduleResult, candidate: ScheduleResult
-) -> tuple[bool, float]:
-    """返回 ScheduleResult 首 Token Logits 的 (全部有限, 最大误差)。"""
+def _summarize_result_logits(
+    reference: GenerationResult,
+    candidate: GenerationResult,
+) -> tuple[str, bool, float, float]:
+    """返回两次运行捕获 Logits 的 (范围标签, 全部有限, 首步最大误差, 全范围最大误差)。"""
     assert reference.first_token_logits is not None
     assert candidate.first_token_logits is not None
-    is_finite = _are_tensors_finite(
+    first_token_error = max(first_token_logit_errors(reference, candidate).values())
+    if reference.trace.logits_trace is not None:
+        assert candidate.trace.logits_trace is not None
+        is_finite = are_tensors_finite(
+            (*reference.trace.logits_trace, *candidate.trace.logits_trace)
+        )
+        all_steps_error = max(
+            logits_abs_error(ref, cand)[0]
+            for ref, cand in zip(
+                reference.trace.logits_trace, candidate.trace.logits_trace
+            )
+        )
+        return "all-steps", is_finite, first_token_error, all_steps_error
+    is_finite = are_tensors_finite(
         (*reference.first_token_logits, *candidate.first_token_logits)
     )
-    first_token_error = max(first_token_logit_errors(reference, candidate).values())
-    return is_finite, first_token_error
+    return "first-token", is_finite, first_token_error, first_token_error
 
 
 @torch.inference_mode()
@@ -300,36 +289,15 @@ def run_compare_flash_attention_model(
     max_running_requests: int = 4,
 ) -> list[dict[str, Any]]:
     """同一负载分别以 eager / flash backend 运行两种引擎配置，返回逐配置的 Token 一致性与 Logits 误差。"""
-    requests = make_requests(sequences, max_new_tokens)
     scheduler_config = SchedulerConfig(max_running_requests=max_running_requests)
-
-    def _run_lockstep(config: EngineConfig) -> GenerationResult:
-        return generate(
-            config,
-            model,
-            list(sequences),
-            max_new_tokens,
-            options=GenerationOptions(
-                eos_token_id=eos_token_id, stop_on_eos=False, capture_logits=True
-            ),
-        )
-
-    def _run_schedule(config: EngineConfig) -> GenerationResult:
-        return run_scheduler(
-            config,
-            model,
-            requests,
-            eos_token_id=eos_token_id,
-            stop_on_eos=False,
-            should_capture_first_token_logits=True,
-        )
-
-    targets: tuple[
-        tuple[EngineConfig, Callable[[EngineConfig], GenerationResult]], ...
-    ] = (
+    targets: tuple[tuple[EngineConfig, GenerationOptions], ...] = (
         (
             EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
-            _run_lockstep,
+            GenerationOptions(
+                eos_token_id=eos_token_id,
+                stop_on_eos=False,
+                logits_capture="all-steps",
+            ),
         ),
         (
             EngineConfig(
@@ -339,28 +307,30 @@ def run_compare_flash_attention_model(
                     ChunkedPrefillConfig(token_budget)
                 ),
             ),
-            _run_schedule,
+            GenerationOptions(
+                eos_token_id=eos_token_id,
+                stop_on_eos=False,
+                logits_capture="first-token",
+            ),
         ),
     )
 
     rows = []
-    for eager_config, run_fn in targets:
-        eager_result = run_fn(eager_config)
-        flash_result = run_fn(eager_config.with_attention_backend("flash"))
-        if isinstance(eager_result, LockstepResult):
-            assert isinstance(flash_result, LockstepResult)
-            logits_scope = "all-steps"
-            is_logits_finite, max_first_token_logit_error, max_logit_error = (
-                _lockstep_logits_errors(eager_result, flash_result)
-            )
-        else:
-            assert isinstance(eager_result, ScheduleResult)
-            assert isinstance(flash_result, ScheduleResult)
-            logits_scope = "first-token"
-            is_logits_finite, max_first_token_logit_error = _schedule_logits_errors(
-                eager_result, flash_result
-            )
-            max_logit_error = max_first_token_logit_error
+    prompt_list = list(sequences)
+    for eager_config, options in targets:
+        eager_result = generate(
+            eager_config, model, prompt_list, max_new_tokens, options=options
+        )
+        flash_result = generate(
+            eager_config.with_attention_backend("flash"),
+            model,
+            prompt_list,
+            max_new_tokens,
+            options=options,
+        )
+        logits_scope, is_logits_finite, max_first_token_logit_error, max_logit_error = (
+            _summarize_result_logits(eager_result, flash_result)
+        )
         eager_token_ids = [s.token_ids for s in eager_result.sequences]
         flash_token_ids = [s.token_ids for s in flash_result.sequences]
         row = {
@@ -416,11 +386,7 @@ def execute_compare_flash_attention(
         raise ValueError("token_budget 不能小于 max_running_requests")
     if block_size < 1:
         raise ValueError("block_size 必须大于 0")
-    resolved_atol = (
-        (1e-4 if dtype == "float32" else 1.0) if logits_atol is None else logits_atol
-    )
-    if resolved_atol < 0:
-        raise ValueError("logits_atol 不能为负数")
+    resolved_atol = resolve_logits_atol(dtype, logits_atol)
 
     device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
     model_dtype = next(model_instance.parameters()).dtype
@@ -455,19 +421,17 @@ def execute_compare_flash_attention(
         block_size=block_size,
         max_running_requests=max_running_requests,
     )
-    if model_dtype == torch.float32:
-        is_model_ok = all(
-            row["is_logits_finite"]
-            and row["tokens_match"]
-            and row["max_logit_error"] <= resolved_atol
-            for row in model_rows
+    is_model_ok = all(
+        is_model_parity_passed(
+            dtype=model_dtype,
+            is_tokens_matched=row["tokens_match"],
+            max_first_token_logit_error=row["max_first_token_logit_error"],
+            max_all_steps_logit_error=row["max_logit_error"],
+            is_logits_finite=row["is_logits_finite"],
+            logits_atol=resolved_atol,
         )
-    else:
-        is_model_ok = all(
-            row["is_logits_finite"]
-            and row["max_first_token_logit_error"] <= resolved_atol
-            for row in model_rows
-        )
+        for row in model_rows
+    )
 
     print("Kernel 级对齐（阈值 %.0e）: %s" % (kernel_atol, is_kernel_ok))
     print("模型级对齐（阈值 %.6g）: %s" % (resolved_atol, is_model_ok))

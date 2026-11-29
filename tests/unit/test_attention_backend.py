@@ -193,3 +193,51 @@ def test_kernel_case_mask_specs_build_expected_geometries():
         paged.key_valid[1],
         torch.tensor([True, True, True, False, False, False, False, False]),
     )
+
+
+def test_verification_numerics_helpers():
+    from mini_infra.verification.numerics import (
+        are_tensors_finite,
+        is_model_parity_passed,
+        logits_abs_error,
+        resolve_logits_atol,
+    )
+
+    assert resolve_logits_atol("float32") == 1e-4
+    assert resolve_logits_atol(torch.float32) == 1e-4
+    assert resolve_logits_atol("bfloat16") == 1.0
+    assert resolve_logits_atol(torch.bfloat16) == 1.0
+    assert resolve_logits_atol("float32", 0.25) == 0.25
+    with pytest.raises(ValueError, match="不能为负数"):
+        resolve_logits_atol("float32", -0.1)
+
+    assert are_tensors_finite((torch.tensor([1.0, -2.0]),))
+    assert not are_tensors_finite((torch.tensor([1.0, float("nan")]),))
+    max_err, mean_err = logits_abs_error(
+        torch.tensor([1.0, 2.0], dtype=torch.bfloat16),
+        torch.tensor([1.5, 2.0], dtype=torch.bfloat16),
+    )
+    assert max_err == pytest.approx(0.5)
+    assert mean_err == pytest.approx(0.25)
+
+    assert is_model_parity_passed(
+        dtype="float32",
+        is_tokens_matched=True,
+        max_first_token_logit_error=5e-5,
+    )
+    assert not is_model_parity_passed(
+        dtype="float32",
+        is_tokens_matched=False,
+        max_first_token_logit_error=5e-5,
+    )
+    assert is_model_parity_passed(
+        dtype=torch.bfloat16,
+        is_tokens_matched=False,
+        max_first_token_logit_error=0.6,
+    )
+    assert not is_model_parity_passed(
+        dtype=torch.bfloat16,
+        is_tokens_matched=True,
+        max_first_token_logit_error=0.6,
+        is_logits_finite=False,
+    )

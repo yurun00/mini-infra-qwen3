@@ -49,7 +49,12 @@ from mini_infra.engine import (
     summarize_schedule,
     validate_engine_config,
 )
-from mini_infra.entrypoints import GenerationOptions, PromptInput, generate
+from mini_infra.entrypoints import (
+    GenerationOptions,
+    LogitsCaptureMode,
+    PromptInput,
+    generate,
+)
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
@@ -101,6 +106,7 @@ __all__ = [
     "KernelInfo",
     "LockstepMetrics",
     "LockstepResult",
+    "LogitsCaptureMode",
     "MODULE_SCOPES",
     "MemoryProfile",
     "NoCacheConfig",

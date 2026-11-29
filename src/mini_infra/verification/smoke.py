@@ -142,7 +142,7 @@ def check_fixed_batching(model):
         DenseCacheConfig(), batching_method=BatchingMethod.FIXED
     )
     logits_opts = GenerationOptions(
-        eos_token_id=-1, stop_on_eos=False, capture_logits=True
+        eos_token_id=-1, stop_on_eos=False, logits_capture="all-steps"
     )
     single = generate(fixed_batching_config, model, [request_a], 4, options=logits_opts)
     paired = generate(

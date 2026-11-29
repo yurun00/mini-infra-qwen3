@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any, ClassVar, Literal
 
 KVCacheKind = Literal["none", "dense-kv-cache", "paged-kv-cache"]
+LogitsCaptureMode = Literal["none", "first-token", "all-steps"]
 KV_CACHE_KINDS: tuple[KVCacheKind, ...] = (
     "none",
     "dense-kv-cache",
@@ -373,6 +374,7 @@ __all__ = [
     "DenseCacheConfig",
     "KVCacheConfig",
     "KVCacheKind",
+    "LogitsCaptureMode",
     "NoCacheConfig",
     "PagedCacheConfig",
     "PrefillFirstConfig",

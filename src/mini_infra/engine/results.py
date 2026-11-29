@@ -79,7 +79,11 @@ def pad_output_tokens(
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """所有文本生成模式的公共结果基类契约（仅承载跨引擎共享字段与 ExecutionMetrics）。"""
+    """所有文本生成模式的公共结果基类契约（仅承载跨引擎共享字段与 ExecutionMetrics）。
+
+    first_token_logits: 按 sequences 次序排列的逐请求首 Token Logits（[vocab_size], float32, cpu），
+    仅在 logits_capture 为 "first-token" / "all-steps"（或 run_scheduler 开启 should_capture_first_token_logits）时非空。
+    """
 
     sequences: list[SequenceOutput]
     metrics: ExecutionMetrics[float]
@@ -88,6 +92,16 @@ class GenerationResult:
     batch_size: int
     op_breakdown: OpLatencyBreakdown | None = None
     batch_info: BatchScheduleInfo[float] | None = None
+    first_token_logits: tuple[torch.Tensor, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.first_token_logits is not None:
+            for request_idx, t in enumerate(self.first_token_logits):
+                if t.device.type != "cpu":
+                    raise ValueError(
+                        "first_token_logits 元素必须驻留在 CPU 设备上，"
+                        f"但在索引 {request_idx} 处检测到 device='{t.device}'"
+                    )
 
     def padded_output_tokens(
         self,
@@ -109,27 +123,13 @@ class LockstepResult(GenerationResult):
 
 @dataclass(frozen=True)
 class ScheduleResult(GenerationResult):
-    """批调度运行的顶层不可变结果容器（继承公共 GenerationResult 并扩展非空调度专属字段）。
-
-    first_token_logits: 按 sequences 次序排列的逐请求首 Token Logits（[vocab_size], float32, cpu），
-    仅在 run_scheduler(..., should_capture_first_token_logits=True) 时非空。
-    """
+    """批调度运行的顶层不可变结果容器（继承公共 GenerationResult 并扩展非空调度专属字段）。"""
 
     schedule_metrics: ScheduleMetrics[float] = field(kw_only=True)
     events: list[ScheduleEvent] = field(kw_only=True)
     request_metrics: list[RequestMetrics] = field(kw_only=True)
     batching_method: BatchingMethod = BatchingMethod.CONTINUOUS
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
-    first_token_logits: tuple[torch.Tensor, ...] | None = None
-
-    def __post_init__(self) -> None:
-        if self.first_token_logits is not None:
-            for request_idx, t in enumerate(self.first_token_logits):
-                if t.device.type != "cpu":
-                    raise ValueError(
-                        "first_token_logits 元素必须驻留在 CPU 设备上，"
-                        f"但在索引 {request_idx} 处检测到 device='{t.device}'"
-                    )
 
 
 MergeFunc = Literal["sum", "mean", "max", "min"] | Callable[[Sequence[float]], float]
@@ -252,9 +252,9 @@ def merge_serial_generation_results(
         throughput_req_s=options._get_merge_fn("metrics", "throughput_req_s")(
             [r.metrics.throughput_req_s for r in results]
         ),
-        effective_prompt_tok_s=options._get_merge_fn(
-            "metrics", "effective_prompt_tok_s"
-        )([r.metrics.effective_prompt_tok_s for r in results]),
+        effective_prompt_tok_s=options._get_merge_fn("metrics", "effective_prompt_tok_s")(
+            [r.metrics.effective_prompt_tok_s for r in results]
+        ),
         padded_prompt_tok_s=options._get_merge_fn("metrics", "padded_prompt_tok_s")(
             [r.metrics.padded_prompt_tok_s for r in results]
         ),
@@ -324,6 +324,16 @@ def merge_serial_generation_results(
         num_active_tokens_per_step=num_active_tokens,
         logits_trace=None,
     )
+    first_token_logits = (
+        tuple(
+            logits
+            for r in results
+            if r.first_token_logits is not None
+            for logits in r.first_token_logits
+        )
+        if all(r.first_token_logits is not None for r in results)
+        else None
+    )
 
     return LockstepResult(
         sequences=sequences,
@@ -334,6 +344,7 @@ def merge_serial_generation_results(
         batch_size=total_requests,
         op_breakdown=op_breakdown,
         batch_info=None,
+        first_token_logits=first_token_logits,
     )
 
 

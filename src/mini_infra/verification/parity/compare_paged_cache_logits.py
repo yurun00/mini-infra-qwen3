@@ -13,6 +13,7 @@ from mini_infra.model import (
     DEFAULT_MODEL_REVISION,
     DenseAttentionMetadata,
 )
+from mini_infra.verification.numerics import resolve_logits_atol
 from mini_infra.verification.parity._common import (
     build_environment,
     compare_logits,
@@ -155,14 +156,13 @@ def execute_compare_paged_logits(
     if block_size < 1:
         raise ValueError("block_size 必须为正")
 
-    if logits_atol is None:
-        logits_atol = 1e-4 if dtype == "float32" else 1.0
+    resolved_atol = resolve_logits_atol(dtype, logits_atol)
 
     device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
     prompts_to_run = list(prompts) if prompts else DEFAULT_PROMPTS
 
     print(
-        f"=== 开始 Paged KV Cache Logits 对照 (dtype={dtype}, atol={logits_atol}, block_size={block_size}) ==="
+        f"=== 开始 Paged KV Cache Logits 对照 (dtype={dtype}, atol={resolved_atol}, block_size={block_size}) ==="
     )
     results = [
         compare_paged_prompt(
@@ -178,11 +178,11 @@ def execute_compare_paged_logits(
 
     all_tokens_match = all(r["all_tokens_match"] for r in results)
     overall_max_error = max(r["max_abs_error"] for r in results) if results else 0.0
-    passed = all_tokens_match and overall_max_error <= logits_atol
+    passed = all_tokens_match and overall_max_error <= resolved_atol
 
     print("\n逐 Token Top-1 一致:", all_tokens_match)
     print(f"最大 Logits 绝对误差: {overall_max_error:.6f}")
-    print(f"阈值检查: passed={passed}, atol={logits_atol}")
+    print(f"阈值检查: passed={passed}, atol={resolved_atol}")
 
     if output:
         environment = build_environment(
@@ -192,7 +192,7 @@ def execute_compare_paged_logits(
             dtype=dtype,
             block_size=block_size,
             max_new_tokens=max_new_tokens,
-            logits_atol=logits_atol,
+            logits_atol=resolved_atol,
         )
         payload = {
             "environment": environment,

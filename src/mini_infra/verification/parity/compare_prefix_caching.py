@@ -26,10 +26,14 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
 )
+from mini_infra.verification.numerics import (
+    first_token_logit_errors,
+    is_model_parity_passed,
+    resolve_logits_atol,
+)
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    first_token_logit_errors,
     prepare_cuda_model,
 )
 
@@ -219,11 +223,7 @@ def execute_compare_prefix_caching(
         raise ValueError("token_budget 不能小于 max_running_requests")
     if block_size < 1:
         raise ValueError("block_size 必须大于 0")
-    resolved_atol = (
-        (1e-4 if dtype == "float32" else 1.0) if logits_atol is None else logits_atol
-    )
-    if resolved_atol < 0:
-        raise ValueError("logits_atol 不能为负数")
+    resolved_atol = resolve_logits_atol(dtype, logits_atol)
 
     device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
@@ -272,12 +272,13 @@ def execute_compare_prefix_caching(
             "prefix caching 未产生任何命中：请确认各 prompt 共享不少于 block_size 个 Token 的前缀"
         )
         return 1
-    is_tokens_ok = result["tokens_match"] if dtype == "float32" else True
-    if (
-        not is_tokens_ok
-        or not is_expected_hits_ok
-        or result["max_first_token_logit_error"] > resolved_atol
-    ):
+    is_parity_ok = is_model_parity_passed(
+        dtype=dtype,
+        is_tokens_matched=result["tokens_match"],
+        max_first_token_logit_error=result["max_first_token_logit_error"],
+        logits_atol=resolved_atol,
+    )
+    if not is_parity_ok or not is_expected_hits_ok:
         print(f"{dtype} Prefix Caching 正确性检查失败")
         return 1
     return 0

@@ -122,7 +122,7 @@ def _run_compare_lockstep_batch(
     gen_opts = GenerationOptions(
         eos_token_id=eos_token_id,
         stop_on_eos=False,
-        capture_logits=True,
+        logits_capture="all-steps",
     )
 
     # 1. 运行 reference (单请求 batch baseline)

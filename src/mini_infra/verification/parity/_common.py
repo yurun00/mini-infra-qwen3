@@ -14,8 +14,9 @@ from typing import Any
 
 import torch
 
-from mini_infra.engine import Qwen3Tokenizer, ScheduleResult
+from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import load_model, resolve_model_directory
+from mini_infra.verification.numerics import logits_abs_error
 
 _DTYPE_BY_NAME = {
     "float32": torch.float32,
@@ -126,32 +127,6 @@ def dump_json(path: str | Path, payload: dict[str, Any]) -> None:
     print("JSON 结果已写入:", output_path)
 
 
-def _logits_abs_error(
-    reference_logits: torch.Tensor,
-    candidate_logits: torch.Tensor,
-) -> tuple[float, float]:
-    """计算两组 logits 的最大/平均绝对误差（先转 float32 再相减，避免低精度截断）。"""
-    difference = (reference_logits.float() - candidate_logits.float()).abs()
-    return difference.max().item(), difference.mean().item()
-
-
-def first_token_logit_errors(
-    reference: ScheduleResult,
-    candidate: ScheduleResult,
-) -> dict[str, float]:
-    """逐请求计算两次调度运行首 Token Logits 的最大绝对误差（须启用 should_capture_first_token_logits）。"""
-    assert reference.first_token_logits is not None
-    assert candidate.first_token_logits is not None
-    return {
-        str(seq.request_idx): _logits_abs_error(ref_logits, cand_logits)[0]
-        for seq, ref_logits, cand_logits in zip(
-            reference.sequences,
-            reference.first_token_logits,
-            candidate.first_token_logits,
-        )
-    }
-
-
 def _report_top_logits(title: str, logits: torch.Tensor, k: int = 3) -> None:
     """打印一组 logits 的前 k 大 Token 与数值，用于分歧诊断。"""
     values, indices = torch.topk(logits.reshape(-1), k=k)
@@ -171,7 +146,7 @@ def compare_logits(
     verbose: bool = True,
 ) -> _LogitComparison:
     """比较两组 last-token logits，打印单步结果并在分歧时打印 top-k 诊断，返回结构化比较记录。"""
-    max_error, mean_error = _logits_abs_error(reference_logits, candidate_logits)
+    max_error, mean_error = logits_abs_error(reference_logits, candidate_logits)
     reference_token = int(reference_logits.argmax(dim=-1).item())
     candidate_token = int(candidate_logits.argmax(dim=-1).item())
 

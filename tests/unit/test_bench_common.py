@@ -202,6 +202,7 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     import torch
 
     import mini_infra.bench.correctness as correctness_mod
+    from mini_infra.core import SequenceOutput
     from mini_infra.engine import EngineConfig
 
     golden_path = tmp_path / "golden.json"
@@ -211,10 +212,22 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     monkeypatch.setattr(correctness_mod, "GOLDEN_OUTPUT_PATH", golden_path)
 
     fake_tokenizer = SimpleNamespace(encode_chat_prompt=lambda _p: [1, 2, 3])
-    fake_res = SimpleNamespace(
-        padded_output_tokens=lambda _idx: torch.tensor([10, 20, 99])
-    )
-    monkeypatch.setattr(correctness_mod, "generate", lambda *a, **kw: fake_res)
+    logits_by_backend = {
+        "eager": torch.tensor([1.0, 5.0, 2.0]),
+        "flash": torch.tensor([1.2, 4.75, 2.1]),
+    }
+
+    def fake_generate(config, _model, _prompts, _max_new_tokens, options=None):
+        should_capture = bool(options and options.logits_capture != "none")
+        return SimpleNamespace(
+            sequences=[SequenceOutput(0, [10, 20, 99], 3, 3, "max_tokens")],
+            padded_output_tokens=lambda _idx: torch.tensor([10, 20, 99]),
+            first_token_logits=(
+                (logits_by_backend[config.attention_backend],) if should_capture else None
+            ),
+        )
+
+    monkeypatch.setattr(correctness_mod, "generate", fake_generate)
 
     flash_cfg = EngineConfig(attention_backend="flash")
     bf16_model = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
@@ -226,15 +239,6 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
         )
 
     # bfloat16 + flash：首 Token 一致且首步 Logits 误差 <= 1.0 时通过
-    logits_by_backend = {
-        "eager": torch.tensor([1.0, 5.0, 2.0]),
-        "flash": torch.tensor([1.2, 4.75, 2.1]),
-    }
-    monkeypatch.setattr(
-        correctness_mod,
-        "_capture_first_token_logits",
-        lambda cfg, *_a: logits_by_backend[cfg.attention_backend],
-    )
     rep_ok = correctness_mod.check_correctness(
         bf16_model, fake_tokenizer, flash_cfg, torch.device("cpu")
     )

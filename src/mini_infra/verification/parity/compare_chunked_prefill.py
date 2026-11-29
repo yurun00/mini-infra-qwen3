@@ -26,10 +26,10 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
 )
+from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    first_token_logit_errors,
     prepare_cuda_model,
 )
 

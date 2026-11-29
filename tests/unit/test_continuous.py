@@ -616,7 +616,9 @@ class TestGenerateDispatch:
         with pytest.raises(ValueError, match="KV Cache"):
             generate(config, model, make_prompts([3, 4]), 2)
 
-    @pytest.mark.parametrize("kwargs", [{"capture_logits": True}, {"profile": True}])
+    @pytest.mark.parametrize(
+        "kwargs", [{"logits_capture": "all-steps"}, {"profile": True}]
+    )
     def test_continuous_mode_rejects_unsupported_options(self, model, kwargs):
         config = EngineConfig(
             DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS

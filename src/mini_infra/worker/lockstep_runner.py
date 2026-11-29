@@ -145,7 +145,7 @@ class LockstepRunner(BaseModelRunner):
     def step(
         self,
         batch: LockstepInputBatch,
-        capture_logits: bool = False,
+        should_capture_logits: bool = False,
         use_cache: bool = True,
     ) -> LockstepOutput:
         """执行单步齐步前向推理：读取 batch 张量、执行前向、就地更新 batch.kv_cache 并返回采样 Token。"""
@@ -166,7 +166,7 @@ class LockstepRunner(BaseModelRunner):
         if use_cache:
             batch.update_kv_cache(present_key_values)
         next_tokens = next_token.squeeze(-1).tolist()
-        last_logits_out = last_logits if capture_logits else None
+        last_logits_out = last_logits if should_capture_logits else None
         return LockstepOutput(next_tokens=next_tokens, last_logits=last_logits_out)
 
     def prepare_next_inputs(

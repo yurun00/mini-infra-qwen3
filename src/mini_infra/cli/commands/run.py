@@ -282,9 +282,9 @@ def run_config(
             raise ValueError(
                 "调度路径依赖 KV Cache，请将 --caching-method 设为 dense-kv-cache 或 paged-kv-cache"
             )
-        if options.capture_logits or options.profile:
+        if options.logits_capture == "all-steps" or options.profile:
             raise ValueError(
-                "调度路径暂不支持 capture_logits/profile，请去掉 --profile 或 continuous 对比"
+                '调度路径暂不支持 logits_capture="all-steps" 或 profile，请去掉 --profile 或 continuous 对比'
             )
         requests = make_requests(sequences, budgets)
         return run_scheduler(
@@ -294,6 +294,7 @@ def run_config(
             options.eos_token_id,
             pad_token_id=options.pad_token_id,
             stop_on_eos=options.stop_on_eos,
+            should_capture_first_token_logits=(options.logits_capture == "first-token"),
         )
     return generate(config, model, input_ids, budgets, options=options)
 

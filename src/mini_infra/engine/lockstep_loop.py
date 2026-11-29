@@ -1,7 +1,7 @@
 """齐步自回归生成主循环（Lockstep Generation Loop）。
 
 不做请求队列调度（Scheduler），所有请求在 t=0 同时入场、打包进同一批次齐步执行（1 步 Prefill + N 步 Decode）。
-面向算子基准测试与数值等价性校验（支持 NoCacheConfig 全量重算对照、capture_logits=True 逐步 Logits 采集
+面向算子基准测试与数值等价性校验（支持 NoCacheConfig 全量重算对照、logits_capture 采集首步或逐步 Logits
 以及 CUDA Event 全异步计时）。
 作为协调层编排者，内部通过纯 CPU 状态机 LockstepState 驱动生命周期与完成判定，
 GPU 张量组装、物理 KV Cache 更新与采样由 Worker 层的 LockstepRunner 内部自治闭环。
@@ -16,6 +16,7 @@ import torch
 
 from mini_infra.core.types import (
     DenseCacheConfig,
+    LogitsCaptureMode,
     PagedCacheConfig,
     SequenceOutput,
 )
@@ -143,7 +144,7 @@ def run_lockstep(
     pad_token_id: int = 0,
     eos_token_id: int | None = None,
     stop_on_eos: bool = True,
-    capture_logits: bool = False,
+    logits_capture: LogitsCaptureMode = "none",
     profile: bool = False,
     top_kernels: int = 10,
     tensorboard_options: Any = None,
@@ -181,24 +182,36 @@ def run_lockstep(
     )
 
     latencies = PendingStepLatencies(device)
-    logits_trace = [] if capture_logits else None
+    logits_trace: list[torch.Tensor] | None = (
+        [] if logits_capture == "all-steps" else None
+    )
+    first_token_logits: tuple[torch.Tensor, ...] | None = None
     memory_after_prefill_bytes = 0
 
     wall_start = time.perf_counter()
 
     def _execute_loop() -> None:
-        nonlocal memory_after_prefill_bytes
+        nonlocal first_token_logits, memory_after_prefill_bytes
         for step in range(state.max_steps):
+            should_capture_step_logits = logits_capture == "all-steps" or (
+                logits_capture == "first-token" and step == 0
+            )
             with latencies.measure_step():
                 step_out = runner.step(
-                    batch, capture_logits=capture_logits, use_cache=use_cache
+                    batch,
+                    should_capture_logits=should_capture_step_logits,
+                    use_cache=use_cache,
                 )
 
             if step == 0 and is_cuda:
                 memory_after_prefill_bytes = torch.cuda.memory_allocated(device)
 
-            if capture_logits and step_out.last_logits is not None:
-                logits_trace.append(step_out.last_logits.float().cpu())
+            if step_out.last_logits is not None:
+                cpu_step_logits = step_out.last_logits.float().cpu()
+                if step == 0:
+                    first_token_logits = tuple(cpu_step_logits.unbind(0))
+                if logits_trace is not None:
+                    logits_trace.append(cpu_step_logits)
 
             is_all_finished = state._commit_step(
                 next_tokens=step_out.next_tokens,
@@ -284,6 +297,7 @@ def run_lockstep(
         batch_size=state.batch_size,
         batch_info=batch_info,
         op_breakdown=op_breakdown,
+        first_token_logits=first_token_logits,
     )
 
 

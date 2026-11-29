@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Any
 
+from mini_infra.core.types import LogitsCaptureMode
 from mini_infra.inputs import PromptInput
 from mini_infra.profiling import TensorBoardOptions
 
@@ -14,7 +15,7 @@ class GenerationOptions:
     eos_token_id: int | None = None
     stop_on_eos: bool = True
     pad_token_id: int = 0
-    capture_logits: bool = False
+    logits_capture: LogitsCaptureMode = "none"
     profile: bool = False
     top_kernels: int = 10
     tensorboard_options: TensorBoardOptions | None = None
@@ -23,5 +24,6 @@ class GenerationOptions:
 
 __all__ = [
     "GenerationOptions",
+    "LogitsCaptureMode",
     "PromptInput",
 ]

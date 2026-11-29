@@ -104,7 +104,7 @@ def _dispatch_lockstep(
         pad_token_id=opts.pad_token_id,
         eos_token_id=opts.eos_token_id,
         stop_on_eos=opts.stop_on_eos,
-        capture_logits=opts.capture_logits,
+        logits_capture=opts.logits_capture,
         profile=opts.profile,
         top_kernels=opts.top_kernels,
         tensorboard_options=opts.tensorboard_options,
@@ -141,8 +141,10 @@ def _dispatch_continuous(
     opts: GenerationOptions,
 ) -> ScheduleResult:
     """以 Continuous Batching 执行（支持自定义并发上限），直接返回 ScheduleResult。"""
-    if opts.capture_logits or opts.profile:
-        raise ValueError("continuous-batching 暂不支持 capture_logits/profile")
+    if opts.logits_capture == "all-steps" or opts.profile:
+        raise ValueError(
+            'continuous-batching 暂不支持 logits_capture="all-steps" 或 profile'
+        )
     requests = make_requests(token_sequences, budgets)
     return run_scheduler(
         config,
@@ -151,6 +153,7 @@ def _dispatch_continuous(
         opts.eos_token_id,
         pad_token_id=opts.pad_token_id,
         stop_on_eos=opts.stop_on_eos,
+        should_capture_first_token_logits=(opts.logits_capture == "first-token"),
     )
 
 
