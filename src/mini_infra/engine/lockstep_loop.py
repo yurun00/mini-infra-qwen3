@@ -31,7 +31,7 @@ from mini_infra.engine.metrics import (
 )
 from mini_infra.engine.results import LockstepResult
 from mini_infra.profiling import profile_scope
-from mini_infra.worker import LockstepRunner
+from mini_infra.worker.legacy import LockstepRunner
 
 
 @dataclass

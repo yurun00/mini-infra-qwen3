@@ -7,8 +7,9 @@ import torch
 
 from mini_infra.core import KVCacheManager
 from mini_infra.model import DenseAttentionMetadata
-from mini_infra.worker import KVCache, PagedBlockCache, PagedRunner, SlotRunner
+from mini_infra.worker import KVCache, PagedBlockCache, PagedRunner
 from mini_infra.worker.base_runner import _left_pad_sequences
+from mini_infra.worker.legacy import SlotRunner
 
 CPU = torch.device("cpu")
 BLOCK_SIZE = 4

@@ -77,7 +77,6 @@ from mini_infra.profiling import (
 )
 from mini_infra.utils import percentile
 from mini_infra.worker import (
-    DenseSlotCache,
     KVCache,
     cache_size_bytes,
 )
@@ -91,7 +90,6 @@ __all__ = [
     "DEFAULT_MODEL_ID",
     "DEFAULT_MODEL_REVISION",
     "DenseCacheConfig",
-    "DenseSlotCache",
     "EngineConfig",
     "ExecutionMetrics",
     "FeatureFlag",

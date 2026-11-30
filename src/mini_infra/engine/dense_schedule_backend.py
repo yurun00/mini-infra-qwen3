@@ -19,7 +19,7 @@ from mini_infra.engine.schedule_backend import (
     ScheduleStepOutput,
 )
 from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.worker import DenseSlotCache, SlotRunner
+from mini_infra.worker.legacy import DenseSlotCache, SlotRunner
 
 __all__ = ["DenseScheduleBackend"]
 

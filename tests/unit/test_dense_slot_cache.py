@@ -5,9 +5,10 @@ import torch
 
 from mini_infra.model import DenseAttentionMetadata
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import DenseSlotCache, KVCache
+from mini_infra.worker import KVCache
 from mini_infra.worker.base_runner import _left_pad_sequences
-from mini_infra.worker.scheduled.slot_runner import _prepare_decode_inputs
+from mini_infra.worker.legacy import DenseSlotCache
+from mini_infra.worker.legacy.slot_runner import _prepare_decode_inputs
 
 CPU = torch.device("cpu")
 
