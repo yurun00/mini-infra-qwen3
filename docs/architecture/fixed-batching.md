@@ -1,6 +1,6 @@
 # 固定批处理与左填充机制 (Fixed Batching & Left-Padding Architecture)
 
-在推理系统从单请求单序列向多并发演进的过程中，**固定批处理（Fixed Batching / Lockstep Batching）** 是最基础且至关重要的批处理形态。本项目在 [`src/mini_infra/worker/base_runner.py`](../../src/mini_infra/worker/base_runner.py)、[`src/mini_infra/worker/lockstep_runner.py`](../../src/mini_infra/worker/lockstep_runner.py) 与 [`src/mini_infra/engine/lockstep_loop.py`](../../src/mini_infra/engine/lockstep_loop.py) 中，完整实现了基于**左填充（Left Padding）** 的因果解码对齐、动态完成 batch slot 管理与严格的 Request Isolation 机制。
+在推理系统从单请求单序列向多并发演进的过程中，**固定批处理（Fixed Batching / Lockstep Batching）** 是最基础且至关重要的批处理形态。本项目在 [`src/mini_infra/worker/base_runner.py`](../../src/mini_infra/worker/base_runner.py)、[`src/mini_infra/worker/legacy/lockstep_runner.py`](../../src/mini_infra/worker/legacy/lockstep_runner.py) 与 [`src/mini_infra/engine/legacy/lockstep_loop.py`](../../src/mini_infra/engine/legacy/lockstep_loop.py) 中，完整实现了基于**左填充（Left Padding）** 的因果解码对齐、动态完成 batch slot 管理与严格的 Request Isolation 机制。
 
 ---
 
@@ -110,7 +110,7 @@ $$M_{i, j, k} = \begin{cases} 0, & \text{if } j \ge k \text{ 且 } \text{mask}_{
 
 ## 四、齐步执行状态机与度量指标
 
-在 [`src/mini_infra/engine/lockstep_loop.py`](../../src/mini_infra/engine/lockstep_loop.py) 中，`LockstepState` 向量化状态机驱动自回归循环：
+在 [`src/mini_infra/engine/legacy/lockstep_loop.py`](../../src/mini_infra/engine/legacy/lockstep_loop.py) 中，`LockstepState` 向量化状态机驱动自回归循环：
 
 ### 1. 动态退出与 batch slot 空转
 每个请求拥有独立的输出预算（`budgets: list[int]`）：

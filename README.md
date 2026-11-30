@@ -50,35 +50,33 @@ mini-infra-qwen3/
 │       │   └── qwen3.py               # RMSNorm, RotaryEmbedding, Attention, MLP, Qwen3ForCausalLM
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend 与左填充辅助）
+│       │   ├── types.py               # PrefillOutput 调度步 Prefill 共享产出契约
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
 │       │   ├── kv_cache.py            # KVCache 键值缓存容器与显存统计
-│       │   ├── lockstep_runner.py     # LockstepRunner 与 LockstepInputBatch 齐步自治执行器（无 scheduler）
-│       │   └── scheduled/             # 供 scheduler / ScheduleBackend 按步驱动的无状态执行器与物理池
-│       │       ├── types.py           # PrefillOutput 调度步 Prefill 共享产出契约
-│       │       ├── slot_runner.py     # SlotRunner 稠密 batch slot 专职执行器（Prefill / Decode）
-│       │       ├── dense_slot_cache.py # DenseSlotCache 稠密 batch slot 显存池
-│       │       ├── paged_runner.py    # PagedRunner 分页 KV 专职执行器（Prefill 散写 block pool / Decode 按 block table 寻址）
-│       │       └── paged_block_cache.py # PagedBlockCache 逐层 physical block pool
+│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（Prefill 散写 block pool / Decode 按 block table 寻址）
+│       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
+│       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）
 │       ├── inputs/                    # 输入协议共享层（PromptInput：纯 Python，无 torch，不含 tokenize）
 │       ├── core/                      # 调度与请求核心 control plane（纯 CPU 逻辑，无 GPU/模型依赖）
 │       │   ├── block_manager.py       # FreeKVCacheBlockQueue（free block queue）、KVCacheManager（请求级 block table）与 PagedCacheConfig
 │       │   ├── request.py             # Request, RequestState (append_token), RequestStatus 请求生命周期模型
 │       │   ├── scheduler.py           # 三级队列（ArrivalQueue -> WaitingQueue -> RunningQueue）与 IterationScheduler / SchedulerOutput
-│       │   └── types.py               # KVCacheConfig, SchedulerConfig, BatchingMethod, SequenceOutput, RequestMetrics 基础 control plane 类型
+│       │   ├── types.py               # KVCacheConfig, SchedulerConfig, BatchingMethod, SequenceOutput, RequestMetrics 基础 control plane 类型
+│       │   └── legacy/                # Dense 基线专用控制面空对象（NullKVCacheManager）
 │       ├── entrypoints/               # 用户级推理入口域（对标 vLLM entrypoints）
 │       │   ├── offline.py             # 离线文本生成薄入口（Offline Entrypoint）：generate
 │       │   └── types.py               # GenerationOptions 专用配置结构体
 │       ├── engine/                    # 推理与调度执行引擎域
 │       │   ├── tokenizer.py           # 纯原生 Python Qwen3Tokenizer
-│       │   ├── lockstep_loop.py       # 齐步自回归生成主循环（run_lockstep：所有请求同时开始，无调度器）与状态机 LockstepState
-│       │   ├── scheduler_loop.py      # 请求队列调度主循环（run_scheduler：统一驱动 CONTINUOUS、FIXED 与 PAGED）
+│       │   ├── scheduler_loop.py      # 后端无关的三级队列核心调度循环（run_schedule_loop）
+│       │   ├── dispatch.py            # 调度后端薄路由入口（run_scheduler：分派 PagedScheduleBackend 或 legacy Dense）
 │       │   ├── schedule_backend.py    # 调度后端抽象基类（ScheduleBackend）与单步产出（ScheduleStepOutput）
-│       │   ├── dense_schedule_backend.py # 稠密 batch slot 调度后端（DenseScheduleBackend）
 │       │   ├── paged_schedule_backend.py # 分页 KV Cache 调度后端（PagedScheduleBackend）
 │       │   ├── config.py              # EngineConfig（含 SchedulerConfig）、FeatureFlag 与 BatchingMethod 引擎配置定义
 │       │   ├── preprocessing.py       # Prompt 规约、左填充（Left Padding）与 Batch 张量初始化
-│       │   ├── results.py             # GenerationResult, ScheduleResult 引擎层结果容器与聚合
-│       │   └── metrics.py             # MemoryProfile, BatchScheduleInfo, ScheduleMetrics, GenerationTrace, ScheduleEvent 指标与统计画像
+│       │   ├── results.py             # GenerationResult, ScheduleResult 引擎层结果容器与对齐
+│       │   ├── metrics.py             # MemoryProfile, BatchScheduleInfo, ScheduleMetrics, GenerationTrace, ScheduleEvent 指标与统计画像
+│       │   └── legacy/                # 已被取代的历史对照执行路径（lockstep_loop / dense_schedule_backend / LockstepResult）
 │       ├── profiling/                 # 算子耗时剖析域
 │       │   ├── snapshot.py            # MemorySnapshot, ProfilingStepTimer, PendingStepLatencies 显存快照与双轨计时器
 │       │   ├── tracer.py              # PyTorch Profiler 打点、Scope 注入与 ProfileCollector
