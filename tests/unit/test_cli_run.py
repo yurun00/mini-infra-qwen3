@@ -28,9 +28,9 @@ from mini_infra.engine import (
     EngineConfig,
     FeatureFlag,
     GenerationResult,
-    LockstepResult,
     ScheduleResult,
 )
+from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions
 
 KV = DenseCacheConfig()

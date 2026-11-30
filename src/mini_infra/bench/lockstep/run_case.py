@@ -35,7 +35,8 @@ from mini_infra.bench.lockstep.results import (
     LockstepCaseResult,
 )
 from mini_infra.core import PagedCacheConfig
-from mini_infra.engine import BatchingMethod, LockstepResult
+from mini_infra.engine import BatchingMethod
+from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import TensorBoardOptions, merge_op_latency_breakdowns
 

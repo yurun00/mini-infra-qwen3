@@ -13,26 +13,26 @@ import pytest
 import torch
 
 from mini_infra.core.types import SequenceOutput
+from mini_infra.engine.legacy import (
+    LockstepMetrics,
+    LockstepResult,
+    SerialMergeOptions,
+    compute_lockstep_metrics,
+    merge_serial_generation_results,
+)
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
     ExecutionMetrics,
     GenerationTrace,
     KVCacheProfile,
-    LockstepMetrics,
     MemoryProfile,
     PagedCacheProfile,
     build_memory_profile,
     compute_execution_metrics,
-    compute_lockstep_metrics,
     summarize_repeated_kv_cache_profiles,
     summarize_repeated_paged_cache_profiles,
 )
-from mini_infra.engine.results import (
-    GenerationResult,
-    LockstepResult,
-    SerialMergeOptions,
-    merge_serial_generation_results,
-)
+from mini_infra.engine.results import GenerationResult
 from mini_infra.entrypoints.types import GenerationOptions
 from mini_infra.profiling import KernelInfo, OpLatencyBreakdown
 from mini_infra.utils import percentile

@@ -10,7 +10,7 @@ pydantic.BaseModel
       │    ├── MemoryProfileRecord         <-> engine.metrics.MemoryProfile
       │    ├── PackingInfoRecord           <-> engine.metrics.BatchScheduleInfo[DistributionStats]
       │    ├── EfficiencyMetricsRecord     <-> bench.efficiency.EfficiencyMetrics
-      │    ├── LockstepMetricsRecord       <-> engine.metrics.LockstepMetrics[DistributionStats]
+      │    ├── LockstepMetricsRecord       <-> engine.legacy.LockstepMetrics[DistributionStats]
       │    └── ScheduleMetricsRecord       <-> engine.metrics.ScheduleMetrics[DistributionStats]
       │
       ├── 第二层：单用例记录层 (Case Level)
@@ -125,7 +125,7 @@ class EfficiencyMetricsRecord(_RecordModel):
 
 
 class LockstepMetricsRecord(_RecordModel):
-    """Lockstep 专属按步统计延迟 Schema（对应 `engine.metrics.LockstepMetrics[DistributionStats]`）。"""
+    """Lockstep 专属按步统计延迟 Schema（对应 `engine.legacy.LockstepMetrics[DistributionStats]`）。"""
 
     ttft_ms: DistributionStatsRecord
     tpot_ms: DistributionStatsRecord

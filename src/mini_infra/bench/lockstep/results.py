@@ -20,14 +20,13 @@ from mini_infra.bench.efficiency import (
 )
 from mini_infra.bench.stats import DistributionStats
 from mini_infra.core.types import collapse_uniform
+from mini_infra.engine.legacy import LockstepMetrics, LockstepResult
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
     ExecutionMetrics,
-    LockstepMetrics,
     MemoryProfile,
     summarize_repeated_kv_cache_profiles,
 )
-from mini_infra.engine.results import LockstepResult
 from mini_infra.profiling import OpLatencyBreakdown
 
 

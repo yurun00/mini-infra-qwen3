@@ -18,10 +18,10 @@ from mini_infra.engine import (
     EngineConfig,
     ExecutionMetrics,
     GenerationResult,
-    LockstepResult,
     ScheduleResult,
     run_scheduler,
 )
+from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
 
 KV_CONFIG = EngineConfig(DenseCacheConfig())

@@ -22,14 +22,16 @@ from mini_infra.core.types import (
 )
 from mini_infra.device import PendingStepLatencies, synchronize
 from mini_infra.engine.config import EngineConfig
+from mini_infra.engine.legacy.results import (
+    LockstepResult,
+    compute_lockstep_metrics,
+)
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
     GenerationTrace,
     build_memory_profile,
     compute_execution_metrics,
-    compute_lockstep_metrics,
 )
-from mini_infra.engine.results import LockstepResult
 from mini_infra.profiling import profile_scope
 from mini_infra.worker.legacy import LockstepRunner
 

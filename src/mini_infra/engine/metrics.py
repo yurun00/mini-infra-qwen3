@@ -298,41 +298,6 @@ def compute_execution_metrics(
 
 
 @dataclass(frozen=True)
-class LockstepMetrics(Generic[_MetricT]):
-    """齐步（Lockstep / 串行）专属的按步统计延迟指标（Step 0 Prefill TTFT 与 Decode TPOT）。"""
-
-    ttft_ms: _MetricT
-    mean_tpot_ms: _MetricT
-    p50_tpot_ms: _MetricT
-    p95_tpot_ms: _MetricT
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ttft_ms": _serialize_metric(self.ttft_ms),
-            "tpot_ms": _serialize_metric(self.mean_tpot_ms),
-            "p50_tpot_ms": _serialize_metric(self.p50_tpot_ms),
-            "p95_tpot_ms": _serialize_metric(self.p95_tpot_ms),
-        }
-
-
-def compute_lockstep_metrics(
-    step_latencies_ms: Sequence[float],
-) -> LockstepMetrics[float]:
-    """由齐步迭代的逐步耗时序列计算单波次 TTFT 与 Decode TPOT 统计指标。"""
-    decode_latencies = list(step_latencies_ms[1:]) if len(step_latencies_ms) > 1 else []
-    ttft_ms = step_latencies_ms[0] if step_latencies_ms else 0.0
-    mean_tpot_ms = (
-        (sum(decode_latencies) / len(decode_latencies)) if decode_latencies else 0.0
-    )
-    return LockstepMetrics(
-        ttft_ms=ttft_ms,
-        mean_tpot_ms=mean_tpot_ms,
-        p50_tpot_ms=percentile(decode_latencies, 50),
-        p95_tpot_ms=percentile(decode_latencies, 95),
-    )
-
-
-@dataclass(frozen=True)
 class ScheduleEvent:
     """一次模型调用（Prefill 或 Decode）及其搬移开销的调度事件记录。"""
 
@@ -630,7 +595,6 @@ __all__ = [
     "ExecutionMetrics",
     "GenerationTrace",
     "KVCacheProfile",
-    "LockstepMetrics",
     "MemoryProfile",
     "PagedCacheProfile",
     "RequestAggregatedMetrics",
@@ -638,7 +602,6 @@ __all__ = [
     "ScheduleMetrics",
     "build_memory_profile",
     "compute_execution_metrics",
-    "compute_lockstep_metrics",
     "compute_request_aggregated_metrics",
     "summarize_repeated_kv_cache_profiles",
     "summarize_repeated_paged_cache_profiles",

@@ -16,18 +16,20 @@ from mini_infra.engine.config import (
     EngineConfig,
     validate_engine_config,
 )
-from mini_infra.engine.lockstep_loop import run_lockstep
+from mini_infra.engine.dispatch import run_scheduler
+from mini_infra.engine.legacy import (
+    LockstepResult,
+    merge_serial_generation_results,
+    run_lockstep,
+)
 from mini_infra.engine.preprocessing import (
     normalize_budgets,
     normalize_token_sequences,
 )
 from mini_infra.engine.results import (
     GenerationResult,
-    LockstepResult,
     ScheduleResult,
-    merge_serial_generation_results,
 )
-from mini_infra.engine.scheduler_loop import run_scheduler
 from mini_infra.entrypoints.types import GenerationOptions, PromptInput
 
 

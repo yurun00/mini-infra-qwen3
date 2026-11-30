@@ -27,11 +27,11 @@ from mini_infra.engine import (
     EngineConfig,
     FeatureFlag,
     GenerationResult,
-    LockstepResult,
     Qwen3Tokenizer,
     ScheduleResult,
     run_scheduler,
 )
+from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,

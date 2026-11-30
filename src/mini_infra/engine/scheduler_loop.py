@@ -1,20 +1,8 @@
 """核心批处理调度循环（Core Scheduler Loop）。
 
-作为底座引擎核心，串联三类组件驱动“调度 → 执行 → batch slot / block table 更新”的迭代循环：
-- 调度后端（入场、batch slot / block table 分配、退场与 EOS/预算判定）：engine/{dense,paged}_schedule_backend.py
-- 模型执行（单步 Prefill / Decode 前向与计时）：worker/paged_runner.py（及 worker/legacy/slot_runner.py）
-- KV Cache 物理显存管理：worker/paged_block_cache.py（及 worker/legacy/dense_slot_cache.py）
-
-后端接口与单步产出契约见 engine/schedule_backend.py（ScheduleBackend / ScheduleStepOutput）；
-Dense / Paged 两个具体实现分别位于 engine/dense_schedule_backend.py 与 engine/paged_schedule_backend.py。
-
-本模块只保留调度主循环（_run_schedule_loop）与统一入口（run_scheduler），对外通过 run_scheduler 驱动三类批处理调度策略：
-- CONTINUOUS（连续批处理 Dense 路径）：有空闲 batch slot 即准入，并将 Prefill Cache 拷入持久化 batch slot；
-- FIXED（固定批次/波次基准）：仅当 RunningQueue 完全排空时准入下一波请求，零拷贝直接接管波次 Cache；
-- PAGED（连续批处理 Paged 路径）：以 physical block pool 与 block table 映射驱动，按需按块分配，消除最长序列预留碎片。
-
-每步「Prefill 还是 Decode、哪些请求入场」由 core.IterationScheduler 按 EngineConfig.scheduler_config 决策
-（prefill-first / token-budget，含 batching、batch slot 与 KV 显存准入），后端只负责执行与资源回收。
+只承载后端无关的三级队列迭代主循环（run_schedule_loop）：接收已实例化的 ScheduleBackend，
+驱动「外部到达 → IterationScheduler 决策 → 后端前向执行 → 状态与缓存回收」闭环，对 legacy 后端零依赖。
+按 EngineConfig 分派具体后端的薄路由入口见 engine/dispatch.py（run_scheduler）。
 """
 
 import time
@@ -24,27 +12,21 @@ import torch
 
 from mini_infra.core import (
     IterationScheduler,
-    NoCacheConfig,
-    PagedCacheConfig,
     Request,
     SchedulePhase,
     SchedulerConfig,
     prepare_schedule,
 )
-from mini_infra.core.types import BatchingMethod
 from mini_infra.device import peak_memory_mb, synchronize
-from mini_infra.engine.config import EngineConfig, validate_engine_config
-from mini_infra.engine.dense_schedule_backend import DenseScheduleBackend
 from mini_infra.engine.metrics import ScheduleEvent, summarize_schedule
-from mini_infra.engine.paged_schedule_backend import PagedScheduleBackend
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.engine.schedule_backend import ScheduleBackend
 
-__all__ = ["run_scheduler"]
+__all__ = ["run_schedule_loop"]
 
 
 @torch.inference_mode()
-def _run_schedule_loop(
+def run_schedule_loop(
     backend: ScheduleBackend,
     requests: Sequence[Request],
     max_running_requests: int,
@@ -164,88 +146,4 @@ def _run_schedule_loop(
         kv_cache_config=backend.kv_cache_config,
         paged_cache_profile=backend.collect_paged_cache_profile(),
         first_token_logits=first_token_logits,
-    )
-
-
-@torch.inference_mode()
-def run_scheduler(
-    config: EngineConfig,
-    model: torch.nn.Module,
-    requests: Sequence[Request],
-    eos_token_id: int | None = None,
-    *,
-    pad_token_id: int = 0,
-    stop_on_eos: bool = True,
-    should_capture_first_token_logits: bool = False,
-) -> ScheduleResult:
-    """校验批处理策略并执行统一的队列调度循环（CONTINUOUS、FIXED 或 NONE 串行单槽调度）。
-
-    Args:
-        config: 引擎运行配置（包含 kv_cache_config、batching_method 与 scheduler_config）。
-        model: 因果语言模型。
-        requests: 待调度的请求列表。
-        eos_token_id: 结束 Token ID。
-        pad_token_id: 填充 Token ID。
-        stop_on_eos: 命中 EOS 时是否提前停止生成。
-        should_capture_first_token_logits: 是否按请求采集首 Token Logits（供数值等价性校验使用）。
-
-    Returns:
-        ScheduleResult: 调度阶段事件、指标统计与各请求结果。
-    """
-    if not requests:
-        raise ValueError("requests 不能为空")
-    raw_mrr = config.scheduler_config.max_running_requests
-    max_running_requests = raw_mrr if raw_mrr is not None else len(requests)
-
-    batching_method = config.batching_method
-    kv_cache_config = config.kv_cache_config
-    if isinstance(kv_cache_config, NoCacheConfig):
-        raise ValueError(
-            "scheduler 不支持无 KV Cache，请改用 DenseCacheConfig 或 PagedCacheConfig"
-        )
-    # 按实际生效的并发上限校验配置：max_running_requests=None 时已推导为请求总数
-    validate_engine_config(config.with_max_running_requests(max_running_requests))
-
-    backend: ScheduleBackend
-    if isinstance(kv_cache_config, PagedCacheConfig):
-        if batching_method not in (
-            BatchingMethod.CONTINUOUS,
-            BatchingMethod.FIXED,
-        ):
-            raise ValueError(
-                f"Paged KV Cache 仅支持 {BatchingMethod.CONTINUOUS.value} 或 {BatchingMethod.FIXED.value}，"
-                f"实际为 {batching_method.value}"
-            )
-        backend = PagedScheduleBackend(
-            model=model,
-            requests=requests,
-            max_running_requests=max_running_requests,
-            paged_cache_config=kv_cache_config,
-            batching_method=batching_method,
-            pad_token_id=pad_token_id,
-            attention_backend=config.attention_backend,
-        )
-        effective_max_running_requests = max_running_requests
-    else:
-        effective_max_running_requests = (
-            1
-            if (batching_method is BatchingMethod.NONE and max_running_requests >= 1)
-            else max_running_requests
-        )
-        backend = DenseScheduleBackend(
-            model=model,
-            max_running_requests=effective_max_running_requests,
-            batching_method=batching_method,
-            pad_token_id=pad_token_id,
-            attention_backend=config.attention_backend,
-        )
-
-    return _run_schedule_loop(
-        backend=backend,
-        requests=requests,
-        max_running_requests=effective_max_running_requests,
-        scheduler_config=config.scheduler_config,
-        eos_token_id=eos_token_id,
-        stop_on_eos=stop_on_eos,
-        should_capture_first_token_logits=should_capture_first_token_logits,
     )
