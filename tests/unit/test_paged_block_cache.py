@@ -6,8 +6,8 @@ import pytest
 import torch
 
 from mini_infra.core import KVCacheManager
-from mini_infra.model import DenseAttentionMetadata
-from mini_infra.worker import KVCache, PagedBlockCache, PagedRunner
+from mini_infra.model import DenseAttentionMetadata, PastKeyValue
+from mini_infra.worker import PagedBlockCache, PagedRunner
 from mini_infra.worker.base_runner import _left_pad_sequences
 from mini_infra.worker.legacy import SlotRunner
 
@@ -33,13 +33,13 @@ def make_block_cache(model, num_blocks=16, block_size=BLOCK_SIZE) -> PagedBlockC
     )
 
 
-def prefill_cache(model, prompts: list[list[int]]) -> KVCache:
+def prefill_cache(model, prompts: list[list[int]]) -> list[PastKeyValue]:
     input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
         _, present = model(
             input_ids, attention_mask=attention_mask, position_ids=position_ids
         )
-    return KVCache(present)
+    return present
 
 
 def gather_request_kv(
@@ -164,7 +164,7 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
     )
 
     # 各请求独立的 Dense 参考：单请求 Prefill + 逐步 Decode
-    dense_caches = [prefill_cache(model, [p]).past_key_values for p in prompts]
+    dense_caches = [prefill_cache(model, [p]) for p in prompts]
     tokens = [[(i * 13 + 2) % 90 + 1] for i in range(len(prompts))]
     lengths = [len(p) for p in prompts]
 
@@ -299,7 +299,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_first_token(model, bloc
             )
             runner.store_prefill(
                 block_cache,
-                out.prefill_cache,
+                out.present_key_values,
                 block_tables,
                 [end - start for _, start, end in chunks],
                 starts,
@@ -347,7 +347,7 @@ def test_chunk_prefill_with_no_history_is_identical_to_whole_prompt_prefill(
 
     assert chunk_out.next_tokens == whole_out.next_tokens
     for (chunk_key, chunk_value), (whole_key, whole_value) in zip(
-        chunk_out.prefill_cache, whole_out.prefill_cache
+        chunk_out.present_key_values, whole_out.present_key_values
     ):
         assert torch.equal(chunk_key, whole_key) and torch.equal(chunk_value, whole_value)
 

@@ -9,9 +9,8 @@ from typing import NamedTuple
 
 import torch
 
-from mini_infra.model import DenseAttentionMetadata
+from mini_infra.model import DenseAttentionMetadata, PastKeyValue
 from mini_infra.worker.base_runner import BaseModelRunner, _left_pad_sequences
-from mini_infra.worker.kv_cache import KVCache
 from mini_infra.worker.sampler import greedy_sample
 
 
@@ -72,7 +71,7 @@ class LockstepInputBatch:
     attention_mask: torch.Tensor
     full_input_ids: torch.Tensor | None = None
     full_position_ids: torch.Tensor | None = None
-    kv_cache: KVCache | None = None
+    past_key_values: tuple[PastKeyValue, ...] | None = None
 
     def get_model_inputs(
         self, use_cache: bool
@@ -80,7 +79,7 @@ class LockstepInputBatch:
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
-        Sequence[tuple[torch.Tensor, torch.Tensor]] | None,
+        tuple[PastKeyValue, ...] | None,
     ]:
         """获取当前前向所需的 (input_ids, attention_mask, position_ids, past_key_values)。
 
@@ -92,23 +91,22 @@ class LockstepInputBatch:
         """
         model_input = self.curr_input_ids if use_cache else self.full_input_ids
         position_ids = self.curr_position_ids if use_cache else self.full_position_ids
-        past_kvs = (
-            self.kv_cache.past_key_values
-            if (use_cache and self.kv_cache is not None)
-            else None
-        )
+        past_kvs = self.past_key_values if use_cache else None
         assert model_input is not None and position_ids is not None
         return model_input, self.attention_mask, position_ids, past_kvs
 
-    def update_kv_cache(
-        self, present_key_values: list[tuple[torch.Tensor, torch.Tensor]]
-    ) -> None:
-        """更新当前物理 KV Cache 显存池。"""
-        self.kv_cache = KVCache(present_key_values)
+    def update_kv_cache(self, present_key_values: Sequence[PastKeyValue]) -> None:
+        """更新当前逐层历史键值张量。"""
+        self.past_key_values = tuple(present_key_values)
 
     @property
     def cache_bytes(self) -> int:
-        return self.kv_cache.total_bytes if self.kv_cache is not None else 0
+        if self.past_key_values is None:
+            return 0
+        return sum(
+            (key.numel() + value.numel()) * key.element_size()
+            for key, value in self.past_key_values
+        )
 
 
 class LockstepRunner(BaseModelRunner):
@@ -139,7 +137,7 @@ class LockstepRunner(BaseModelRunner):
             attention_mask=attention_mask,
             full_input_ids=input_ids_tensor if not use_cache else None,
             full_position_ids=position_ids if not use_cache else None,
-            kv_cache=None,
+            past_key_values=None,
         )
 
     def step(
@@ -148,13 +146,11 @@ class LockstepRunner(BaseModelRunner):
         should_capture_logits: bool = False,
         use_cache: bool = True,
     ) -> LockstepOutput:
-        """执行单步齐步前向推理：读取 batch 张量、执行前向、就地更新 batch.kv_cache 并返回采样 Token。"""
+        """执行单步齐步前向推理：读取 batch 张量、执行前向、就地更新 batch.past_key_values 并返回采样 Token。"""
         model_input, attention_mask, position_ids, past_kvs = batch.get_model_inputs(
             use_cache
         )
-        attn_metadata = (
-            None if past_kvs is None else DenseAttentionMetadata(tuple(past_kvs))
-        )
+        attn_metadata = None if past_kvs is None else DenseAttentionMetadata(past_kvs)
         logits, present_key_values = self.model(
             model_input,
             attention_mask=attention_mask,

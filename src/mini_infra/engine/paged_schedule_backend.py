@@ -101,7 +101,7 @@ class PagedScheduleBackend(ScheduleBackend):
         cache_start = time.perf_counter()
         self.runner.store_prefill(
             self.paged_block_cache,
-            prefill_out.prefill_cache,
+            prefill_out.present_key_values,
             block_tables,
             [c.num_tokens for c in chunks],
             start_positions,

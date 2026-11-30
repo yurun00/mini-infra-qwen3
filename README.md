@@ -9,7 +9,7 @@
 ### 已实现特性
 - **手写 Qwen3-0.6B 模型架构**：基于纯原生 PyTorch 实现完整前向计算，不依赖 Transformers 模型代码，不引入黑盒优化，清晰展示每一层计算逻辑。
 - **轻量原生 Tokenizer**：纯 Python + regex 实现的 Byte-level BPE Tokenizer，直接解析权重目录下的 `tokenizer.json`，内建 non-thinking Chat Template，不依赖 tokenizers / Transformers。
-- **KV Cache 显存与计算优化**：实现原生显式 `KVCache` 容器，Prefill 阶段建立缓存，自回归 Decode 每步只计算增量 Token，消除历史重复前向计算；支持精确显存占用统计与逐步延迟分位数（P50/P95）分析。
+- **KV Cache 显存与计算优化**：以纯张量 `PastKeyValue` 契约与 `PagedBlockCache` 实现增量缓存，Prefill 阶段建立缓存，自回归 Decode 每步只计算增量 Token，消除历史重复前向计算；支持精确显存占用统计与逐步延迟分位数（P50/P95）分析。
 - **单请求与固定批处理（Fixed Batching）自回归推理**：支持 greedy decoding 逐 Token 生成与左填充（Left Padding）对齐，支持 `--compare-feature ARG VALUE1 VALUE2` 对比任意一个 EngineConfig 参数（如 `caching-method`、`batching-method`、`batching-policy`、`token-budget`）的两个取值并自动计算加速比。
 - **严格精度对照**：内建与 Hugging Face 参考实现的逐 Token 对齐程序，以及手写模型开启/关闭 KV Cache 的逐步 Logits 对齐工具。
 - **轻量 CPU 快速自检**：使用随机生成的小尺寸配置模型，无需下载真实模型权重即可在数秒内验证因果掩码与网络计算。
@@ -52,7 +52,6 @@ mini-infra-qwen3/
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend 与左填充辅助）
 │       │   ├── types.py               # PrefillOutput 调度步 Prefill 共享产出契约
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
-│       │   ├── kv_cache.py            # KVCache 键值缓存容器与显存统计
 │       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（Prefill 散写 block pool / Decode 按 block table 寻址）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）

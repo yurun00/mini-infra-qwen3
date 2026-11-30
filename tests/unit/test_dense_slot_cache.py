@@ -3,9 +3,8 @@
 import pytest
 import torch
 
-from mini_infra.model import DenseAttentionMetadata
+from mini_infra.model import DenseAttentionMetadata, PastKeyValue
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import KVCache
 from mini_infra.worker.base_runner import _left_pad_sequences
 from mini_infra.worker.legacy import DenseSlotCache
 from mini_infra.worker.legacy.slot_runner import _prepare_decode_inputs
@@ -18,14 +17,14 @@ def model():
     return build_tiny_model()
 
 
-def prefill(model, prompts: list[list[int]]) -> KVCache:
-    """对一批 Prompt 做左 Padding Prefill，返回 Cache。"""
+def prefill(model, prompts: list[list[int]]) -> list[PastKeyValue]:
+    """对一批 Prompt 做左 Padding Prefill，返回逐层键值。"""
     input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
         _, present = model(
             input_ids, attention_mask=attention_mask, position_ids=position_ids
         )
-    return KVCache(present)
+    return present
 
 
 def assert_slot_matches_single_request(
@@ -42,7 +41,7 @@ def assert_slot_matches_single_request(
         == [False] * (total - length) + [True] * length
     )
     for layer, (ref_key, ref_value) in enumerate(reference):
-        key, value = dense_slot_cache.kv_cache[layer]
+        key, value = dense_slot_cache.past_key_values[layer]
         torch.testing.assert_close(
             key[batch_slot_idx, :, total - length :, :], ref_key[0]
         )
@@ -57,7 +56,7 @@ def test_absorb_prefill_allocates_and_writes_right_aligned_slots(model):
     cache_lengths = [len(p) for p in prompts]
     dense_slot_cache = DenseSlotCache(capacity=4, device=CPU)
     assert (
-        dense_slot_cache.kv_cache is None
+        not dense_slot_cache.is_allocated
         and dense_slot_cache.length == 0
         and dense_slot_cache.total_bytes == 0
     )
@@ -66,10 +65,10 @@ def test_absorb_prefill_allocates_and_writes_right_aligned_slots(model):
         batch_slot_indices, cache_lengths, prefill(model, prompts)
     )
 
+    assert dense_slot_cache.is_allocated
     assert dense_slot_cache.length == 4
-    assert dense_slot_cache.kv_cache.length == 4
     config = model.config
-    assert tuple(dense_slot_cache.kv_cache[0][0].shape) == (
+    assert tuple(dense_slot_cache.past_key_values[0][0].shape) == (
         4,
         config.num_key_value_heads,
         4,
@@ -200,7 +199,7 @@ def test_release_and_reset(model):
     assert not dense_slot_cache.history_mask[0].any()
 
     dense_slot_cache.reset()
-    assert dense_slot_cache.kv_cache is None and dense_slot_cache.history_mask is None
+    assert not dense_slot_cache.is_allocated and dense_slot_cache.history_mask is None
     assert dense_slot_cache.length == 0 and dense_slot_cache.total_bytes == 0
 
 
@@ -214,12 +213,12 @@ def test_adopt_prefill_zero_copy_and_reset_restores_capacity(model):
     batch_slot_indices = [0, 1]
     cache_lengths = [len(p) for p in prompts]
     dense_slot_cache = DenseSlotCache(capacity=4, device=CPU)
-    prefill_cache = prefill(model, prompts)
+    prefill_kvs = prefill(model, prompts)
 
-    dense_slot_cache.adopt_prefill(batch_slot_indices, cache_lengths, prefill_cache)
+    dense_slot_cache.adopt_prefill(batch_slot_indices, cache_lengths, prefill_kvs)
 
     assert dense_slot_cache.capacity == 2
-    assert dense_slot_cache.kv_cache is prefill_cache
+    assert dense_slot_cache.past_key_values[0][0] is prefill_kvs[0][0]
     assert dense_slot_cache.history_mask.tolist() == [
         [True, True, True, True],
         [False, False, True, True],
@@ -227,4 +226,4 @@ def test_adopt_prefill_zero_copy_and_reset_restores_capacity(model):
 
     dense_slot_cache.reset()
     assert dense_slot_cache.capacity == 4
-    assert dense_slot_cache.kv_cache is None and dense_slot_cache.history_mask is None
+    assert not dense_slot_cache.is_allocated and dense_slot_cache.history_mask is None

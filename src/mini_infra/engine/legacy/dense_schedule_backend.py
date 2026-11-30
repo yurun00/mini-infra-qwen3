@@ -64,13 +64,13 @@ class DenseScheduleBackend(ScheduleBackend):
             synchronize(self.device)
             cache_start = time.perf_counter()
             moved_bytes = self.dense_slot_cache.absorb_prefill(
-                batch_slot_indices, cache_lengths, prefill_out.prefill_cache
+                batch_slot_indices, cache_lengths, prefill_out.present_key_values
             )
             synchronize(self.device)
             cache_ms = (time.perf_counter() - cache_start) * 1000
         else:
             self.dense_slot_cache.adopt_prefill(
-                batch_slot_indices, cache_lengths, prefill_out.prefill_cache
+                batch_slot_indices, cache_lengths, prefill_out.present_key_values
             )
             cache_ms = 0.0
             moved_bytes = 0

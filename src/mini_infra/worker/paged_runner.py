@@ -12,9 +12,9 @@ from mini_infra.device import StepTimer
 from mini_infra.model.qwen3 import (
     DenseAttentionMetadata,
     PagedAttentionMetadata,
+    PastKeyValue,
 )
 from mini_infra.worker.base_runner import BaseModelRunner
-from mini_infra.worker.kv_cache import KVCache
 from mini_infra.worker.paged_block_cache import PagedBlockCache
 from mini_infra.worker.sampler import greedy_sample
 from mini_infra.worker.types import PrefillOutput
@@ -54,8 +54,8 @@ class PagedRunner(BaseModelRunner):
 
         block_tables[i]: 请求 i 的 physical_block_id 列表（至少覆盖历史部分，可已含本 chunk 的块）
         next_tokens:     各行 chunk 末位 logits 的贪心 Token；仅 chunk 写满 Prompt 的行有意义
-        prefill_cache:   逐层 (key, value) 均为 [B, H_kv, num_history_slots + padded_chunk_len, D]，
-                         各行本 chunk 的有效 Token 位于末尾 len(chunk_token_ids[i]) 个位置
+        present_key_values: 逐层 (key, value) 均为 [B, H_kv, num_history_slots + padded_chunk_len, D]，
+                            各行本 chunk 的有效 Token 位于末尾 len(chunk_token_ids[i]) 个位置
         last_logits:     [B, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
         """
         block_size = block_cache.block_size
@@ -122,7 +122,7 @@ class PagedRunner(BaseModelRunner):
         )
         return PrefillOutput(
             next_tokens=next_token.squeeze(-1).tolist(),
-            prefill_cache=KVCache(present_key_values),
+            present_key_values=tuple(present_key_values),
             model_ms=timer.elapsed_ms,
             last_logits=captured_logits,
         )
@@ -130,18 +130,18 @@ class PagedRunner(BaseModelRunner):
     def store_prefill(
         self,
         block_cache: PagedBlockCache,
-        prefill_cache: KVCache,
+        present_key_values: Sequence[PastKeyValue],
         block_tables: Sequence[Sequence[int]],
         chunk_lens: Sequence[int],
         start_positions: Sequence[int],
     ) -> None:
-        """把 Prefill Cache 按各请求 block table 写入 physical block pool（不 sync、不计时，计时由调用方负责）。
+        """把 Prefill 产出的逐层 K/V 按各请求 block table 写入 physical block pool（不 sync、不计时，计时由调用方负责）。
 
         block_tables[i] 为第 i 行请求已分配的 physical_block_id 列表（须覆盖本 chunk 的全部位置）；
-        prefill_cache 各行有效 Token 位于 padded_len 维末尾 chunk_lens[i] 个位置，
+        present_key_values 各行有效 Token 位于 padded_len 维末尾 chunk_lens[i] 个位置，
         写入请求的逻辑位置 start_positions[i] .. start_positions[i] + chunk_lens[i] - 1。
         """
-        padded_length = prefill_cache.length
+        padded_length = present_key_values[0][0].shape[2]
         block_size = block_cache.block_size
         token_rows: list[int] = []
         token_positions: list[int] = []
@@ -164,7 +164,7 @@ class PagedRunner(BaseModelRunner):
             device=self.device,
         )
         block_cache.write_prefill(
-            prefill_cache,
+            present_key_values,
             token_rows=index_tensor[0],
             token_positions=index_tensor[1],
             slot_mapping=index_tensor[2],

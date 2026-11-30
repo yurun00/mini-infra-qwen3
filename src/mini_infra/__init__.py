@@ -73,10 +73,6 @@ from mini_infra.profiling import (
     profile_scope,
 )
 from mini_infra.utils import percentile
-from mini_infra.worker import (
-    KVCache,
-    cache_size_bytes,
-)
 
 __all__ = [
     "ArrivalQueue",
@@ -95,7 +91,6 @@ __all__ = [
     "GenerationTrace",
     "IterationScheduler",
     "KERNEL_CATEGORIES",
-    "KVCache",
     "KVCacheConfig",
     "KVCacheProfile",
     "KernelInfo",
@@ -125,7 +120,6 @@ __all__ = [
     "TensorBoardOptions",
     "TokenBudgetConfig",
     "build_memory_profile",
-    "cache_size_bytes",
     "generate",
     "install_scope_hooks",
     "kernel_category",

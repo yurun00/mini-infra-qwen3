@@ -31,10 +31,8 @@ from mini_infra.model import (
     Qwen3ForCausalLM,
 )
 from mini_infra.worker import (
-    KVCache,
     PagedBlockCache,
     PagedRunner,
-    cache_size_bytes,
 )
 from mini_infra.worker.base_runner import _left_pad_sequences
 
@@ -85,12 +83,11 @@ def check_kv_cache_correctness(model):
     # attn_metadata=None 即 Prefill：Logits 与全量重算天然一致，同时产出可复用的历史键值。
     with torch.inference_mode():
         baseline_logits, present = model(prompt)
-    cache = KVCache(present)
 
-    assert len(cache) == config.num_hidden_layers
-    assert cache.length == 3
+    assert len(present) == config.num_hidden_layers
+    assert present[0][0].shape[2] == 3
     expected_shape = (1, config.num_key_value_heads, 3, config.head_dim)
-    for key, value in cache:
+    for key, value in present:
         assert tuple(key.shape) == expected_shape
         assert tuple(value.shape) == expected_shape
 
@@ -102,8 +99,10 @@ def check_kv_cache_correctness(model):
         * 3
         * torch.tensor([], dtype=torch.float32).element_size()
     )
-    assert cache_size_bytes(cache) == expected_bytes
-    assert cache.total_bytes == expected_bytes
+    actual_bytes = sum(
+        (key.numel() + value.numel()) * key.element_size() for key, value in present
+    )
+    assert actual_bytes == expected_bytes
     assert baseline_logits.shape == (1, 3, config.vocab_size)
 
     # 单步 Decode 验证：把上一步的 present_key_values 包成 DenseAttentionMetadata 喂回去即可增量追加。
@@ -113,12 +112,11 @@ def check_kv_cache_correctness(model):
         full_logits, _ = model(full_context)
         cached_logits, present = model(
             next_input,
-            attn_metadata=DenseAttentionMetadata(tuple(cache.past_key_values)),
+            attn_metadata=DenseAttentionMetadata(tuple(present)),
         )
-    cache = KVCache(present)
 
     assert torch.allclose(full_logits[:, -1, :], cached_logits[:, -1, :], atol=1e-5)
-    assert cache.length == 4
+    assert present[0][0].shape[2] == 4
 
 
 def check_fixed_batching(model):
@@ -394,7 +392,7 @@ def check_paged_kv_cache(model):
     old_block_ids = list(manager.block_table(0))
     assert len(old_block_ids) == 2
     assert manager.num_used_blocks * block_size == 8
-    runner.store_prefill(block_cache, KVCache(expected_layers), [old_block_ids], [6], [0])
+    runner.store_prefill(block_cache, expected_layers, [old_block_ids], [6], [0])
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
         key_pool, val_pool = block_cache.kv_pools[layer_idx]
@@ -439,9 +437,7 @@ def check_paged_kv_cache(model):
     assert manager.stats.block_reuse_count == 1
 
     short_layers = [(k[:, :, :2, :], v[:, :, :2, :]) for k, v in expected_layers]
-    runner.store_prefill(
-        block_cache, KVCache(short_layers), [manager.block_table(1)], [2], [0]
-    )
+    runner.store_prefill(block_cache, short_layers, [manager.block_table(1)], [2], [0])
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
         key_pool, val_pool = block_cache.kv_pools[layer_idx]
         b0 = manager.block_table(1)[0]

@@ -20,7 +20,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model,
 )
-from mini_infra.worker import KVCache, PagedBlockCache, PagedRunner
+from mini_infra.worker import PagedBlockCache, PagedRunner
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -65,10 +65,10 @@ def compare_paged_prompt(
         raise RuntimeError("分配 Prefill 物理块失败")
 
     runner = PagedRunner(model)
-    prefill_cache = KVCache([(k.clone(), v.clone()) for k, v in dense_cache])
+    present_key_values = [(k.clone(), v.clone()) for k, v in dense_cache]
     runner.store_prefill(
         block_cache,
-        prefill_cache=prefill_cache,
+        present_key_values=present_key_values,
         block_tables=[manager.block_table(0)],
         chunk_lens=[len(token_ids)],
         start_positions=[0],

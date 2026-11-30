@@ -1,6 +1,6 @@
 # KV Cache 架构与显式状态管理 (KV Cache & Memory Architecture)
 
-在大语言模型（LLM）的自回归生成（Autoregressive Generation）过程中，**KV Cache（键值缓存）** 是推理系统最核心的基础设施之一。本项目遵循显式、透明、零侵入的设计原则，手写实现了原生的 `KVCache` 容器与 RoPE 偏移机制，消除全量重复计算的同时保证数值精度 100% 严格对齐。
+在大语言模型（LLM）的自回归生成（Autoregressive Generation）过程中，**KV Cache（键值缓存）** 是推理系统最核心的基础设施之一。本项目遵循显式、透明、零侵入的设计原则，以模型层的裸张量契约 `PastKeyValue`（逐层 `(key, value)` 元组）与 RoPE 偏移机制实现增量缓存，消除全量重复计算的同时保证数值精度 100% 严格对齐。
 
 ---
 
@@ -46,22 +46,18 @@ flowchart LR
 
 ## 二、架构设计与显式容器实现
 
-本项目杜绝框架层隐藏的全局隐式全局变量，在 [`src/mini_infra/worker/kv_cache.py`](../../src/mini_infra/worker/kv_cache.py) 中构建了纯 Python/PyTorch 的显式数据容器：
+本项目杜绝框架层隐藏的全局隐式状态，在 [`src/mini_infra/model/qwen3.py`](../../src/mini_infra/model/qwen3.py#L34) 中定义了纯 PyTorch 的裸键值类型 `PastKeyValue = tuple[torch.Tensor, torch.Tensor]`，并由 `DenseAttentionMetadata` 透传历史键值：
 
-### 1. 容器数据结构与张量维度
-`KVCache` 类维护每层解耦的张量列表：
-* `key_cache: list[torch.Tensor]`
-* `value_cache: list[torch.Tensor]`
-
-对于拥有 $L$ 个 Decoder 层的模型，容器容量为 $L$。在每一层中，Key 和 Value 张量的布局严格遵循：
+### 1. 张量维度与布局
+对于拥有 $L$ 个 Decoder 层的模型，历史键值以长度为 $L$ 的 `tuple[PastKeyValue, ...]` 组织。在每一层中，Key 和 Value 张量的布局严格遵循：
 $$\text{Shape: } [B, H_{\text{kv}}, S, D]$$
 * $B$ (`batch_size`)：批大小。
 * $H_{\text{kv}}$ (`num_key_value_heads`)：GQA（Grouped Query Attention）键值头数（如 Qwen3-0.6B 中为 2）。
 * $S$ (`seq_len`)：当前已缓存的有效序列长度。
 * $D$ (`head_dim`)：注意力头维度（如 Qwen3 中为 128）。
 
-### 2. 模型层与容器层的职责边界
-模型层（[`src/mini_infra/model/qwen3.py`](../../src/mini_infra/model/qwen3.py)）**只认识纯张量**，不认识 `KVCache` 容器，两者彻底解耦：
+### 2. 模型层与执行层的职责边界
+模型层（[`src/mini_infra/model/qwen3.py`](../../src/mini_infra/model/qwen3.py)）**只认识纯张量**，不感知任何外部 Cache 容器，两者彻底解耦：
 
 * 前向入参为 `attn_metadata: DenseAttentionMetadata | None`，其 `past_key_values` 字段为逐层的 `(key, value)` 列表；
 * 前向返回 `(logits, present_key_values)`，`present_key_values` 恒为拼接完历史之后的完整键值；
@@ -79,12 +75,12 @@ if past_key_value is not None:
     value = torch.cat((past_value, value), dim=2)
 ```
 
-容器侧的更新则退化为一次整体重建：`KVCache(present_key_values)`。显存层用 `past_key_values` 属性把容器导出为纯张量列表，包成 `DenseAttentionMetadata` 喂给模型，用构造函数把模型返回的张量收回容器：
+执行侧无需额外包装类，直接把模型返回的 `present_key_values` 转为不可变元组并包成 `DenseAttentionMetadata` 喂回下一步前向：
 
 ```python
-cache = KVCache(present_key_values)  # Prefill 建立 / Decode 逐层变长
-attn_metadata = DenseAttentionMetadata(tuple(cache.past_key_values))
-logits, present = model(input_ids, attn_metadata=attn_metadata)
+past_key_values = tuple(present_key_values)  # Prefill 建立 / Decode 逐层变长
+attn_metadata = DenseAttentionMetadata(past_key_values)
+logits, present_key_values = model(input_ids, attn_metadata=attn_metadata)
 ```
 
 ### 3. RoPE 旋转位置编码的位置偏置处理
@@ -110,14 +106,9 @@ $$\text{KV Cache Bytes} = 2 \times L \times B \times H_{\text{kv}} \times D \tim
   $$2 \times 28 \times 1 \times 2 \times 128 \times 1 \times 2 = 28,672 \text{ Bytes} \approx 28.0 \text{ KB / token}$$
 * 若序列长度达到 4096，单个并发请求就需要消耗约 **112 MB** 纯 KV Cache 显存。
 
-在 [`src/mini_infra/worker/kv_cache.py`](../../src/mini_infra/worker/kv_cache.py#L35) 中，通过 `total_bytes` 属性实现纳秒级显存审计：
+在 [`DenseSlotCache.total_bytes`](../../src/mini_infra/worker/legacy/dense_slot_cache.py) 与 [`LockstepInputBatch.cache_bytes`](../../src/mini_infra/worker/legacy/lockstep_runner.py) 中，直接按逐层张量元素数实现纳秒级显存审计：
 ```python
-@property
-def total_bytes(self) -> int:
-    return sum(
-        k.numel() * k.element_size() + v.numel() * v.element_size()
-        for k, v in zip(self.key_cache, self.value_cache)
-    )
+sum((key.numel() + value.numel()) * key.element_size() for key, value in past_key_values)
 ```
 
 ### 2. 计算强度与 Memory-Bound 特征

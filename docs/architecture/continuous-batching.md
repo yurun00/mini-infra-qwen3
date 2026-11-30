@@ -25,7 +25,7 @@
 
 ### 1. 显存管理：`DenseSlotCache`
 
-与单次生成的单体 [`KVCache`](kv-cache.md) 不同，Continuous Batching 需要在一个固定的并发容量（`max_running_requests`）下管理多个动态进出的请求：
+与单次生成的静态 [Dense KV Cache](kv-cache.md) 不同，Continuous Batching 需要在一个固定的并发容量（`max_running_requests`）下管理多个动态进出的请求：
 
 * **静态 batch slot 预分配**：在初始化时预分配 `[capacity, num_kv_heads, length, head_dim]` 的稠密 Key/Value 缓存张量，避免自回归过程中发生频繁的动态内存申请与显存碎片化。
 * **右对齐与 history mask（Right-Aligned & History Mask）**：

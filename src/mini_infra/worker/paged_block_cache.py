@@ -5,10 +5,11 @@
 """
 
 import math
+from collections.abc import Sequence
 
 import torch
 
-from mini_infra.worker.kv_cache import KVCache
+from mini_infra.model import PastKeyValue
 
 
 class PagedBlockCache:
@@ -88,19 +89,21 @@ class PagedBlockCache:
 
     def write_prefill(
         self,
-        prefill_cache: KVCache,
+        present_key_values: Sequence[PastKeyValue],
         token_rows: torch.Tensor,
         token_positions: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
         """把左 Padding Prefill（整段 Prompt 或 chunk）产生的有效 Token K/V 一次性散写入 slot（每层一次 index_copy_）。
 
-        prefill_cache:   逐层 (key, value)，各 [batch, num_kv_heads, padded_len, head_dim]
-        token_rows:      [num_tokens] long，每个有效 Token 所在的 row
-        token_positions: [num_tokens] long，每个有效 Token 在 padded_len 维的位置
-        slot_mapping:    [num_tokens] long，对应的目标 slot（互不重复）
+        present_key_values: 逐层 (key, value)，各 [batch, num_kv_heads, padded_len, head_dim]
+        token_rows:         [num_tokens] long，每个有效 Token 所在的 row
+        token_positions:    [num_tokens] long，每个有效 Token 在 padded_len 维的位置
+        slot_mapping:       [num_tokens] long，对应的目标 slot（互不重复）
         """
-        for (key_pool, value_pool), (key, value) in zip(self.kv_pools, prefill_cache):
+        for (key_pool, value_pool), (key, value) in zip(
+            self.kv_pools, present_key_values
+        ):
             # 高级索引夹着切片：结果为 [num_tokens, num_kv_heads, head_dim]（contiguous）。
             key_pool.view(-1, self.num_kv_heads, self.head_dim).index_copy_(
                 0, slot_mapping, key[token_rows, :, token_positions, :]
