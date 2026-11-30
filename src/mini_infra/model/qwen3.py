@@ -162,8 +162,9 @@ def _apply_rotary_embedding(
 class Qwen3Attention(nn.Module):
     """支持复用历史 K/V 的 Grouped Query Attention（核心计算委托 attn_backend）。"""
 
-    def __init__(self, config: Qwen3Config):
+    def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
+        self.layer_idx = layer_idx
         self.num_attention_heads = config.num_attention_heads
         self.num_key_value_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
@@ -274,34 +275,29 @@ class Qwen3Attention(nn.Module):
         sine: torch.Tensor,
         attn_inputs: AttentionInputs,
         attn_backend: AttentionBackend,
-        past_key_value: PastKeyValue | None = None,
-        kv_pool: PastKeyValue | None = None,
-        attn_metadata: PagedAttentionMetadata | None = None,
+        attn_metadata: DenseAttentionMetadata | PagedAttentionMetadata | None,
     ) -> tuple[torch.Tensor, PastKeyValue]:
-        """执行单层自注意力（按入参分派 No-Cache / Dense KV Cache / Paged KV Cache 路径）。
+        """执行单层自注意力（按 attn_metadata 类型分派 No-Cache / Dense / Paged 路径）。
 
-        hidden_states:  [batch_size, query_len, hidden_size], model_dtype, contiguous
-        cosine / sine:  [batch_size, query_len, head_dim],    model_dtype, contiguous
-        attn_inputs:    attn_backend.prepare_inputs 产出的后端专属单步输入（全部层共享）
-        attn_backend:   attention 核心计算后端（eager / flash）
-        past_key_value: Dense 历史 (key, value)，各 [batch_size, num_kv_heads, past_len, head_dim]，
-                        model_dtype，contiguous
-        kv_pool:        Paged 单层 physical block pool (key_pool, value_pool)，
-                        各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype，contiguous
+        hidden_states: [batch_size, query_len, hidden_size], model_dtype, contiguous
+        cosine / sine: [batch_size, query_len, head_dim],    model_dtype, contiguous
+        attn_inputs:   attn_backend.prepare_inputs 产出的后端专属单步输入（全部层共享）
+        attn_backend:  attention 核心计算后端（eager / flash）
+        attn_metadata: None（Prefill / No-Cache）| DenseAttentionMetadata | PagedAttentionMetadata
 
         Returns:
             attention_output:  [batch_size, query_len, hidden_size], model_dtype, contiguous
             present_key_value: Dense / No-Cache 下为 (key, value)（各 [batch_size, num_kv_heads, kv_len, head_dim]），
-                               Paged 下原样返回 kv_pool 引用
+                               Paged 下原样返回本层 kv_pool 引用
         """
         query, key, value = self._project_qkv(hidden_states, cosine, sine)
 
-        if attn_metadata is not None:
-            assert kv_pool is not None
+        if isinstance(attn_metadata, PagedAttentionMetadata):
+            kv_pool = attn_metadata.kv_pools[self.layer_idx]
             key, value = self._apply_paged_kv_pool(key, value, kv_pool, attn_metadata)
             present_key_value = kv_pool
-        elif past_key_value is not None:
-            past_key, past_value = past_key_value
+        elif isinstance(attn_metadata, DenseAttentionMetadata):
+            past_key, past_value = attn_metadata.past_key_values[self.layer_idx]
             # cat(dim=2): [batch_size, num_kv_heads, past_len + query_len, head_dim], model_dtype, contiguous
             key = torch.cat((past_key, key), dim=2)
             value = torch.cat((past_value, value), dim=2)
@@ -343,9 +339,9 @@ class Qwen3MLP(nn.Module):
 class Qwen3DecoderLayer(nn.Module):
     """一个完整的 Qwen3 Decoder Layer（Pre-Norm + Self-Attention + Pre-Norm + SwiGLU MLP）。"""
 
-    def __init__(self, config: Qwen3Config):
+    def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
-        self.self_attn = Qwen3Attention(config)
+        self.self_attn = Qwen3Attention(config, layer_idx=layer_idx)
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -357,15 +353,15 @@ class Qwen3DecoderLayer(nn.Module):
         sine: torch.Tensor,
         attn_inputs: AttentionInputs,
         attn_backend: AttentionBackend,
-        past_key_value: PastKeyValue | None = None,
-        kv_pool: PastKeyValue | None = None,
-        attn_metadata: PagedAttentionMetadata | None = None,
+        attn_metadata: DenseAttentionMetadata | PagedAttentionMetadata | None,
     ) -> tuple[torch.Tensor, PastKeyValue]:
         """执行单层 Decoder 前向。
 
         hidden_states: [batch_size, query_len, hidden_size], model_dtype, contiguous
         cosine / sine: [batch_size, query_len, head_dim],    model_dtype, contiguous
         attn_inputs:   attn_backend.prepare_inputs 产出的后端专属单步输入（全部层共享）
+        attn_backend:  attention 核心计算后端（eager / flash）
+        attn_metadata: None（Prefill / No-Cache）| DenseAttentionMetadata | PagedAttentionMetadata
 
         Returns:
             hidden_states:     [batch_size, query_len, hidden_size], model_dtype, contiguous
@@ -379,9 +375,7 @@ class Qwen3DecoderLayer(nn.Module):
             sine,
             attn_inputs,
             attn_backend,
-            past_key_value=past_key_value,
-            kv_pool=kv_pool,
-            attn_metadata=attn_metadata,
+            attn_metadata,
         )
         hidden_states = residual + attention_output
 
@@ -399,7 +393,10 @@ class Qwen3Model(nn.Module):
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            [Qwen3DecoderLayer(config) for _ in range(config.num_hidden_layers)]
+            [
+                Qwen3DecoderLayer(config, layer_idx=layer_idx)
+                for layer_idx in range(config.num_hidden_layers)
+            ]
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta)
@@ -577,23 +574,14 @@ class Qwen3Model(nn.Module):
         cosine, sine = self.rotary_emb(position_ids, hidden_states.dtype)
 
         present_key_values: list[PastKeyValue] = []
-        is_paged = isinstance(attn_metadata, PagedAttentionMetadata)
-        for layer_idx, decoder_layer in enumerate(self.layers):
-            layer_past = None
-            layer_kv_pool = None
-            if is_paged:
-                layer_kv_pool = attn_metadata.kv_pools[layer_idx]
-            elif attn_metadata is not None:
-                layer_past = attn_metadata.past_key_values[layer_idx]
+        for decoder_layer in self.layers:
             hidden_states, present_key_value = decoder_layer(
                 hidden_states,
                 cosine,
                 sine,
                 attn_inputs,
                 attn_backend,
-                past_key_value=layer_past,
-                kv_pool=layer_kv_pool,
-                attn_metadata=attn_metadata if is_paged else None,
+                attn_metadata,
             )
             present_key_values.append(present_key_value)
 
