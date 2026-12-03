@@ -22,27 +22,24 @@
 
 ## 一、状态与入场决策收敛于 `IterationScheduler`
 
-对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `update_from_output()` 内闭环完成队列状态流转与逻辑块分配/释放。调度主循环（`engine/scheduler_loop.py`）每一步按以下顺序执行：
+对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `update_from_output()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
 
 ```mermaid
 sequenceDiagram
-    participant L as engine._run_schedule_loop
-    participant B as ScheduleBackend
+    participant E as engine.EngineCore
     participant S as core.IterationScheduler
-    L->>S: add_requests(arrival_queue.pop_arrived(clock_ms))
-    L->>S: schedule(clock_ms)
-    S-->>L: SchedulerOutput(phase, scheduled_requests, num_scheduled_tokens, is_oversize_prefill, prefill_chunks) | None
-    alt PREFILL
-        L->>B: execute_prefill(output.prefill_chunks)
-    else DECODE
-        L->>B: execute_decode(output.scheduled_requests)
+    participant R as worker.PagedRunner
+    E->>S: add_requests(arrival_queue.pop_arrived(clock_ms))
+    E->>S: schedule(clock_ms)
+    S-->>E: SchedulerOutput(phase, scheduled_requests, num_scheduled_tokens, is_oversize_prefill, prefill_chunks) | None
+    alt output is not None
+        E->>R: prepare_*_inputs(...) + run_step(step_inputs)
+        R-->>E: PagedStepOutput
+        E->>S: update_from_output(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
+        S-->>E: finished
     else None
-        L->>L: clock_ms = arrival_queue.next_arrival_ms()
+        E->>E: clock_ms = arrival_queue.next_arrival_ms()
     end
-    B-->>L: ScheduleStepOutput
-    L->>S: update_from_output(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
-    S-->>L: finished
-    L->>B: retire(finished, is_idle=not scheduler.running_queue)
 ```
 
 - **`IterationScheduler(scheduler_config, batching_method, kv_cache_manager)`**（纯 CPU control plane）在 `schedule(clock_ms)` 内一次完成全部入场决策与逻辑资源分配，依次在 `waiting_queue` 的 FCFS 前缀上取交集：
@@ -51,7 +48,7 @@ sequenceDiagram
   3. KV 显存约束：`kv_cache_manager.num_admissible` 在预留 chunked prefill 在途请求尚未写入的 Prompt 块之后可容纳的前缀（Dense 路径注入 `NullKVCacheManager`，不施加块约束）；
   4. 策略约束：token budget 截断与 decode protection（见下文）。
 - 所有约束都是 **FCFS 前缀截断**，可交换、可组合；**不跳过队头**：队头放不下就停，不往后找更短的请求（与 vLLM V1 一致）。
-- **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`update_from_output(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`ScheduleBackend` 只消费 `PrefillChunk` / `Sequence[RequestState]` 执行算子与物理缓存读写，对 `RunningQueue` 完全无感知。
+- **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`update_from_output(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`PagedRunner` 只认物理索引与裸张量，对 `RunningQueue` 与业务请求对象完全无感知。
 
 ## 二、scheduler config
 

@@ -67,15 +67,13 @@ mini-infra-qwen3/
 │       │   └── types.py               # GenerationOptions 专用配置结构体
 │       ├── engine/                    # 推理与调度执行引擎域
 │       │   ├── tokenizer.py           # 纯原生 Python Qwen3Tokenizer
-│       │   ├── scheduler_loop.py      # 后端无关的三级队列核心调度循环（run_schedule_loop）
-│       │   ├── dispatch.py            # 调度后端薄路由入口（run_scheduler：分派 PagedScheduleBackend 或 legacy Dense）
-│       │   ├── schedule_backend.py    # 调度后端抽象基类（ScheduleBackend）与单步产出（ScheduleStepOutput）
-│       │   ├── paged_schedule_backend.py # 分页 KV Cache 调度后端（PagedScheduleBackend）
+│       │   ├── engine_core.py         # 现代主干引擎核心（EngineCore：串联 IterationScheduler 与 PagedRunner）
+│       │   ├── dispatch.py            # 引擎薄路由入口（run_scheduler：分派主干 EngineCore 或 legacy Dense）
 │       │   ├── config.py              # EngineConfig（含 SchedulerConfig）、FeatureFlag 与 BatchingMethod 引擎配置定义
 │       │   ├── preprocessing.py       # Prompt 规约、左填充（Left Padding）与 Batch 张量初始化
 │       │   ├── results.py             # GenerationResult, ScheduleResult 引擎层结果容器与对齐
 │       │   ├── metrics.py             # MemoryProfile, BatchScheduleInfo, ScheduleMetrics, GenerationTrace, ScheduleEvent 指标与统计画像
-│       │   └── legacy/                # 已被取代的历史对照执行路径（lockstep_loop / dense_schedule_backend / LockstepResult）
+│       │   └── legacy/                # 已被取代的历史对照执行路径（lockstep_loop / dense_scheduler_loop / LockstepResult）
 │       ├── profiling/                 # 算子耗时剖析域
 │       │   ├── snapshot.py            # MemorySnapshot, ProfilingStepTimer, PendingStepLatencies 显存快照与双轨计时器
 │       │   ├── tracer.py              # PyTorch Profiler 打点、Scope 注入与 ProfileCollector

@@ -16,7 +16,7 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
 ================================================================================
 二、核心生命周期阶段点位（4 大关键节点）
 ================================================================================
-在 PagedScheduleBackend 等调度后端中，内置了以下细粒度阶段快照：
+在 EngineCore（Paged 主干）与 legacy Dense 调度循环中，内置了以下细粒度阶段快照：
 1. `00_paged_before_pool_init`：模型加载完毕，尚未分配 physical block pool（基准模型权重显存）；
 2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定格点）；
 3. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；

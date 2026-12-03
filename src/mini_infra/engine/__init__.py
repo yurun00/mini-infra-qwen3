@@ -1,4 +1,4 @@
-"""推理与 Serving 执行引擎域：包含配置、分词、预处理、调度主循环、Paged 调度后端与结果度量。"""
+"""推理与 Serving 执行引擎域：包含配置、分词、预处理、EngineCore 主循环与结果度量。"""
 
 from mini_infra.core import (
     BatchingPolicy,
@@ -18,6 +18,7 @@ from mini_infra.engine.config import (
     validate_engine_config,
 )
 from mini_infra.engine.dispatch import run_scheduler
+from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
     ExecutionMetrics,
@@ -42,7 +43,6 @@ from mini_infra.engine.results import (
     ScheduleResult,
     pad_output_tokens,
 )
-from mini_infra.engine.scheduler_loop import run_schedule_loop
 from mini_infra.engine.tokenizer import (
     PRE_TOKEN_PATTERN,
     Qwen3Tokenizer,
@@ -55,6 +55,7 @@ __all__ = [
     "ChunkedPrefillConfig",
     "DenseCacheConfig",
     "EngineConfig",
+    "EngineCore",
     "ExecutionMetrics",
     "FeatureFlag",
     "GenerationResult",
@@ -80,7 +81,6 @@ __all__ = [
     "normalize_budgets",
     "normalize_token_sequences",
     "pad_output_tokens",
-    "run_schedule_loop",
     "run_scheduler",
     "summarize_schedule",
     "validate_engine_config",
