@@ -1,103 +1,53 @@
-"""使用基础 PyTorch 实现的 Qwen3-0.6B，历史键值以纯张量形式进出。
+"""使用基础 PyTorch 实现的 Qwen3-0.6B，历史键值与 physical block pool 以纯张量形式进出。
 
 模型层与显存管理层彻底解耦：只接受/返回 torch.Tensor，不认识任何 Cache 容器对象。
-前向由 __call__ / forward 承接，在 Qwen3Model.forward 入口按 attn_metadata 类型一次性组装单步注意力计划（对标 vLLM attn_metadata 分派）：
-- attn_metadata 为 None 时执行全量上下文计算（无 Padding 的 No-Cache 或 Dense Prefill baseline）；
-- attn_metadata 为 DenseAttentionMetadata 时绑定 DenseAttentionBackend（默认 DENSE_EAGER_ATTENTION_BACKEND），
-  产出 _DenseStepPlan 供全部层共享（存在历史键值时逐层拼在序列维左侧，返回新拼接的 present_key_values）；
-- attn_metadata 为 PagedAttentionMetadata 时绑定 PagedAttentionBackend（默认 PAGED_EAGER_ATTENTION_BACKEND），
-  产出 _PagedStepPlan（统一覆盖 Full Prefill、Chunked Prefill 与 Decode：全部有效输入 Token 展平为 [1, num_tokens]，
-  层内按 slot_mapping 就地写入 physical block pool，再委托 backend 直接消费 kv_pool，零跨层临时 K/V 驻留）。
-纯张量进出，零外部容器依赖。
-
-Attention 核心计算委托给 attn_backend（对标 vLLM AttentionImpl）：每次前向调用 prepare_context 一次产出跨层复用的
-AttentionContext，逐层调用 forward；默认 eager backend 与历史数值路径逐算子一致。
+两条前向路径因张量契约与更新语义截然不同，拆分为独立入口，内部共享同一套 Decoder Layer 栈：
+- forward（Dense / No-Cache baseline）：消费矩形 [batch_size, query_len] 输入、Runner 侧
+  DenseAttentionMetadataBuilder 构建的 backend 专属 DenseAttentionMetadata、配对 DenseAttentionBackend
+  与只读历史 past_key_values（[batch_size, num_kv_heads, past_len, head_dim]），返回 (logits, present_key_values)。
+- forward_paged（Paged 主干，覆盖 Full Prefill / Chunked Prefill / Decode）：消费紧凑展平 [1, num_tokens]
+  输入、必填 position_ids、Runner 侧 PagedAttentionMetadataBuilder 构建的 backend 专属 PagedAttentionMetadata、
+  配对 PagedAttentionBackend 与常驻物理块池 kv_pools（PagedKVPool，[num_blocks, block_size, num_kv_heads, head_dim]），
+  层内按 slot_mapping 就地写入新 K/V，仅对 logits_indices 指定位计算 lm_head 并直接返回 logits。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Generic, NamedTuple
+from typing import Generic
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from mini_infra.model.attention import (
-    DENSE_EAGER_ATTENTION_BACKEND,
-    PAGED_EAGER_ATTENTION_BACKEND,
-    AttentionBackend,
-    ContextT,
     DenseAttentionBackend,
+    DenseAttentionMetadata,
+    DenseMetadataT,
     PagedAttentionBackend,
+    PagedAttentionMetadata,
+    PagedKVPool,
+    PagedMetadataT,
     PastKeyValue,
 )
 from mini_infra.model.config import Qwen3Config
 
 
-class DenseAttentionMetadata(NamedTuple):
-    """Dense / No-Cache 单步前向所需的可见性掩码与逐层历史键值（模型入口入参）。
-
-    attention_mask:  [batch_size, past_len + query_len], bool, contiguous / 切片视图；
-                     False 为 padding 位置，Query 行 q 可见 Key 位置 k 当且仅当
-                     attention_mask[b, k] 且 k <= past_len + q（当前步有效 Query 行掩码即切片
-                     attention_mask[:, past_len:]）
-    past_key_values: 逐层 (key, value)（按层排序，与 Qwen3Model.layers 对齐），
-                     各 [batch_size, num_kv_heads, past_len, head_dim]，model_dtype，contiguous；
-                     Prefill / No-Cache 时为空元组 ()，past_len 由其序列维唯一派生。
-    """
-
-    attention_mask: torch.Tensor
-    past_key_values: tuple[PastKeyValue, ...] = ()
-
-    @property
-    def past_len(self) -> int:
-        """历史 K/V 序列长度（Query 第 0 行的全局位置偏移；无历史时为 0）。"""
-        if not self.past_key_values:
-            return 0
-        return self.past_key_values[0][0].shape[2]
-
-
-class PagedAttentionMetadata(NamedTuple):
-    """Paged KV Cache 前向（Full Prefill / Chunked Prefill / Decode）所需的物理寻址与存储元数据（模型入口入参）。
-
-    全部有效输入 Token 展平为 [1, num_tokens] 紧凑序列（无 Padding Token）：
-    slot_mapping:    [num_tokens],           long, contiguous；每个输入 Token K/V 写入的
-                                             physical slot = physical_block_id * block_size + offset
-    query_start_loc: [num_seqs + 1],         long, contiguous；各请求在 num_tokens 中的前缀和
-                                             [0, q_0, q_0 + q_1, ..., num_tokens]
-    max_query_len:   int；当前步单请求最大 Query 长度 max(q_i)（纯 Decode 恒为 1，零 Host-Device 同步）
-    block_tables:    [num_seqs, max_blocks], long, contiguous；各请求 logical block -> physical block 映射
-                                             （右侧以 null block 0 补齐）
-    context_lens:    [num_seqs],             long, contiguous；各请求含本步新 Token 在内的有效上下文长度
-    kv_pools:        逐层 (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
-                     model_dtype，contiguous；取料阶段暂留空，由 PagedRunner 在前向前用 _replace 组装。
-    """
-
-    slot_mapping: torch.Tensor
-    query_start_loc: torch.Tensor
-    max_query_len: int
-    block_tables: torch.Tensor
-    context_lens: torch.Tensor
-    kv_pools: tuple[PastKeyValue, ...] = ()
-
-
 @dataclass(frozen=True)
-class _DenseStepPlan(Generic[ContextT]):
+class _DenseStepPlan(Generic[DenseMetadataT]):
     """Dense / No-Cache 单次前向在模型入口一次性绑定、供全部层共享的执行计划。"""
 
-    backend: DenseAttentionBackend[ContextT]
-    context: ContextT
-    past_key_values: tuple[PastKeyValue, ...] | None
+    backend: DenseAttentionBackend[DenseMetadataT]
+    attn_metadata: DenseMetadataT
+    past_key_values: Sequence[PastKeyValue] | None
 
 
 @dataclass(frozen=True)
-class _PagedStepPlan(Generic[ContextT]):
+class _PagedStepPlan(Generic[PagedMetadataT]):
     """Paged 单次前向在模型入口一次性绑定、供全部层共享的执行计划。"""
 
-    backend: PagedAttentionBackend[ContextT]
-    context: ContextT
-    slot_mapping: torch.Tensor
-    kv_pools: tuple[PastKeyValue, ...]
+    backend: PagedAttentionBackend[PagedMetadataT]
+    attn_metadata: PagedMetadataT
+    kv_pools: Sequence[PagedKVPool]
 
 
 _AttentionStepPlan = _DenseStepPlan | _PagedStepPlan
@@ -262,7 +212,7 @@ class Qwen3Attention(nn.Module):
         self,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_pool: PastKeyValue,
+        kv_pool: PagedKVPool,
         slot_mapping: torch.Tensor,
     ) -> None:
         """将本步新 Token 的 K/V 就地写入本层 physical block pool（全程 contiguous，零隐式拷贝）。
@@ -286,21 +236,21 @@ class Qwen3Attention(nn.Module):
         value: torch.Tensor,
         cosine: torch.Tensor,
         sine: torch.Tensor,
-        plan: _PagedStepPlan[ContextT],
-    ) -> tuple[torch.Tensor, PastKeyValue]:
+        plan: _PagedStepPlan[PagedMetadataT],
+    ) -> tuple[torch.Tensor, None]:
         """Paged 统一路径（Full Prefill / Chunked Prefill / Decode）：3D 紧凑布局就地写池并直接消费 kv_pool。"""
         # 直接在 [1, num_tokens, num_*_heads, head_dim] 连续布局上施加 RoPE；
         # squeeze(0) -> [num_tokens, num_*_heads, head_dim], contiguous，零拷贝写池与计算。
         query, key = _apply_rotary_embedding(query, key, cosine, sine, unsqueeze_dim=2)
         kv_pool = plan.kv_pools[self.layer_idx]
         self._write_paged_kv_pool(
-            key.squeeze(0), value.squeeze(0), kv_pool, plan.slot_mapping
+            key.squeeze(0), value.squeeze(0), kv_pool, plan.attn_metadata.slot_mapping
         )
         # plan.backend.forward -> [1, num_tokens, num_heads * head_dim], model_dtype, contiguous
         attention_output = plan.backend.forward(
-            query.squeeze(0), kv_pool, plan.context, self.scaling
+            query.squeeze(0), kv_pool, plan.attn_metadata, self.scaling
         )
-        return self.o_proj(attention_output), kv_pool
+        return self.o_proj(attention_output), None
 
     def _forward_dense(
         self,
@@ -309,7 +259,7 @@ class Qwen3Attention(nn.Module):
         value: torch.Tensor,
         cosine: torch.Tensor,
         sine: torch.Tensor,
-        plan: _DenseStepPlan[ContextT],
+        plan: _DenseStepPlan[DenseMetadataT],
     ) -> tuple[torch.Tensor, PastKeyValue]:
         """Dense / No-Cache 路径：4D [B, H, Q, D] 布局拼接历史 K/V 并执行稠密注意力。"""
         # transpose(1, 2): [batch_size, *, query_len, head_dim], non-contiguous；
@@ -327,7 +277,7 @@ class Qwen3Attention(nn.Module):
         present_key_value = (key, value)
         # plan.backend.forward -> [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
         attention_output = plan.backend.forward(
-            query, key, value, plan.context, self.scaling
+            query, key, value, plan.attn_metadata, self.scaling
         )
         return self.o_proj(attention_output), present_key_value
 
@@ -337,18 +287,18 @@ class Qwen3Attention(nn.Module):
         cosine: torch.Tensor,
         sine: torch.Tensor,
         attn_plan: _AttentionStepPlan,
-    ) -> tuple[torch.Tensor, PastKeyValue]:
+    ) -> tuple[torch.Tensor, PastKeyValue | None]:
         """执行单层自注意力（按入口绑定的 attn_plan 分派 Paged 或 Dense 路径）。
 
         hidden_states: [batch_size, query_len, hidden_size]（Paged 下为 [1, num_tokens, hidden_size]），
                        model_dtype, contiguous
         cosine / sine: [batch_size, query_len, head_dim], model_dtype, contiguous
-        attn_plan:     Qwen3Model.forward 入口一次性绑定的 _PagedStepPlan 或 _DenseStepPlan
+        attn_plan:     Qwen3Model 入口一次性绑定的 _PagedStepPlan 或 _DenseStepPlan
 
         Returns:
             attention_output:  [batch_size, query_len, hidden_size], model_dtype, contiguous
-            present_key_value: Dense / No-Cache 下为 (key, value)（各 [batch_size, num_kv_heads, kv_len, head_dim]），
-                               Paged 下原样返回本层 kv_pool 引用
+            present_key_value: Dense / No-Cache 下为 (key, value)（各 [batch_size, num_kv_heads, kv_len, head_dim]）；
+                               Paged 路径就地写入 kv_pool，返回 None
         """
         query, key, value = self._project_qkv_unrotated(hidden_states)
         if isinstance(attn_plan, _PagedStepPlan):
@@ -396,7 +346,7 @@ class Qwen3DecoderLayer(nn.Module):
         cosine: torch.Tensor,
         sine: torch.Tensor,
         attn_plan: _AttentionStepPlan,
-    ) -> tuple[torch.Tensor, PastKeyValue]:
+    ) -> tuple[torch.Tensor, PastKeyValue | None]:
         """执行单层 Decoder 前向。
 
         hidden_states: [batch_size, query_len, hidden_size], model_dtype, contiguous
@@ -405,7 +355,7 @@ class Qwen3DecoderLayer(nn.Module):
 
         Returns:
             hidden_states:     [batch_size, query_len, hidden_size], model_dtype, contiguous
-            present_key_value: 当前层更新后的 PastKeyValue
+            present_key_value: Dense 下为当前层更新后的 PastKeyValue；Paged 下为 None
         """
         residual = hidden_states
         normalized = self.input_layernorm(hidden_states)
@@ -439,7 +389,7 @@ class Qwen3Model(nn.Module):
     def _validate_past_key_values(
         self, past_key_values: Sequence[PastKeyValue] | None, batch_size: int
     ) -> int:
-        """校验历史键值的层数、Batch 维、KV 头数、head_dim 以及各层长度一致。返回历史长度 past_len。
+        """校验 Dense 历史键值的层数、Batch 维、KV 头数、head_dim 以及各层长度一致。返回历史长度 past_len。
 
         past_key_values: 逐层 (key, value) 元组序列（None 时 past_len = 0），
                          各 [batch_size, num_key_value_heads, past_len, head_dim], model_dtype, contiguous
@@ -472,48 +422,42 @@ class Qwen3Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor | None,
-        attn_metadata: DenseAttentionMetadata | None,
-        attn_backend: AttentionBackend | None,
+        attn_metadata: DenseAttentionMetadata,
+        past_key_values: Sequence[PastKeyValue] | None,
+        attn_backend: DenseAttentionBackend,
     ) -> tuple[torch.Tensor, _DenseStepPlan]:
         """校验 Dense / No-Cache 输入，构造位置索引并一次性绑定 _DenseStepPlan。
 
-        input_ids:     [batch_size, query_len], long, contiguous
-        position_ids:  [batch_size, query_len], long, contiguous
-                       （None 时默认 past_len .. past_len + query_len - 1）
-        attn_metadata: DenseAttentionMetadata（含 attention_mask [batch_size, past_len + query_len]
-                       与逐层历史 K/V）或 None（无 Padding 全量前向，默认全 True）
-        attn_backend:  DenseAttentionBackend（None 时默认 DENSE_EAGER_ATTENTION_BACKEND）
+        input_ids:       [batch_size, query_len], long, contiguous
+        position_ids:    [batch_size, query_len], long, contiguous
+                         （None 时默认 past_len .. past_len + query_len - 1）
+        attn_metadata:   backend 专属 DenseAttentionMetadata（由模型外 DenseAttentionMetadataBuilder 构建）
+        past_key_values: 逐层历史 (key, value)（各 [batch_size, num_kv_heads, past_len, head_dim]）
+                         或 None / 空序列（无历史，past_len = 0）
+        attn_backend:    与 attn_metadata 配对的 DenseAttentionBackend
 
         Returns:
             position_ids: [batch_size, query_len], long, contiguous / expand 视图
-            plan:         _DenseStepPlan（含跨层复用的 backend.prepare_context 产出）
+            plan:         _DenseStepPlan
         """
-        backend = DENSE_EAGER_ATTENTION_BACKEND if attn_backend is None else attn_backend
-        if not isinstance(backend, DenseAttentionBackend):
+        if not isinstance(attn_backend, DenseAttentionBackend):
             raise TypeError("Dense / No-Cache 路径需要配合 DenseAttentionBackend 使用")
         if input_ids.ndim != 2 or input_ids.shape[1] < 1:
             raise ValueError("input_ids 必须是形状为 [batch, sequence] 的非空 Tensor")
         device = input_ids.device
         batch_size, query_len = input_ids.shape
 
-        if attn_metadata is None:
-            past_key_values = None
-            past_len = 0
-            kv_len = query_len
-            attention_mask = torch.ones(
-                (batch_size, kv_len), dtype=torch.bool, device=device
-            )
-        else:
-            past_key_values = attn_metadata.past_key_values or None
-            past_len = self._validate_past_key_values(past_key_values, batch_size)
-            kv_len = past_len + query_len
-            attention_mask = attn_metadata.attention_mask
-            if tuple(attention_mask.shape) != (batch_size, kv_len):
-                raise ValueError(
-                    "attention_mask 应为 %s，实际为 %s"
-                    % ((batch_size, kv_len), tuple(attention_mask.shape))
+        normalized_past_kvs = past_key_values or None
+        past_len = self._validate_past_key_values(normalized_past_kvs, batch_size)
+        kv_len = past_len + query_len
+        if (attn_metadata.batch_size, attn_metadata.kv_len) != (batch_size, kv_len):
+            raise ValueError(
+                "attn_metadata 形状 (batch_size, kv_len) 应为 %s，实际为 %s"
+                % (
+                    (batch_size, kv_len),
+                    (attn_metadata.batch_size, attn_metadata.kv_len),
                 )
-            attention_mask = attention_mask.to(device=device, dtype=torch.bool)
+            )
 
         if position_ids is None:
             position_ids = torch.arange(past_len, kv_len, device=device)
@@ -527,21 +471,23 @@ class Qwen3Model(nn.Module):
         position_ids = position_ids.to(device=device, dtype=torch.long)
 
         plan = _DenseStepPlan(
-            backend=backend,
-            context=backend.prepare_context(attention_mask, past_len),
-            past_key_values=past_key_values,
+            backend=attn_backend,
+            attn_metadata=attn_metadata,
+            past_key_values=normalized_past_kvs,
         )
         return position_ids, plan
 
-    def _validate_paged_inputs(
+    def _build_paged_step_plan(
         self,
         input_ids: torch.Tensor,
-        position_ids: torch.Tensor | None,
+        position_ids: torch.Tensor,
         attn_metadata: PagedAttentionMetadata,
-    ) -> torch.Tensor:
-        """校验 Paged 扁平 Token 与 metadata 形状契约（零 Host-Device 同步），返回非空 position_ids。"""
-        if position_ids is None:
-            raise ValueError("Paged 路径必须提供 position_ids")
+        kv_pools: Sequence[PagedKVPool],
+        attn_backend: PagedAttentionBackend,
+    ) -> _PagedStepPlan:
+        """校验 Paged 扁平 Token 形状契约并一次性绑定 _PagedStepPlan（零 Host-Device 同步）。"""
+        if not isinstance(attn_backend, PagedAttentionBackend):
+            raise TypeError("Paged 路径需要配合 PagedAttentionBackend 使用")
         if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
             raise ValueError(
                 "Paged 路径的 input_ids 必须是形状为 [1, num_tokens] 的非空 Tensor"
@@ -557,97 +503,22 @@ class Qwen3Model(nn.Module):
                 "slot_mapping 应为 %s，实际为 %s"
                 % ((num_tokens,), tuple(attn_metadata.slot_mapping.shape))
             )
-        num_seqs = attn_metadata.context_lens.shape[0]
-        if tuple(attn_metadata.query_start_loc.shape) != (num_seqs + 1,):
-            raise ValueError(
-                "query_start_loc 应为 %s，实际为 %s"
-                % ((num_seqs + 1,), tuple(attn_metadata.query_start_loc.shape))
-            )
-        if (
-            attn_metadata.block_tables.ndim != 2
-            or attn_metadata.block_tables.shape[0] != num_seqs
-        ):
-            raise ValueError("block_tables 首维必须等于请求数 num_seqs")
-        if attn_metadata.max_query_len < 1:
-            raise ValueError("max_query_len 必须大于 0")
-        if len(attn_metadata.kv_pools) != len(self.layers):
+        if len(kv_pools) != len(self.layers):
             raise ValueError("kv_pools 层数与模型层数不一致")
-        return position_ids
+        return _PagedStepPlan(
+            backend=attn_backend,
+            attn_metadata=attn_metadata,
+            kv_pools=kv_pools,
+        )
 
-    def _build_paged_step_plan(
+    def _forward_layers(
         self,
         input_ids: torch.Tensor,
-        position_ids: torch.Tensor | None,
-        attn_metadata: PagedAttentionMetadata,
-        attn_backend: AttentionBackend | None,
-    ) -> tuple[torch.Tensor, _PagedStepPlan]:
-        """校验 Paged 扁平 Token 形状契约并一次性绑定 _PagedStepPlan（零 Host-Device 同步）。
-
-        input_ids:     [1, num_tokens], long, contiguous / 切片视图
-        position_ids:  [1, num_tokens], long, contiguous / 切片视图（Paged 路径必填）
-        attn_metadata: PagedAttentionMetadata（含 slot_mapping [num_tokens]、
-                       query_start_loc [num_seqs + 1]、block_tables [num_seqs, max_blocks]、
-                       context_lens [num_seqs]、max_query_len 与逐层 kv_pools）
-        attn_backend:  PagedAttentionBackend（None 时默认 PAGED_EAGER_ATTENTION_BACKEND）
-
-        Returns:
-            position_ids: [1, num_tokens], long, 保持输入视图
-            plan:         _PagedStepPlan（含跨层复用的 backend.prepare_context 产出）
-        """
-        backend = PAGED_EAGER_ATTENTION_BACKEND if attn_backend is None else attn_backend
-        if not isinstance(backend, PagedAttentionBackend):
-            raise TypeError("Paged 路径需要配合 PagedAttentionBackend 使用")
-        validated_position_ids = self._validate_paged_inputs(
-            input_ids, position_ids, attn_metadata
-        )
-        plan = _PagedStepPlan(
-            backend=backend,
-            context=backend.prepare_context(
-                query_start_loc=attn_metadata.query_start_loc,
-                block_tables=attn_metadata.block_tables,
-                context_lens=attn_metadata.context_lens,
-                max_query_len=attn_metadata.max_query_len,
-            ),
-            slot_mapping=attn_metadata.slot_mapping,
-            kv_pools=attn_metadata.kv_pools,
-        )
-        return validated_position_ids, plan
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        position_ids: torch.Tensor | None = None,
-        attn_metadata: DenseAttentionMetadata | PagedAttentionMetadata | None = None,
-        attn_backend: AttentionBackend | None = None,
+        position_ids: torch.Tensor,
+        attn_plan: _AttentionStepPlan,
     ) -> tuple[torch.Tensor, list[PastKeyValue]]:
-        """执行主干网络前向，返回最终归一化隐藏状态与逐层键值状态。
-
-        input_ids:     [batch_size, query_len]（Paged 下为 [1, num_tokens]），long, contiguous / 切片视图
-        position_ids:  [batch_size, query_len]（Paged 下为 [1, num_tokens]），long, contiguous / 切片视图
-        attn_metadata: None（无 Padding 全量前向）| DenseAttentionMetadata | PagedAttentionMetadata
-        attn_backend:  DenseAttentionBackend | PagedAttentionBackend；为 None 时按 attn_metadata 自动选用对应 eager backend
-
-        Returns:
-            hidden_states:      [batch_size, query_len, hidden_size], model_dtype, contiguous
-            present_key_values: 长度为 num_hidden_layers 的 PastKeyValue 列表
-        """
+        """共享主干：Embedding -> RoPE -> 逐层 Decoder Layer -> 最终 RMSNorm（全部经 __call__ 保留 profiler hook）。"""
         hidden_states = self.embed_tokens(input_ids)
-        # 每次前向只在入口绑定一次 backend 上下文（eager 首层懒物化跨层复用，flash 直接透传寻址元数据）。
-        if isinstance(attn_metadata, PagedAttentionMetadata):
-            position_ids, attn_plan = self._build_paged_step_plan(
-                input_ids,
-                position_ids,
-                attn_metadata,
-                attn_backend,
-            )
-        else:
-            position_ids, attn_plan = self._build_dense_step_plan(
-                input_ids,
-                position_ids,
-                attn_metadata,
-                attn_backend,
-            )
-
         cosine, sine = self.rotary_emb(position_ids, hidden_states.dtype)
 
         present_key_values: list[PastKeyValue] = []
@@ -655,9 +526,70 @@ class Qwen3Model(nn.Module):
             hidden_states, present_key_value = decoder_layer(
                 hidden_states, cosine, sine, attn_plan
             )
-            present_key_values.append(present_key_value)
+            if present_key_value is not None:
+                present_key_values.append(present_key_value)
 
         return self.norm(hidden_states), present_key_values
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        attn_metadata: DenseAttentionMetadata,
+        attn_backend: DenseAttentionBackend,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: Sequence[PastKeyValue] | None = None,
+    ) -> tuple[torch.Tensor, list[PastKeyValue]]:
+        """执行 Dense / No-Cache 主干网络前向，返回最终归一化隐藏状态与逐层键值状态。
+
+        input_ids:       [batch_size, query_len], long, contiguous / 切片视图
+        attn_metadata:   backend 专属 DenseAttentionMetadata（由模型外 DenseAttentionMetadataBuilder 构建）
+        attn_backend:    与 attn_metadata 配对的 DenseAttentionBackend
+        position_ids:    [batch_size, query_len], long, contiguous / 切片视图（None 时自动推导）
+        past_key_values: 可选逐层历史 (key, value)，各 [batch_size, num_kv_heads, past_len, head_dim]
+
+        Returns:
+            hidden_states:      [batch_size, query_len, hidden_size], model_dtype, contiguous
+            present_key_values: 长度为 num_hidden_layers 的 PastKeyValue 列表
+        """
+        position_ids, attn_plan = self._build_dense_step_plan(
+            input_ids,
+            position_ids,
+            attn_metadata,
+            past_key_values,
+            attn_backend,
+        )
+        return self._forward_layers(input_ids, position_ids, attn_plan)
+
+    def forward_paged(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        attn_metadata: PagedAttentionMetadata,
+        attn_backend: PagedAttentionBackend,
+        kv_pools: Sequence[PagedKVPool],
+    ) -> torch.Tensor:
+        """执行 Paged 主干网络前向（层内按 slot_mapping 就地写入 kv_pools），返回归一化隐藏状态。
+
+        input_ids:     [1, num_tokens], long, contiguous / 切片视图
+        position_ids:  [1, num_tokens], long, contiguous / 切片视图
+        attn_metadata: backend 专属 PagedAttentionMetadata（由 PagedAttentionMetadataBuilder 构建）
+        attn_backend:  与 attn_metadata 配对的 PagedAttentionBackend
+        kv_pools:      逐层 (key_pool, value_pool)，
+                       各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype, contiguous
+
+        Returns:
+            hidden_states: [1, num_tokens, hidden_size], model_dtype, contiguous
+        """
+        attn_plan = self._build_paged_step_plan(
+            input_ids,
+            position_ids,
+            attn_metadata,
+            kv_pools,
+            attn_backend,
+        )
+        hidden_states, _ = self._forward_layers(input_ids, position_ids, attn_plan)
+        return hidden_states
 
 
 class Qwen3ForCausalLM(nn.Module):
@@ -676,23 +608,22 @@ class Qwen3ForCausalLM(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
+        *,
+        attn_metadata: DenseAttentionMetadata,
+        attn_backend: DenseAttentionBackend,
         position_ids: torch.Tensor | None = None,
-        attn_metadata: DenseAttentionMetadata | PagedAttentionMetadata | None = None,
-        attn_backend: AttentionBackend | None = None,
-        logits_indices: torch.Tensor | None = None,
+        past_key_values: Sequence[PastKeyValue] | None = None,
     ) -> tuple[torch.Tensor, list[PastKeyValue]]:
-        """执行因果语言模型前向，返回词表 Logits 与逐层 present_key_values。
+        """执行 Dense / No-Cache 因果语言模型前向，返回词表 Logits 与逐层 present_key_values。
 
-        input_ids:      [batch_size, query_len]（Paged 下为 [1, num_tokens]），long, contiguous / 切片视图
-        position_ids:   [batch_size, query_len]（Paged 下为 [1, num_tokens]），long, contiguous / 切片视图
-        attn_metadata:  None（无 Padding 全量前向）| DenseAttentionMetadata | PagedAttentionMetadata
-        attn_backend:   DenseAttentionBackend | PagedAttentionBackend；为 None 时按 attn_metadata 自动选用对应 eager backend
-        logits_indices: 可选 [num_sampled], long, contiguous；提供时仅对展平 Token 流中指定位置计算 lm_head
-                        （空张量时跳过 lm_head GEMM 返回 [0, vocab_size]）；为 None 时对全部位置计算。
+        input_ids:       [batch_size, query_len], long, contiguous / 切片视图
+        attn_metadata:   backend 专属 DenseAttentionMetadata（由模型外 DenseAttentionMetadataBuilder 构建）
+        attn_backend:    与 attn_metadata 配对的 DenseAttentionBackend
+        position_ids:    [batch_size, query_len], long, contiguous / 切片视图
+        past_key_values: 可选逐层历史 (key, value)，各 [batch_size, num_kv_heads, past_len, head_dim]
 
         Returns:
-            logits:             logits_indices 为 None 时 [batch_size, query_len, vocab_size]；
-                                提供 logits_indices 时 [num_sampled, vocab_size]，model_dtype, contiguous
+            logits:             [batch_size, query_len, vocab_size], model_dtype, contiguous
             present_key_values: 长度为 num_hidden_layers 的 PastKeyValue 列表
         """
         hidden_states, present_key_values = self.model(
@@ -700,20 +631,52 @@ class Qwen3ForCausalLM(nn.Module):
             position_ids=position_ids,
             attn_metadata=attn_metadata,
             attn_backend=attn_backend,
+            past_key_values=past_key_values,
+        )
+        return self.lm_head(hidden_states), present_key_values
+
+    def forward_paged(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        attn_metadata: PagedAttentionMetadata,
+        attn_backend: PagedAttentionBackend,
+        kv_pools: Sequence[PagedKVPool],
+        logits_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """执行 Paged 因果语言模型前向（层内就地写池），返回目标位词表 Logits。
+
+        input_ids:      [1, num_tokens], long, contiguous / 切片视图
+        position_ids:   [1, num_tokens], long, contiguous / 切片视图
+        attn_metadata:  backend 专属 PagedAttentionMetadata（由 PagedAttentionMetadataBuilder 构建）
+        attn_backend:   与 attn_metadata 配对的 PagedAttentionBackend
+        kv_pools:       逐层 (key_pool, value_pool)，
+                        各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype, contiguous
+        logits_indices: 可选 [num_sampled], long, contiguous；提供时仅对展平 Token 流中指定位置计算 lm_head
+                        （空张量时跳过 lm_head GEMM 返回 [0, vocab_size]）；为 None 时对全部位置计算。
+
+        Returns:
+            logits: 提供 logits_indices 时 [num_sampled, vocab_size]；
+                    logits_indices 为 None 时 [1, num_tokens, vocab_size]，model_dtype, contiguous
+        """
+        hidden_states = self.model.forward_paged(
+            input_ids,
+            position_ids=position_ids,
+            attn_metadata=attn_metadata,
+            attn_backend=attn_backend,
+            kv_pools=kv_pools,
         )
         if logits_indices is not None:
-            # view -> [batch_size * query_len, hidden_size], contiguous；
+            # view -> [num_tokens, hidden_size], contiguous；
             # index_select -> [num_sampled, hidden_size], model_dtype, contiguous。
             sampled_hidden = hidden_states.view(-1, hidden_states.shape[-1]).index_select(
                 0, logits_indices
             )
-            return self.lm_head(sampled_hidden), present_key_values
-        return self.lm_head(hidden_states), present_key_values
+            return self.lm_head(sampled_hidden)
+        return self.lm_head(hidden_states)
 
 
 __all__ = [
-    "DenseAttentionMetadata",
-    "PagedAttentionMetadata",
     "PastKeyValue",
     "Qwen3Attention",
     "Qwen3DecoderLayer",

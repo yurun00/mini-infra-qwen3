@@ -33,7 +33,7 @@ from typing import Any
 
 import torch
 
-from mini_infra.model import get_dense_attn_backend
+from mini_infra.model import RawDenseAttentionMetadata, get_dense_attn_backend
 from mini_infra.utils import percentile
 
 
@@ -95,17 +95,22 @@ def run_case(args: argparse.Namespace) -> dict[str, Any]:
     )
     past_len = kv_len - query_len
     backend = get_dense_attn_backend(args.backend)
+    builder = backend.get_builder_cls()(dtype)
+    raw_attn_metadata = RawDenseAttentionMetadata(
+        attention_mask=attention_mask,
+        past_len=past_len,
+    )
     scaling = args.head_dim**-0.5
     row: dict[str, Any] = {"backend": args.backend, "length": kv_len}
     try:
         with torch.inference_mode():
-            # prepare_context 计入单次 Attention 成本：eager 的 attn_bias 物化本身就是其显存开销的一部分
+            # builder.build 计入单次 Attention 成本：eager 的 attn_bias 物化本身就是其显存开销的一部分
             for _ in range(args.warmup):
                 output = backend.forward(
                     query,
                     key,
                     value,
-                    backend.prepare_context(attention_mask, past_len),
+                    builder.build(raw_attn_metadata),
                     scaling,
                 )
             torch.cuda.synchronize()
@@ -124,7 +129,7 @@ def run_case(args: argparse.Namespace) -> dict[str, Any]:
                     query,
                     key,
                     value,
-                    backend.prepare_context(attention_mask, past_len),
+                    builder.build(raw_attn_metadata),
                     scaling,
                 )
                 end.record()

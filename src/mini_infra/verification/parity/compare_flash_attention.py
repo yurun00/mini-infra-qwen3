@@ -34,6 +34,8 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
     Qwen3Config,
+    RawDenseAttentionMetadata,
+    RawPagedAttentionMetadata,
     get_dense_attn_backend,
     get_paged_attn_backend,
 )
@@ -263,18 +265,22 @@ def _run_dense_kernel_cases(
         )
         attention_mask = case.build_mask(device)
 
+        raw_attn_metadata = RawDenseAttentionMetadata(
+            attention_mask=attention_mask,
+            past_len=case.past_len,
+        )
         reference = eager.forward(
             query.float(),
             key.float(),
             value.float(),
-            eager.prepare_context(attention_mask, case.past_len),
+            eager.get_builder_cls()(torch.float32).build(raw_attn_metadata),
             scaling,
         )
         candidate = flash.forward(
             query,
             key,
             value,
-            flash.prepare_context(attention_mask, case.past_len),
+            flash.get_builder_cls()(dtype).build(raw_attn_metadata),
             scaling,
         )
         # 只比较有效 Query 行：[batch_size, query_len, num_heads * head_dim] 中当前步有效行
@@ -355,26 +361,26 @@ def _run_paged_kernel_cases(
         block_tables = torch.tensor(table_rows, dtype=torch.long, device=device)
         context_lens = torch.tensor(case.context_lens, dtype=torch.long, device=device)
 
+        # Kernel 级对比只读 physical block pool，不写池：slot_mapping 仅满足 metadata 契约。
+        raw_attn_metadata = RawPagedAttentionMetadata(
+            slot_mapping=torch.zeros(num_tokens, dtype=torch.long, device=device),
+            query_start_loc=query_start_loc,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            max_query_len=max_query_len,
+        )
         reference = eager.forward(
             query.float(),
             (key_pool.float(), value_pool.float()),
-            eager.prepare_context(
-                query_start_loc,
-                block_tables,
-                context_lens,
-                max_query_len,
+            eager.get_builder_cls()(case.block_size, torch.float32).build(
+                raw_attn_metadata
             ),
             scaling,
         )
         candidate = flash.forward(
             query,
             (key_pool, value_pool),
-            flash.prepare_context(
-                query_start_loc,
-                block_tables,
-                context_lens,
-                max_query_len,
-            ),
+            flash.get_builder_cls()(case.block_size, dtype).build(raw_attn_metadata),
             scaling,
         )
         difference = (candidate.float() - reference).abs()

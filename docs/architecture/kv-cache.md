@@ -46,7 +46,7 @@ flowchart LR
 
 ## 二、架构设计与显式容器实现
 
-本项目杜绝框架层隐藏的全局隐式状态，在 [`src/mini_infra/model/qwen3.py`](../../src/mini_infra/model/qwen3.py#L34) 中定义了纯 PyTorch 的裸键值类型 `PastKeyValue = tuple[torch.Tensor, torch.Tensor]`，并由 `DenseAttentionMetadata` 透传历史键值：
+本项目杜绝框架层隐藏的全局隐式状态，在 [`src/mini_infra/model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) 中定义了纯 PyTorch 的裸键值类型 `PastKeyValue = tuple[torch.Tensor, torch.Tensor]`，并经 `Qwen3Model.forward(past_key_values=...)` 与步级 `attn_metadata` 分离透传（Paged 路径使用独立类型 `PagedKVPool` 与入口 `forward_paged`）：
 
 ### 1. 张量维度与布局
 对于拥有 $L$ 个 Decoder 层的模型，历史键值以长度为 $L$ 的 `tuple[PastKeyValue, ...]` 组织。在每一层中，Key 和 Value 张量的布局严格遵循：
@@ -59,9 +59,9 @@ $$\text{Shape: } [B, H_{\text{kv}}, S, D]$$
 ### 2. 模型层与执行层的职责边界
 模型层（[`src/mini_infra/model/qwen3.py`](../../src/mini_infra/model/qwen3.py)）**只认识纯张量**，不感知任何外部 Cache 容器，两者彻底解耦：
 
-* 前向入参为 `attn_metadata: DenseAttentionMetadata | None`，其 `past_key_values` 字段为逐层的 `(key, value)` 列表；
+* 前向入参为 `past_key_values: Sequence[PastKeyValue] | None`（逐层 `(key, value)` 序列）、在模型外由配对 builder 构建的 `attn_metadata: DenseAttentionMetadata` 与 `attn_backend: DenseAttentionBackend`；
 * 前向返回 `(logits, present_key_values)`，`present_key_values` 恒为拼接完历史之后的完整键值；
-* 不存在 `use_cache` 布尔开关——**`attn_metadata is None` 即"无历史"**，这既表示 Prefill，也表示全量重算基线。
+* 不存在 `use_cache` 布尔开关——**`past_key_values is None` 即"无历史"**，这既表示 Prefill，也表示全量重算基线。
 
 因此 Prefill 与 Decode 的差异只体现在单层 Attention 的一次条件拼接上：
 
@@ -75,18 +75,18 @@ if past_key_value is not None:
     value = torch.cat((past_value, value), dim=2)
 ```
 
-执行侧无需额外包装类，直接把模型返回的 `present_key_values` 转为不可变元组并包成 `DenseAttentionMetadata` 喂回下一步前向：
+执行侧无需额外包装类，在模型外用配对 builder 构建 `attn_metadata`，并直接把上一步返回的 `present_key_values` 经 `past_key_values=` 喂回下一步前向即可：
 
 ```python
-past_key_values = tuple(present_key_values)  # Prefill 建立 / Decode 逐层变长
-past_len = past_key_values[0][0].shape[2]
-attn_metadata = DenseAttentionMetadata(
-    attention_mask=torch.ones(
-        (batch_size, past_len + 1), dtype=torch.bool, device=device
-    ),
-    past_key_values=past_key_values,
+attn_metadata = attn_metadata_builder.build(
+    RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=past_len)
 )
-logits, present_key_values = model(input_ids, attn_metadata=attn_metadata)
+logits, present_key_values = model(
+    input_ids,
+    attn_metadata=attn_metadata,
+    attn_backend=attn_backend,
+    past_key_values=present_key_values,
+)
 ```
 
 ### 3. RoPE 旋转位置编码的位置偏置处理

@@ -9,6 +9,8 @@ import math
 
 import torch
 
+from mini_infra.model.attention import PagedKVPool
+
 
 class PagedBlockCache:
     """逐层 physical block pool：每层 (key_pool, value_pool) 为 [num_blocks, block_size, num_kv_heads, head_dim]。
@@ -33,7 +35,7 @@ class PagedBlockCache:
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         shape = (num_blocks, block_size, num_kv_heads, head_dim)
-        self.kv_pools: list[tuple[torch.Tensor, torch.Tensor]] = [
+        self.kv_pools: list[PagedKVPool] = [
             (
                 torch.zeros(shape, dtype=dtype, device=device),
                 torch.zeros(shape, dtype=dtype, device=device),

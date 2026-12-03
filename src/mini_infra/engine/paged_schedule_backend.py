@@ -57,7 +57,7 @@ class PagedScheduleBackend(ScheduleBackend):
             )
         super().__init__(model, max_running_requests, batching_method)
         config = model.config  # type: ignore[attr-defined]
-        self.runner = PagedRunner(model, pad_token_id, attention_backend)
+        self.runner = PagedRunner(model, self.block_size, pad_token_id, attention_backend)
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.paged_block_cache = PagedBlockCache(
             num_layers=config.num_hidden_layers,
@@ -94,7 +94,6 @@ class PagedScheduleBackend(ScheduleBackend):
             [c.state.request.token_ids[c.start : c.end] for c in chunks],
             [c.start for c in chunks],
             block_tables,
-            self.block_size,
             should_sample=[c.is_last for c in chunks],
         )
         synchronize(self.device)
@@ -137,7 +136,6 @@ class PagedScheduleBackend(ScheduleBackend):
             ],
             last_tokens=[s.generated[-1] for s in scheduled_requests],
             positions=[s.cache_length for s in scheduled_requests],
-            block_size=self.block_size,
         )
         synchronize(self.device)
         cache_ms = (time.perf_counter() - prepare_start) * 1000

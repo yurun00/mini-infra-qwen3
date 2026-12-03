@@ -11,7 +11,6 @@ from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    DenseAttentionMetadata,
 )
 from mini_infra.verification.numerics import resolve_logits_atol
 from mini_infra.verification.parity._common import (
@@ -20,6 +19,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model,
 )
+from mini_infra.verification.smoke import dense_eager_forward
 from mini_infra.worker import PagedBlockCache, PagedRunner
 
 DEFAULT_PROMPTS = [
@@ -42,7 +42,7 @@ def compare_paged_prompt(
     input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
 
     # 1. Prefill 阶段（得到第 1 个输出 token 以及初始 dense_cache）
-    logits, dense_cache = model(input_ids)
+    logits, dense_cache = dense_eager_forward(model, input_ids)
     next_token = int(torch.argmax(logits[0, -1]).item())
     generated = [next_token]
 
@@ -64,22 +64,13 @@ def compare_paged_prompt(
     if not manager.allocate_slots(0, num_new_tokens=len(token_ids)):
         raise RuntimeError("分配 Prefill 物理块失败")
 
-    runner = PagedRunner(model)
+    runner = PagedRunner(model, block_size)
     prefill_inputs = runner.prepare_prefill_inputs(
         chunk_token_ids=[token_ids],
         start_positions=[0],
         block_tables=[manager.block_table(0)],
-        block_size=block_size,
     )
-    prefill_attn_meta = prefill_inputs.metadata._replace(
-        kv_pools=tuple(block_cache.kv_pools)
-    )
-    paged_prefill_logits, _ = model(
-        prefill_inputs.input_ids,
-        position_ids=prefill_inputs.position_ids,
-        attn_metadata=prefill_attn_meta,
-        logits_indices=prefill_inputs.logits_indices,
-    )
+    paged_prefill_logits = runner.run_forward(prefill_inputs, block_cache)
 
     prefill_cmp = compare_logits(
         logits[0, -1],
@@ -102,30 +93,17 @@ def compare_paged_prompt(
             block_tables=[manager.block_table(0)],
             last_tokens=[next_token],
             positions=[position],
-            block_size=block_size,
         )
-        attn_metadata = decode_inputs.metadata._replace(
-            kv_pools=tuple(block_cache.kv_pools)
-        )
-        paged_logits, _ = model(
-            decode_inputs.input_ids,
-            position_ids=decode_inputs.position_ids,
-            attn_metadata=attn_metadata,
-            logits_indices=decode_inputs.logits_indices,
-        )
+        paged_logits = runner.run_forward(decode_inputs, block_cache)
 
-        # Dense Decode
+        # Dense Decode（单请求无 Padding，直接传 past_key_values）
         dense_input = torch.tensor([[next_token]], dtype=torch.long, device=device)
         dense_pos = torch.tensor([[position]], dtype=torch.long, device=device)
-        attention_mask = torch.ones((1, position + 1), dtype=torch.bool, device=device)
-        dense_meta = DenseAttentionMetadata(
-            attention_mask=attention_mask,
-            past_key_values=tuple(dense_cache),
-        )
-        dense_logits, dense_cache = model(
+        dense_logits, dense_cache = dense_eager_forward(
+            model,
             dense_input,
             position_ids=dense_pos,
-            attn_metadata=dense_meta,
+            past_key_values=dense_cache,
         )
 
         dense_last = dense_logits[0, -1]

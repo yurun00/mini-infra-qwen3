@@ -7,7 +7,8 @@ import pytest
 import torch
 
 from mini_infra.core import KVCacheManager
-from mini_infra.model import DenseAttentionMetadata, PastKeyValue
+from mini_infra.model import PastKeyValue
+from mini_infra.verification.smoke import dense_eager_forward
 from mini_infra.worker import PagedBlockCache, PagedRunner
 from mini_infra.worker.base_runner import _left_pad_sequences
 from mini_infra.worker.legacy import SlotRunner
@@ -37,10 +38,11 @@ def make_block_cache(model, num_blocks=16, block_size=BLOCK_SIZE) -> PagedBlockC
 def prefill_dense_reference(model, prompts: list[list[int]]) -> list[PastKeyValue]:
     input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
-        _, present = model(
+        _, present = dense_eager_forward(
+            model,
             input_ids,
+            attention_mask=attention_mask,
             position_ids=position_ids,
-            attn_metadata=DenseAttentionMetadata(attention_mask=attention_mask),
         )
     return present
 
@@ -93,18 +95,17 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
     for request_idx, prompt in enumerate(prompts):
         manager.allocate_slots(request_idx, len(prompt))
     block_cache = make_block_cache(model)
-    runner = PagedRunner(model)
+    runner = PagedRunner(model, BLOCK_SIZE)
 
     with torch.inference_mode():
         step_inputs = runner.prepare_prefill_inputs(
             prompts,
             [0, 0],
             [manager.block_table(request_idx) for request_idx in range(len(prompts))],
-            BLOCK_SIZE,
         )
         assert tuple(step_inputs.input_ids.shape) == (1, 9)
         assert step_inputs.input_ids.is_contiguous()
-        assert step_inputs.metadata.slot_mapping.is_contiguous()
+        assert step_inputs.raw_attn_metadata.slot_mapping.is_contiguous()
         assert step_inputs.logits_indices.tolist() == [5, 8]
         runner.run_step(step_inputs, block_cache)
 
@@ -125,19 +126,18 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
 
 
 def test_prepare_decode_inputs_builds_contiguous_flat_metadata(model):
-    runner = PagedRunner(model)
+    runner = PagedRunner(model, BLOCK_SIZE)
     # 请求 A 位于位置 5（context 6，块 [9, 4]）；请求 B 位于位置 2（context 3，块 [7]）
     decode_inputs = runner.prepare_decode_inputs(
         block_tables=[[9, 4], [7]],
         last_tokens=[11, 22],
         positions=[5, 2],
-        block_size=BLOCK_SIZE,
     )
 
     assert decode_inputs.input_ids.tolist() == [[11, 22]]
     assert decode_inputs.position_ids.tolist() == [[5, 2]]
     assert decode_inputs.logits_indices.tolist() == [0, 1]
-    metadata = decode_inputs.metadata
+    metadata = decode_inputs.raw_attn_metadata
     assert metadata.max_query_len == 1
     assert metadata.query_start_loc.tolist() == [0, 1, 2]
     assert metadata.slot_mapping.tolist() == [
@@ -161,7 +161,7 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
     steps = 5
     manager = KVCacheManager(block_size, num_blocks=64)
     block_cache = make_block_cache(model, num_blocks=64, block_size=block_size)
-    runner = PagedRunner(model)
+    runner = PagedRunner(model, block_size)
     for request_idx, prompt in enumerate(prompts):
         manager.allocate_slots(request_idx, len(prompt))
 
@@ -170,7 +170,6 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
             prompts,
             [0] * len(prompts),
             [manager.block_table(request_idx) for request_idx in range(len(prompts))],
-            block_size,
         )
         runner.run_step(prefill_inputs, block_cache)
 
@@ -186,26 +185,16 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
                 [manager.block_table(request_idx) for request_idx in range(len(prompts))],
                 last_tokens=[t[-1] for t in tokens],
                 positions=lengths,
-                block_size=block_size,
             )
-            paged_logits, _ = model(
-                decode_inputs.input_ids,
-                position_ids=decode_inputs.position_ids,
-                attn_metadata=decode_inputs.metadata._replace(
-                    kv_pools=tuple(block_cache.kv_pools)
-                ),
-                logits_indices=decode_inputs.logits_indices,
-            )
+            paged_logits = runner.run_forward(decode_inputs, block_cache)
 
             for request_idx in range(len(prompts)):
                 past_len = lengths[request_idx]
-                dense_logits, dense_caches[request_idx] = model(
+                dense_logits, dense_caches[request_idx] = dense_eager_forward(
+                    model,
                     torch.tensor([[tokens[request_idx][-1]]]),
                     position_ids=torch.tensor([[past_len]]),
-                    attn_metadata=DenseAttentionMetadata(
-                        attention_mask=torch.ones((1, past_len + 1), dtype=torch.bool),
-                        past_key_values=tuple(dense_caches[request_idx]),
-                    ),
+                    past_key_values=dense_caches[request_idx],
                 )
                 assert (
                     paged_logits[request_idx] - dense_logits[0, -1]
@@ -231,7 +220,7 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
     block_size = 4
     manager = KVCacheManager(block_size, num_blocks=8)
     block_cache = make_block_cache(model, num_blocks=8, block_size=block_size)
-    runner = PagedRunner(model)
+    runner = PagedRunner(model, block_size)
 
     def prefill_and_decode_once(
         target_manager: KVCacheManager,
@@ -242,7 +231,7 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
         target_manager.allocate_slots(request_idx, len(prompt))
         with torch.inference_mode():
             prefill_in = runner.prepare_prefill_inputs(
-                [prompt], [0], [target_manager.block_table(request_idx)], block_size
+                [prompt], [0], [target_manager.block_table(request_idx)]
             )
             runner.run_step(prefill_in, target_cache)
             target_manager.allocate_slots(request_idx, 1)
@@ -250,17 +239,8 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
                 [target_manager.block_table(request_idx)],
                 [7],
                 [len(prompt)],
-                block_size,
             )
-            logits, _ = model(
-                decode_in.input_ids,
-                position_ids=decode_in.position_ids,
-                attn_metadata=decode_in.metadata._replace(
-                    kv_pools=tuple(target_cache.kv_pools)
-                ),
-                logits_indices=decode_in.logits_indices,
-            )
-            return logits
+            return runner.run_forward(decode_in, target_cache)
 
     prefill_and_decode_once(manager, block_cache, 0, [3, 5, 7, 9, 11, 13, 15])
     manager.free(0)
@@ -286,7 +266,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
     rounds = [[(0, 0, 5), (1, 0, 2)], [(0, 5, 8), (1, 2, 6)], [(0, 8, 11)]]
     manager = KVCacheManager(block_size, num_blocks=64)
     block_cache = make_block_cache(model, num_blocks=64, block_size=block_size)
-    runner = PagedRunner(model)
+    runner = PagedRunner(model, block_size)
     first_tokens: dict[int, int] = {}
 
     with torch.inference_mode():
@@ -304,7 +284,6 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
                 [prompts[request_idx][start:end] for request_idx, start, end in chunks],
                 starts,
                 block_tables,
-                block_size,
                 should_sample=is_last_flags,
             )
             if round_idx == 0:
@@ -331,10 +310,11 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
         reference = prefill_dense_reference(model, [prompt])
         input_ids, attention_mask, position_ids, _ = _left_pad_sequences([prompt], 0, CPU)
         with torch.inference_mode():
-            logits, _ = model(
+            logits, _ = dense_eager_forward(
+                model,
                 input_ids,
+                attention_mask=attention_mask,
                 position_ids=position_ids,
-                attn_metadata=DenseAttentionMetadata(attention_mask=attention_mask),
             )
         assert first_tokens[request_idx] == int(logits[0, -1].argmax())
         for layer_idx, (ref_key, ref_value) in enumerate(reference):
@@ -351,15 +331,13 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
 def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(model):
     """全部行 start 为 0：PagedRunner 与 SlotRunner 的首 Token 及末位 Logits 误差 <= 1e-5。"""
     prompts = [[3, 5, 7, 9, 11, 13], [17, 19, 23]]
-    paged_runner = PagedRunner(model)
+    paged_runner = PagedRunner(model, BLOCK_SIZE)
     slot_runner = SlotRunner(model)
     block_cache = make_block_cache(model)
     block_tables = [[1, 2], [3]]
 
     with torch.inference_mode():
-        step_inputs = paged_runner.prepare_prefill_inputs(
-            prompts, [0, 0], block_tables, BLOCK_SIZE
-        )
+        step_inputs = paged_runner.prepare_prefill_inputs(prompts, [0, 0], block_tables)
         paged_out = paged_runner.run_step(
             step_inputs, block_cache, should_capture_logits=True
         )

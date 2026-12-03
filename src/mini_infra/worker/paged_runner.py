@@ -2,6 +2,8 @@
 
 只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[Sequence[int]] 下发），
 不感知 request_id / 调度状态；新 K/V 在模型层按 slot_mapping 就地写入 physical block pool。
+Runner 只组装 backend 无关的 RawPagedAttentionMetadata，backend 专属 metadata 交由
+attn_backend.get_builder_cls() 给出的 PagedAttentionMetadataBuilder 构建（对标 vLLM V1 AttentionMetadataBuilder）。
 """
 
 from collections.abc import Sequence
@@ -13,9 +15,9 @@ from mini_infra.device import StepTimer
 from mini_infra.model.attention import (
     AttentionBackendKind,
     PagedAttentionBackend,
+    RawPagedAttentionMetadata,
     get_paged_attn_backend,
 )
-from mini_infra.model.qwen3 import PagedAttentionMetadata
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockCache
 from mini_infra.worker.sampler import greedy_sample
@@ -27,15 +29,15 @@ _NULL_BLOCK_ID = 0
 class PagedStepInputs(NamedTuple):
     """单步 Paged 前向已单次 H2D 上卡的打包输入（全部切片均为 contiguous 视图）。
 
-    input_ids:      [1, num_tokens], long, contiguous
-    position_ids:   [1, num_tokens], long, contiguous
-    metadata:       PagedAttentionMetadata（kv_pools 由 run_step 在前向前组装）
-    logits_indices: [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
+    input_ids:            [1, num_tokens], long, contiguous
+    position_ids:         [1, num_tokens], long, contiguous
+    raw_attn_metadata: RawPagedAttentionMetadata（backend 专属 metadata 由前向时的 builder 构建）
+    logits_indices:       [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
     """
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
-    metadata: PagedAttentionMetadata
+    raw_attn_metadata: RawPagedAttentionMetadata
     logits_indices: torch.Tensor
 
 
@@ -56,8 +58,22 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
     """Paged KV Cache 场景专职执行器：无状态，统一驱动 Prefill / Chunked Prefill / Decode。
 
     attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例（对标 vLLM GPUModelRunner 持有
-    attention backend），每次模型前向经 attn_backend= 透传给模型，模型本身不感知 backend 选择来源。
+    attention backend），并按 block_size 与模型 dtype 实例化配对的 attention metadata builder；
+    每次前向先由 builder 构建专属 metadata，再经 attn_metadata= / attn_backend= 透传给模型。
     """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        block_size: int,
+        pad_token_id: int = 0,
+        attention_backend: AttentionBackendKind = "eager",
+    ):
+        super().__init__(model, pad_token_id, attention_backend)
+        self.block_size = block_size
+        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
+            block_size, next(model.parameters()).dtype
+        )
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> PagedAttentionBackend:
         return get_paged_attn_backend(kind)
@@ -67,7 +83,6 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         chunk_token_ids: Sequence[Sequence[int]],
         start_positions: Sequence[int],
         block_tables: Sequence[Sequence[int]],
-        block_size: int,
         *,
         should_sample: Sequence[bool] | None = None,
     ) -> PagedStepInputs:
@@ -78,6 +93,7 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         block_tables[i]:    请求 i 的 physical_block_id 列表（须已覆盖 start_positions[i] + len(chunk)）
         should_sample:      各请求是否需要采样末位 Token（None 时全部采样；Chunked Prefill 传 is_last 列表）
         """
+        block_size = self.block_size
         max_blocks = max(len(table) for table in block_tables)
         flat_input_ids: list[int] = []
         flat_positions: list[int] = []
@@ -128,9 +144,9 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         block_tables: Sequence[Sequence[int]],
         last_tokens: Sequence[int],
         positions: Sequence[int],
-        block_size: int,
     ) -> PagedStepInputs:
         """Host 侧批量组装单步 Decode 输入并单次 H2D 上卡（每个活跃请求恰 1 个 Token，全部采样）。"""
+        block_size = self.block_size
         num_seqs = len(block_tables)
         max_blocks = max(len(table) for table in block_tables)
         flat_slots = [
@@ -198,18 +214,33 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         logits_indices_tensor = packed[offset : (offset := offset + num_sampled)]
         block_tables_tensor = packed[offset:].view(num_seqs, max_blocks)
 
-        metadata = PagedAttentionMetadata(
-            slot_mapping=slot_mapping,
-            query_start_loc=query_start_tensor,
-            max_query_len=max_query_len,
-            block_tables=block_tables_tensor,
-            context_lens=context_lens_tensor,
-        )
         return PagedStepInputs(
             input_ids=input_ids,
             position_ids=position_ids,
-            metadata=metadata,
+            raw_attn_metadata=RawPagedAttentionMetadata(
+                slot_mapping=slot_mapping,
+                query_start_loc=query_start_tensor,
+                block_tables=block_tables_tensor,
+                context_lens=context_lens_tensor,
+                max_query_len=max_query_len,
+            ),
             logits_indices=logits_indices_tensor,
+        )
+
+    def run_forward(
+        self, inputs: PagedStepInputs, block_cache: PagedBlockCache
+    ) -> torch.Tensor:
+        """构建 backend 专属 metadata 并执行单步 Paged 前向（层内就地写池），返回待采样位 Logits。
+
+        Returns: [num_sampled, vocab_size], model_dtype, contiguous（按 logits_indices 次序）
+        """
+        return self.model.forward_paged(  # type: ignore[operator]
+            inputs.input_ids,
+            position_ids=inputs.position_ids,
+            attn_metadata=self.attn_metadata_builder.build(inputs.raw_attn_metadata),
+            attn_backend=self.attn_backend,
+            kv_pools=block_cache.kv_pools,
+            logits_indices=inputs.logits_indices,
         )
 
     def run_step(
@@ -219,16 +250,12 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         *,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
-        """执行单步 Paged 前向（模型层内就地写入 physical block pool）与按需采样。"""
+        """执行单步 Paged 前向（模型层内就地写入 physical block pool）与按需采样。
+
+        backend 专属 metadata 的构建计入 model_ms（与重构前 eager 首层懒物化 attn_bias 的计时口径一致）。
+        """
         with StepTimer(self.device) as timer:
-            attn_metadata = inputs.metadata._replace(kv_pools=tuple(block_cache.kv_pools))
-            logits, _ = self.model(
-                inputs.input_ids,
-                position_ids=inputs.position_ids,
-                attn_metadata=attn_metadata,
-                attn_backend=self.attn_backend,
-                logits_indices=inputs.logits_indices,
-            )
+            logits = self.run_forward(inputs, block_cache)
             next_token, sampled_logits = greedy_sample(logits)
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)

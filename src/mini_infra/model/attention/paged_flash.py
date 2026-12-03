@@ -19,9 +19,11 @@ except ImportError:  # CPU-only 环境不要求安装 Triton。
     tl = None  # type: ignore[assignment]
 
 from mini_infra.model.attention.backend import (
-    AttentionContext,
     PagedAttentionBackend,
-    PastKeyValue,
+    PagedAttentionMetadata,
+    PagedAttentionMetadataBuilder,
+    PagedKVPool,
+    RawPagedAttentionMetadata,
 )
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -604,8 +606,8 @@ def paged_flash_attention_forward(
 
 
 @dataclass(frozen=True)
-class PagedFlashAttentionContext(AttentionContext):
-    """PagedFlashAttentionBackend 单次前向跨层共享的上下文（直接持有物理寻址元数据）。"""
+class PagedFlashAttentionMetadata(PagedAttentionMetadata):
+    """PagedFlashAttentionBackend 单次前向跨层共享的专属 metadata（直接持有物理寻址元数据）。"""
 
     query_start_loc: torch.Tensor
     max_query_len: int
@@ -613,7 +615,24 @@ class PagedFlashAttentionContext(AttentionContext):
     context_lens: torch.Tensor
 
 
-class PagedFlashAttentionBackend(PagedAttentionBackend[PagedFlashAttentionContext]):
+class PagedFlashAttentionMetadataBuilder(
+    PagedAttentionMetadataBuilder[PagedFlashAttentionMetadata]
+):
+    """Kernel 直接消费分页寻址张量，无需额外预计算。"""
+
+    def build(
+        self, raw_attn_metadata: RawPagedAttentionMetadata
+    ) -> PagedFlashAttentionMetadata:
+        return PagedFlashAttentionMetadata(
+            slot_mapping=raw_attn_metadata.slot_mapping,
+            query_start_loc=raw_attn_metadata.query_start_loc,
+            max_query_len=raw_attn_metadata.max_query_len,
+            block_tables=raw_attn_metadata.block_tables,
+            context_lens=raw_attn_metadata.context_lens,
+        )
+
+
+class PagedFlashAttentionBackend(PagedAttentionBackend[PagedFlashAttentionMetadata]):
     """Triton Paged FlashAttention backend：直接按 block_tables 寻址 physical block pool。"""
 
     kind = "flash"
@@ -621,28 +640,18 @@ class PagedFlashAttentionBackend(PagedAttentionBackend[PagedFlashAttentionContex
     def __init__(self) -> None:
         _require_triton()
 
-    def prepare_context(
-        self,
-        query_start_loc: torch.Tensor,
-        block_tables: torch.Tensor,
-        context_lens: torch.Tensor,
-        max_query_len: int,
-    ) -> PagedFlashAttentionContext:
-        return PagedFlashAttentionContext(
-            query_start_loc=query_start_loc,
-            max_query_len=max_query_len,
-            block_tables=block_tables,
-            context_lens=context_lens,
-        )
+    @classmethod
+    def get_builder_cls(cls) -> type[PagedFlashAttentionMetadataBuilder]:
+        return PagedFlashAttentionMetadataBuilder
 
     def forward(
         self,
         query: torch.Tensor,
-        kv_pool: PastKeyValue,
-        attn_context: PagedFlashAttentionContext,
+        kv_pool: PagedKVPool,
+        attn_metadata: PagedFlashAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
-        """query: [num_tokens, num_heads, head_dim]；kv_pool: ([num_blocks, block_size, num_kv_heads, head_dim], ...)。
+        """query: [num_tokens, num_heads, head_dim]；kv_pool: (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]。
 
         Returns: [1, num_tokens, num_heads * head_dim], model_dtype, contiguous
         """
@@ -652,10 +661,10 @@ class PagedFlashAttentionBackend(PagedAttentionBackend[PagedFlashAttentionContex
             query,
             key_pool,
             value_pool,
-            attn_context.query_start_loc,
-            attn_context.block_tables,
-            attn_context.context_lens,
-            attn_context.max_query_len,
+            attn_metadata.query_start_loc,
+            attn_metadata.block_tables,
+            attn_metadata.context_lens,
+            attn_metadata.max_query_len,
             softmax_scale=scaling,
         )
         # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为 [1, num_tokens, num_heads * head_dim]，零拷贝。
@@ -664,6 +673,7 @@ class PagedFlashAttentionBackend(PagedAttentionBackend[PagedFlashAttentionContex
 
 __all__ = [
     "PagedFlashAttentionBackend",
-    "PagedFlashAttentionContext",
+    "PagedFlashAttentionMetadata",
+    "PagedFlashAttentionMetadataBuilder",
     "paged_flash_attention_forward",
 ]

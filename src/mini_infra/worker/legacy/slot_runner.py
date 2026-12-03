@@ -12,8 +12,8 @@ from mini_infra.device import StepTimer
 from mini_infra.model import (
     AttentionBackendKind,
     DenseAttentionBackend,
-    DenseAttentionMetadata,
     PastKeyValue,
+    RawDenseAttentionMetadata,
     get_dense_attn_backend,
 )
 from mini_infra.worker.base_runner import (
@@ -87,8 +87,20 @@ def _prepare_decode_inputs(
 class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
     """连续批处理 batch slot 调度场景专职执行器：无状态，驱动 DenseSlotCache 完成 Prefill 与 Decode。
 
-    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例，每次模型前向经 attn_backend= 透传给模型。
+    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对 builder，
+    每次前向在计时区内先构建 backend 专属 DenseAttentionMetadata 再透传给模型。
     """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        pad_token_id: int = 0,
+        attention_backend: AttentionBackendKind = "eager",
+    ):
+        super().__init__(model, pad_token_id, attention_backend)
+        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
+            next(model.parameters()).dtype
+        )
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> DenseAttentionBackend:
         return get_dense_attn_backend(kind)
@@ -108,10 +120,13 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
             prompt_sequences, self.pad_token_id, self.device
         )
         with StepTimer(self.device) as timer:
+            attn_metadata = self.attn_metadata_builder.build(
+                RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=0)
+            )
             logits, present_key_values = self.model(
                 input_ids,
                 position_ids=position_ids,
-                attn_metadata=DenseAttentionMetadata(attention_mask=attention_mask),
+                attn_metadata=attn_metadata,
                 attn_backend=self.attn_backend,
             )
             next_token, last_logits = greedy_sample(logits)
@@ -163,14 +178,18 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
         position_ids:   [capacity, 1],            long, contiguous
         """
         with StepTimer(self.device) as timer:
+            attn_metadata = self.attn_metadata_builder.build(
+                RawDenseAttentionMetadata(
+                    attention_mask=attention_mask,
+                    past_len=dense_slot_cache.length,
+                )
+            )
             logits, present_key_values = self.model(
                 input_ids,
                 position_ids=position_ids,
-                attn_metadata=DenseAttentionMetadata(
-                    attention_mask=attention_mask,
-                    past_key_values=dense_slot_cache.past_key_values,
-                ),
+                attn_metadata=attn_metadata,
                 attn_backend=self.attn_backend,
+                past_key_values=dense_slot_cache.past_key_values,
             )
             next_token, _ = greedy_sample(logits)
         dense_slot_cache.commit_decode_step(attention_mask, present_key_values)

@@ -3,8 +3,8 @@
 import pytest
 import torch
 
-from mini_infra.model import DenseAttentionMetadata, PastKeyValue
-from mini_infra.verification.smoke import build_tiny_model
+from mini_infra.model import PastKeyValue
+from mini_infra.verification.smoke import build_tiny_model, dense_eager_forward
 from mini_infra.worker.base_runner import _left_pad_sequences
 from mini_infra.worker.legacy import DenseSlotCache
 from mini_infra.worker.legacy.slot_runner import _prepare_decode_inputs
@@ -21,10 +21,11 @@ def prefill(model, prompts: list[list[int]]) -> list[PastKeyValue]:
     """对一批 Prompt 做左 Padding Prefill，返回逐层键值。"""
     input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
-        _, present = model(
+        _, present = dense_eager_forward(
+            model,
             input_ids,
+            attention_mask=attention_mask,
             position_ids=position_ids,
-            attn_metadata=DenseAttentionMetadata(attention_mask=attention_mask),
         )
     return present
 
@@ -165,13 +166,12 @@ def test_commit_decode_step_updates_history_mask(model):
         pad_token_id=0,
     )
     with torch.inference_mode():
-        _, present = model(
+        _, present = dense_eager_forward(
+            model,
             input_ids,
+            attention_mask=attention_mask,
             position_ids=position_ids,
-            attn_metadata=DenseAttentionMetadata(
-                attention_mask=attention_mask,
-                past_key_values=tuple(dense_slot_cache.past_key_values),
-            ),
+            past_key_values=dense_slot_cache.past_key_values,
         )
     dense_slot_cache.commit_decode_step(attention_mask, present)
     assert dense_slot_cache.history_mask.shape == (3, 4)

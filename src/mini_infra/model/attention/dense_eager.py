@@ -11,8 +11,10 @@ import torch
 import torch.nn.functional as F
 
 from mini_infra.model.attention.backend import (
-    AttentionContext,
     DenseAttentionBackend,
+    DenseAttentionMetadata,
+    DenseAttentionMetadataBuilder,
+    RawDenseAttentionMetadata,
 )
 
 
@@ -92,55 +94,63 @@ def dense_eager_gqa_attention(
     return attention_output.view(batch_size, query_len, -1)
 
 
-@dataclass
-class DenseEagerAttentionContext(AttentionContext):
-    """DenseEagerAttentionBackend 单次前向跨层共享的上下文（首层按 query.dtype 懒物化 attn_bias，后续层复用）。"""
+@dataclass(frozen=True)
+class DenseEagerAttentionMetadata(DenseAttentionMetadata):
+    """DenseEagerAttentionBackend 单次前向跨层共享的专属 metadata（由 builder 一次性物化）。
 
-    attention_mask: torch.Tensor
-    past_len: int
-    _attn_bias: torch.Tensor | None = None
+    attn_bias: [batch_size, 1, query_len, kv_len], model_dtype, contiguous；
+               可见位置为 0，不可见位置为 finfo(dtype).min
+    """
 
-    def get_attn_bias(self, dtype: torch.dtype) -> torch.Tensor:
-        """返回 [batch_size, 1, query_len, kv_len] 加性 attn_bias（首次调用物化，后续层直接命中缓存）。"""
-        if self._attn_bias is None:
-            # 全部 Decoder Layer 共用同一张 [B, 1, Q, K] 加性 attn_bias，首层按 query.dtype 构造一次供各层复用，
-            # 既避免在后续层重复分配，又让基类 prepare_context 无需为 eager 单独传入 dtype。
-            self._attn_bias = _build_attn_bias(self.attention_mask, self.past_len, dtype)
-        return self._attn_bias
+    attn_bias: torch.Tensor
 
 
-class DenseEagerAttentionBackend(DenseAttentionBackend[DenseEagerAttentionContext]):
+class DenseEagerAttentionMetadataBuilder(
+    DenseAttentionMetadataBuilder[DenseEagerAttentionMetadata]
+):
+    """预计算因果 + 左 Padding 加性 attn_bias（供全部层共享，零层内懒物化）。"""
+
+    def build(
+        self, raw_attn_metadata: RawDenseAttentionMetadata
+    ) -> DenseEagerAttentionMetadata:
+        attention_mask = raw_attn_metadata.attention_mask.to(dtype=torch.bool)
+        batch_size, kv_len = attention_mask.shape
+        return DenseEagerAttentionMetadata(
+            batch_size=batch_size,
+            kv_len=kv_len,
+            attn_bias=_build_attn_bias(
+                attention_mask, raw_attn_metadata.past_len, self.dtype
+            ),
+        )
+
+
+class DenseEagerAttentionBackend(DenseAttentionBackend[DenseEagerAttentionMetadata]):
     """Dense / No-Cache 路径的显式 QK^T -> 加性 attn_bias -> float32 softmax -> PV。"""
 
     kind = "eager"
 
-    def prepare_context(
-        self,
-        attention_mask: torch.Tensor,
-        past_len: int,
-    ) -> DenseEagerAttentionContext:
-        return DenseEagerAttentionContext(
-            attention_mask=attention_mask,
-            past_len=past_len,
-        )
+    @classmethod
+    def get_builder_cls(cls) -> type[DenseEagerAttentionMetadataBuilder]:
+        return DenseEagerAttentionMetadataBuilder
 
     def forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_context: DenseEagerAttentionContext,
+        attn_metadata: DenseEagerAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
         """对完整历史 K/V 做 GQA Attention，返回 o_proj 前的隐藏表示。
 
-        query:        [batch_size, num_heads, query_len, head_dim],  model_dtype, 末维连续
-        key / value:  [batch_size, num_kv_heads, kv_len, head_dim],  model_dtype, contiguous / non-contiguous
-        attn_context: DenseEagerAttentionContext（首层懒物化并缓存加性 attn_bias）
-        Returns:      [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
+        query:         [batch_size, num_heads, query_len, head_dim],  model_dtype, 末维连续
+        key / value:   [batch_size, num_kv_heads, kv_len, head_dim],  model_dtype, contiguous / non-contiguous
+        attn_metadata: DenseEagerAttentionMetadata（builder 预计算的加性 attn_bias）
+        Returns:       [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
         """
-        attn_bias = attn_context.get_attn_bias(query.dtype)
-        return dense_eager_gqa_attention(query, key, value, attn_bias, scaling)
+        return dense_eager_gqa_attention(
+            query, key, value, attn_metadata.attn_bias, scaling
+        )
 
 
 # 无状态单例：Dense / No-Cache 路径的默认 attention backend。
@@ -149,6 +159,7 @@ DENSE_EAGER_ATTENTION_BACKEND = DenseEagerAttentionBackend()
 __all__ = [
     "DENSE_EAGER_ATTENTION_BACKEND",
     "DenseEagerAttentionBackend",
-    "DenseEagerAttentionContext",
+    "DenseEagerAttentionMetadata",
+    "DenseEagerAttentionMetadataBuilder",
     "dense_eager_gqa_attention",
 ]

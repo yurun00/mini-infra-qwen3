@@ -20,6 +20,7 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
     Qwen3Config,
+    RawDenseAttentionMetadata,
     get_dense_attn_backend,
     load_model,
     resolve_model_directory,
@@ -83,7 +84,9 @@ def test_flash_kernel_zeroes_padding_query_rows() -> None:
             query,
             key,
             value,
-            flash.prepare_context(attention_mask, 0),
+            flash.get_builder_cls()(query.dtype).build(
+                RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=0)
+            ),
             0.125,
         )
     output = output.view(2, 80, 4, 64)

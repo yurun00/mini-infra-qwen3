@@ -37,8 +37,10 @@ except ImportError:  # CPU-only 环境不要求安装 Triton。
     tl = None  # type: ignore[assignment]
 
 from mini_infra.model.attention.backend import (
-    AttentionContext,
     DenseAttentionBackend,
+    DenseAttentionMetadata,
+    DenseAttentionMetadataBuilder,
+    RawDenseAttentionMetadata,
 )
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -311,14 +313,32 @@ def flash_attention_forward(
 
 
 @dataclass(frozen=True)
-class DenseFlashAttentionContext(AttentionContext):
-    """DenseFlashAttentionBackend 单次前向跨层共享的上下文（持有 attention_mask 与 past_len，Kernel 内按 Tile 现算）。"""
+class DenseFlashAttentionMetadata(DenseAttentionMetadata):
+    """DenseFlashAttentionBackend 单次前向跨层共享的专属 metadata（持有掩码与偏移，Kernel 内按 Tile 现算）。"""
 
     attention_mask: torch.Tensor
     past_len: int
 
 
-class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionContext]):
+class DenseFlashAttentionMetadataBuilder(
+    DenseAttentionMetadataBuilder[DenseFlashAttentionMetadata]
+):
+    """Kernel 直接消费 bool 掩码与 past_len，无需物化 4D attn_bias。"""
+
+    def build(
+        self, raw_attn_metadata: RawDenseAttentionMetadata
+    ) -> DenseFlashAttentionMetadata:
+        attention_mask = raw_attn_metadata.attention_mask.to(dtype=torch.bool)
+        batch_size, kv_len = attention_mask.shape
+        return DenseFlashAttentionMetadata(
+            batch_size=batch_size,
+            kv_len=kv_len,
+            attention_mask=attention_mask,
+            past_len=raw_attn_metadata.past_len,
+        )
+
+
+class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionMetadata]):
     """Triton 稠密 FlashAttention backend：不物化 4D Score / Probability / Bias 矩阵。"""
 
     kind = "flash"
@@ -326,22 +346,16 @@ class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionContex
     def __init__(self) -> None:
         _require_triton()
 
-    def prepare_context(
-        self,
-        attention_mask: torch.Tensor,
-        past_len: int,
-    ) -> DenseFlashAttentionContext:
-        return DenseFlashAttentionContext(
-            attention_mask=attention_mask,
-            past_len=past_len,
-        )
+    @classmethod
+    def get_builder_cls(cls) -> type[DenseFlashAttentionMetadataBuilder]:
+        return DenseFlashAttentionMetadataBuilder
 
     def forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_context: DenseFlashAttentionContext,
+        attn_metadata: DenseFlashAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
         """query: [batch_size, num_heads, query_len, head_dim]；key / value: [batch_size, num_kv_heads, kv_len, head_dim]。
@@ -353,8 +367,8 @@ class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionContex
             query,
             key,
             value,
-            attn_context.attention_mask,
-            attn_context.past_len,
+            attn_metadata.attention_mask,
+            attn_metadata.past_len,
             softmax_scale=scaling,
         )
         # transpose(1, 2) 还原为底层 contiguous 的 [batch_size, query_len, num_heads, head_dim]，
@@ -364,6 +378,7 @@ class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionContex
 
 __all__ = [
     "DenseFlashAttentionBackend",
-    "DenseFlashAttentionContext",
+    "DenseFlashAttentionMetadata",
+    "DenseFlashAttentionMetadataBuilder",
     "flash_attention_forward",
 ]

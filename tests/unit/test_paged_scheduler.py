@@ -685,11 +685,16 @@ def test_chunked_prefill_requires_paged_continuous_and_budget_not_below_capacity
 def test_run_scheduler_captures_first_token_logits_across_backends(model):
     import torch
 
+    from mini_infra.verification.smoke import dense_eager_forward
+
     shared = [3, 5, 7, 9, 11, 13]
     prompts = [shared + [17, 19], shared + [23], [29, 31, 37, 41, 43]]
     requests = make_requests(prompts, [3, 2, 4], [0.0, 0.1, 0.1])
     with torch.inference_mode():
-        expected = [model(torch.tensor([p]))[0][0, -1, :].float() for p in prompts]
+        expected = [
+            dense_eager_forward(model, torch.tensor([p]))[0][0, -1, :].float()
+            for p in prompts
+        ]
 
     default_run = run_scheduler(
         EngineConfig(
