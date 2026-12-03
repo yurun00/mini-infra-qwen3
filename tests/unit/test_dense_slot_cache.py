@@ -22,7 +22,9 @@ def prefill(model, prompts: list[list[int]]) -> list[PastKeyValue]:
     input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
         _, present = model(
-            input_ids, attention_mask=attention_mask, position_ids=position_ids
+            input_ids,
+            position_ids=position_ids,
+            attn_metadata=DenseAttentionMetadata(attention_mask=attention_mask),
         )
     return present
 
@@ -165,9 +167,11 @@ def test_commit_decode_step_updates_history_mask(model):
     with torch.inference_mode():
         _, present = model(
             input_ids,
-            attention_mask=attention_mask,
             position_ids=position_ids,
-            attn_metadata=DenseAttentionMetadata(tuple(dense_slot_cache.past_key_values)),
+            attn_metadata=DenseAttentionMetadata(
+                attention_mask=attention_mask,
+                past_key_values=tuple(dense_slot_cache.past_key_values),
+            ),
         )
     dense_slot_cache.commit_decode_step(attention_mask, present)
     assert dense_slot_cache.history_mask.shape == (3, 4)

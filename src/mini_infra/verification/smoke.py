@@ -108,11 +108,15 @@ def check_kv_cache_correctness(model):
     # 单步 Decode 验证：把上一步的 present_key_values 包成 DenseAttentionMetadata 喂回去即可增量追加。
     next_input = torch.tensor([[4]])
     full_context = torch.cat((prompt, next_input), dim=1)
+    past_len = present[0][0].shape[2]
     with torch.inference_mode():
         full_logits, _ = model(full_context)
         cached_logits, present = model(
             next_input,
-            attn_metadata=DenseAttentionMetadata(tuple(present)),
+            attn_metadata=DenseAttentionMetadata(
+                attention_mask=torch.ones((1, past_len + 1), dtype=torch.bool),
+                past_key_values=tuple(present),
+            ),
         )
 
     assert torch.allclose(full_logits[:, -1, :], cached_logits[:, -1, :], atol=1e-5)
@@ -221,8 +225,10 @@ def check_fixed_batching(model):
         try:
             model(
                 prefill_ids[:, -1:],
-                attention_mask=torch.ones((1, 1), dtype=torch.bool),
-                attn_metadata=DenseAttentionMetadata(tuple(present)),
+                attn_metadata=DenseAttentionMetadata(
+                    attention_mask=torch.ones((1, 1), dtype=torch.bool),
+                    past_key_values=tuple(present),
+                ),
             )
         except ValueError:
             pass
@@ -376,23 +382,18 @@ def check_paged_kv_cache(model):
     )
     runner = PagedRunner(model)
 
-    # 1. Prefill 跨界分配与散写还原（6 个 token，block_size=4 -> 2 个 physical block）
-    num_kv_heads = config.num_key_value_heads
-    head_dim = config.head_dim
-    expected_layers = []
-    for layer_idx in range(config.num_hidden_layers):
-        key = torch.arange(num_kv_heads * 6 * head_dim, dtype=torch.float32).view(
-            1, num_kv_heads, 6, head_dim
-        )
-        key = key + layer_idx * 1000.0
-        value = key + 500.0
-        expected_layers.append((key, value))
+    # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical block）
+    prompt_0 = [3, 5, 7, 9, 11, 13]
+    _, expected_layers = model(torch.tensor([prompt_0], dtype=torch.long, device=device))
 
-    assert manager.allocate_slots(0, 6)
+    assert manager.allocate_slots(0, len(prompt_0))
     old_block_ids = list(manager.block_table(0))
     assert len(old_block_ids) == 2
     assert manager.num_used_blocks * block_size == 8
-    runner.store_prefill(block_cache, expected_layers, [old_block_ids], [6], [0])
+    prefill_inputs = runner.prepare_prefill_inputs(
+        [prompt_0], [0], [old_block_ids], block_size
+    )
+    runner.run_step(prefill_inputs, block_cache)
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
         key_pool, val_pool = block_cache.kv_pools[layer_idx]
@@ -406,23 +407,25 @@ def check_paged_kv_cache(model):
             .transpose(0, 1)
             .unsqueeze(0)
         )
-        assert torch.equal(gathered_k, exp_key)
-        assert torch.equal(gathered_v, exp_val)
+        torch.testing.assert_close(gathered_k, exp_key, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(gathered_v, exp_val, atol=1e-5, rtol=1e-5)
 
     # 2. Decode 单步追加寻址与就地写池（位置 6 -> 写入第 2 个 physical block 的 offset 2）
     assert manager.allocate_slots(0, 1)
     assert len(manager.block_table(0)) == 2
-    input_ids, position_ids, metadata = runner.prepare_decode_inputs(
+    decode_inputs = runner.prepare_decode_inputs(
         block_tables=[manager.block_table(0)],
         last_tokens=[7],
         positions=[6],
         block_size=block_size,
     )
-    assert input_ids.tolist() == [[7]]
-    assert position_ids.tolist() == [[6]]
-    assert metadata.slot_mapping.tolist() == [old_block_ids[1] * block_size + 2]
-    assert metadata.context_lens.tolist() == [7]
-    runner.run_decode_step(input_ids, position_ids, metadata, block_cache)
+    assert decode_inputs.input_ids.tolist() == [[7]]
+    assert decode_inputs.position_ids.tolist() == [[6]]
+    assert decode_inputs.metadata.slot_mapping.tolist() == [
+        old_block_ids[1] * block_size + 2
+    ]
+    assert decode_inputs.metadata.context_lens.tolist() == [7]
+    runner.run_step(decode_inputs, block_cache)
 
     # 3. 释放请求 0 并验证 free block queue 的 FIFO 复用与脏尾部隔离
     manager.free(0)
@@ -436,13 +439,21 @@ def check_paged_kv_cache(model):
     assert manager.block_table(1)[0] == old_block_ids[-1]
     assert manager.stats.block_reuse_count == 1
 
-    short_layers = [(k[:, :, :2, :], v[:, :, :2, :]) for k, v in expected_layers]
-    runner.store_prefill(block_cache, short_layers, [manager.block_table(1)], [2], [0])
+    short_prompt = [17, 19]
+    _, short_layers = model(torch.tensor([short_prompt], dtype=torch.long, device=device))
+    short_inputs = runner.prepare_prefill_inputs(
+        [short_prompt], [0], [manager.block_table(1)], block_size
+    )
+    runner.run_step(short_inputs, block_cache)
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
         key_pool, val_pool = block_cache.kv_pools[layer_idx]
         b0 = manager.block_table(1)[0]
-        assert torch.equal(key_pool[b0, :2].transpose(0, 1).unsqueeze(0), exp_key)
-        assert torch.equal(val_pool[b0, :2].transpose(0, 1).unsqueeze(0), exp_val)
+        torch.testing.assert_close(
+            key_pool[b0, :2].transpose(0, 1).unsqueeze(0), exp_key, atol=1e-5, rtol=1e-5
+        )
+        torch.testing.assert_close(
+            val_pool[b0, :2].transpose(0, 1).unsqueeze(0), exp_val, atol=1e-5, rtol=1e-5
+        )
 
     # 4. Dense 与 Paged Continuous Batching 端到端对齐与块复用指标验证
     sequences = [

@@ -14,18 +14,14 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
 及其分配处的完整 Python 代码调用栈。
 
 ================================================================================
-二、核心生命周期阶段点位（6 大关键节点）
+二、核心生命周期阶段点位（4 大关键节点）
 ================================================================================
 在 PagedScheduleBackend 等调度后端中，内置了以下细粒度阶段快照：
 1. `00_paged_before_pool_init`：模型加载完毕，尚未分配 physical block pool（基准模型权重显存）；
 2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定格点）；
-3. `02_paged_prefill_forward_done`：Prefill 前向计算结束，prefill_cache（稠密 KV 张量）生成，
-   单步前向激活值（Attention Logits、MLP 中间层）达到瞬时全局最高峰；
-4. `03_paged_prefill_stored_dual_kv`：按 block table 散写（store_prefill）完成。此时 self.paged_block_cache 与
-   prefill_cache 均存活，处于双份 KV Cache 在显存中并存的关键时刻；
-5. `04_paged_prefill_cleaned`：显式执行 del prefill_out 后，临时稠密 KV 显存被回收，显存回落；
-6. `05_paged_decode_step`：单步增量 Decode（观察 Gather 拷贝与 block table 扩展）；
-7. `snapshot_full.pickle`：全生命周期连续时间线快照。
+3. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；
+4. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；
+5. `snapshot_full.pickle`：全生命周期连续时间线快照。
 
 ================================================================================
 三、使用方式

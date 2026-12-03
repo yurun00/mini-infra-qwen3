@@ -79,14 +79,20 @@ if past_key_value is not None:
 
 ```python
 past_key_values = tuple(present_key_values)  # Prefill 建立 / Decode 逐层变长
-attn_metadata = DenseAttentionMetadata(past_key_values)
+past_len = past_key_values[0][0].shape[2]
+attn_metadata = DenseAttentionMetadata(
+    attention_mask=torch.ones(
+        (batch_size, past_len + 1), dtype=torch.bool, device=device
+    ),
+    past_key_values=past_key_values,
+)
 logits, present_key_values = model(input_ids, attn_metadata=attn_metadata)
 ```
 
 ### 3. RoPE 旋转位置编码的位置偏置处理
 在增量 Decode 步中，输入的 `input_ids` 维度仅为 `[B, 1]`。若直接应用默认的绝对位置序列 `arange(0, 1)`，会导致位置编码错误。
 
-在 [`Qwen3Model._prepare_position_ids_and_allowed_mask()`](../../src/mini_infra/model/qwen3.py#L340) 中，历史长度由 `_validate_past_key_values()` 从 `DenseAttentionMetadata.past_key_values[0][0].shape[2]` 读出，并以此计算全局偏移：
+在 [`Qwen3Model._build_dense_step_plan()`](../../src/mini_infra/model/qwen3.py) 中，历史长度由 `_validate_past_key_values()` 从 `past_key_values` 校验并推导，以此计算全局偏移：
 $$\text{position\_id} = \text{past\_length} + \text{arange}(0, \text{query\_length})$$
 确保单步 Query/Key 能够正确旋转到序列中的绝对位置坐标。
 

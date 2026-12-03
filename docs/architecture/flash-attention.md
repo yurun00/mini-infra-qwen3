@@ -11,36 +11,40 @@
 
 ```mermaid
 flowchart TD
-    CFG["EngineConfig.attention_backend (eager / flash)"] --> RUN["④ Runner: get_attn_backend(kind) -> attn_backend"]
+    CFG["EngineConfig.attention_backend (eager / flash)"] --> RUN["④ Runner: PagedRunner -> get_paged_attn_backend / SlotRunner & LockstepRunner -> get_dense_attn_backend"]
     RUN -->|"model(..., attn_backend=...)"| MODEL["⑤ Qwen3Model.forward"]
-    MODEL -->|"三条 Cache 路径统一产出"| MASK["CausalPaddingMask (key_valid, query_valid, causal_offset)"]
-    MASK -->|"每次前向一次 prepare_inputs"| INP["AttentionInputs (eager: EagerAttentionInputs(attn_bias) / flash: FlashAttentionInputs(mask))"]
-    INP -->|"逐层 forward(q, k, v, attn_inputs, scaling)"| ATT["Qwen3Attention -> attn_backend.forward"]
+    MODEL -->|"按 attn_metadata 一次性绑定"| PLAN["_PagedStepPlan / _DenseStepPlan (prepare_context 每步一次)"]
+    PLAN -->|"逐层 forward"| ATT["Qwen3Attention -> PagedAttentionBackend.forward / DenseAttentionBackend.forward"]
 ```
 
 | 层 | 模块 | 职责 |
 |---|---|---|
-| ⑤ Model | [`model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) | `AttentionBackend`（`prepare_inputs` / `forward`）、`AttentionInputs`、`AttentionBackendKind`、`CausalPaddingMask` |
-| ⑤ Model | [`model/attention/eager.py`](../../src/mini_infra/model/attention/eager.py) | `EagerAttentionBackend`：与引入抽象前的 `_attend` 逐算子一致（Baseline 可对照性） |
-| ⑤ Model | [`model/attention/flash_attention.py`](../../src/mini_infra/model/attention/flash_attention.py) | Triton Kernel `flash_attention_forward` 与 `FlashAttentionBackend`（仅在选择 flash 时延迟导入 Triton） |
-| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | 三条路径（No-Cache / Dense / Paged）统一产出 `CausalPaddingMask`，核心计算委托 `attn_backend` |
-| ④ Worker | [`worker/base_runner.py`](../../src/mini_infra/worker/base_runner.py) | `BaseModelRunner(attention_backend=...)` 解析为 `attn_backend` 实例，每次前向透传 |
+| ⑤ Model | [`model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) | `DenseAttentionBackend`、`PagedAttentionBackend`（统一 `prepare_context` / `forward` 对称契约，不依赖模型入口 metadata）、`AttentionContext`、`AttentionBackendKind` |
+| ⑤ Model | [`model/attention/dense_eager.py`](../../src/mini_infra/model/attention/dense_eager.py) / [`paged_eager.py`](../../src/mini_infra/model/attention/paged_eager.py) | `DenseEagerAttentionBackend` 与 `PagedEagerAttentionBackend`：纯 PyTorch 精确参考实现，共用无状态 `dense_eager_gqa_attention` |
+| ⑤ Model | [`model/attention/dense_flash.py`](../../src/mini_infra/model/attention/dense_flash.py) / [`paged_flash.py`](../../src/mini_infra/model/attention/paged_flash.py) | Triton Kernel `flash_attention_forward`（`DenseFlashAttentionBackend`）与 `paged_flash_attention_forward`（`PagedFlashAttentionBackend`，仅在选择 flash 时延迟导入 Triton） |
+| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `Qwen3Model.forward` 入口按 `attn_metadata` 一次性绑定 `_DenseStepPlan` 或 `_PagedStepPlan`，逐层委托对应 backend |
+| ④ Worker | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) / [`worker/legacy/`](../../src/mini_infra/worker/legacy/) | 各专职 Runner 在构造期按自身 KV 存储形态静态绑定 `PagedAttentionBackend` 或 `DenseAttentionBackend` |
 | ② Engine | [`engine/config.py`](../../src/mini_infra/engine/config.py) | `EngineConfig.attention_backend`，与 KV Cache / batching / scheduler 维度正交；非默认时 `str(config)` 追加 `+flash-attention` |
 
 模型仍是 Pure Tensor-In, Tensor-Out：backend 是无状态计算策略，模型不感知其选择来源。
 
-## 二、可见性契约
+## 二、对称元数据与可见性契约
+
+`Qwen3Model.forward` 入口接收结构同构的 `DenseAttentionMetadata` 与 `PagedAttentionMetadata`（定义于 [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py)，前部为非空寻址/掩码张量与标量，末尾为逐层 KV 元组），并按需解包最小寻址/掩码参数传入对应 backend 的 `prepare_context`：
 
 ```text
-key_valid:     [batch, kv_len]     bool  False = padding / 尾块未写满 / null block
-query_valid:   [batch, query_len]  bool  False = padding Query 行（flash 输出置 0）
-causal_offset: int                       Query 行 q 只可见 k <= causal_offset + q（由形状推导，零 Host-Device 同步）
-```
+DenseAttentionMetadata:
+  attention_mask:  [batch, past_len + query_len] bool  False = padding 位置；有效 Query 行即切片 [:, past_len:]
+  past_key_values: tuple[PastKeyValue, ...] = ()       只读属性 past_len 由其序列维唯一派生（无历史为 0）
 
-| 路径 | key_valid | query_valid | causal_offset |
-|---|---|---|---|
-| Prefill / Dense Decode / Paged chunk（历史 gather 后拼接） | `attention_mask` | `attention_mask[:, past_len:]` | `past_len` |
-| Paged Decode | `positions < context_lens` | 全 True `[B, 1]` | `max_history_len - 1` |
+PagedAttentionMetadata:
+  slot_mapping:    [num_tokens]          long          每个有效输入 Token 的写入 physical slot
+  query_start_loc: [num_seqs + 1]        long          各请求在 num_tokens 中的前缀和
+  max_query_len:   int                                 单请求最大 Query 长度（纯 Decode 为 1）
+  block_tables:    [num_seqs, max_blocks] long         logical block -> physical block，右侧 null block(0) 补齐
+  context_lens:    [num_seqs]            long          含本步新 Token 的有效上下文长度
+  kv_pools:        tuple[PastKeyValue, ...] = ()
+```
 
 Chunked Prefill 必须用**全局**因果偏移：历史长度为 `P` 时，本轮局部 Query `q` 只能读 `k <= P + q`，不能按局部位置用 `k <= q`。
 
@@ -64,9 +68,10 @@ O     = acc / l
 - **因果 Tile 跳过**：Query Tile 只遍历 `k <= causal_offset + Tile 末行` 的 Key 分块（Full Prefill 约省一半）；
 - **全屏蔽行防 NaN**：整个 Key 分块都被左 padding 屏蔽时以 0 作指数基准，避免 `(-inf) - (-inf)`；
 - **输出布局**：直接写 `[B, Q, H, D]`，o_proj 前无 `transpose + contiguous` 拷贝；
+- **Paged-native 直接寻址（`PagedFlashAttentionBackend`）**：Paged 路径下不再先 gather 成稠密张量，`max_query_len > 1`（Full Prefill / Chunked Prefill）走按 `query_start_loc` + `block_tables` 流式读块的 Paged Varlen Kernel，`max_query_len == 1`（Decode）走 GQA 头折叠（同组 Query head 共享一次 KV 块读取）+ 自适应 Split-KV 二阶段 LSE 归约；
 - **float32 IEEE 精度**：float32 输入走 `input_precision="ieee"`（禁用 TF32），支撑 `atol <= 1e-4` 的 float32 Parity。
 
-实现边界：CUDA；bfloat16 / float16 / float32；head_dim 为不小于 16 的 2 的幂；forward-only。不含 backward、dropout、任意稠密 Mask、split-KV（Flash-Decoding）与直接按 block table 读 physical block 的 Paged Kernel。
+实现边界：CUDA；bfloat16 / float16 / float32；head_dim 为不小于 16 的 2 的幂；forward-only。不含 backward、dropout 与任意稠密 Mask。
 
 ## 四、使用
 
@@ -141,5 +146,5 @@ eager 的增量显存包含 GQA 展开的 K/V 副本与加性 `attn_bias`，二�
 ## 六、结论边界
 
 - 可推广的机制性结论：Online Softmax 不保存完整 Attention 矩阵即可得到相同数学结果；eager 中间显存随 Full Prefill 长度平方增长，flash 只随输出线性增长；Kernel 级加速会被 Projection / MLP / KV Cache 管理 / 调度稀释，端到端收益远小于微基准（Chunked Prefill 把 Query 长度限制在 token budget 内时尤甚）。
-- 不可推广的测量性结论：加速比只对本代码、版本、形状与 L4 负责；教学 Kernel 不代表 PyTorch SDPA、官方 flash-attn 或生产推理框架性能；flash 未直接读取 physical block（Paged Decode 仍先 gather），不能代表生产 PagedAttention 性能。
-- 后续演进：Paged-native Kernel（按 block table 直接寻址 physical block pool）、split-KV Decode、varlen（chunk 与 Decode 同一次前向混批）。
+- 不可推广的测量性结论：加速比只对本代码、版本、形状与 L4 负责；教学 Kernel 不代表 PyTorch SDPA、官方 flash-attn 或生产推理框架性能。
+- 后续演进：CUDA Graph（按 `num_tokens` / `batch_size` 分桶捕获静态图）与 prefill chunk + Decode 同一步混批调度。

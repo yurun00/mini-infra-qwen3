@@ -1,4 +1,4 @@
-"""attention backend 抽象（eager / flash 选择、掩码整理、EngineConfig 与 CLI 联动）的 CPU 单元测试。
+"""attention backend 抽象（Dense / Paged 对称协议、eager / flash 选择、EngineConfig 与 CLI 联动）的 CPU 单元测试。
 
 flash backend 的 Triton Kernel 数值正确性需要 CUDA，见 tests/gpu/parity/test_flash_attention_parity.py。
 """
@@ -17,13 +17,19 @@ from mini_infra.core import DenseCacheConfig
 from mini_infra.engine import BatchingMethod, EngineConfig
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
-    CausalPaddingMask,
-    get_attn_backend,
+    DENSE_EAGER_ATTENTION_BACKEND,
+    PAGED_EAGER_ATTENTION_BACKEND,
+    get_dense_attn_backend,
+    get_paged_attn_backend,
     parse_attention_backend_kind,
 )
-from mini_infra.model.attention import EAGER_ATTENTION_BACKEND, EagerAttentionInputs
+from mini_infra.model.attention import (
+    DenseEagerAttentionContext,
+    PagedEagerAttentionContext,
+)
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import PagedRunner
+from mini_infra.worker import PagedBlockCache, PagedRunner
+from mini_infra.worker.legacy import LockstepRunner, SlotRunner
 
 
 def test_parse_attention_backend_kind():
@@ -34,25 +40,32 @@ def test_parse_attention_backend_kind():
         parse_attention_backend_kind("sdpa")
 
 
-def test_get_attn_backend_eager_is_stateless_singleton():
-    backend = get_attn_backend("eager")
-    assert backend is EAGER_ATTENTION_BACKEND
-    assert backend.kind == "eager"
+def test_get_dense_and_paged_eager_backends_are_distinct_singletons():
+    dense_backend = get_dense_attn_backend("eager")
+    paged_backend = get_paged_attn_backend("eager")
+    assert dense_backend is DENSE_EAGER_ATTENTION_BACKEND
+    assert paged_backend is PAGED_EAGER_ATTENTION_BACKEND
+    assert dense_backend is not paged_backend
+    assert dense_backend.kind == "eager"
+    assert paged_backend.kind == "eager"
 
 
-def test_eager_prepare_inputs_causal_with_left_padding_and_offset():
+def test_dense_eager_prepare_context_causal_with_left_padding_and_past_len():
     """Chunked Prefill 形态：历史 past_len=3、本步 query_len=2，第 1 行左 padding 2 个位置。"""
-    key_valid = torch.tensor(
+    attention_mask = torch.tensor(
         [[True, True, True, True, True], [False, False, True, True, True]]
     )
-    mask = CausalPaddingMask(key_valid, key_valid[:, 3:], causal_offset=3)
-    attn_inputs = EAGER_ATTENTION_BACKEND.prepare_inputs(mask, torch.float32)
-    assert isinstance(attn_inputs, EagerAttentionInputs)
-    attn_bias = attn_inputs.attn_bias
+    attn_context = DENSE_EAGER_ATTENTION_BACKEND.prepare_context(
+        attention_mask, past_len=3
+    )
+    assert isinstance(attn_context, DenseEagerAttentionContext)
+    attn_bias = attn_context.get_attn_bias(torch.float32)
+    # 后续层复用同一缓存张量对象（零重复分配）
+    assert attn_context.get_attn_bias(torch.float32) is attn_bias
 
     assert attn_bias.shape == (2, 1, 2, 5)
     is_allowed = attn_bias == 0.0
-    # Query 行 q 可见 k <= 3 + q 且 key_valid
+    # Query 行 q 可见 k <= 3 + q 且 attention_mask[b, k]
     expected = torch.tensor(
         [
             [[True, True, True, True, False], [True, True, True, True, True]],
@@ -63,38 +76,91 @@ def test_eager_prepare_inputs_causal_with_left_padding_and_offset():
     assert torch.all(attn_bias[~is_allowed] == torch.finfo(torch.float32).min)
 
 
-def test_eager_prepare_inputs_matches_paged_decode_bias():
-    """Paged Decode 形态（causal_offset = max_history_len - 1）与历史 context_lens 加性偏置逐元素一致。"""
-    context_lens = torch.tensor([3, 8, 5])
-    max_history_len = 8
-    positions = torch.arange(max_history_len)
-    key_valid = positions.unsqueeze(0) < context_lens.unsqueeze(1)
-    mask = CausalPaddingMask(
-        key_valid, torch.ones((3, 1), dtype=torch.bool), max_history_len - 1
+def test_paged_eager_prepare_context_decode_and_varlen_bias():
+    """PagedEagerAttentionBackend 分别对 max_query_len == 1 与 > 1 产出预期的加性偏置与行映射。"""
+    decode_context = PAGED_EAGER_ATTENTION_BACKEND.prepare_context(
+        query_start_loc=torch.tensor([0, 1, 2]),
+        block_tables=torch.tensor([[1, 2], [1, 0]]),
+        context_lens=torch.tensor([5, 3]),
+        max_query_len=1,
     )
-    attn_inputs = EAGER_ATTENTION_BACKEND.prepare_inputs(mask, torch.float32)
-    attn_bias = attn_inputs.attn_bias
-
-    legacy_bias = torch.zeros((3, 1, 1, max_history_len))
-    legacy_bias.masked_fill_(
-        ~key_valid.view(3, 1, 1, max_history_len), torch.finfo(torch.float32).min
+    assert isinstance(decode_context, PagedEagerAttentionContext)
+    assert decode_context.max_query_len == 1
+    decode_bias, decode_rows = decode_context.get_attn_bias_and_row_indices(
+        block_size=4, num_tokens=2, dtype=torch.float32
     )
-    assert torch.equal(attn_bias, legacy_bias)
+    assert (
+        decode_context.get_attn_bias_and_row_indices(4, 2, torch.float32)[0]
+        is decode_bias
+    )
+    assert decode_rows is None
+    assert decode_bias.shape == (2, 1, 1, 8)
+    assert torch.equal(
+        decode_bias[:, 0, 0] == 0.0,
+        torch.tensor(
+            [
+                [True, True, True, True, True, False, False, False],
+                [True, True, True, False, False, False, False, False],
+            ]
+        ),
+    )
+
+    varlen_context = PAGED_EAGER_ATTENTION_BACKEND.prepare_context(
+        query_start_loc=torch.tensor([0, 2, 3]),
+        block_tables=torch.tensor([[1, 0], [2, 0]]),
+        context_lens=torch.tensor([2, 1]),
+        max_query_len=2,
+    )
+    assert varlen_context.max_query_len == 2
+    varlen_bias, varlen_rows = varlen_context.get_attn_bias_and_row_indices(
+        block_size=4, num_tokens=3, dtype=torch.float32
+    )
+    assert (
+        varlen_context.get_attn_bias_and_row_indices(4, 3, torch.float32)[0]
+        is varlen_bias
+    )
+    assert varlen_rows is not None
+    assert varlen_rows.tolist() == [0, 1, 2]
 
 
-def test_model_forward_default_backend_is_eager():
+def test_model_forward_defaults_and_rejects_mismatched_backend():
     model = build_tiny_model()
     input_ids = torch.tensor([[1, 2, 3, 4]])
     with torch.inference_mode():
         default_logits, _ = model(input_ids)
-        eager_logits, _ = model(input_ids, attn_backend=get_attn_backend("eager"))
+        eager_logits, _ = model(input_ids, attn_backend=get_dense_attn_backend("eager"))
     assert torch.equal(default_logits, eager_logits)
 
+    with pytest.raises(TypeError, match="DenseAttentionBackend"):
+        model(input_ids, attn_backend=PAGED_EAGER_ATTENTION_BACKEND)
 
-def test_runner_resolves_attention_backend():
+    block_cache = PagedBlockCache(
+        num_layers=model.config.num_hidden_layers,
+        num_blocks=3,
+        block_size=4,
+        num_kv_heads=model.config.num_key_value_heads,
+        head_dim=model.config.head_dim,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+    runner = PagedRunner(model)
+    step_inputs = runner.prepare_prefill_inputs([[1, 2, 3]], [0], [[1]], 4)
+    paged_meta = step_inputs.metadata._replace(kv_pools=tuple(block_cache.kv_pools))
+    with pytest.raises(TypeError, match="PagedAttentionBackend"):
+        model(
+            step_inputs.input_ids,
+            position_ids=step_inputs.position_ids,
+            attn_metadata=paged_meta,
+            attn_backend=DENSE_EAGER_ATTENTION_BACKEND,
+        )
+
+
+def test_runners_statically_bind_matching_attention_backends():
     model = build_tiny_model()
-    assert PagedRunner(model).attn_backend is EAGER_ATTENTION_BACKEND
-    assert PagedRunner(model, 0, "eager").attn_backend is EAGER_ATTENTION_BACKEND
+    assert PagedRunner(model).attn_backend is PAGED_EAGER_ATTENTION_BACKEND
+    assert PagedRunner(model, 0, "eager").attn_backend is PAGED_EAGER_ATTENTION_BACKEND
+    assert SlotRunner(model).attn_backend is DENSE_EAGER_ATTENTION_BACKEND
+    assert LockstepRunner(model).attn_backend is DENSE_EAGER_ATTENTION_BACKEND
 
 
 def test_engine_config_attention_backend_identity():
@@ -124,41 +190,57 @@ def test_cli_attention_backend_and_compare_feature():
     assert description == "attention-backend: eager vs flash"
 
 
-def test_flash_backend_raises_clear_runtime_error_when_triton_missing(monkeypatch):
-    """未安装 Triton 时选择 flash backend 或调用 flash_attention_forward 均给出可读 RuntimeError。"""
-    from mini_infra.model.attention import flash_attention as flash_mod
+def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatch):
+    """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读 RuntimeError。"""
+    from mini_infra.model.attention import dense_flash, paged_flash
 
-    monkeypatch.setattr(flash_mod, "triton", None)
+    monkeypatch.setattr(dense_flash, "triton", None)
+    monkeypatch.setattr(paged_flash, "triton", None)
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
-        get_attn_backend("flash")
+        get_dense_attn_backend("flash")
+    with pytest.raises(RuntimeError, match="需要安装 Triton"):
+        get_paged_attn_backend("flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         PagedRunner(build_tiny_model(), 0, "flash")
+    with pytest.raises(RuntimeError, match="需要安装 Triton"):
+        SlotRunner(build_tiny_model(), 0, "flash")
     tensor = torch.zeros((1, 4, 4, 16))
     valid = torch.ones((1, 4), dtype=torch.bool)
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
-        flash_mod.flash_attention_forward(tensor, tensor, tensor, valid, valid, 0)
+        dense_flash.flash_attention_forward(tensor, tensor, tensor, valid, 0)
+    with pytest.raises(RuntimeError, match="需要安装 Triton"):
+        paged_flash.paged_flash_attention_forward(
+            torch.zeros((2, 4, 16)),
+            torch.zeros((2, 4, 4, 16)),
+            torch.zeros((2, 4, 4, 16)),
+            torch.tensor([0, 2]),
+            torch.tensor([[1]]),
+            torch.tensor([2]),
+            2,
+        )
 
 
 def test_kernel_case_mask_specs_build_expected_geometries():
-    """验证 _MaskSpec 各变体（无 Padding / 左填充 / Chunk 中间空洞 / Paged 右屏蔽）的掩码几何。"""
+    """验证 _MaskSpec 各变体（无 Padding / 左填充 / Chunk 中间空洞）构造的 attention_mask 几何。"""
     from mini_infra.verification.parity.compare_flash_attention import (
         _ChunkSpans,
         _KernelCase,
         _LeftPad,
-        _PagedContextLens,
         _Unpadded,
     )
 
     device = torch.device("cpu")
 
-    unpadded = _KernelCase("unpadded", 4, 10, _Unpadded(2)).build_mask(device)
-    assert unpadded.causal_offset == 6
-    assert unpadded.key_valid.shape == (2, 10) and torch.all(unpadded.key_valid)
-    assert unpadded.query_valid.shape == (2, 4) and torch.all(unpadded.query_valid)
+    unpadded_case = _KernelCase("unpadded", 4, 10, _Unpadded(2))
+    unpadded_mask = unpadded_case.build_mask(device)
+    assert unpadded_case.past_len == 6
+    assert unpadded_mask.shape == (2, 10) and torch.all(unpadded_mask)
 
-    left_pad = _KernelCase("left-pad", 6, 6, _LeftPad((0, 2))).build_mask(device)
+    left_pad_case = _KernelCase("left-pad", 6, 6, _LeftPad((0, 2)))
+    left_pad_mask = left_pad_case.build_mask(device)
+    assert left_pad_case.past_len == 0
     assert torch.equal(
-        left_pad.key_valid,
+        left_pad_mask,
         torch.tensor(
             [[True, True, True, True, True, True], [False, False, True, True, True, True]]
         ),
@@ -170,29 +252,17 @@ def test_kernel_case_mask_specs_build_expected_geometries():
         kv_len=320,
         mask_spec=_ChunkSpans(((256, 0), (256, 11), (180, 20), (0, 34))),
     )
-    mask = chunk_case.build_mask(device)
-    assert mask.causal_offset == 256
-    assert mask.key_valid.shape == (4, 320)
-    assert mask.query_valid.shape == (4, 64)
+    chunk_mask = chunk_case.build_mask(device)
+    assert chunk_case.past_len == 256
+    assert chunk_mask.shape == (4, 320)
     # 第 1 行对齐 chapter_09 compare_attention.py：0..255 有效，256..266 为当前 chunk 左 padding 空洞，267..319 有效
-    assert torch.all(mask.key_valid[1, :256])
-    assert not torch.any(mask.key_valid[1, 256:267])
-    assert torch.all(mask.key_valid[1, 267:])
-    assert torch.equal(mask.query_valid, mask.key_valid[:, 256:])
+    assert torch.all(chunk_mask[1, :256])
+    assert not torch.any(chunk_mask[1, 256:267])
+    assert torch.all(chunk_mask[1, 267:])
     # 第 2 行同时覆盖历史尾块未写满空洞（180..255）与当前 chunk 左 padding（256..275）
-    assert torch.all(mask.key_valid[2, :180])
-    assert not torch.any(mask.key_valid[2, 180:276])
-    assert torch.all(mask.key_valid[2, 276:])
-
-    paged = _KernelCase("paged-decode", 1, 8, _PagedContextLens((8, 3))).build_mask(
-        device
-    )
-    assert paged.causal_offset == 7
-    assert torch.all(paged.query_valid)
-    assert torch.equal(
-        paged.key_valid[1],
-        torch.tensor([True, True, True, False, False, False, False, False]),
-    )
+    assert torch.all(chunk_mask[2, :180])
+    assert not torch.any(chunk_mask[2, 180:276])
+    assert torch.all(chunk_mask[2, 276:])
 
 
 def test_verification_numerics_helpers():

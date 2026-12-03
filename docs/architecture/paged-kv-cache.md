@@ -8,23 +8,25 @@
 |---|---|---|
 | ③ Core（CPU） | [`core/block_manager.py`](../../src/mini_infra/core/block_manager.py) | `FreeKVCacheBlockQueue`（free block queue，FIFO 空闲队列，block 0 为 null block）、`BlockPool`（引用计数与 cached block 索引）、`KVCacheManager`（请求级 block table、按需追加 physical block、整体释放引用、prefix caching）。纯 Python，无 `torch`。 |
 | ④ Worker（GPU） | [`worker/paged_block_cache.py`](../../src/mini_infra/worker/paged_block_cache.py) | `PagedBlockCache`：逐层 physical block pool，只认 `physical_block_id` / physical slot（token 级物理位）。 |
-| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner`：Host 侧批量组装 `slot_mapping` / `block_tables` / `context_lens`，单次 H2D；Prefill 后散写 physical block pool。 |
-| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward`（支持 `attn_metadata=PagedAttentionMetadata`）：只接收裸张量（physical block pool + `PagedAttentionMetadata`），就地写入新 K/V、按 block table 读取历史。 |
+| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner`：Host 侧统一将 Prefill / Chunked Prefill / Decode 的扁平 Token 与 `slot_mapping` / `query_start_loc` / `block_tables` / `context_lens` / `logits_indices` 打包为单次 H2D 连续张量。 |
+| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward`（支持 `attn_metadata=PagedAttentionMetadata`）：Prefill、Chunked Prefill 与 Decode 走同一条 `[1, num_tokens]` 路径，层内按 `slot_mapping` 就地写入新 K/V，委托 `PagedAttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head`。 |
 | ② Engine | [`engine/paged_schedule_backend.py`](../../src/mini_infra/engine/paged_schedule_backend.py) | `PagedScheduleBackend`：与 Dense 路径共享统一调度主循环（三级队列 + FCFS/Prefill 优先规则），仅替换 KV 存储与读取方式。 |
 
 ## 二、张量契约
 
 ```text
 key_pool / value_pool: [num_blocks, block_size, num_kv_heads, head_dim], model dtype, contiguous（每层一对，vLLM 布局）
-slot_mapping:          [batch]              long   physical_block_id * block_size + offset（本步新 Token 的写入 physical slot）
-block_tables:          [batch, max_blocks]  long   logical block -> physical block，右侧以 null block(0) 补齐
-context_lens:          [batch]              long   含本步新 Token 的有效上下文长度
+input_ids / positions: [1, num_tokens]       long   紧凑拼接的全部有效输入 Token（无 Padding Token）
+slot_mapping:          [num_tokens]          long   physical_block_id * block_size + offset（每个输入 Token 的写入 physical slot）
+query_start_loc:       [num_seqs + 1]        long   各请求在 num_tokens 中的前缀和 [0, q_0, q_0 + q_1, ...]
+block_tables:          [num_seqs, max_blocks] long  logical block -> physical block，右侧以 null block(0) 补齐
+context_lens:          [num_seqs]            long   含本步新 Token 的有效上下文长度
+logits_indices:        [num_sampled]         long   需要过 lm_head 并采样的末位 Token 索引（中间 prefill chunk 为空张量）
 ```
 
-- physical block pool 整池零初始化，释放的 block **不清零**：读取经 `context_lens` 构造的加性掩码屏蔽，且池内恒为有限值，避免 `0 × NaN`。
-- Decode 只执行活跃请求，无 Padding 行（`physical_batch_size == num_active_requests`）；请求结束仅归还 physical block 号，不移动其他请求数据。
-- 按 block table 取块（`key_pool[block_tables]`）的结果天然连续，`view` + `transpose` 以非连续视图直接喂 `matmul`，不触发 `contiguous()`。
-- Prefill 沿用 Dense 路径的左 Padding 前向（数值同源），再每层一次 `index_copy_` 把有效 Token 散写入各请求的 physical block；该开销计入 `cache_management_ms`。
+- physical block pool 整池零初始化，释放的 block **不清零**：读取经 `context_lens` 屏蔽，且池内恒为有限值，避免 `0 × NaN`。
+- Prefill、Chunked Prefill 与 Decode 全部只执行紧凑有效 Token（无左 Padding 算力浪费），新 K/V 在每层内就地写入 physical block pool，无跨层 `present_key_values` 临时驻留。
+- `attention_backend="flash"` 时由 Triton Paged Kernel 直接按 `block_tables` 从 physical block pool 分块流式加载（零 `gather` 拷贝）；`attention_backend="eager"` 时走纯 PyTorch 向量化按 `block_tables` 取块的参考实现。
 
 ## 三、使用
 
@@ -78,7 +80,7 @@ flowchart LR
     F -->|"从队首被重新分配：淘汰 block hash"| G["普通空闲块"]
 ```
 
-- **先计算后登记**：Prefill 的历史 K/V 在前向前经 `gather_blocks` 读取、本步 K/V 在前向后散写，因此满块只在本步落盘后（`IterationScheduler.update_from_output`）登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
+- **先计算后登记**：Prefill 的新 K/V 在前向层内按 `slot_mapping` 就地落盘，满块在本步结束后（`IterationScheduler.update_from_output`）统一登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
 - **Decode 块也会登记**：Decode 写满一个块时以「Prompt + 已写 K/V 的生成 Token」计算 block hash，多轮对话下一轮 Prompt（= 上一轮 Prompt + 输出 + 新问题）可命中上一轮 Decode 产生的块。
 - **惰性 LRU 淘汰**：cached block 只占用空闲块，不额外扩大 physical block pool（同等显存下与 Baseline 公平对照）；free block queue 次序即 LRU 次序，请求结束时逆序释放使尾块先被淘汰、公共前缀根块存活更久。需要更大的缓存容量时显式调大 `num_blocks`（对应 chapter_08 的 `prefix_cache_capacity_blocks`）。
 - **原子入场**：同一步新入场请求先全部 `allocate_computed_blocks`（引用命中块）再统一 `allocate_slots`，避免前一请求的新块分配从队首淘汰后一请求已规划命中的空闲 cached block。
@@ -126,7 +128,7 @@ mini-infra bench sweep --engine scheduler --tag dev \
 - 未实现抢占（Preemption）：显式指定过小的 `num_blocks` 时，入场按「Prompt 所需 physical block」受限（FCFS 前缀），但并发增长耗尽 physical block pool 会抛出 `RuntimeError`，不会静默出错。
 - Prefix caching 的 block hash 采用 Python 内建 `hash`（进程内确定，cache 生命周期为单次 `run_scheduler`），不含 LoRA / 多模态 extra keys；同一步重复计算的块不去重（同一 block hash 只保留首个登记的 physical block）。
 - 当前仅支持 `continuous-batching` 与 `fixed-batching`；None 批处理与 `paged-kv-cache` 组合会被拒绝。
-- Attention 为纯 PyTorch 的「按 block table gather 后做稠密 Attention」，无融合 Paged Attention Kernel；每层会拷贝一次上下文。
+- 默认 `attention_backend="eager"` 为纯 PyTorch 的「按 block table gather 后做稠密 Attention」（供 CPU 单测与 Golden Reference）；开启 `--attention-backend flash` 后切换为直接寻址 physical block pool 的 Triton Paged Attention Kernel（Prefill / Chunked Prefill 走 Varlen Kernel，Decode 走 GQA 头折叠 + Split-KV Kernel）。
 - 历史发版基准数据（`benchmarks/results/history/`）对齐受控发版计划维护，`bench scheduler` 已完整集成 Paged KV Cache 单用例与对比套件（含 prefix caching 受控对比套件 `prefix-caching-disabled-vs-enabled-shared-prefix`；cached block 与活跃请求共享同一 physical block pool，不像 chapter_08 那样额外追加 `prefix_cache_capacity_blocks`）。
 
 ## 六、验证

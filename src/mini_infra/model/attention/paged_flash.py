@@ -1,0 +1,669 @@
+"""Paged Flash attention backend：Triton 手写 Paged Varlen 与 Split-KV Decode Kernel（inference-only）。
+
+直接按 query_start_loc + block_tables + context_lens 间接寻址 physical block pool，全程零 gather 拷贝：
+- max_query_len > 1（Full Prefill / Chunked Prefill / 混批）：走 Paged Varlen FlashAttention Kernel；
+- max_query_len == 1（纯 Decode）：走 GQA 头折叠（同组 Query head 共享一次 KV 块读取）+ 自适应 Split-KV
+  二阶段 Log-Sum-Exp 归约，打满 GPU SM 与显存带宽。
+"""
+
+import math
+from dataclasses import dataclass
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # CPU-only 环境不要求安装 Triton。
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+
+from mini_infra.model.attention.backend import (
+    AttentionContext,
+    PagedAttentionBackend,
+    PastKeyValue,
+)
+
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _require_triton() -> None:
+    """确认当前环境已安装 Triton；缺失时给出明确安装指引而非 ModuleNotFoundError。"""
+    if triton is None:
+        raise RuntimeError(
+            "FlashAttention backend 需要安装 Triton（pip install -e '.[flash]'）"
+        )
+
+
+if triton is not None:
+
+    @triton.jit
+    def _paged_flash_varlen_kernel(
+        query,
+        key_pool,
+        value_pool,
+        query_start_loc,
+        block_tables,
+        context_lens,
+        output,
+        stride_qt,
+        stride_qh,
+        stride_kv_b,
+        stride_kv_o,
+        stride_kv_h,
+        stride_bt_s,
+        stride_ot,
+        stride_oh,
+        block_size,
+        softmax_scale_log2,
+        NUM_HEADS: tl.constexpr,
+        NUM_KV_GROUPS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        INPUT_PRECISION: tl.constexpr,
+    ):
+        """Paged Varlen FlashAttention Kernel（覆盖 Full Prefill / Chunked Prefill / 混批）。"""
+        query_block_idx = tl.program_id(0)
+        seq_head_idx = tl.program_id(1)
+        seq_idx = seq_head_idx // NUM_HEADS
+        head_idx = seq_head_idx % NUM_HEADS
+        # 原生 GQA：同组 Query head 共享同一个 KV head。
+        kv_head_idx = head_idx // NUM_KV_GROUPS
+
+        q_start = tl.load(query_start_loc + seq_idx).to(tl.int32)
+        q_end = tl.load(query_start_loc + seq_idx + 1).to(tl.int32)
+        q_len = q_end - q_start
+        # Grid 按 batch 内 max_query_len 切分，短请求超出自身 q_len 的 Tile 直接早退。
+        if query_block_idx * BLOCK_M >= q_len:
+            return
+
+        context_len = tl.load(context_lens + seq_idx).to(tl.int32)
+        # 本步局部 Query 第 0 行在整条序列中的全局位置（Full Prefill 为 0，Chunked Prefill 为历史长度）。
+        causal_offset = context_len - q_len
+
+        query_offsets = query_block_idx * BLOCK_M + tl.arange(0, BLOCK_M)
+        dim_offsets = tl.arange(0, HEAD_DIM)
+        is_query_in_bounds = query_offsets < q_len
+
+        query_token_indices = (q_start + query_offsets).to(tl.int64)
+        # query_tile: [BLOCK_M, HEAD_DIM], model_dtype；整个 Key 循环内常驻寄存器 / 共享内存。
+        query_tile = tl.load(
+            query
+            + query_token_indices[:, None] * stride_qt
+            + head_idx * stride_qh
+            + dim_offsets[None, :],
+            mask=is_query_in_bounds[:, None],
+            other=0.0,
+        )
+
+        row_max = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+        row_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+        block_table_base = block_tables + seq_idx * stride_bt_s
+        # 因果 Tile 跳过：本 Tile 末有效 Query 的可见上限为 causal_offset + min(q_len, (query_block_idx + 1) * BLOCK_M) - 1。
+        key_end = causal_offset + tl.minimum(q_len, (query_block_idx + 1) * BLOCK_M)
+
+        for key_start in range(0, key_end, BLOCK_N):
+            key_offsets = key_start + tl.arange(0, BLOCK_N)
+            is_key_in_bounds = key_offsets < key_end
+
+            # 逻辑位置 -> (logical_block_idx, block_offset) -> 查 block_tables 得 physical_block_id。
+            logical_block_idx = key_offsets // block_size
+            block_offset = (key_offsets % block_size).to(tl.int64)
+            physical_block_id = tl.load(
+                block_table_base + logical_block_idx,
+                mask=is_key_in_bounds,
+                other=0,
+            ).to(tl.int64)
+
+            # K/V pool 同形状同 stride，共享槽位基址偏移。
+            kv_slot_offsets = (
+                physical_block_id * stride_kv_b
+                + block_offset * stride_kv_o
+                + kv_head_idx * stride_kv_h
+            )
+            # key_tile 以转置形态加载：[HEAD_DIM, BLOCK_N]，供 tl.dot(query_tile, key_tile) 直接得到 Score Tile。
+            key_tile = tl.load(
+                key_pool + kv_slot_offsets[None, :] + dim_offsets[:, None],
+                mask=is_key_in_bounds[None, :],
+                other=0.0,
+            )
+            # scores: [BLOCK_M, BLOCK_N], float32；预乘 log2(e) 以便用 exp2 代替 exp。
+            scores = (
+                tl.dot(query_tile, key_tile, input_precision=INPUT_PRECISION)
+                * softmax_scale_log2
+            )
+            is_allowed = is_key_in_bounds[None, :] & (
+                key_offsets[None, :] <= causal_offset + query_offsets[:, None]
+            )
+            scores = tl.where(is_allowed, scores, float("-inf"))
+
+            new_row_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            safe_row_max = tl.where(new_row_max == float("-inf"), 0.0, new_row_max)
+            correction = tl.exp2(row_max - safe_row_max)
+            probabilities = tl.exp2(scores - safe_row_max[:, None])
+            row_sum = row_sum * correction + tl.sum(probabilities, axis=1)
+
+            # value_tile: [BLOCK_N, HEAD_DIM], model_dtype
+            value_tile = tl.load(
+                value_pool + kv_slot_offsets[:, None] + dim_offsets[None, :],
+                mask=is_key_in_bounds[:, None],
+                other=0.0,
+            )
+            accumulator = accumulator * correction[:, None] + tl.dot(
+                probabilities.to(value_tile.dtype),
+                value_tile,
+                input_precision=INPUT_PRECISION,
+            )
+            row_max = new_row_max
+
+        safe_row_sum = tl.where(row_sum == 0.0, 1.0, row_sum)
+        normalized = accumulator / safe_row_sum[:, None]
+        tl.store(
+            output
+            + query_token_indices[:, None] * stride_ot
+            + head_idx * stride_oh
+            + dim_offsets[None, :],
+            normalized.to(output.dtype.element_ty),
+            mask=is_query_in_bounds[:, None],
+        )
+
+    @triton.jit
+    def _paged_flash_decode_gqa_kernel(
+        query,
+        key_pool,
+        value_pool,
+        block_tables,
+        context_lens,
+        output,
+        partial_out,
+        partial_lse,
+        stride_qs,
+        stride_qh,
+        stride_kv_b,
+        stride_kv_o,
+        stride_kv_h,
+        stride_bt_s,
+        stride_os,
+        stride_oh,
+        stride_po_s,
+        stride_po_h,
+        stride_po_k,
+        stride_lse_s,
+        stride_lse_h,
+        block_size,
+        split_kv_len,
+        softmax_scale_log2,
+        NUM_KV_GROUPS: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        IS_SPLIT_KV: tl.constexpr,
+        INPUT_PRECISION: tl.constexpr,
+    ):
+        """Paged Decode GQA 头折叠 Kernel（Grid: (num_seqs, num_kv_heads, num_splits)）。
+
+        每个 program 将共享 kv_head_idx 的 NUM_KV_GROUPS 个 Query head 折叠进 BLOCK_M，
+        按 block_tables 从 physical block pool 流式读取负责的 KV 区间并执行 Online Softmax（不修改 KV pool）：
+        - IS_SPLIT_KV=False：就地写最终结果到 output[seq_idx, head_indices, :]；
+        - IS_SPLIT_KV=True：有效分段就地写 float32 分段输出与 base-2 LSE 到 partial_out / partial_lse，
+          供 _paged_flash_decode_reduce_kernel 合并（超界分段直接早退不写入）。
+        """
+        seq_idx = tl.program_id(0)
+        kv_head_idx = tl.program_id(1)
+        split_idx = tl.program_id(2)
+
+        context_len = tl.load(context_lens + seq_idx).to(tl.int32)
+        if IS_SPLIT_KV:
+            kv_start = split_idx * split_kv_len
+            # 短请求不覆盖高编号 split 时直接早退（reduce 阶段用同样条件跳过该 split）。
+            if kv_start >= context_len:
+                return
+            kv_end = tl.minimum(context_len, kv_start + split_kv_len)
+        else:
+            kv_start = 0
+            kv_end = context_len
+
+        # 将同属 kv_head_idx 的 NUM_KV_GROUPS 个 Query head 折叠进 M 维（BLOCK_M >= 16 对齐 tl.dot）。
+        group_offsets = tl.arange(0, BLOCK_M)
+        dim_offsets = tl.arange(0, HEAD_DIM)
+        is_head_in_bounds = group_offsets < NUM_KV_GROUPS
+        head_indices = kv_head_idx * NUM_KV_GROUPS + group_offsets
+
+        query_tile = tl.load(
+            query
+            + seq_idx * stride_qs
+            + head_indices[:, None] * stride_qh
+            + dim_offsets[None, :],
+            mask=is_head_in_bounds[:, None],
+            other=0.0,
+        )
+
+        row_max = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
+        row_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+        block_table_base = block_tables + seq_idx * stride_bt_s
+
+        for key_start in range(kv_start, kv_end, BLOCK_N):
+            key_offsets = key_start + tl.arange(0, BLOCK_N)
+            is_key_in_bounds = key_offsets < kv_end
+
+            logical_block_idx = key_offsets // block_size
+            block_offset = (key_offsets % block_size).to(tl.int64)
+            physical_block_id = tl.load(
+                block_table_base + logical_block_idx,
+                mask=is_key_in_bounds,
+                other=0,
+            ).to(tl.int64)
+
+            kv_slot_offsets = (
+                physical_block_id * stride_kv_b
+                + block_offset * stride_kv_o
+                + kv_head_idx * stride_kv_h
+            )
+            key_tile = tl.load(
+                key_pool + kv_slot_offsets[None, :] + dim_offsets[:, None],
+                mask=is_key_in_bounds[None, :],
+                other=0.0,
+            )
+            scores = (
+                tl.dot(query_tile, key_tile, input_precision=INPUT_PRECISION)
+                * softmax_scale_log2
+            )
+            scores = tl.where(is_key_in_bounds[None, :], scores, float("-inf"))
+
+            new_row_max = tl.maximum(row_max, tl.max(scores, axis=1))
+            safe_row_max = tl.where(new_row_max == float("-inf"), 0.0, new_row_max)
+            correction = tl.exp2(row_max - safe_row_max)
+            probabilities = tl.exp2(scores - safe_row_max[:, None])
+            row_sum = row_sum * correction + tl.sum(probabilities, axis=1)
+
+            value_tile = tl.load(
+                value_pool + kv_slot_offsets[:, None] + dim_offsets[None, :],
+                mask=is_key_in_bounds[:, None],
+                other=0.0,
+            )
+            accumulator = accumulator * correction[:, None] + tl.dot(
+                probabilities.to(value_tile.dtype),
+                value_tile,
+                input_precision=INPUT_PRECISION,
+            )
+            row_max = new_row_max
+
+        normalized = accumulator / row_sum[:, None]
+        if IS_SPLIT_KV:
+            # 记录以 2 为底的 Log-Sum-Exp（与 exp2 配套），供二阶段 reduce 按权重合并各分段。
+            lse = row_max + tl.log2(row_sum)
+            tl.store(
+                partial_lse
+                + seq_idx * stride_lse_s
+                + head_indices * stride_lse_h
+                + split_idx,
+                lse,
+                mask=is_head_in_bounds,
+            )
+            tl.store(
+                partial_out
+                + seq_idx * stride_po_s
+                + head_indices[:, None] * stride_po_h
+                + split_idx * stride_po_k
+                + dim_offsets[None, :],
+                normalized,
+                mask=is_head_in_bounds[:, None],
+            )
+        else:
+            tl.store(
+                output
+                + seq_idx * stride_os
+                + head_indices[:, None] * stride_oh
+                + dim_offsets[None, :],
+                normalized.to(output.dtype.element_ty),
+                mask=is_head_in_bounds[:, None],
+            )
+
+    @triton.jit
+    def _paged_flash_decode_reduce_kernel(
+        partial_out,
+        partial_lse,
+        context_lens,
+        output,
+        stride_po_s,
+        stride_po_h,
+        stride_po_k,
+        stride_lse_s,
+        stride_lse_h,
+        stride_os,
+        stride_oh,
+        num_splits,
+        split_kv_len,
+        HEAD_DIM: tl.constexpr,
+    ):
+        """Split-KV Decode 二阶段归约：合并各分段 float32 输出与 base-2 LSE。"""
+        seq_idx = tl.program_id(0)
+        head_idx = tl.program_id(1)
+        context_len = tl.load(context_lens + seq_idx).to(tl.int32)
+        dim_offsets = tl.arange(0, HEAD_DIM)
+
+        max_lse = float("-inf")
+        sum_exp = 0.0
+        accumulator = tl.zeros((HEAD_DIM,), dtype=tl.float32)
+
+        lse_base = partial_lse + seq_idx * stride_lse_s + head_idx * stride_lse_h
+        po_base = partial_out + seq_idx * stride_po_s + head_idx * stride_po_h
+        # Online LSE 归约：O = sum_i(exp2(lse_i - m) * O_i) / sum_i(exp2(lse_i - m))。
+        for split_idx in range(0, num_splits):
+            if split_idx * split_kv_len < context_len:
+                split_lse = tl.load(lse_base + split_idx)
+                split_out = tl.load(po_base + split_idx * stride_po_k + dim_offsets)
+                new_max = tl.maximum(max_lse, split_lse)
+                alpha = tl.exp2(max_lse - new_max)
+                beta = tl.exp2(split_lse - new_max)
+                sum_exp = sum_exp * alpha + beta
+                accumulator = accumulator * alpha + split_out * beta
+                max_lse = new_max
+
+        normalized = accumulator / sum_exp
+        tl.store(
+            output + seq_idx * stride_os + head_idx * stride_oh + dim_offsets,
+            normalized.to(output.dtype.element_ty),
+        )
+
+
+def _validate_inputs(
+    query: torch.Tensor,
+    key_pool: torch.Tensor,
+    value_pool: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_query_len: int,
+) -> None:
+    """Paged 算子 API 边界校验（纯 Python 元数据检查，零 Host-Device 同步）。"""
+    _require_triton()
+    if not query.is_cuda:
+        raise RuntimeError("FlashAttention backend 只支持 CUDA Tensor")
+    if query.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(f"FlashAttention 不支持 dtype={query.dtype}")
+    if key_pool.dtype != query.dtype or value_pool.dtype != query.dtype:
+        raise ValueError("Q 与 KV pool dtype 必须一致")
+    if query.ndim != 3:
+        raise ValueError("Paged query 必须是 [num_tokens, num_heads, head_dim]")
+    if key_pool.ndim != 4 or key_pool.shape != value_pool.shape:
+        raise ValueError(
+            "key_pool / value_pool 必须是同形状的 [num_blocks, block_size, num_kv_heads, head_dim]"
+        )
+    _, num_heads, head_dim = query.shape
+    num_kv_heads = key_pool.shape[2]
+    if key_pool.shape[3] != head_dim:
+        raise ValueError("Q 与 KV pool 的 head_dim 必须一致")
+    if num_heads % num_kv_heads != 0:
+        raise ValueError("Query 头数必须能被 KV 头数整除")
+    if head_dim < 16 or head_dim & (head_dim - 1):
+        raise ValueError(f"head_dim 必须是不小于 16 的 2 的幂，实际为 {head_dim}")
+    if query.stride(-1) != 1 or key_pool.stride(-1) != 1 or value_pool.stride(-1) != 1:
+        raise ValueError("Q 与 KV pool 末维必须连续")
+    if key_pool.stride() != value_pool.stride():
+        raise ValueError("key_pool 与 value_pool 的内存 stride 必须一致")
+    num_seqs = context_lens.shape[0]
+    if tuple(query_start_loc.shape) != (num_seqs + 1,):
+        raise ValueError("query_start_loc 形状应为 [num_seqs + 1]")
+    if block_tables.ndim != 2 or block_tables.shape[0] != num_seqs:
+        raise ValueError("block_tables 形状应为 [num_seqs, max_blocks]")
+    if block_tables.stride(-1) != 1:
+        raise ValueError("block_tables 末维必须连续")
+    if max_query_len < 1:
+        raise ValueError("max_query_len 必须大于 0")
+
+
+def _select_varlen_block_sizes(
+    max_query_len: int, dtype: torch.dtype
+) -> tuple[int, int, int, int]:
+    """按单请求最大 Query 长度与 dtype 选取 Varlen Kernel 的 (BLOCK_M, BLOCK_N, num_warps, num_stages)。
+
+    max_query_len <= 16 时用 tl.dot 允许的最小 BLOCK_M=16；float32 Tile 字节数翻倍，缩小 Tile 以控制共享内存。
+    """
+    if max_query_len <= 16:
+        return (16, 64, 4, 2) if dtype != torch.float32 else (16, 32, 4, 2)
+    if dtype == torch.float32:
+        return 32, 32, 4, 2
+    return 64, 64, 4, 2
+
+
+def paged_flash_attention_forward(
+    query: torch.Tensor,
+    key_pool: torch.Tensor,
+    value_pool: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    max_query_len: int,
+    softmax_scale: float | None = None,
+) -> torch.Tensor:
+    """直接基于 physical block pool 执行 Paged FlashAttention（Prefill / Chunked Prefill / Decode）。
+
+    query:           [num_tokens, num_heads, head_dim],                 model_dtype, contiguous
+    key_pool:        [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype, contiguous
+    value_pool:      [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype, contiguous
+    query_start_loc: [num_seqs + 1],                                    long, contiguous
+    block_tables:    [num_seqs, max_blocks],                            long, contiguous
+    context_lens:    [num_seqs],                                        long, contiguous
+    max_query_len:   单请求最大 Query 长度（1 时走 GQA 头折叠 + Split-KV Decode 通路）
+
+    Returns:
+        output: [num_tokens, num_heads, head_dim], model_dtype, contiguous
+    """
+    _validate_inputs(
+        query,
+        key_pool,
+        value_pool,
+        query_start_loc,
+        block_tables,
+        context_lens,
+        max_query_len,
+    )
+    assert triton is not None
+    num_tokens, num_heads, head_dim = query.shape
+    block_size = key_pool.shape[1]
+    num_kv_heads = key_pool.shape[2]
+    num_kv_groups = num_heads // num_kv_heads
+    num_seqs, max_blocks = block_tables.shape
+    # exp2 比 exp 更贴合 GPU SFU：把自然指数的 scale 换底到以 2 为底。
+    scale_log2 = (head_dim**-0.5 if softmax_scale is None else softmax_scale) * math.log2(
+        math.e
+    )
+    # float32 禁用 TF32，保证 float32 Parity 的 IEEE 精度；16 位输入走 Tensor Core 原生精度。
+    input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
+
+    output = torch.empty(
+        (num_tokens, num_heads, head_dim), dtype=query.dtype, device=query.device
+    )
+
+    if max_query_len == 1:
+        block_m = max(16, triton.next_power_of_2(num_kv_groups))
+        block_n = 32 if query.dtype == torch.float32 else 64
+        max_context_capacity = max_blocks * block_size
+        base_ctas = num_seqs * num_kv_heads
+        # 小并发长上下文 Decode 下沿 KV 维切分并行归约以打满 GPU SM；大并发或短序列保持单 pass 零归约开销。
+        if base_ctas < 64 and max_context_capacity >= 256:
+            target_splits = min(8, max_context_capacity // 256)
+            split_kv_len = (
+                triton.cdiv(triton.cdiv(max_context_capacity, target_splits), block_n)
+                * block_n
+            )
+            num_splits = triton.cdiv(max_context_capacity, split_kv_len)
+        else:
+            num_splits = 1
+            split_kv_len = max_context_capacity
+
+        is_split_kv = num_splits > 1
+        if is_split_kv:
+            partial_out = torch.empty(
+                (num_seqs, num_heads, num_splits, head_dim),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            partial_lse = torch.empty(
+                (num_seqs, num_heads, num_splits),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            po_strides = (
+                partial_out.stride(0),
+                partial_out.stride(1),
+                partial_out.stride(2),
+            )
+            lse_strides = (partial_lse.stride(0), partial_lse.stride(1))
+        else:
+            partial_out = output
+            partial_lse = output
+            po_strides = (0, 0, 0)
+            lse_strides = (0, 0)
+
+        _paged_flash_decode_gqa_kernel[(num_seqs, num_kv_heads, num_splits)](
+            query,
+            key_pool,
+            value_pool,
+            block_tables,
+            context_lens,
+            output,
+            partial_out,
+            partial_lse,
+            query.stride(0),
+            query.stride(1),
+            key_pool.stride(0),
+            key_pool.stride(1),
+            key_pool.stride(2),
+            block_tables.stride(0),
+            output.stride(0),
+            output.stride(1),
+            *po_strides,
+            *lse_strides,
+            block_size,
+            split_kv_len,
+            scale_log2,
+            NUM_KV_GROUPS=num_kv_groups,
+            HEAD_DIM=head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            IS_SPLIT_KV=is_split_kv,
+            INPUT_PRECISION=input_precision,
+            num_warps=4,
+            num_stages=2,
+        )
+        if is_split_kv:
+            _paged_flash_decode_reduce_kernel[(num_seqs, num_heads)](
+                partial_out,
+                partial_lse,
+                context_lens,
+                output,
+                *po_strides,
+                *lse_strides,
+                output.stride(0),
+                output.stride(1),
+                num_splits,
+                split_kv_len,
+                HEAD_DIM=head_dim,
+                num_warps=2,
+            )
+        return output
+
+    block_m, block_n, num_warps, num_stages = _select_varlen_block_sizes(
+        max_query_len, query.dtype
+    )
+    grid = (triton.cdiv(max_query_len, block_m), num_seqs * num_heads)
+    _paged_flash_varlen_kernel[grid](
+        query,
+        key_pool,
+        value_pool,
+        query_start_loc,
+        block_tables,
+        context_lens,
+        output,
+        query.stride(0),
+        query.stride(1),
+        key_pool.stride(0),
+        key_pool.stride(1),
+        key_pool.stride(2),
+        block_tables.stride(0),
+        output.stride(0),
+        output.stride(1),
+        block_size,
+        scale_log2,
+        NUM_HEADS=num_heads,
+        NUM_KV_GROUPS=num_heads // num_kv_heads,
+        HEAD_DIM=head_dim,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        INPUT_PRECISION=input_precision,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return output
+
+
+@dataclass(frozen=True)
+class PagedFlashAttentionContext(AttentionContext):
+    """PagedFlashAttentionBackend 单次前向跨层共享的上下文（直接持有物理寻址元数据）。"""
+
+    query_start_loc: torch.Tensor
+    max_query_len: int
+    block_tables: torch.Tensor
+    context_lens: torch.Tensor
+
+
+class PagedFlashAttentionBackend(PagedAttentionBackend[PagedFlashAttentionContext]):
+    """Triton Paged FlashAttention backend：直接按 block_tables 寻址 physical block pool。"""
+
+    kind = "flash"
+
+    def __init__(self) -> None:
+        _require_triton()
+
+    def prepare_context(
+        self,
+        query_start_loc: torch.Tensor,
+        block_tables: torch.Tensor,
+        context_lens: torch.Tensor,
+        max_query_len: int,
+    ) -> PagedFlashAttentionContext:
+        return PagedFlashAttentionContext(
+            query_start_loc=query_start_loc,
+            max_query_len=max_query_len,
+            block_tables=block_tables,
+            context_lens=context_lens,
+        )
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        kv_pool: PastKeyValue,
+        attn_context: PagedFlashAttentionContext,
+        scaling: float,
+    ) -> torch.Tensor:
+        """query: [num_tokens, num_heads, head_dim]；kv_pool: ([num_blocks, block_size, num_kv_heads, head_dim], ...)。
+
+        Returns: [1, num_tokens, num_heads * head_dim], model_dtype, contiguous
+        """
+        num_tokens = query.shape[0]
+        key_pool, value_pool = kv_pool
+        output = paged_flash_attention_forward(
+            query,
+            key_pool,
+            value_pool,
+            attn_context.query_start_loc,
+            attn_context.block_tables,
+            attn_context.context_lens,
+            attn_context.max_query_len,
+            softmax_scale=scaling,
+        )
+        # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为 [1, num_tokens, num_heads * head_dim]，零拷贝。
+        return output.view(1, num_tokens, -1)
+
+
+__all__ = [
+    "PagedFlashAttentionBackend",
+    "PagedFlashAttentionContext",
+    "paged_flash_attention_forward",
+]

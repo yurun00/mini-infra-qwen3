@@ -26,11 +26,16 @@ def _compare_cache_step_by_step(model, input_ids, max_new_tokens, eos_token_id):
         # baseline 路径：全量历史重新计算，attn_metadata=None 即不使用 Cache
         baseline_logits, _ = model(generated_ids)
         # cached 路径：首步 attn_metadata=None 即 Prefill，其后用上一步返回的历史增量追加
-        attn_metadata = (
-            None
-            if past_key_values is None
-            else DenseAttentionMetadata(tuple(past_key_values))
-        )
+        if past_key_values is None:
+            attn_metadata = None
+        else:
+            past_len = past_key_values[0][0].shape[2]
+            attn_metadata = DenseAttentionMetadata(
+                attention_mask=torch.ones(
+                    (1, past_len + 1), dtype=torch.bool, device=cached_input.device
+                ),
+                past_key_values=tuple(past_key_values),
+            )
         cached_logits, past_key_values = model(cached_input, attn_metadata=attn_metadata)
 
         baseline_last = baseline_logits[:, -1, :]

@@ -76,7 +76,7 @@
 | block table | `block_tables` 张量 / `BaseKVCacheManager` / `KVCacheManager` / `NullKVCacheManager` | 请求级「logical block → physical block」映射，右侧以 null block（`0`）补齐；Dense 路径注入空对象 `NULL_KV_CACHE_MANAGER` 以消除调度侧判空 |
 | physical block / logical block / null block | `physical_block_id` / 逻辑块号 / `NULL_BLOCK_ID = 0` | 物理块 = 池内实际显存块；逻辑块 = 某请求的第 k 个块；null block = 永不分配、仅用于补齐寻址 |
 | row | `row_idx`（如 `PagedRunner` Prefill 散写行） | 单步前向临时 batch 张量的行号；与 batch slot（常驻并发位）不可混用 |
-| attention metadata | `Qwen3Model.forward` 的 `attn_metadata` / `DenseAttentionMetadata` / `PagedAttentionMetadata` | 模型前向的注意力寻址与存储描述符，按类型分派：`DenseAttentionMetadata.past_key_values` 承载逐层 dense 历史键值；`PagedAttentionMetadata` 承载 paged 寻址（`slot_mapping` / `block_tables` / `context_lens`）与逐层 physical block pool（`kv_pools`） |
+| attention metadata | `Qwen3Model.forward` 的 `attn_metadata` / `DenseAttentionMetadata` / `PagedAttentionMetadata` | 模型前向入口的注意力寻址与存储描述符（定义于 `model/qwen3.py`），按类型分派并由模型入口解包最小寻址/掩码参数传给 `prepare_context`：`DenseAttentionMetadata(attention_mask, past_key_values)` 承载 dense 可见性掩码与逐层历史键值（只读属性 `past_len` 由其派生）；`PagedAttentionMetadata` 承载 paged 寻址（`slot_mapping` / `query_start_loc` / `block_tables` / `context_lens`）与逐层 physical block pool（`kv_pools`） |
 | sampler | `worker/sampler.py` 的 `greedy_sample` | data plane 设备端贪心采样算子：只吃 logits 张量、吐 token 张量，不感知请求状态与计时 |
 | history mask | `DenseSlotCache.history_mask` | 标记各 batch slot 内历史 token 有效位置（右对齐）的布尔掩码 |
 | scheduler | `ArrivalQueue` / `WaitingQueue` / `RunningQueue` / `IterationScheduler` / `run_scheduler` | 调度器概念词统一小写；`Lockstep` 因对应 `LockstepState` / `LockstepRunner` 类保留大写 |
@@ -88,8 +88,7 @@
 | block hash | `BlockHash(hash_value, token_ids)`、`hash_block_tokens` | 满块的链式哈希（父块 `hash_value` + 本块 Token），覆盖从 Prompt 开头到本块的整段前缀 |
 | cached block | `KVCacheBlock.block_hash`、`BlockPool` | 已登记 block hash、可被多请求按 `ref_cnt` 共享的 physical block；`ref_cnt == 0` 时留在 free block queue 中（可命中、可惰性淘汰） |
 | computed blocks / prefix_cache_hit_tokens | `_get_computed_blocks` 返回值、`RequestState.prefix_cache_hit_tokens`、`SequenceOutput.prefix_cache_hit_tokens` | 新请求入场时命中的 cached block 前缀（至多 `(prompt_len - 1) // block_size` 块）及其 Token 数；Prefill 区间从 `prefix_cache_hit_tokens` 起算 |
-| attention backend | `AttentionBackend` / `AttentionInputs` / `AttentionBackendKind`（`eager` / `flash`）/ `EngineConfig.attention_backend` / `get_attn_backend` / `BaseModelRunner.attn_backend` | Attention 核心计算（QK^T -> mask -> softmax -> PV）的可替换无状态实现：`prepare_inputs` 每次前向一次产出跨层共享的 `AttentionInputs`、`forward` 逐层调用；与 KV Cache、batching、调度维度正交 |
-| causal padding mask | `CausalPaddingMask(key_valid, query_valid, causal_offset)` | backend 无关的「因果 + padding」可见性描述符：Query 行 q 可见 Key k 当且仅当 `key_valid[b, k]` 且 `k <= causal_offset + q`；eager 物化为加性 attn_bias，flash 在 Kernel 内按 Tile 现算 |
+| attention backend | `DenseAttentionBackend` / `PagedAttentionBackend` / `AttentionBackend` / `AttentionContext` / `AttentionBackendKind`（`eager` / `flash`）/ `EngineConfig.attention_backend` / `get_dense_attn_backend` / `get_paged_attn_backend` | Attention 核心计算（QK^T -> mask -> softmax -> PV）按 Dense 与 Paged 存储形态分离的可替换无状态实现，不依赖模型入口 metadata：`prepare_context` 每次前向接收最小寻址/掩码参数一次产出跨层共享的 `AttentionContext`、`forward` 逐层调用；与 KV Cache、batching、调度维度正交 |
 | control plane / data plane / compute plane | 分层图 ③④⑤ | 模块 `import torch` 且持有张量即 data plane；纯 CPU 决策即 control plane；纯张量算子计算即 compute plane |
 
 **命名与反混用红线**

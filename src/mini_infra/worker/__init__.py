@@ -2,15 +2,14 @@
 
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockCache
-from mini_infra.worker.paged_runner import PagedDecodeOutput, PagedRunner
+from mini_infra.worker.paged_runner import PagedRunner, PagedStepInputs, PagedStepOutput
 from mini_infra.worker.sampler import greedy_sample
-from mini_infra.worker.types import PrefillOutput
 
 __all__ = [
     "BaseModelRunner",
     "PagedBlockCache",
-    "PagedDecodeOutput",
     "PagedRunner",
-    "PrefillOutput",
+    "PagedStepInputs",
+    "PagedStepOutput",
     "greedy_sample",
 ]

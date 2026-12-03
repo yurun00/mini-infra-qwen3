@@ -1,6 +1,7 @@
-"""Paged KV Cache 专职执行器：Prefill（整段 Prompt 或 chunk）后散写 physical block pool，Decode 按 block table 寻址。
+"""Paged KV Cache 专职执行器：统一承载 Prefill、Chunked Prefill 与 Decode 的单次 H2D 组装及前向执行。
 
-只认 physical_block_id 与裸张量（block table 由 control plane 以 list[list[int]] 下发），不感知 request_id / 调度状态。
+只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[Sequence[int]] 下发），
+不感知 request_id / 调度状态；新 K/V 在模型层按 slot_mapping 就地写入 physical block pool。
 """
 
 from collections.abc import Sequence
@@ -9,165 +10,117 @@ from typing import NamedTuple
 import torch
 
 from mini_infra.device import StepTimer
-from mini_infra.model.qwen3 import (
-    DenseAttentionMetadata,
-    PagedAttentionMetadata,
-    PastKeyValue,
+from mini_infra.model.attention import (
+    AttentionBackendKind,
+    PagedAttentionBackend,
+    get_paged_attn_backend,
 )
+from mini_infra.model.qwen3 import PagedAttentionMetadata
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockCache
 from mini_infra.worker.sampler import greedy_sample
-from mini_infra.worker.types import PrefillOutput
 
 # 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于 block table 右侧补齐。
 _NULL_BLOCK_ID = 0
 
 
-class PagedDecodeOutput(NamedTuple):
-    """一步 Paged Decode 的产出：按输入行次序的下一个 Token ID 列表与模型耗时（ms）。"""
+class PagedStepInputs(NamedTuple):
+    """单步 Paged 前向已单次 H2D 上卡的打包输入（全部切片均为 contiguous 视图）。
+
+    input_ids:      [1, num_tokens], long, contiguous
+    position_ids:   [1, num_tokens], long, contiguous
+    metadata:       PagedAttentionMetadata（kv_pools 由 run_step 在前向前组装）
+    logits_indices: [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
+    """
+
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    metadata: PagedAttentionMetadata
+    logits_indices: torch.Tensor
+
+
+class PagedStepOutput(NamedTuple):
+    """单步 Paged 前向的产出（Prefill / Chunked Prefill / Decode 共用）。
+
+    next_tokens:     按 logits_indices 次序采样的下一个 Token ID 列表（长度为 num_sampled）
+    model_ms:        模型前向 + 就地写池 + 采样耗时（ms）
+    captured_logits: [num_sampled, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
+    """
 
     next_tokens: list[int]
     model_ms: float
+    captured_logits: torch.Tensor | None = None
 
 
-class PagedRunner(BaseModelRunner):
-    """Paged KV Cache 场景专职执行器：无状态，驱动 PagedBlockCache 完成 Prefill 落盘与 Decode。"""
+class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
+    """Paged KV Cache 场景专职执行器：无状态，统一驱动 Prefill / Chunked Prefill / Decode。
 
-    def run_prefill_chunk_step(
+    attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例（对标 vLLM GPUModelRunner 持有
+    attention backend），每次模型前向经 attn_backend= 透传给模型，模型本身不感知 backend 选择来源。
+    """
+
+    def _resolve_attn_backend(self, kind: AttentionBackendKind) -> PagedAttentionBackend:
+        return get_paged_attn_backend(kind)
+
+    def prepare_prefill_inputs(
         self,
         chunk_token_ids: Sequence[Sequence[int]],
         start_positions: Sequence[int],
         block_tables: Sequence[Sequence[int]],
-        block_cache: PagedBlockCache,
+        block_size: int,
         *,
-        should_capture_logits: bool = False,
-    ) -> PrefillOutput:
-        """对一批 Prompt 区间（整段 Prompt 或 chunk）做左 Padding Prefill，前序 chunk 的历史 K/V 经 block table 读回。
+        should_sample: Sequence[bool] | None = None,
+    ) -> PagedStepInputs:
+        """Host 侧批量组装一批 Prompt / chunk 的扁平输入并单次 H2D 上卡（不 sync、不计时）。
 
-        chunk 行 i 为 Prompt 位置 [start_positions[i], start_positions[i] + len(chunk_token_ids[i]))：
-        - input_ids / position_ids：chunk 部分左 Padding，真实 Token 的 position_ids 从 start_positions[i] 连续递增；
-        - 历史部分：block_tables[i] 前 ceil(start / block_size) 个 physical block 取自 block_cache，
-          右侧以 null block 补齐，attention_mask 只放行前 start 个位置，保证与整段 Prompt 一次性 Prefill 严格等价；
-        - 全部行 start 为 0 时无历史，与整段 Prompt 的 Prefill 走同一前向路径。
-
-        Host 侧把 input_ids / position_ids / start / chunk 长度 / 历史 block table 打包为 long 张量单次上卡（不 sync）。
-
-        block_tables[i]: 请求 i 的 physical_block_id 列表（至少覆盖历史部分，可已含本 chunk 的块）
-        next_tokens:     各行 chunk 末位 logits 的贪心 Token；仅 chunk 写满 Prompt 的行有意义
-        present_key_values: 逐层 (key, value) 均为 [B, H_kv, num_history_slots + padded_chunk_len, D]，
-                            各行本 chunk 的有效 Token 位于末尾 len(chunk_token_ids[i]) 个位置
-        last_logits:     [B, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
+        chunk_token_ids[i]: 请求 i 本步送入前向的真实 Token 序列（无 Padding，长度 >= 1）
+        start_positions[i]: 请求 i 本步首 Token 的逻辑位置（前序历史已写入 physical block pool）
+        block_tables[i]:    请求 i 的 physical_block_id 列表（须已覆盖 start_positions[i] + len(chunk)）
+        should_sample:      各请求是否需要采样末位 Token（None 时全部采样；Chunked Prefill 传 is_last 列表）
         """
-        block_size = block_cache.block_size
-        chunk_lens = [len(token_ids) for token_ids in chunk_token_ids]
-        padded_chunk_len = max(chunk_lens)
-        num_history_blocks = [
-            (start + block_size - 1) // block_size for start in start_positions
-        ]
-        max_history_blocks = max(num_history_blocks)
-        # Host 侧将每行异构元数据拍平为等宽整数行，合并为一次 H2D 后再切片视图，避免多次零碎上卡拷贝；
-        # 每行布局（L = padded_chunk_len）：[input_ids(L) | position_ids(L) | start, chunk_len | 历史 block table]。
-        rows = [
-            [self.pad_token_id] * (padded_chunk_len - chunk_len)
-            + list(token_ids)
-            + [0] * (padded_chunk_len - chunk_len)
-            + list(range(start, start + chunk_len))
-            + [start, chunk_len]
-            + list(table[:history_blocks])
-            + [_NULL_BLOCK_ID] * (max_history_blocks - history_blocks)
-            for token_ids, start, table, chunk_len, history_blocks in zip(
-                chunk_token_ids,
-                start_positions,
-                block_tables,
-                chunk_lens,
-                num_history_blocks,
-            )
-        ]
-        # [B, 2 * padded_chunk_len + 2 + max_history_blocks]，一次 H2D
-        packed = torch.tensor(rows, dtype=torch.long, device=self.device)
-        input_ids = packed[:, :padded_chunk_len]
-        position_ids = packed[:, padded_chunk_len : 2 * padded_chunk_len]
-        start_lens = packed[:, 2 * padded_chunk_len : 2 * padded_chunk_len + 1]
-        chunk_len_column = packed[:, 2 * padded_chunk_len + 1 : 2 * padded_chunk_len + 2]
-        history_block_ids = packed[:, 2 * padded_chunk_len + 2 :]
+        max_blocks = max(len(table) for table in block_tables)
+        flat_input_ids: list[int] = []
+        flat_positions: list[int] = []
+        flat_slots: list[int] = []
+        query_start_loc: list[int] = [0]
+        context_lens: list[int] = []
+        logits_indices: list[int] = []
+        flat_block_tables: list[int] = []
+        max_query_len = 0
 
-        chunk_positions = torch.arange(padded_chunk_len, device=self.device).unsqueeze(0)
-        # attention_mask 的 chunk 部分：[B, padded_chunk_len]，左 Padding 位为 False
-        attention_mask = chunk_positions >= padded_chunk_len - chunk_len_column
-        attn_metadata = None
-        with StepTimer(self.device) as timer:
-            if max_history_blocks:
-                history_positions = torch.arange(
-                    max_history_blocks * block_size, device=self.device
-                ).unsqueeze(0)
-                # [B, max_history_blocks * block_size + padded_chunk_len]，bool, contiguous
-                attention_mask = torch.cat(
-                    (history_positions < start_lens, attention_mask), dim=1
-                )
-                attn_metadata = DenseAttentionMetadata(
-                    past_key_values=block_cache.gather_blocks(history_block_ids)
-                )
-            logits, present_key_values = self.model(
-                input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                attn_metadata=attn_metadata,
-                attn_backend=self.attn_backend,
-            )
-            next_token, last_logits = greedy_sample(logits)
-        captured_logits = (
-            last_logits.to(device="cpu", dtype=torch.float32, copy=True)
-            if should_capture_logits
-            else None
-        )
-        return PrefillOutput(
-            next_tokens=next_token.squeeze(-1).tolist(),
-            present_key_values=tuple(present_key_values),
-            model_ms=timer.elapsed_ms,
-            last_logits=captured_logits,
-        )
-
-    def store_prefill(
-        self,
-        block_cache: PagedBlockCache,
-        present_key_values: Sequence[PastKeyValue],
-        block_tables: Sequence[Sequence[int]],
-        chunk_lens: Sequence[int],
-        start_positions: Sequence[int],
-    ) -> None:
-        """把 Prefill 产出的逐层 K/V 按各请求 block table 写入 physical block pool（不 sync、不计时，计时由调用方负责）。
-
-        block_tables[i] 为第 i 行请求已分配的 physical_block_id 列表（须覆盖本 chunk 的全部位置）；
-        present_key_values 各行有效 Token 位于 padded_len 维末尾 chunk_lens[i] 个位置，
-        写入请求的逻辑位置 start_positions[i] .. start_positions[i] + chunk_lens[i] - 1。
-        """
-        padded_length = present_key_values[0][0].shape[2]
-        block_size = block_cache.block_size
-        token_rows: list[int] = []
-        token_positions: list[int] = []
-        slots: list[int] = []
-        for row_idx, (block_table, chunk_len, start) in enumerate(
-            zip(block_tables, chunk_lens, start_positions)
+        for seq_idx, (token_ids, start, table) in enumerate(
+            zip(chunk_token_ids, start_positions, block_tables)
         ):
-            for token_idx in range(chunk_len):
-                position = start + token_idx
-                token_rows.append(row_idx)
-                token_positions.append(padded_length - chunk_len + token_idx)
-                slots.append(
-                    block_table[position // block_size] * block_size
-                    + position % block_size
+            chunk_len = len(token_ids)
+            if chunk_len > max_query_len:
+                max_query_len = chunk_len
+            flat_input_ids.extend(token_ids)
+            for token_offset in range(chunk_len):
+                pos = start + token_offset
+                flat_positions.append(pos)
+                flat_slots.append(
+                    table[pos // block_size] * block_size + pos % block_size
                 )
-        # 单次 H2D：[3, num_tokens]。
-        index_tensor = torch.tensor(
-            [token_rows, token_positions, slots],
-            dtype=torch.long,
-            device=self.device,
-        )
-        block_cache.write_prefill(
-            present_key_values,
-            token_rows=index_tensor[0],
-            token_positions=index_tensor[1],
-            slot_mapping=index_tensor[2],
+            end_loc = query_start_loc[-1] + chunk_len
+            query_start_loc.append(end_loc)
+            context_lens.append(start + chunk_len)
+            if should_sample is None or should_sample[seq_idx]:
+                logits_indices.append(end_loc - 1)
+            flat_block_tables.extend(table)
+            if len(table) < max_blocks:
+                flat_block_tables.extend([_NULL_BLOCK_ID] * (max_blocks - len(table)))
+
+        return self._pack_step_inputs(
+            flat_input_ids=flat_input_ids,
+            flat_positions=flat_positions,
+            flat_slots=flat_slots,
+            query_start_loc=query_start_loc,
+            context_lens=context_lens,
+            logits_indices=logits_indices,
+            flat_block_tables=flat_block_tables,
+            num_seqs=len(chunk_token_ids),
+            max_blocks=max_blocks,
+            max_query_len=max_query_len,
         )
 
     def prepare_decode_inputs(
@@ -176,66 +129,121 @@ class PagedRunner(BaseModelRunner):
         last_tokens: Sequence[int],
         positions: Sequence[int],
         block_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, PagedAttentionMetadata]:
-        """Host 侧批量组装单步 Decode 输入并单次上卡（纯组装，不 sync、不计时）。
-
-        只包含活跃请求（无 Padding 行）。block_tables 须已覆盖本步新 Token 的位置；positions[i] 为新 Token 的逻辑位置。
-
-        Returns:
-            input_ids:    [B, 1], long, non-contiguous 列切片视图
-            position_ids: [B, 1], long, non-contiguous 列切片视图
-            metadata:     PagedAttentionMetadata（slot_mapping [B], block_tables [B, max_blocks], context_lens [B]）
-        """
+    ) -> PagedStepInputs:
+        """Host 侧批量组装单步 Decode 输入并单次 H2D 上卡（每个活跃请求恰 1 个 Token，全部采样）。"""
+        num_seqs = len(block_tables)
         max_blocks = max(len(table) for table in block_tables)
-        # [B, 4 + max_blocks]
-        rows = [
-            [
-                token,
-                position,
-                table[position // block_size] * block_size + position % block_size,
-                position + 1,
-            ]
-            + list(table)
-            + [_NULL_BLOCK_ID] * (max_blocks - len(table))
-            for table, token, position in zip(block_tables, last_tokens, positions)
+        flat_slots = [
+            table[pos // block_size] * block_size + pos % block_size
+            for table, pos in zip(block_tables, positions)
         ]
-        packed = torch.tensor(rows, dtype=torch.long, device=self.device)
-        metadata = PagedAttentionMetadata(
-            slot_mapping=packed[:, 2],
-            block_tables=packed[:, 4:],
-            context_lens=packed[:, 3],
+        context_lens = [pos + 1 for pos in positions]
+        flat_block_tables: list[int] = []
+        for table in block_tables:
+            flat_block_tables.extend(table)
+            if len(table) < max_blocks:
+                flat_block_tables.extend([_NULL_BLOCK_ID] * (max_blocks - len(table)))
+
+        return self._pack_step_inputs(
+            flat_input_ids=last_tokens,
+            flat_positions=positions,
+            flat_slots=flat_slots,
+            query_start_loc=range(num_seqs + 1),
+            context_lens=context_lens,
+            logits_indices=range(num_seqs),
+            flat_block_tables=flat_block_tables,
+            num_seqs=num_seqs,
+            max_blocks=max_blocks,
+            max_query_len=1,
         )
-        return packed[:, 0:1], packed[:, 1:2], metadata
 
-    def run_decode_step(
+    def _pack_step_inputs(
         self,
-        input_ids: torch.Tensor,
-        position_ids: torch.Tensor,
-        metadata: PagedAttentionMetadata,
-        block_cache: PagedBlockCache,
-    ) -> PagedDecodeOutput:
-        """执行一步 Paged Decode 前向与采样（新 K/V 由模型就地写入 physical block pool，耗时由 StepTimer 当场结算）。
+        *,
+        flat_input_ids: Sequence[int],
+        flat_positions: Sequence[int],
+        flat_slots: Sequence[int],
+        query_start_loc: Sequence[int],
+        context_lens: Sequence[int],
+        logits_indices: Sequence[int],
+        flat_block_tables: Sequence[int],
+        num_seqs: int,
+        max_blocks: int,
+        max_query_len: int,
+    ) -> PagedStepInputs:
+        """将全部整数元数据拍平为一维连续 long 张量单次 H2D 上卡，再零拷贝切出 contiguous 视图。"""
+        num_tokens = len(flat_input_ids)
+        num_sampled = len(logits_indices)
+        packed = torch.tensor(
+            [
+                *flat_input_ids,
+                *flat_positions,
+                *flat_slots,
+                *query_start_loc,
+                *context_lens,
+                *logits_indices,
+                *flat_block_tables,
+            ],
+            dtype=torch.long,
+            device=self.device,
+        )
+        offset = 0
+        input_ids = packed[offset : (offset := offset + num_tokens)].view(1, num_tokens)
+        position_ids = packed[offset : (offset := offset + num_tokens)].view(
+            1, num_tokens
+        )
+        slot_mapping = packed[offset : (offset := offset + num_tokens)]
+        query_start_tensor = packed[offset : (offset := offset + num_seqs + 1)]
+        context_lens_tensor = packed[offset : (offset := offset + num_seqs)]
+        logits_indices_tensor = packed[offset : (offset := offset + num_sampled)]
+        block_tables_tensor = packed[offset:].view(num_seqs, max_blocks)
 
-        input_ids:    [B, 1], long, contiguous / 列切片视图
-        position_ids: [B, 1], long, contiguous / 列切片视图
-        metadata:     PagedAttentionMetadata（slot_mapping [B], block_tables [B, max_blocks], context_lens [B]）
-        """
+        metadata = PagedAttentionMetadata(
+            slot_mapping=slot_mapping,
+            query_start_loc=query_start_tensor,
+            max_query_len=max_query_len,
+            block_tables=block_tables_tensor,
+            context_lens=context_lens_tensor,
+        )
+        return PagedStepInputs(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            metadata=metadata,
+            logits_indices=logits_indices_tensor,
+        )
+
+    def run_step(
+        self,
+        inputs: PagedStepInputs,
+        block_cache: PagedBlockCache,
+        *,
+        should_capture_logits: bool = False,
+    ) -> PagedStepOutput:
+        """执行单步 Paged 前向（模型层内就地写入 physical block pool）与按需采样。"""
         with StepTimer(self.device) as timer:
-            attn_metadata = metadata._replace(kv_pools=tuple(block_cache.kv_pools))
+            attn_metadata = inputs.metadata._replace(kv_pools=tuple(block_cache.kv_pools))
             logits, _ = self.model(
-                input_ids,
-                position_ids=position_ids,
+                inputs.input_ids,
+                position_ids=inputs.position_ids,
                 attn_metadata=attn_metadata,
                 attn_backend=self.attn_backend,
+                logits_indices=inputs.logits_indices,
             )
-            next_token, _ = greedy_sample(logits)
-        return PagedDecodeOutput(
+            next_token, sampled_logits = greedy_sample(logits)
+        captured_logits = (
+            sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
+            if should_capture_logits
+            else None
+        )
+        return PagedStepOutput(
             next_tokens=next_token.squeeze(-1).tolist(),
             model_ms=timer.elapsed_ms,
+            captured_logits=captured_logits,
         )
 
 
 __all__ = [
-    "PagedDecodeOutput",
     "PagedRunner",
+    "PagedStepInputs",
+    "PagedStepOutput",
 ]

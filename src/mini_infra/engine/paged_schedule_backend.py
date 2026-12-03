@@ -88,46 +88,32 @@ class PagedScheduleBackend(ScheduleBackend):
         block_tables = [
             self.kv_cache_manager.block_table(c.state.request.request_idx) for c in chunks
         ]
-        start_positions = [c.start for c in chunks]
-        prefill_out = self.runner.run_prefill_chunk_step(
+        synchronize(self.device)
+        prepare_start = time.perf_counter()
+        step_inputs = self.runner.prepare_prefill_inputs(
             [c.state.request.token_ids[c.start : c.end] for c in chunks],
-            start_positions,
+            [c.start for c in chunks],
             block_tables,
+            self.block_size,
+            should_sample=[c.is_last for c in chunks],
+        )
+        synchronize(self.device)
+        cache_ms = (time.perf_counter() - prepare_start) * 1000
+
+        step_out = self.runner.run_step(
+            step_inputs,
             self.paged_block_cache,
             should_capture_logits=should_capture_first_token_logits,
         )
-        self.snapshot_tracker.record_stage("02_paged_prefill_forward_done")
-        synchronize(self.device)
-        cache_start = time.perf_counter()
-        self.runner.store_prefill(
-            self.paged_block_cache,
-            prefill_out.present_key_values,
-            block_tables,
-            [c.num_tokens for c in chunks],
-            start_positions,
-        )
-        synchronize(self.device)
-        cache_ms = (time.perf_counter() - cache_start) * 1000
-        self.snapshot_tracker.record_stage("03_paged_prefill_stored_dual_kv")
-        # 仅 Prompt 写满的 chunk 产出首个 Token；中间 chunk 的末位 logits 无意义
-        next_tokens = [
-            token for token, c in zip(prefill_out.next_tokens, chunks) if c.is_last
-        ]
+        self.snapshot_tracker.record_stage("02_paged_prefill_step")
         first_token_logits = (
-            [
-                prefill_out.last_logits[row_idx]
-                for row_idx, c in enumerate(chunks)
-                if c.is_last
-            ]
-            if prefill_out.last_logits is not None
+            list(step_out.captured_logits)
+            if step_out.captured_logits is not None
             else None
         )
-        model_ms = prefill_out.model_ms
-        del prefill_out
-        self.snapshot_tracker.record_stage("04_paged_prefill_cleaned")
         return ScheduleStepOutput(
-            next_tokens=next_tokens,
-            model_ms=model_ms,
+            next_tokens=step_out.next_tokens,
+            model_ms=step_out.model_ms,
             cache_ms=cache_ms,
             physical_batch_size=len(chunks),
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
@@ -144,7 +130,7 @@ class PagedScheduleBackend(ScheduleBackend):
         active_before = len(scheduled_requests)
         synchronize(self.device)
         prepare_start = time.perf_counter()
-        input_ids, position_ids, metadata = self.runner.prepare_decode_inputs(
+        step_inputs = self.runner.prepare_decode_inputs(
             [
                 self.kv_cache_manager.block_table(s.request.request_idx)
                 for s in scheduled_requests
@@ -155,13 +141,11 @@ class PagedScheduleBackend(ScheduleBackend):
         )
         synchronize(self.device)
         cache_ms = (time.perf_counter() - prepare_start) * 1000
-        decode_out = self.runner.run_decode_step(
-            input_ids, position_ids, metadata, self.paged_block_cache
-        )
-        self.snapshot_tracker.record_stage("05_paged_decode_step", dump=False)
+        step_out = self.runner.run_step(step_inputs, self.paged_block_cache)
+        self.snapshot_tracker.record_stage("03_paged_decode_step", dump=False)
         return ScheduleStepOutput(
-            next_tokens=decode_out.next_tokens,
-            model_ms=decode_out.model_ms,
+            next_tokens=step_out.next_tokens,
+            model_ms=step_out.model_ms,
             cache_ms=cache_ms,
             physical_batch_size=active_before,
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks

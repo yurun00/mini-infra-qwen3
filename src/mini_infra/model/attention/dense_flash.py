@@ -1,4 +1,4 @@
-"""Flash attention backend：Triton 手写 FlashAttention 前向 Kernel（inference-only）。
+"""Dense Flash attention backend：Triton 手写稠密 FlashAttention 前向 Kernel（inference-only）。
 
 每个 program 负责一个 (batch, query head, BLOCK_M 个 Query 行) Tile，按 BLOCK_N 分块流式读取 K/V，
 以 Online Softmax 维护每行的最大值 m、归一化和 l 与输出累加 acc（全部 float32）：
@@ -14,14 +14,14 @@
 
 相对 eager baseline 的结构性差异（对标 vLLM FLASH_ATTN backend）：
 - 原生 GQA：Query head h 直接读取 KV head h // num_kv_groups，不做 repeat_interleave 显存展开；
-- 任意 stride：K/V 只要求末维连续，Paged Decode 按 block table gather 出的 transpose 视图可直接消费，零 contiguous() 拷贝；
-- 因果 Tile 跳过：Query Tile 只遍历 k <= causal_offset + 本 Tile 末行 的 Key 分块（Full Prefill 约省一半计算）；
+- 任意 stride：K/V 只要求末维连续，transpose 视图可直接消费，零 contiguous() 拷贝；
+- 因果 Tile 跳过：Query Tile 只遍历 k <= past_len + 本 Tile 末行 的 Key 分块（Full Prefill 约省一半计算）；
 - 输出按 [batch, query_len, num_heads, head_dim] 布局直接写出，o_proj 前无需 transpose + contiguous 拷贝。
 
 实现边界：CUDA；bfloat16 / float16 / float32（float32 走 IEEE 精度 tl.dot，供 float32 Parity）；head_dim 为不小于 16
 的 2 的幂；forward-only；任意 batch / head / GQA 分组；Full Prefill、Q < K 的 Chunked Prefill 与 Decode；
-因果 Mask、尾 Tile Mask 与逐序列 padding Mask（key_valid / query_valid）。
-不含 backward、dropout、任意稠密 Mask、split-KV（Flash-Decoding）与直接按 block table 读取 physical block 的 Paged Kernel。
+因果 Mask、尾 Tile Mask 与逐序列 padding Mask（attention_mask）。
+不含 backward、dropout 与任意稠密 Mask（直接寻址 physical block pool 的 Paged Kernel 见 paged_flash.py）。
 """
 
 import math
@@ -37,9 +37,8 @@ except ImportError:  # CPU-only 环境不要求安装 Triton。
     tl = None  # type: ignore[assignment]
 
 from mini_infra.model.attention.backend import (
-    AttentionBackend,
-    AttentionInputs,
-    CausalPaddingMask,
+    AttentionContext,
+    DenseAttentionBackend,
 )
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -60,8 +59,7 @@ if triton is not None:
         query,
         key,
         value,
-        key_valid,
-        query_valid,
+        attention_mask,
         output,
         stride_qb,
         stride_qh,
@@ -72,14 +70,13 @@ if triton is not None:
         stride_vb,
         stride_vh,
         stride_vn,
-        stride_key_valid_b,
-        stride_query_valid_b,
+        stride_mask_b,
         stride_ob,
         stride_om,
         stride_oh,
         query_len,
         kv_len,
-        causal_offset,
+        past_len,
         softmax_scale_log2,
         NUM_HEADS: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
@@ -117,16 +114,16 @@ if triton is not None:
 
         key_base = key + batch_idx * stride_kb + kv_head_idx * stride_kh
         value_base = value + batch_idx * stride_vb + kv_head_idx * stride_vh
-        key_valid_base = key_valid + batch_idx * stride_key_valid_b
+        mask_base = attention_mask + batch_idx * stride_mask_b
 
-        # 因果 Tile 跳过：本 Tile 末行的全局位置为 causal_offset + (query_block_idx + 1) * BLOCK_M - 1，
+        # 因果 Tile 跳过：本 Tile 末行的全局位置为 past_len + (query_block_idx + 1) * BLOCK_M - 1，
         # 其后的 Key 分块对本 Tile 全部不可见，直接不读。
-        key_end = tl.minimum(kv_len, causal_offset + (query_block_idx + 1) * BLOCK_M)
+        key_end = tl.minimum(kv_len, past_len + (query_block_idx + 1) * BLOCK_M)
         for key_start in range(0, key_end, BLOCK_N):
             key_offsets = key_start + tl.arange(0, BLOCK_N)
             is_key_in_bounds = key_offsets < kv_len
             is_key_valid = tl.load(
-                key_valid_base + key_offsets, mask=is_key_in_bounds, other=0
+                mask_base + key_offsets, mask=is_key_in_bounds, other=0
             ).to(tl.int1)
             # key_tile 以转置形态加载：[HEAD_DIM, BLOCK_N]，供 tl.dot(query_tile, key_tile) 直接得到 Score Tile。
             key_tile = tl.load(
@@ -140,7 +137,7 @@ if triton is not None:
                 * softmax_scale_log2
             )
             is_allowed = is_key_valid[None, :] & (
-                key_offsets[None, :] <= causal_offset + query_offsets[:, None]
+                key_offsets[None, :] <= past_len + query_offsets[:, None]
             )
             scores = tl.where(is_allowed, scores, float("-inf"))
 
@@ -166,7 +163,7 @@ if triton is not None:
             row_max = new_row_max
 
         is_query_valid = tl.load(
-            query_valid + batch_idx * stride_query_valid_b + query_offsets,
+            mask_base + past_len + query_offsets,
             mask=is_query_in_bounds,
             other=0,
         ).to(tl.int1)
@@ -189,11 +186,10 @@ def _validate_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    key_valid: torch.Tensor,
-    query_valid: torch.Tensor,
-    causal_offset: int,
+    attention_mask: torch.Tensor,
+    past_len: int,
 ) -> None:
-    """算子 API 边界的形状 / dtype / 布局校验（纯 Python 元数据检查，零 Host-Device 同步）。"""
+    """稠密算子 API 边界的形状 / dtype / 布局校验（纯 Python 元数据检查，零 Host-Device 同步）。"""
     _require_triton()
     if not query.is_cuda:
         raise RuntimeError("FlashAttention backend 只支持 CUDA Tensor")
@@ -214,16 +210,19 @@ def _validate_inputs(
         raise ValueError(f"head_dim 必须是不小于 16 的 2 的幂，实际为 {head_dim}")
     if query.stride(-1) != 1 or key.stride(-1) != 1 or value.stride(-1) != 1:
         raise ValueError("Q/K/V 末维必须连续")
-    if key_valid.dtype != torch.bool or query_valid.dtype != torch.bool:
-        raise ValueError("key_valid / query_valid 必须是 bool Tensor")
-    if tuple(key_valid.shape) != (batch_size, key.shape[2]):
-        raise ValueError(f"key_valid 形状应为 {(batch_size, key.shape[2])}")
-    if tuple(query_valid.shape) != (batch_size, query_len):
-        raise ValueError(f"query_valid 形状应为 {(batch_size, query_len)}")
-    if key_valid.stride(-1) != 1 or query_valid.stride(-1) != 1:
-        raise ValueError("key_valid / query_valid 末维必须连续")
-    if causal_offset < 0:
-        raise ValueError("causal_offset 不能小于 0")
+    if past_len < 0:
+        raise ValueError("past_len 不能小于 0")
+    expected_kv_len = past_len + query_len
+    if key.shape[2] != expected_kv_len:
+        raise ValueError(
+            f"K/V 序列长度应等于 past_len + query_len ({expected_kv_len})，实际为 {key.shape[2]}"
+        )
+    if attention_mask.dtype != torch.bool:
+        raise ValueError("attention_mask 必须是 bool Tensor")
+    if tuple(attention_mask.shape) != (batch_size, expected_kv_len):
+        raise ValueError(f"attention_mask 形状应为 {(batch_size, expected_kv_len)}")
+    if attention_mask.stride(-1) != 1:
+        raise ValueError("attention_mask 末维必须连续")
 
 
 def _select_block_sizes(query_len: int, dtype: torch.dtype) -> tuple[int, int, int, int]:
@@ -242,26 +241,24 @@ def flash_attention_forward(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    key_valid: torch.Tensor,
-    query_valid: torch.Tensor,
-    causal_offset: int,
+    attention_mask: torch.Tensor,
+    past_len: int = 0,
     softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """执行手写 FlashAttention 前向。
+    """执行手写稠密 FlashAttention 前向。
 
-    query:         [batch_size, num_heads, query_len, head_dim],  model_dtype, 末维连续（任意 stride）
-    key / value:   [batch_size, num_kv_heads, kv_len, head_dim],  model_dtype, 末维连续（任意 stride，可为 transpose 视图）
-    key_valid:     [batch_size, kv_len],                          bool, 末维连续
-    query_valid:   [batch_size, query_len],                       bool, 末维连续
-    causal_offset: Query 第 0 行在 Key 序列中的位置偏移（Query 行 q 只可见 k <= causal_offset + q）
-    softmax_scale: Score 缩放系数，None 时为 1 / sqrt(head_dim)
+    query:          [batch_size, num_heads, query_len, head_dim],  model_dtype, 末维连续（任意 stride）
+    key / value:    [batch_size, num_kv_heads, kv_len, head_dim],  model_dtype, 末维连续（任意 stride，可为 transpose 视图）
+    attention_mask: [batch_size, past_len + query_len],            bool, 末维连续
+    past_len:       历史 K/V 序列长度，即 Query 第 0 行在 Key 序列中的位置偏移（Query 行 q 只可见 k <= past_len + q）
+    softmax_scale:  Score 缩放系数，None 时为 1 / sqrt(head_dim)
 
     Returns:
         output: [batch_size, num_heads, query_len, head_dim], model_dtype, non-contiguous
                 （底层为 contiguous 的 [batch_size, query_len, num_heads, head_dim] 缓冲的 transpose(1, 2) 视图；
                 padding Query 行输出为 0）
     """
-    _validate_inputs(query, key, value, key_valid, query_valid, causal_offset)
+    _validate_inputs(query, key, value, attention_mask, past_len)
     assert triton is not None
     batch_size, num_heads, query_len, head_dim = query.shape
     num_kv_heads, kv_len = key.shape[1], key.shape[2]
@@ -279,8 +276,7 @@ def flash_attention_forward(
         query,
         key,
         value,
-        key_valid,
-        query_valid,
+        attention_mask,
         output_buffer,
         query.stride(0),
         query.stride(1),
@@ -291,14 +287,13 @@ def flash_attention_forward(
         value.stride(0),
         value.stride(1),
         value.stride(2),
-        key_valid.stride(0),
-        query_valid.stride(0),
+        attention_mask.stride(0),
         output_buffer.stride(0),
         output_buffer.stride(1),
         output_buffer.stride(2),
         query_len,
         kv_len,
-        causal_offset,
+        past_len,
         # exp2 比 exp 更贴合 GPU SFU：把自然指数的 scale 换底到以 2 为底。
         scale * math.log2(math.e),
         NUM_HEADS=num_heads,
@@ -316,31 +311,37 @@ def flash_attention_forward(
 
 
 @dataclass(frozen=True)
-class FlashAttentionInputs(AttentionInputs):
-    """flash attention backend 单次前向共享的预计算输入（持有 CausalPaddingMask，Kernel 内按 Tile 现算）。"""
+class DenseFlashAttentionContext(AttentionContext):
+    """DenseFlashAttentionBackend 单次前向跨层共享的上下文（持有 attention_mask 与 past_len，Kernel 内按 Tile 现算）。"""
 
-    mask: CausalPaddingMask
+    attention_mask: torch.Tensor
+    past_len: int
 
 
-class FlashAttentionBackend(AttentionBackend[FlashAttentionInputs]):
-    """Triton FlashAttention backend：单步输入持有 CausalPaddingMask，不物化 4D Mask / Bias。"""
+class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionContext]):
+    """Triton 稠密 FlashAttention backend：不物化 4D Score / Probability / Bias 矩阵。"""
 
     kind = "flash"
 
     def __init__(self) -> None:
         _require_triton()
 
-    def prepare_inputs(
-        self, mask: CausalPaddingMask, dtype: torch.dtype
-    ) -> FlashAttentionInputs:
-        return FlashAttentionInputs(mask=mask)
+    def prepare_context(
+        self,
+        attention_mask: torch.Tensor,
+        past_len: int,
+    ) -> DenseFlashAttentionContext:
+        return DenseFlashAttentionContext(
+            attention_mask=attention_mask,
+            past_len=past_len,
+        )
 
     def forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        attn_inputs: FlashAttentionInputs,
+        attn_context: DenseFlashAttentionContext,
         scaling: float,
     ) -> torch.Tensor:
         """query: [batch_size, num_heads, query_len, head_dim]；key / value: [batch_size, num_kv_heads, kv_len, head_dim]。
@@ -348,14 +349,12 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionInputs]):
         Returns: [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
         """
         batch_size, _, query_len, _ = query.shape
-        mask = attn_inputs.mask
         output = flash_attention_forward(
             query,
             key,
             value,
-            mask.key_valid,
-            mask.query_valid,
-            mask.causal_offset,
+            attn_context.attention_mask,
+            attn_context.past_len,
             softmax_scale=scaling,
         )
         # transpose(1, 2) 还原为底层 contiguous 的 [batch_size, query_len, num_heads, head_dim]，
@@ -364,7 +363,7 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionInputs]):
 
 
 __all__ = [
-    "FlashAttentionBackend",
-    "FlashAttentionInputs",
+    "DenseFlashAttentionBackend",
+    "DenseFlashAttentionContext",
     "flash_attention_forward",
 ]
