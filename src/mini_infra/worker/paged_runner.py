@@ -1,17 +1,18 @@
-"""Paged KV Cache 专职执行器：统一承载 Prefill、Chunked Prefill 与 Decode 的单次 H2D 组装及前向执行。
+"""Paged KV Cache 专职执行器：统一承载 Prefill、Chunked Prefill、Decode 及混批的单次 H2D 组装与前向执行。
 
-只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[Sequence[int]] 下发），
+只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[int] 下发），
 不感知 request_id / 调度状态；新 K/V 在模型层按 slot_mapping 就地写入 physical block pool。
 Runner 只组装 backend 无关的 RawPagedAttentionMetadata，backend 专属 metadata 交由
 attn_backend.get_builder_cls() 给出的 PagedAttentionMetadataBuilder 构建（对标 vLLM V1 AttentionMetadataBuilder）。
 """
 
+import time
 from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
 
-from mini_infra.device import StepTimer
+from mini_infra.device import StepTimer, synchronize
 from mini_infra.model.attention import (
     AttentionBackendKind,
     PagedAttentionBackend,
@@ -26,13 +27,28 @@ from mini_infra.worker.sampler import greedy_sample
 _NULL_BLOCK_ID = 0
 
 
+class PagedSeqInput(NamedTuple):
+    """单步变长执行中单个序列的纯物理输入描述（Prefill / Chunked Prefill / Decode / 混批通用）。
+
+    token_ids:     本步送入前向的真实 Token 序列（无 Padding，长度 >= 1；Decode 为单元素）
+    start_pos:     首 Token 的逻辑位置（前序历史已写入 physical block pool；Decode 即 cache_length）
+    block_table:   该序列的 physical_block_id 序列（须已覆盖 start_pos + len(token_ids)）
+    should_sample: 是否在末位 Token 处计算 lm_head 并采样（中间 prefill chunk 为 False）
+    """
+
+    token_ids: Sequence[int]
+    start_pos: int
+    block_table: Sequence[int]
+    should_sample: bool = True
+
+
 class PagedStepInputs(NamedTuple):
     """单步 Paged 前向已单次 H2D 上卡的打包输入（全部切片均为 contiguous 视图）。
 
-    input_ids:            [1, num_tokens], long, contiguous
-    position_ids:         [1, num_tokens], long, contiguous
+    input_ids:         [1, num_tokens], long, contiguous
+    position_ids:      [1, num_tokens], long, contiguous
     raw_attn_metadata: RawPagedAttentionMetadata（backend 专属 metadata 由前向时的 builder 构建）
-    logits_indices:       [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
+    logits_indices:    [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
     """
 
     input_ids: torch.Tensor
@@ -42,26 +58,28 @@ class PagedStepInputs(NamedTuple):
 
 
 class PagedStepOutput(NamedTuple):
-    """单步 Paged 前向的产出（Prefill / Chunked Prefill / Decode 共用）。
+    """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / 混批共用）。
 
     next_tokens:     按 logits_indices 次序采样的下一个 Token ID 列表（长度为 num_sampled）
     model_ms:        模型前向 + 就地写池 + 采样耗时（ms）
+    prepare_ms:      Host 侧变长元数据组装 + 单次 H2D 耗时（ms）
     captured_logits: [num_sampled, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
     """
 
     next_tokens: list[int]
     model_ms: float
+    prepare_ms: float
     captured_logits: torch.Tensor | None = None
 
 
 class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
-    """Paged KV Cache 场景专职执行器：持有 physical block pool 生命周期，统一驱动 Prefill / Chunked Prefill / Decode。
+    """Paged KV Cache 场景专职执行器：持有 physical block pool 生命周期，统一驱动任意变长混批前向。
 
     - attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例（对标 vLLM GPUModelRunner 持有
       attention backend），并按 block_size 与模型 dtype 实例化配对的 attention metadata builder；
     - physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 在 data plane 分配并私有持有
       （对标 vLLM V1 GPUModelRunner.initialize_kv_cache），Engine 只下发块数等配置、不接触任何物理张量；
-    - 每次前向先由 builder 构建专属 metadata，再经 attn_metadata= / attn_backend= / kv_pools= 透传给模型。
+    - 单一入口 execute_model(seq_inputs) 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批。
     """
 
     def __init__(
@@ -107,23 +125,15 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
             )
         return self._block_cache
 
-    def prepare_prefill_inputs(
-        self,
-        chunk_token_ids: Sequence[Sequence[int]],
-        start_positions: Sequence[int],
-        block_tables: Sequence[Sequence[int]],
-        *,
-        should_sample: Sequence[bool] | None = None,
-    ) -> PagedStepInputs:
-        """Host 侧批量组装一批 Prompt / chunk 的扁平输入并单次 H2D 上卡（不 sync、不计时）。
+    def prepare_step_inputs(self, seq_inputs: Sequence[PagedSeqInput]) -> PagedStepInputs:
+        """Host 侧批量组装单步变长输入并单次 H2D 上卡（不 sync、不计时）。
 
-        chunk_token_ids[i]: 请求 i 本步送入前向的真实 Token 序列（无 Padding，长度 >= 1）
-        start_positions[i]: 请求 i 本步首 Token 的逻辑位置（前序历史已写入 physical block pool）
-        block_tables[i]:    请求 i 的 physical_block_id 列表（须已覆盖 start_positions[i] + len(chunk)）
-        should_sample:      各请求是否需要采样末位 Token（None 时全部采样；Chunked Prefill 传 is_last 列表）
+        统一承接 Prefill（q_len > 1）、Chunked Prefill、Decode（q_len == 1）及任意混批：
+        当全部序列均为单 Token 时 max_query_len == 1，下游自动命中 Decode 快路径。
         """
         block_size = self.block_size
-        max_blocks = max(len(table) for table in block_tables)
+        num_seqs = len(seq_inputs)
+        max_blocks = max(len(seq.block_table) for seq in seq_inputs)
         flat_input_ids: list[int] = []
         flat_positions: list[int] = []
         flat_slots: list[int] = []
@@ -133,27 +143,35 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         flat_block_tables: list[int] = []
         max_query_len = 0
 
-        for seq_idx, (token_ids, start, table) in enumerate(
-            zip(chunk_token_ids, start_positions, block_tables)
-        ):
-            chunk_len = len(token_ids)
-            if chunk_len > max_query_len:
-                max_query_len = chunk_len
-            flat_input_ids.extend(token_ids)
-            for token_offset in range(chunk_len):
-                pos = start + token_offset
-                flat_positions.append(pos)
+        for token_ids, start_pos, block_table, should_sample in seq_inputs:
+            query_len = len(token_ids)
+            if query_len > max_query_len:
+                max_query_len = query_len
+            if query_len == 1:
+                flat_input_ids.append(token_ids[0])
+                flat_positions.append(start_pos)
                 flat_slots.append(
-                    table[pos // block_size] * block_size + pos % block_size
+                    block_table[start_pos // block_size] * block_size
+                    + start_pos % block_size
                 )
-            end_loc = query_start_loc[-1] + chunk_len
+            else:
+                flat_input_ids.extend(token_ids)
+                for token_offset in range(query_len):
+                    pos = start_pos + token_offset
+                    flat_positions.append(pos)
+                    flat_slots.append(
+                        block_table[pos // block_size] * block_size + pos % block_size
+                    )
+            end_loc = query_start_loc[-1] + query_len
             query_start_loc.append(end_loc)
-            context_lens.append(start + chunk_len)
-            if should_sample is None or should_sample[seq_idx]:
+            context_lens.append(start_pos + query_len)
+            if should_sample:
                 logits_indices.append(end_loc - 1)
-            flat_block_tables.extend(table)
-            if len(table) < max_blocks:
-                flat_block_tables.extend([_NULL_BLOCK_ID] * (max_blocks - len(table)))
+            flat_block_tables.extend(block_table)
+            if len(block_table) < max_blocks:
+                flat_block_tables.extend(
+                    [_NULL_BLOCK_ID] * (max_blocks - len(block_table))
+                )
 
         return self._pack_step_inputs(
             flat_input_ids=flat_input_ids,
@@ -163,43 +181,9 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
             context_lens=context_lens,
             logits_indices=logits_indices,
             flat_block_tables=flat_block_tables,
-            num_seqs=len(chunk_token_ids),
-            max_blocks=max_blocks,
-            max_query_len=max_query_len,
-        )
-
-    def prepare_decode_inputs(
-        self,
-        block_tables: Sequence[Sequence[int]],
-        last_tokens: Sequence[int],
-        positions: Sequence[int],
-    ) -> PagedStepInputs:
-        """Host 侧批量组装单步 Decode 输入并单次 H2D 上卡（每个活跃请求恰 1 个 Token，全部采样）。"""
-        block_size = self.block_size
-        num_seqs = len(block_tables)
-        max_blocks = max(len(table) for table in block_tables)
-        flat_slots = [
-            table[pos // block_size] * block_size + pos % block_size
-            for table, pos in zip(block_tables, positions)
-        ]
-        context_lens = [pos + 1 for pos in positions]
-        flat_block_tables: list[int] = []
-        for table in block_tables:
-            flat_block_tables.extend(table)
-            if len(table) < max_blocks:
-                flat_block_tables.extend([_NULL_BLOCK_ID] * (max_blocks - len(table)))
-
-        return self._pack_step_inputs(
-            flat_input_ids=last_tokens,
-            flat_positions=positions,
-            flat_slots=flat_slots,
-            query_start_loc=range(num_seqs + 1),
-            context_lens=context_lens,
-            logits_indices=range(num_seqs),
-            flat_block_tables=flat_block_tables,
             num_seqs=num_seqs,
             max_blocks=max_blocks,
-            max_query_len=1,
+            max_query_len=max_query_len,
         )
 
     def _pack_step_inputs(
@@ -270,18 +254,25 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
             logits_indices=inputs.logits_indices,
         )
 
-    def run_step(
+    def execute_model(
         self,
-        inputs: PagedStepInputs,
+        seq_inputs: Sequence[PagedSeqInput],
         *,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
-        """执行单步 Paged 前向（模型层内就地写入 physical block pool）与按需采样。
+        """统一单步执行入口（对标 vLLM V1 GPUModelRunner.execute_model）：组装输入、前向写池与按需采样。
 
-        backend 专属 metadata 的构建计入 model_ms（与重构前 eager 首层懒物化 attn_bias 的计时口径一致）。
+        同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len == 1）；
+        prepare_ms 覆盖 Host 侧变长组装 + 单次 H2D，model_ms 覆盖 backend metadata 构建、前向与采样。
         """
+        synchronize(self.device)
+        prepare_start = time.perf_counter()
+        step_inputs = self.prepare_step_inputs(seq_inputs)
+        synchronize(self.device)
+        prepare_ms = (time.perf_counter() - prepare_start) * 1000.0
+
         with StepTimer(self.device) as timer:
-            logits = self.run_forward(inputs)
+            logits = self.run_forward(step_inputs)
             next_token, sampled_logits = greedy_sample(logits)
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
@@ -291,12 +282,14 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         return PagedStepOutput(
             next_tokens=next_token.squeeze(-1).tolist(),
             model_ms=timer.elapsed_ms,
+            prepare_ms=prepare_ms,
             captured_logits=captured_logits,
         )
 
 
 __all__ = [
     "PagedRunner",
+    "PagedSeqInput",
     "PagedStepInputs",
     "PagedStepOutput",
 ]

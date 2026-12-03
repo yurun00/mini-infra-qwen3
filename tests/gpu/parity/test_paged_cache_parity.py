@@ -123,3 +123,92 @@ def test_compare_paged_cache_scheduler_direct() -> None:
         assert len(res["paged"][str(bs)]["admission_trace"]) > 0
         assert "block_reuse_count" in res["paged"][str(bs)]
         assert res["paged"][str(bs)]["block_reuse_count"] >= 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
+@pytest.mark.parametrize("attention_backend", ["eager", "flash"])
+def test_mixed_prefill_and_decode_execute_model_gpu_parity(
+    attention_backend: str,
+) -> None:
+    """真实权重 CUDA float32：验证 PagedRunner.execute_model 在 eager/flash 下单步 P+D 混批与独立 Dense 等价。"""
+    from mini_infra.core import KVCacheManager
+    from mini_infra.model.attention import AttentionBackendKind
+    from mini_infra.verification.smoke import dense_eager_forward
+    from mini_infra.worker import PagedRunner, PagedSeqInput
+
+    backend_kind: AttentionBackendKind = (
+        "flash" if attention_backend == "flash" else "eager"
+    )
+    device = torch.device("cuda")
+    model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
+    tokenizer = Qwen3Tokenizer(model_dir)
+    model = load_model(model_dir, device=device, dtype=torch.float32)
+    model.eval()
+
+    prompt_0 = tokenizer.encode_chat_prompt("用一句话解释 KV Cache。")
+    prompt_1 = tokenizer.encode_chat_prompt(
+        "Explain chunked prefill and decode piggybacking in two short sentences."
+    )
+    prompt_2 = tokenizer.encode_chat_prompt("Explain block tables in one sentence.")
+    split_1 = len(prompt_1) // 2
+    split_2 = len(prompt_2) // 2
+
+    block_size = 16
+    manager = KVCacheManager(block_size=block_size, num_blocks=64)
+    runner = PagedRunner(model, block_size=block_size, attention_backend=backend_kind)
+    runner.initialize_kv_cache(num_blocks=64)
+
+    with torch.inference_mode():
+        # 预热：req 0 整段 Prefill，req 2 前半 chunk
+        assert manager.allocate_slots(0, len(prompt_0))
+        assert manager.allocate_slots(2, split_2)
+        warmup_out = runner.execute_model(
+            [
+                PagedSeqInput(prompt_0, 0, manager.block_table(0), should_sample=True),
+                PagedSeqInput(
+                    prompt_2[:split_2], 0, manager.block_table(2), should_sample=False
+                ),
+            ]
+        )
+        tok_0 = warmup_out.next_tokens[0]
+
+        # 单步真混批：req 0 (Decode, q_len=1) + req 1 (中间 chunk, 不采样) + req 2 (尾 chunk, 采样)
+        assert manager.allocate_slots(0, 1)
+        assert manager.allocate_slots(1, split_1)
+        assert manager.allocate_slots(2, len(prompt_2) - split_2)
+        mixed_out = runner.execute_model(
+            [
+                PagedSeqInput(
+                    (tok_0,), len(prompt_0), manager.block_table(0), should_sample=True
+                ),
+                PagedSeqInput(
+                    prompt_1[:split_1], 0, manager.block_table(1), should_sample=False
+                ),
+                PagedSeqInput(
+                    prompt_2[split_2:],
+                    split_2,
+                    manager.block_table(2),
+                    should_sample=True,
+                ),
+            ],
+            should_capture_logits=True,
+        )
+        assert mixed_out.captured_logits is not None
+        assert len(mixed_out.next_tokens) == 2
+
+        ref_0_logits, _ = dense_eager_forward(
+            model,
+            torch.tensor([prompt_0 + [tok_0]], dtype=torch.long, device=device),
+        )
+        ref_2_logits, _ = dense_eager_forward(
+            model,
+            torch.tensor([prompt_2], dtype=torch.long, device=device),
+        )
+        for sample_idx, ref_logits in enumerate(
+            (ref_0_logits[0, -1].cpu(), ref_2_logits[0, -1].cpu())
+        ):
+            max_err = (mixed_out.captured_logits[sample_idx] - ref_logits).abs().max()
+            assert max_err.item() <= 1e-4, (
+                f"backend={backend_kind} sample={sample_idx} max_err={max_err.item()}"
+            )
+            assert mixed_out.next_tokens[sample_idx] == int(ref_logits.argmax())

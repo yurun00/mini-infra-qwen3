@@ -33,7 +33,7 @@ sequenceDiagram
     E->>S: schedule(clock_ms)
     S-->>E: SchedulerOutput(phase, scheduled_requests, num_scheduled_tokens, is_oversize_prefill, prefill_chunks) | None
     alt output is not None
-        E->>R: prepare_*_inputs(...) + run_step(step_inputs)
+        E->>R: execute_model(seq_inputs)
         R-->>E: PagedStepOutput
         E->>S: update_from_output(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
         S-->>E: finished

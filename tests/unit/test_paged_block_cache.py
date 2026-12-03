@@ -9,7 +9,12 @@ import torch
 from mini_infra.core import KVCacheManager
 from mini_infra.model import PastKeyValue
 from mini_infra.verification.smoke import dense_eager_forward
-from mini_infra.worker import PagedBlockCache, PagedBlockPoolSpec, PagedRunner
+from mini_infra.worker import (
+    PagedBlockCache,
+    PagedBlockPoolSpec,
+    PagedRunner,
+    PagedSeqInput,
+)
 from mini_infra.worker.base_runner import _left_pad_sequences
 from mini_infra.worker.legacy import SlotRunner
 
@@ -91,11 +96,12 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
     runner = PagedRunner(model, BLOCK_SIZE)
     assert not hasattr(runner, "block_cache")
     assert not hasattr(runner, "kv_pools")
-    step_inputs = runner.prepare_prefill_inputs([[3, 5, 7]], [0], [[1]])
+    seq_inputs = [PagedSeqInput([3, 5, 7], 0, [1])]
+    step_inputs = runner.prepare_step_inputs(seq_inputs)
 
     for accessor in (
         lambda: runner.run_forward(step_inputs),
-        lambda: runner.run_step(step_inputs),
+        lambda: runner.execute_model(seq_inputs),
     ):
         with pytest.raises(RuntimeError, match="initialize_kv_cache"):
             accessor()
@@ -139,16 +145,16 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
     runner = make_paged_runner(model)
 
     with torch.inference_mode():
-        step_inputs = runner.prepare_prefill_inputs(
-            prompts,
-            [0, 0],
-            [manager.block_table(request_idx) for request_idx in range(len(prompts))],
-        )
+        seq_inputs = [
+            PagedSeqInput(prompt, 0, manager.block_table(request_idx))
+            for request_idx, prompt in enumerate(prompts)
+        ]
+        step_inputs = runner.prepare_step_inputs(seq_inputs)
         assert tuple(step_inputs.input_ids.shape) == (1, 9)
         assert step_inputs.input_ids.is_contiguous()
         assert step_inputs.raw_attn_metadata.slot_mapping.is_contiguous()
         assert step_inputs.logits_indices.tolist() == [5, 8]
-        runner.run_step(step_inputs)
+        runner.execute_model(seq_inputs)
 
     for request_idx, prompt in enumerate(prompts):
         reference = prefill_dense_reference(model, [prompt])
@@ -166,13 +172,14 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
         assert not runner._require_block_cache().kv_pools[0][0][block_id].any()
 
 
-def test_prepare_decode_inputs_builds_contiguous_flat_metadata(model):
+def test_prepare_step_inputs_builds_contiguous_flat_decode_metadata(model):
     runner = PagedRunner(model, BLOCK_SIZE)
     # 请求 A 位于位置 5（context 6，块 [9, 4]）；请求 B 位于位置 2（context 3，块 [7]）
-    decode_inputs = runner.prepare_decode_inputs(
-        block_tables=[[9, 4], [7]],
-        last_tokens=[11, 22],
-        positions=[5, 2],
+    decode_inputs = runner.prepare_step_inputs(
+        [
+            PagedSeqInput((11,), 5, [9, 4]),
+            PagedSeqInput((22,), 2, [7]),
+        ]
     )
 
     assert decode_inputs.input_ids.tolist() == [[11, 22]]
@@ -206,12 +213,12 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
         manager.allocate_slots(request_idx, len(prompt))
 
     with torch.inference_mode():
-        prefill_inputs = runner.prepare_prefill_inputs(
-            prompts,
-            [0] * len(prompts),
-            [manager.block_table(request_idx) for request_idx in range(len(prompts))],
+        runner.execute_model(
+            [
+                PagedSeqInput(prompt, 0, manager.block_table(request_idx))
+                for request_idx, prompt in enumerate(prompts)
+            ]
         )
-        runner.run_step(prefill_inputs)
 
     dense_caches = [prefill_dense_reference(model, [p]) for p in prompts]
     tokens = [[(i * 13 + 2) % 90 + 1] for i in range(len(prompts))]
@@ -221,10 +228,15 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
         for _ in range(steps):
             for request_idx in range(len(prompts)):
                 assert manager.allocate_slots(request_idx, 1)
-            decode_inputs = runner.prepare_decode_inputs(
-                [manager.block_table(request_idx) for request_idx in range(len(prompts))],
-                last_tokens=[t[-1] for t in tokens],
-                positions=lengths,
+            decode_inputs = runner.prepare_step_inputs(
+                [
+                    PagedSeqInput(
+                        (tokens[request_idx][-1],),
+                        lengths[request_idx],
+                        manager.block_table(request_idx),
+                    )
+                    for request_idx in range(len(prompts))
+                ]
             )
             paged_logits = runner.run_forward(decode_inputs)
 
@@ -269,15 +281,16 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
     ) -> torch.Tensor:
         target_manager.allocate_slots(request_idx, len(prompt))
         with torch.inference_mode():
-            prefill_in = target_runner.prepare_prefill_inputs(
-                [prompt], [0], [target_manager.block_table(request_idx)]
+            target_runner.execute_model(
+                [PagedSeqInput(prompt, 0, target_manager.block_table(request_idx))]
             )
-            target_runner.run_step(prefill_in)
             target_manager.allocate_slots(request_idx, 1)
-            decode_in = target_runner.prepare_decode_inputs(
-                [target_manager.block_table(request_idx)],
-                [7],
-                [len(prompt)],
+            decode_in = target_runner.prepare_step_inputs(
+                [
+                    PagedSeqInput(
+                        (7,), len(prompt), target_manager.block_table(request_idx)
+                    )
+                ]
             )
             return target_runner.run_forward(decode_in)
 
@@ -311,22 +324,21 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
         for round_idx, chunks in enumerate(rounds):
             for request_idx, start, end in chunks:
                 assert manager.allocate_slots(request_idx, end - start)
-            block_tables = [
-                manager.block_table(request_idx) for request_idx, _, _ in chunks
-            ]
-            starts = [start for _, start, _ in chunks]
             is_last_flags = [
                 end == len(prompts[request_idx]) for request_idx, _, end in chunks
             ]
-            step_inputs = runner.prepare_prefill_inputs(
-                [prompts[request_idx][start:end] for request_idx, start, end in chunks],
-                starts,
-                block_tables,
-                should_sample=is_last_flags,
-            )
+            seq_inputs = [
+                PagedSeqInput(
+                    prompts[request_idx][start:end],
+                    start,
+                    manager.block_table(request_idx),
+                    should_sample=is_last,
+                )
+                for (request_idx, start, end), is_last in zip(chunks, is_last_flags)
+            ]
             if round_idx == 0:
-                assert step_inputs.logits_indices.numel() == 0
-            step_out = runner.run_step(step_inputs, should_capture_logits=True)
+                assert runner.prepare_step_inputs(seq_inputs).logits_indices.numel() == 0
+            step_out = runner.execute_model(seq_inputs, should_capture_logits=True)
             if round_idx == 0:
                 assert step_out.next_tokens == []
                 assert step_out.captured_logits is not None
@@ -372,8 +384,13 @@ def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(model):
     block_tables = [[1, 2], [3]]
 
     with torch.inference_mode():
-        step_inputs = paged_runner.prepare_prefill_inputs(prompts, [0, 0], block_tables)
-        paged_out = paged_runner.run_step(step_inputs, should_capture_logits=True)
+        paged_out = paged_runner.execute_model(
+            [
+                PagedSeqInput(prompt, 0, block_table)
+                for prompt, block_table in zip(prompts, block_tables)
+            ],
+            should_capture_logits=True,
+        )
         whole_out = slot_runner.run_prefill_step(prompts, should_capture_logits=True)
 
     assert paged_out.next_tokens == whole_out.next_tokens
@@ -381,6 +398,173 @@ def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(model):
     torch.testing.assert_close(
         paged_out.captured_logits, whole_out.last_logits, atol=1e-5, rtol=1e-5
     )
+
+
+@pytest.mark.parametrize("block_size", [1, 3, 4, 16])
+def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_size):
+    """同一步 execute_model 混批：Decode（q_len=1）+ 中间/尾部 Prefill chunk（q_len>1）与独立 Dense 数值等价。"""
+    prompt_0 = [3, 5, 7, 9, 11]  # 已 prefill，混批步做 Decode
+    prompt_1 = [
+        17,
+        19,
+        23,
+        29,
+        31,
+        37,
+        41,
+    ]  # 混批步 1 跑中间 chunk [0:4]，步 2 跑尾 chunk [4:7]
+    prompt_2 = [
+        43,
+        47,
+        53,
+        59,
+        61,
+        67,
+    ]  # 预热 chunk [0:3]，混批步 1 跑尾 chunk [3:6]，步 2 做 Decode
+    prompt_3 = [71, 73]  # 已 prefill，混批步做 Decode
+
+    manager = KVCacheManager(block_size, num_blocks=64)
+    runner = make_paged_runner(model, num_blocks=64, block_size=block_size)
+
+    with torch.inference_mode():
+        # 预热阶段：req 0 / req 3 完成整段 Prefill，req 2 完成前半 chunk [0:3]
+        assert manager.allocate_slots(0, len(prompt_0))
+        assert manager.allocate_slots(2, 3)
+        assert manager.allocate_slots(3, len(prompt_3))
+        warmup_out = runner.execute_model(
+            [
+                PagedSeqInput(prompt_0, 0, manager.block_table(0), should_sample=True),
+                PagedSeqInput(
+                    prompt_2[:3], 0, manager.block_table(2), should_sample=False
+                ),
+                PagedSeqInput(prompt_3, 0, manager.block_table(3), should_sample=True),
+            ]
+        )
+        tok_0, tok_3 = warmup_out.next_tokens
+
+        # 混批步 1：req 0 (Decode) + req 1 (中间 chunk，不采样) + req 2 (尾 chunk，采样) + req 3 (Decode)
+        assert manager.allocate_slots(0, 1)
+        assert manager.allocate_slots(1, 4)
+        assert manager.allocate_slots(2, 3)
+        assert manager.allocate_slots(3, 1)
+        mixed_1_inputs = [
+            PagedSeqInput(
+                (tok_0,), len(prompt_0), manager.block_table(0), should_sample=True
+            ),
+            PagedSeqInput(prompt_1[:4], 0, manager.block_table(1), should_sample=False),
+            PagedSeqInput(prompt_2[3:], 3, manager.block_table(2), should_sample=True),
+            PagedSeqInput(
+                (tok_3,), len(prompt_3), manager.block_table(3), should_sample=True
+            ),
+        ]
+        packed_1 = runner.prepare_step_inputs(mixed_1_inputs)
+        assert packed_1.raw_attn_metadata.max_query_len == 4
+        assert packed_1.raw_attn_metadata.query_start_loc.tolist() == [0, 1, 5, 8, 9]
+        assert packed_1.logits_indices.tolist() == [0, 7, 8]
+        mixed_1_out = runner.execute_model(mixed_1_inputs, should_capture_logits=True)
+        assert mixed_1_out.prepare_ms >= 0.0 and mixed_1_out.model_ms >= 0.0
+        assert mixed_1_out.captured_logits is not None
+        assert tuple(mixed_1_out.captured_logits.shape) == (3, model.config.vocab_size)
+        tok_0_step2, tok_2, tok_3_step2 = mixed_1_out.next_tokens
+
+        # 对照独立 Dense 前向（混批步 1）
+        ref_0_logits, ref_0_kv = dense_eager_forward(
+            model, torch.tensor([prompt_0 + [tok_0]])
+        )
+        ref_2_logits, ref_2_kv = dense_eager_forward(model, torch.tensor([prompt_2]))
+        ref_3_logits, ref_3_kv = dense_eager_forward(
+            model, torch.tensor([prompt_3 + [tok_3]])
+        )
+        for sample_idx, ref_logits in enumerate(
+            (ref_0_logits[0, -1], ref_2_logits[0, -1], ref_3_logits[0, -1])
+        ):
+            torch.testing.assert_close(
+                mixed_1_out.captured_logits[sample_idx],
+                ref_logits,
+                atol=1e-4,
+                rtol=0,
+            )
+            assert mixed_1_out.next_tokens[sample_idx] == int(ref_logits.argmax())
+
+        # 混批步 2：req 1 完成尾 chunk [4:7]，同时 req 0 / req 2 / req 3 推进 Decode
+        assert manager.allocate_slots(0, 1)
+        assert manager.allocate_slots(1, 3)
+        assert manager.allocate_slots(2, 1)
+        assert manager.allocate_slots(3, 1)
+        mixed_2_out = runner.execute_model(
+            [
+                PagedSeqInput(
+                    (tok_0_step2,),
+                    len(prompt_0) + 1,
+                    manager.block_table(0),
+                    should_sample=True,
+                ),
+                PagedSeqInput(
+                    prompt_1[4:], 4, manager.block_table(1), should_sample=True
+                ),
+                PagedSeqInput(
+                    (tok_2,), len(prompt_2), manager.block_table(2), should_sample=True
+                ),
+                PagedSeqInput(
+                    (tok_3_step2,),
+                    len(prompt_3) + 1,
+                    manager.block_table(3),
+                    should_sample=True,
+                ),
+            ],
+            should_capture_logits=True,
+        )
+        assert mixed_2_out.captured_logits is not None
+
+        ref_0_logits_2, ref_0_kv_2 = dense_eager_forward(
+            model,
+            torch.tensor([[tok_0_step2]]),
+            position_ids=torch.tensor([[len(prompt_0) + 1]]),
+            past_key_values=ref_0_kv,
+        )
+        ref_1_logits, ref_1_kv = dense_eager_forward(model, torch.tensor([prompt_1]))
+        ref_2_logits_2, ref_2_kv_2 = dense_eager_forward(
+            model,
+            torch.tensor([[tok_2]]),
+            position_ids=torch.tensor([[len(prompt_2)]]),
+            past_key_values=ref_2_kv,
+        )
+        ref_3_logits_2, ref_3_kv_2 = dense_eager_forward(
+            model,
+            torch.tensor([[tok_3_step2]]),
+            position_ids=torch.tensor([[len(prompt_3) + 1]]),
+            past_key_values=ref_3_kv,
+        )
+        for sample_idx, ref_logits in enumerate(
+            (
+                ref_0_logits_2[0, -1],
+                ref_1_logits[0, -1],
+                ref_2_logits_2[0, -1],
+                ref_3_logits_2[0, -1],
+            )
+        ):
+            torch.testing.assert_close(
+                mixed_2_out.captured_logits[sample_idx],
+                ref_logits,
+                atol=1e-4,
+                rtol=0,
+            )
+            assert mixed_2_out.next_tokens[sample_idx] == int(ref_logits.argmax())
+
+    # 校验全部 4 个请求的完整物理 KV 与独立 Dense 参考严格一致
+    expected_kvs = (
+        (0, len(prompt_0) + 2, ref_0_kv_2),
+        (1, len(prompt_1), ref_1_kv),
+        (2, len(prompt_2) + 1, ref_2_kv_2),
+        (3, len(prompt_3) + 2, ref_3_kv_2),
+    )
+    for request_idx, length, ref_kv in expected_kvs:
+        for layer_idx, (ref_k, ref_v) in enumerate(ref_kv):
+            key, value = gather_request_kv(
+                runner, layer_idx, manager.block_table(request_idx), length
+            )
+            torch.testing.assert_close(key, ref_k[0], atol=1e-5, rtol=0)
+            torch.testing.assert_close(value, ref_v[0], atol=1e-5, rtol=0)
 
 
 def test_runtime_outside_worker_never_touches_paged_block_cache():

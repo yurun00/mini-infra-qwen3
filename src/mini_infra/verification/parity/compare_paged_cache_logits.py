@@ -20,7 +20,7 @@ from mini_infra.verification.parity._common import (
     prepare_cuda_model,
 )
 from mini_infra.verification.smoke import dense_eager_forward
-from mini_infra.worker import PagedRunner
+from mini_infra.worker import PagedRunner, PagedSeqInput
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -57,10 +57,8 @@ def compare_paged_prompt(
 
     runner = PagedRunner(model, block_size)
     runner.initialize_kv_cache(num_blocks)
-    prefill_inputs = runner.prepare_prefill_inputs(
-        chunk_token_ids=[token_ids],
-        start_positions=[0],
-        block_tables=[manager.block_table(0)],
+    prefill_inputs = runner.prepare_step_inputs(
+        [PagedSeqInput(token_ids, 0, manager.block_table(0))]
     )
     paged_prefill_logits = runner.run_forward(prefill_inputs)
 
@@ -81,10 +79,8 @@ def compare_paged_prompt(
         if not manager.allocate_slots(0, num_new_tokens=1):
             raise RuntimeError(f"步骤 {step + 1} 分配 Decode 物理块失败")
 
-        decode_inputs = runner.prepare_decode_inputs(
-            block_tables=[manager.block_table(0)],
-            last_tokens=[next_token],
-            positions=[position],
+        decode_inputs = runner.prepare_step_inputs(
+            [PagedSeqInput((next_token,), position, manager.block_table(0))]
         )
         paged_logits = runner.run_forward(decode_inputs)
 

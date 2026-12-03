@@ -39,7 +39,7 @@ from mini_infra.engine.metrics import (
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.profiling import MemorySnapshotTracker
-from mini_infra.worker import PagedRunner
+from mini_infra.worker import PagedRunner, PagedSeqInput
 
 __all__ = ["EngineCore"]
 
@@ -110,71 +110,59 @@ class EngineCore:
         *,
         should_capture_first_token_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput，经 PagedRunner 组装输入并执行前向。"""
+        """消费单步 SchedulerOutput，组装统一变长 PagedSeqInput 并经 PagedRunner.execute_model 执行。"""
         if output.phase is SchedulePhase.PREFILL:
-            chunks = output.prefill_chunks
-            block_tables = [
-                self.kv_cache_manager.block_table(c.state.request.request_idx)
-                for c in chunks
+            seq_inputs = [
+                PagedSeqInput(
+                    token_ids=c.state.request.token_ids[c.start : c.end],
+                    start_pos=c.start,
+                    block_table=self.kv_cache_manager.block_table(
+                        c.state.request.request_idx
+                    ),
+                    should_sample=c.is_last,
+                )
+                for c in output.prefill_chunks
             ]
-            synchronize(self.device)
-            prepare_start = time.perf_counter()
-            step_inputs = self.runner.prepare_prefill_inputs(
-                [c.state.request.token_ids[c.start : c.end] for c in chunks],
-                [c.start for c in chunks],
-                block_tables,
-                should_sample=[c.is_last for c in chunks],
+            accessed_kv_cache_tokens = sum(c.start for c in output.prefill_chunks)
+            should_capture = should_capture_first_token_logits
+        else:
+            seq_inputs = [
+                PagedSeqInput(
+                    token_ids=(s.generated[-1],),
+                    start_pos=s.cache_length,
+                    block_table=self.kv_cache_manager.block_table(s.request.request_idx),
+                    should_sample=True,
+                )
+                for s in output.scheduled_requests
+            ]
+            accessed_kv_cache_tokens = sum(
+                s.cache_length + 1 for s in output.scheduled_requests
             )
-            synchronize(self.device)
-            cache_ms = (time.perf_counter() - prepare_start) * 1000.0
+            should_capture = False
 
-            step_out = self.runner.run_step(
-                step_inputs,
-                should_capture_logits=should_capture_first_token_logits,
-            )
-            self.snapshot_tracker.record_stage("02_paged_prefill_step")
-            first_token_logits = (
-                list(step_out.captured_logits)
-                if step_out.captured_logits is not None
-                else None
-            )
-            return _StepExecution(
-                next_tokens=step_out.next_tokens,
-                model_ms=step_out.model_ms,
-                cache_ms=cache_ms,
-                physical_batch_size=len(chunks),
-                live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
-                * self.pool_spec.bytes_per_block,
-                kv_cache_pool_bytes=self.pool_spec.total_bytes,
-                accessed_kv_cache_tokens=sum(c.start for c in chunks),
-                first_token_logits=first_token_logits,
-            )
-
-        # Decode 阶段：为当前活跃请求组装单步增量输入并执行前向
-        scheduled_requests = output.scheduled_requests
-        synchronize(self.device)
-        prepare_start = time.perf_counter()
-        step_inputs = self.runner.prepare_decode_inputs(
-            [
-                self.kv_cache_manager.block_table(s.request.request_idx)
-                for s in scheduled_requests
-            ],
-            last_tokens=[s.generated[-1] for s in scheduled_requests],
-            positions=[s.cache_length for s in scheduled_requests],
+        step_out = self.runner.execute_model(
+            seq_inputs,
+            should_capture_logits=should_capture,
         )
-        synchronize(self.device)
-        cache_ms = (time.perf_counter() - prepare_start) * 1000.0
-        step_out = self.runner.run_step(step_inputs)
-        self.snapshot_tracker.record_stage("03_paged_decode_step", dump=False)
+        if output.phase is SchedulePhase.PREFILL:
+            self.snapshot_tracker.record_stage("02_paged_prefill_step")
+        else:
+            self.snapshot_tracker.record_stage("03_paged_decode_step", dump=False)
+        first_token_logits = (
+            list(step_out.captured_logits)
+            if step_out.captured_logits is not None
+            else None
+        )
         return _StepExecution(
             next_tokens=step_out.next_tokens,
             model_ms=step_out.model_ms,
-            cache_ms=cache_ms,
-            physical_batch_size=len(scheduled_requests),
+            cache_ms=step_out.prepare_ms,
+            physical_batch_size=len(seq_inputs),
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
             * self.pool_spec.bytes_per_block,
             kv_cache_pool_bytes=self.pool_spec.total_bytes,
-            accessed_kv_cache_tokens=sum(s.cache_length + 1 for s in scheduled_requests),
+            accessed_kv_cache_tokens=accessed_kv_cache_tokens,
+            first_token_logits=first_token_logits,
         )
 
     def _assert_idle_blocks_released(self) -> None:

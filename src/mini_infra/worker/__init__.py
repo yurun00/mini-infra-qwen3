@@ -2,7 +2,12 @@
 
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
-from mini_infra.worker.paged_runner import PagedRunner, PagedStepInputs, PagedStepOutput
+from mini_infra.worker.paged_runner import (
+    PagedRunner,
+    PagedSeqInput,
+    PagedStepInputs,
+    PagedStepOutput,
+)
 from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
@@ -10,6 +15,7 @@ __all__ = [
     "PagedBlockCache",
     "PagedBlockPoolSpec",
     "PagedRunner",
+    "PagedSeqInput",
     "PagedStepInputs",
     "PagedStepOutput",
     "greedy_sample",

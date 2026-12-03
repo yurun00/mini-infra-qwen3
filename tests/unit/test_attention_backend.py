@@ -32,7 +32,7 @@ from mini_infra.model.attention import (
     RawPagedAttentionMetadata,
 )
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import PagedBlockCache, PagedRunner
+from mini_infra.worker import PagedBlockCache, PagedRunner, PagedSeqInput
 from mini_infra.worker.legacy import LockstepRunner, SlotRunner
 
 
@@ -159,7 +159,7 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
         device=torch.device("cpu"),
     )
     runner = PagedRunner(model, 4)
-    step_inputs = runner.prepare_prefill_inputs([[1, 2, 3]], [0], [[1]])
+    step_inputs = runner.prepare_step_inputs([PagedSeqInput([1, 2, 3], 0, [1])])
     paged_meta = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
     # forward_paged 拒绝非 PagedAttentionBackend 及层数不匹配的 kv_pools。
     with pytest.raises(TypeError, match="PagedAttentionBackend"):

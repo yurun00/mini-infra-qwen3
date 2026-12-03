@@ -32,7 +32,7 @@ from mini_infra.model import (
     Qwen3ForCausalLM,
     RawDenseAttentionMetadata,
 )
-from mini_infra.worker import PagedRunner
+from mini_infra.worker import PagedRunner, PagedSeqInput
 from mini_infra.worker.base_runner import _left_pad_sequences
 
 
@@ -414,8 +414,7 @@ def check_paged_kv_cache(model):
     old_block_ids = list(manager.block_table(0))
     assert len(old_block_ids) == 2
     assert manager.num_used_blocks * block_size == 8
-    prefill_inputs = runner.prepare_prefill_inputs([prompt_0], [0], [old_block_ids])
-    runner.run_step(prefill_inputs)
+    runner.execute_model([PagedSeqInput(prompt_0, 0, old_block_ids)])
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
         # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
@@ -436,18 +435,15 @@ def check_paged_kv_cache(model):
     # 2. Decode 单步追加寻址与就地写池（位置 6 -> 写入第 2 个 physical block 的 offset 2）
     assert manager.allocate_slots(0, 1)
     assert len(manager.block_table(0)) == 2
-    decode_inputs = runner.prepare_decode_inputs(
-        block_tables=[manager.block_table(0)],
-        last_tokens=[7],
-        positions=[6],
-    )
+    decode_seq = [PagedSeqInput((7,), 6, manager.block_table(0))]
+    decode_inputs = runner.prepare_step_inputs(decode_seq)
     assert decode_inputs.input_ids.tolist() == [[7]]
     assert decode_inputs.position_ids.tolist() == [[6]]
     assert decode_inputs.raw_attn_metadata.slot_mapping.tolist() == [
         old_block_ids[1] * block_size + 2
     ]
     assert decode_inputs.raw_attn_metadata.context_lens.tolist() == [7]
-    runner.run_step(decode_inputs)
+    runner.execute_model(decode_seq)
 
     # 3. 释放请求 0 并验证 free block queue 的 FIFO 复用与脏尾部隔离
     manager.free(0)
@@ -465,10 +461,7 @@ def check_paged_kv_cache(model):
     _, short_layers = dense_eager_forward(
         model, torch.tensor([short_prompt], dtype=torch.long, device=device)
     )
-    short_inputs = runner.prepare_prefill_inputs(
-        [short_prompt], [0], [manager.block_table(1)]
-    )
-    runner.run_step(short_inputs)
+    runner.execute_model([PagedSeqInput(short_prompt, 0, manager.block_table(1))])
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
         # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
         key_pool, val_pool = runner._require_block_cache().kv_pools[layer_idx]
