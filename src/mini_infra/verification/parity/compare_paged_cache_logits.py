@@ -20,7 +20,7 @@ from mini_infra.verification.parity._common import (
     prepare_cuda_model,
 )
 from mini_infra.verification.smoke import dense_eager_forward
-from mini_infra.worker import PagedBlockCache, PagedRunner
+from mini_infra.worker import PagedRunner
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -51,26 +51,18 @@ def compare_paged_prompt(
     blocks_needed = math.ceil(max_length / block_size)
     num_blocks = blocks_needed + 1  # 包含 null block 0
 
-    block_cache = PagedBlockCache(
-        num_layers=model.config.num_hidden_layers,
-        num_blocks=num_blocks,
-        block_size=block_size,
-        num_kv_heads=model.config.num_key_value_heads,
-        head_dim=model.config.head_dim,
-        dtype=next(model.parameters()).dtype,
-        device=device,
-    )
     manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
     if not manager.allocate_slots(0, num_new_tokens=len(token_ids)):
         raise RuntimeError("分配 Prefill 物理块失败")
 
     runner = PagedRunner(model, block_size)
+    runner.initialize_kv_cache(num_blocks)
     prefill_inputs = runner.prepare_prefill_inputs(
         chunk_token_ids=[token_ids],
         start_positions=[0],
         block_tables=[manager.block_table(0)],
     )
-    paged_prefill_logits = runner.run_forward(prefill_inputs, block_cache)
+    paged_prefill_logits = runner.run_forward(prefill_inputs)
 
     prefill_cmp = compare_logits(
         logits[0, -1],
@@ -94,7 +86,7 @@ def compare_paged_prompt(
             last_tokens=[next_token],
             positions=[position],
         )
-        paged_logits = runner.run_forward(decode_inputs, block_cache)
+        paged_logits = runner.run_forward(decode_inputs)
 
         # Dense Decode（单请求无 Padding，直接传 past_key_values）
         dense_input = torch.tensor([[next_token]], dtype=torch.long, device=device)

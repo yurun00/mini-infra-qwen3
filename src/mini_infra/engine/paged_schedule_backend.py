@@ -1,4 +1,4 @@
-"""连续批处理的分页 KV Cache 调度后端（基于 PagedRunner、PagedBlockCache 与 KVCacheManager）。"""
+"""连续批处理的分页 KV Cache 调度后端（基于 PagedRunner 与 KVCacheManager）。"""
 
 import time
 from collections.abc import Sequence
@@ -21,13 +21,13 @@ from mini_infra.engine.schedule_backend import (
     ScheduleStepOutput,
 )
 from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.worker import PagedBlockCache, PagedRunner
+from mini_infra.worker import PagedRunner
 
 __all__ = ["PagedScheduleBackend"]
 
 
 class PagedScheduleBackend(ScheduleBackend):
-    """连续批处理与固定批次的分页 KV Cache 调度后端（基于 PagedRunner、PagedBlockCache 与 KVCacheManager）。"""
+    """连续批处理与固定批次的分页 KV Cache 调度后端（基于 PagedRunner 与 KVCacheManager）。"""
 
     def __init__(
         self,
@@ -56,18 +56,9 @@ class PagedScheduleBackend(ScheduleBackend):
                 "个物理块（另需 1 个 null block）"
             )
         super().__init__(model, max_running_requests, batching_method)
-        config = model.config  # type: ignore[attr-defined]
         self.runner = PagedRunner(model, self.block_size, pad_token_id, attention_backend)
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
-        self.paged_block_cache = PagedBlockCache(
-            num_layers=config.num_hidden_layers,
-            num_blocks=num_blocks,
-            block_size=self.block_size,
-            num_kv_heads=config.num_key_value_heads,
-            head_dim=config.head_dim,
-            dtype=next(model.parameters()).dtype,
-            device=self.device,
-        )
+        self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.kv_cache_manager = KVCacheManager(
             self.block_size,
@@ -101,7 +92,6 @@ class PagedScheduleBackend(ScheduleBackend):
 
         step_out = self.runner.run_step(
             step_inputs,
-            self.paged_block_cache,
             should_capture_logits=should_capture_first_token_logits,
         )
         self.snapshot_tracker.record_stage("02_paged_prefill_step")
@@ -116,8 +106,8 @@ class PagedScheduleBackend(ScheduleBackend):
             cache_ms=cache_ms,
             physical_batch_size=len(chunks),
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
-            * self.paged_block_cache.bytes_per_block,
-            kv_cache_pool_bytes=self.paged_block_cache.total_bytes,
+            * self.pool_spec.bytes_per_block,
+            kv_cache_pool_bytes=self.pool_spec.total_bytes,
             cache_realign_moved_bytes=0,
             accessed_kv_cache_tokens=sum(c.start for c in chunks),
             first_token_logits=first_token_logits,
@@ -139,7 +129,7 @@ class PagedScheduleBackend(ScheduleBackend):
         )
         synchronize(self.device)
         cache_ms = (time.perf_counter() - prepare_start) * 1000
-        step_out = self.runner.run_step(step_inputs, self.paged_block_cache)
+        step_out = self.runner.run_step(step_inputs)
         self.snapshot_tracker.record_stage("03_paged_decode_step", dump=False)
         return ScheduleStepOutput(
             next_tokens=step_out.next_tokens,
@@ -147,8 +137,8 @@ class PagedScheduleBackend(ScheduleBackend):
             cache_ms=cache_ms,
             physical_batch_size=active_before,
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
-            * self.paged_block_cache.bytes_per_block,
-            kv_cache_pool_bytes=self.paged_block_cache.total_bytes,
+            * self.pool_spec.bytes_per_block,
+            kv_cache_pool_bytes=self.pool_spec.total_bytes,
             cache_realign_moved_bytes=0,
             accessed_kv_cache_tokens=sum(s.cache_length + 1 for s in scheduled_requests),
         )
@@ -163,9 +153,9 @@ class PagedScheduleBackend(ScheduleBackend):
     def collect_paged_cache_profile(self) -> PagedCacheProfile:
         stats = self.kv_cache_manager.stats
         return PagedCacheProfile(
-            block_size=self.block_size,
-            bytes_per_block=self.paged_block_cache.bytes_per_block,
-            num_blocks=self.paged_block_cache.num_blocks,
+            block_size=self.pool_spec.block_size,
+            bytes_per_block=self.pool_spec.bytes_per_block,
+            num_blocks=self.pool_spec.num_blocks,
             peak_used_blocks=stats.peak_used_blocks,
             block_cold_allocation_count=stats.block_cold_allocation_count,
             block_reuse_count=stats.block_reuse_count,

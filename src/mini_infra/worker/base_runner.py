@@ -66,7 +66,7 @@ def _left_pad_sequences(
 
 
 class BaseModelRunner(abc.ABC, Generic[BackendT]):
-    """基础无状态模型执行器：只持有底层模型、硬件配置与 attention backend，不承载请求批次状态。
+    """基础模型执行器：持有底层模型、硬件配置与 attention backend，不承载请求批次状态。
 
     构造时统一接收 attention_backend，经子类覆写的 _resolve_attn_backend 按各自 KV 存储形态
     静态解析为具体的 PagedAttentionBackend 或 DenseAttentionBackend 实例。
@@ -79,7 +79,9 @@ class BaseModelRunner(abc.ABC, Generic[BackendT]):
         attention_backend: AttentionBackendKind = "eager",
     ):
         self.model = model
-        self.device = next(model.parameters()).device
+        param = next(model.parameters())
+        self.device = param.device
+        self.dtype = param.dtype
         self.pad_token_id = pad_token_id
         self.attn_backend: BackendT = self._resolve_attn_backend(attention_backend)
 

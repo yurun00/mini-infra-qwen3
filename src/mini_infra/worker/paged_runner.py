@@ -19,7 +19,7 @@ from mini_infra.model.attention import (
     get_paged_attn_backend,
 )
 from mini_infra.worker.base_runner import BaseModelRunner
-from mini_infra.worker.paged_block_cache import PagedBlockCache
+from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
 from mini_infra.worker.sampler import greedy_sample
 
 # 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于 block table 右侧补齐。
@@ -55,11 +55,13 @@ class PagedStepOutput(NamedTuple):
 
 
 class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
-    """Paged KV Cache 场景专职执行器：无状态，统一驱动 Prefill / Chunked Prefill / Decode。
+    """Paged KV Cache 场景专职执行器：持有 physical block pool 生命周期，统一驱动 Prefill / Chunked Prefill / Decode。
 
-    attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例（对标 vLLM GPUModelRunner 持有
-    attention backend），并按 block_size 与模型 dtype 实例化配对的 attention metadata builder；
-    每次前向先由 builder 构建专属 metadata，再经 attn_metadata= / attn_backend= 透传给模型。
+    - attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例（对标 vLLM GPUModelRunner 持有
+      attention backend），并按 block_size 与模型 dtype 实例化配对的 attention metadata builder；
+    - physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 在 data plane 分配并私有持有
+      （对标 vLLM V1 GPUModelRunner.initialize_kv_cache），Engine 只下发块数等配置、不接触任何物理张量；
+    - 每次前向先由 builder 构建专属 metadata，再经 attn_metadata= / attn_backend= / kv_pools= 透传给模型。
     """
 
     def __init__(
@@ -72,11 +74,38 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         super().__init__(model, pad_token_id, attention_backend)
         self.block_size = block_size
         self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
-            block_size, next(model.parameters()).dtype
+            block_size, self.dtype
         )
+        self._block_cache: PagedBlockCache | None = None
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> PagedAttentionBackend:
         return get_paged_attn_backend(kind)
+
+    def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
+        """按上层下发的物理块数分配并持有 physical block pool，返回不含张量的纯元数据规格。
+
+        对标 vLLM V1 GPUModelRunner.initialize_kv_cache：物理张量生命周期归 Runner，
+        Engine 仅持返回的 PagedBlockPoolSpec 做显存计量，运行期无需经 Runner 查询池属性。
+        """
+        config = self.model.config  # type: ignore[attr-defined]
+        self._block_cache = PagedBlockCache(
+            num_layers=config.num_hidden_layers,
+            num_blocks=num_blocks,
+            block_size=self.block_size,
+            num_kv_heads=config.num_key_value_heads,
+            head_dim=config.head_dim,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        return self._block_cache.spec
+
+    def _require_block_cache(self) -> PagedBlockCache:
+        """返回私有持有的 physical block pool（内部前向用；外部仅限 Test-only 验证落盘 K/V）。"""
+        if self._block_cache is None:
+            raise RuntimeError(
+                "physical block pool 尚未初始化，请先调用 initialize_kv_cache(num_blocks)"
+            )
+        return self._block_cache
 
     def prepare_prefill_inputs(
         self,
@@ -227,9 +256,7 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
             logits_indices=logits_indices_tensor,
         )
 
-    def run_forward(
-        self, inputs: PagedStepInputs, block_cache: PagedBlockCache
-    ) -> torch.Tensor:
+    def run_forward(self, inputs: PagedStepInputs) -> torch.Tensor:
         """构建 backend 专属 metadata 并执行单步 Paged 前向（层内就地写池），返回待采样位 Logits。
 
         Returns: [num_sampled, vocab_size], model_dtype, contiguous（按 logits_indices 次序）
@@ -239,14 +266,13 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
             position_ids=inputs.position_ids,
             attn_metadata=self.attn_metadata_builder.build(inputs.raw_attn_metadata),
             attn_backend=self.attn_backend,
-            kv_pools=block_cache.kv_pools,
+            kv_pools=self._require_block_cache().kv_pools,
             logits_indices=inputs.logits_indices,
         )
 
     def run_step(
         self,
         inputs: PagedStepInputs,
-        block_cache: PagedBlockCache,
         *,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
@@ -255,7 +281,7 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         backend 专属 metadata 的构建计入 model_ms（与重构前 eager 首层懒物化 attn_bias 的计时口径一致）。
         """
         with StepTimer(self.device) as timer:
-            logits = self.run_forward(inputs, block_cache)
+            logits = self.run_forward(inputs)
             next_token, sampled_logits = greedy_sample(logits)
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)

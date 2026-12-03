@@ -7,10 +7,10 @@
 | 层 | 模块 | 职责 |
 |---|---|---|
 | ③ Core（CPU） | [`core/block_manager.py`](../../src/mini_infra/core/block_manager.py) | `FreeKVCacheBlockQueue`（free block queue，FIFO 空闲队列，block 0 为 null block）、`BlockPool`（引用计数与 cached block 索引）、`KVCacheManager`（请求级 block table、按需追加 physical block、整体释放引用、prefix caching）。纯 Python，无 `torch`。 |
-| ④ Worker（GPU） | [`worker/paged_block_cache.py`](../../src/mini_infra/worker/paged_block_cache.py) | `PagedBlockCache`：逐层 physical block pool，只认 `physical_block_id` / physical slot（token 级物理位）。 |
-| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：Host 侧统一将 Prefill / Chunked Prefill / Decode 的扁平 Token 与 `slot_mapping` / `query_start_loc` / `block_tables` / `context_lens` / `logits_indices` 打包为单次 H2D 连续张量（`RawPagedAttentionMetadata`），前向前由 `attn_backend.get_builder_cls()` 给出的 builder 构建 backend 专属 metadata。 |
+| ④ Worker（GPU） | [`worker/paged_block_cache.py`](../../src/mini_infra/worker/paged_block_cache.py) | `PagedBlockCache`（逐层 physical block pool，只认 `physical_block_id` / physical slot，由 `PagedRunner.initialize_kv_cache(num_blocks)` 分配并持有）与 `PagedBlockPoolSpec`（不含张量的纯元数据规格，供 Engine 独立计量显存）。 |
+| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：经 `initialize_kv_cache(num_blocks)` 分配并持有 `PagedBlockCache`、返回纯元数据 `PagedBlockPoolSpec`（对标 vLLM V1 `GPUModelRunner.initialize_kv_cache`）；Host 侧统一将 Prefill / Chunked Prefill / Decode 的扁平 Token 与 `slot_mapping` / `query_start_loc` / `block_tables` / `context_lens` / `logits_indices` 打包为单次 H2D 连续张量（`RawPagedAttentionMetadata`），前向前由 `attn_backend.get_builder_cls()` 给出的 builder 构建 backend 专属 metadata 并直接消费内部 `kv_pools`。 |
 | ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward_paged(input_ids, position_ids, attn_metadata, attn_backend, kv_pools, logits_indices)`：Prefill、Chunked Prefill 与 Decode 走同一条 `[1, num_tokens]` 路径，层内按 `slot_mapping` 就地写入 `PagedKVPool`，委托 `PagedAttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head` 直接返回 `logits`。 |
-| ② Engine | [`engine/paged_schedule_backend.py`](../../src/mini_infra/engine/paged_schedule_backend.py) | `PagedScheduleBackend`：与 Dense 路径共享统一调度主循环（三级队列 + FCFS/Prefill 优先规则），仅替换 KV 存储与读取方式。 |
+| ② Engine | [`engine/paged_schedule_backend.py`](../../src/mini_infra/engine/paged_schedule_backend.py) | `PagedScheduleBackend`：与 Dense 路径共享统一调度主循环（三级队列 + FCFS/Prefill 优先规则），向 `PagedRunner` 下发 `num_blocks` 并仅持有返回的纯元数据 `PagedBlockPoolSpec` 做显存计量，运行期不经 Runner 查询池属性、不接触任何物理 KV 张量。 |
 
 ## 二、张量契约
 

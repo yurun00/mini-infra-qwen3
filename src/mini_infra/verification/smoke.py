@@ -32,10 +32,7 @@ from mini_infra.model import (
     Qwen3ForCausalLM,
     RawDenseAttentionMetadata,
 )
-from mini_infra.worker import (
-    PagedBlockCache,
-    PagedRunner,
-)
+from mini_infra.worker import PagedRunner
 from mini_infra.worker.base_runner import _left_pad_sequences
 
 
@@ -401,20 +398,11 @@ def check_continuous_batching(model):
 def check_paged_kv_cache(model):
     """验证 Paged KV Cache 的 physical block pool 跨界读写/释放复用与 Continuous Batching 端到端一致性。"""
     device = torch.device("cpu")
-    config = model.config
     block_size = 4
     # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
     manager = KVCacheManager(block_size=block_size, num_blocks=4)
-    block_cache = PagedBlockCache(
-        num_layers=config.num_hidden_layers,
-        num_blocks=4,
-        block_size=block_size,
-        num_kv_heads=config.num_key_value_heads,
-        head_dim=config.head_dim,
-        dtype=torch.float32,
-        device=device,
-    )
     runner = PagedRunner(model, block_size)
+    runner.initialize_kv_cache(num_blocks=4)
 
     # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical block）
     prompt_0 = [3, 5, 7, 9, 11, 13]
@@ -427,10 +415,11 @@ def check_paged_kv_cache(model):
     assert len(old_block_ids) == 2
     assert manager.num_used_blocks * block_size == 8
     prefill_inputs = runner.prepare_prefill_inputs([prompt_0], [0], [old_block_ids])
-    runner.run_step(prefill_inputs, block_cache)
+    runner.run_step(prefill_inputs)
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
-        key_pool, val_pool = block_cache.kv_pools[layer_idx]
+        # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
+        key_pool, val_pool = runner._require_block_cache().kv_pools[layer_idx]
         gathered_k = (
             torch.cat([key_pool[b] for b in old_block_ids], dim=0)[:6]
             .transpose(0, 1)
@@ -458,7 +447,7 @@ def check_paged_kv_cache(model):
         old_block_ids[1] * block_size + 2
     ]
     assert decode_inputs.raw_attn_metadata.context_lens.tolist() == [7]
-    runner.run_step(decode_inputs, block_cache)
+    runner.run_step(decode_inputs)
 
     # 3. 释放请求 0 并验证 free block queue 的 FIFO 复用与脏尾部隔离
     manager.free(0)
@@ -479,9 +468,10 @@ def check_paged_kv_cache(model):
     short_inputs = runner.prepare_prefill_inputs(
         [short_prompt], [0], [manager.block_table(1)]
     )
-    runner.run_step(short_inputs, block_cache)
+    runner.run_step(short_inputs)
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
-        key_pool, val_pool = block_cache.kv_pools[layer_idx]
+        # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
+        key_pool, val_pool = runner._require_block_cache().kv_pools[layer_idx]
         b0 = manager.block_table(1)[0]
         torch.testing.assert_close(
             key_pool[b0, :2].transpose(0, 1).unsqueeze(0), exp_key, atol=1e-5, rtol=1e-5
