@@ -22,7 +22,7 @@
 
 ## 一、状态与入场决策收敛于 `IterationScheduler`
 
-对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `commit_step()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
+`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `commit_step()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
 
 ```mermaid
 sequenceDiagram
