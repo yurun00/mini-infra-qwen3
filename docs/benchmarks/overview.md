@@ -233,8 +233,10 @@ mini-infra bench scheduler case \
 **prefix caching 受控对比套件（交替维度 `interleave=(prefix_caching,)`）**：
 12. **`prefix-caching-disabled-vs-enabled-shared-prefix`**：8 个请求共享 2048-token 公共前缀（`workload.shared_prefix_len`）+ 64-token 私有后缀，`max_running_requests=1` 按 FCFS 顺序执行（chunked-prefill，`token_budget=512`）；通过具名请求组 `cold`（第 1 条）与 `warm`（第 2~8 条）的 `group_metrics.{cold,warm}.prefill_ms_*` 对比剥离 FCFS 排队的 service TTFT，同时对比实际计算 Prompt Token 数（`num_computed_prompt_tokens`）、Prefill 步数、makespan、吞吐、峰值显存与 physical block 峰值。可用 `--set workload.vars.shared_prefix_len=1024 --set workload.vars.prompt_len=1088` 等覆盖负载参数。
 
-**attention backend 受控对比套件（交替维度 `interleave=(attention_backend,)`）**：
-13. **`eager-vs-flash-chunked-prefill`**：单请求 2048-token 定长合成 Prompt、16-token 固定输出预算，`paged-kv-cache(block_size=16)` + `chunked-prefill(token_budget=256)`（8 次 Chunked Prefill + 15 次 Decode，prefix caching 关闭）；奇偶轮次交替对比 `eager` 与 `flash` attention backend 下的模型前向总耗时（`e2e_model_ms`）、makespan、service TTFT（`prefill_ms_p50`）、输出吞吐与峰值显存（见 [FlashAttention](../architecture/flash-attention.md)）。可用 `--set workload.vars.prompt_len=4096 --set system.scheduler_spec.batching_policy.token_budget=512` 等覆盖负载与预算参数。
+**attention backend 与 Varlen Attention 受控对比套件**：
+13. **`eager-vs-flash-chunked-prefill`**（`interleave=(attention_backend,)`）：单请求 2048-token 定长合成 Prompt、16-token 固定输出预算，`paged-kv-cache(block_size=16)` + `chunked-prefill(token_budget=256)`（8 次 Chunked Prefill + 15 次 Decode，prefix caching 关闭）；奇偶轮次交替对比 `eager` 与 `flash` attention backend 下的模型前向总耗时（`e2e_model_ms`）、makespan、service TTFT（`prefill_ms_p50`）、输出吞吐与峰值显存（见 [FlashAttention](../architecture/flash-attention.md)）。可用 `--set workload.vars.prompt_len=4096 --set system.scheduler_spec.batching_policy.token_budget=512` 等覆盖负载与预算参数。
+14. **`paged-eager-vs-paged-flash-varlen`**（`interleave=(attention_backend,)`）：共用 `_bases/varlen_attention.yaml` 的三类高区分度场景（`varlen_prefill_skew` / `long_context_decode` / `mixed_continuous_serving`），在相同 Paged KV Cache（`block_size=16`）下交替对比 `paged+eager` 与 `paged+flash`（Varlen Prefill + GQA 头折叠 + Split-KV FlashDecoding）的模型耗时、makespan、Prefill/ITL 延迟、吞吐与峰值显存。
+15. **`dense-flash-vs-paged-flash-varlen`**（`interleave=(caching_method, block_size)`）：共用 `_bases/varlen_attention.yaml` 同一三类负载，在相同 `flash` attention backend 下交替对比 `dense+flash` 与 `paged+flash`，量化 Varlen 无 Padding Prefill、按活跃请求真实 `context_lens` 执行 Split-KV Decode、零 `DenseSlotCache` 重排拷贝与显存池削减收益。
 
 > [!NOTE]
 > 与 lockstep 一致：套件的 `warmup` / `repeats` 取自 YAML 的 `execution`，命令行 `--warmup` / `--repeats` 仅在显式传入时覆盖。

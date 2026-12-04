@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: paged-eager-vs-paged-flash-varlen
+extends: _bases/varlen_attention.yaml
+description: >-
+  相同 Paged KV Cache（block_size=16）与连续批处理下对比 Paged Eager 与 Paged Flash（Varlen Prefill +
+  GQA 头折叠 + Split-KV FlashDecoding），量化零 gather 拷贝、零 O(B*H*Q*K) Score 物化与 Split-KV Decode 收益。
+execution:
+  interleave: [attention_backend]
+sweep:
+  system:
+    attention_backend: [eager, flash]
+comparison:
+  group_by: [workload_id]
+  baseline: {attention_backend: eager}
+  metrics:
+    - {path: metrics.e2e_model_ms, kind: speedup, name: model-time}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: schedule_metrics.prefill_ms_p50, kind: speedup, name: prefill-p50}
+    - {path: schedule_metrics.itl_ms_p50, kind: speedup, name: itl-p50}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: memory.peak_allocated_mb, kind: reduction, name: peak-mem}

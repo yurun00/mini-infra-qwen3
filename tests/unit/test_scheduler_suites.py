@@ -59,10 +59,12 @@ def test_scheduler_suites_registry():
             "token-budget-vs-chunked-prefill-no-decode-control",
             "prefix-caching-disabled-vs-enabled-shared-prefix",
             "eager-vs-flash-chunked-prefill",
+            "paged-eager-vs-paged-flash-varlen",
+            "dense-flash-vs-paged-flash-varlen",
         ]
     )
     suites = get_all_benchmark_suites("scheduler")
-    assert len(suites) == 13
+    assert len(suites) == 15
     for suite in suites:
         assert isinstance(suite, BenchmarkSuite)
         assert isinstance(suite.cases, tuple)
@@ -966,3 +968,68 @@ def test_flash_attention_builtin_suite():
         "throughput",
         "peak-mem",
     ]
+
+
+def test_varlen_attention_builtin_suites():
+    """验证两个 Varlen Attention 对比套件共用基底负载、正确展开与交替排期。"""
+    from mini_infra.bench.scheduler.plan import build_scheduler_run_plan
+
+    vs_eager = get_benchmark_suite("scheduler", "paged-eager-vs-paged-flash-varlen")
+    vs_dense = get_benchmark_suite("scheduler", "dense-flash-vs-paged-flash-varlen")
+
+    assert vs_eager.interleave == (CaseDimension.ATTENTION_BACKEND,)
+    assert vs_dense.interleave == (
+        CaseDimension.CACHING_METHOD,
+        CaseDimension.BLOCK_SIZE,
+    )
+    assert (vs_eager.warmup, vs_eager.repeats) == (1, 3)
+    assert (vs_dense.warmup, vs_dense.repeats) == (1, 3)
+
+    expected_wids = [
+        "varlen_prefill_skew",
+        "long_context_decode",
+        "mixed_continuous_serving",
+    ]
+    assert [
+        (c.key.workload_id, c.key.caching_method, c.key.attention_backend)
+        for c in vs_eager.cases
+    ] == [
+        (wid, "paged-kv-cache", backend)
+        for wid in expected_wids
+        for backend in ("eager", "flash")
+    ]
+    assert [
+        (c.key.workload_id, c.key.caching_method, c.key.attention_backend)
+        for c in vs_dense.cases
+    ] == [
+        (wid, cache, "flash")
+        for wid in expected_wids
+        for cache in ("dense-kv-cache", "paged-kv-cache")
+    ]
+
+    # 两套件共用完全一致的三类负载画像
+    assert [c.profile for c in vs_eager.cases[::2]] == [
+        c.profile for c in vs_dense.cases[::2]
+    ]
+    skew, decode, mixed = (c.profile for c in vs_eager.cases[::2])
+    assert skew.prompt_lens == (2048, *([64] * 7))
+    assert decode.prompt_lens == (2048, 2048, 128, 128)
+    assert decode.output_budgets == (64,) * 4
+    assert mixed.num_total_requests == 16
+    assert mixed.arrival_ms == (*([0.0] * 6), *([150.0] * 10))
+
+    assert vs_eager.comparison is not None
+    assert vs_eager.comparison.baseline == {CaseDimension.ATTENTION_BACKEND: "eager"}
+    assert vs_dense.comparison is not None
+    assert vs_dense.comparison.baseline == {
+        CaseDimension.CACHING_METHOD: "dense-kv-cache"
+    }
+
+    for suite in (vs_eager, vs_dense):
+        plan = build_scheduler_run_plan(
+            suite.cases,
+            warmup=suite.warmup,
+            repeats=suite.repeats,
+            interleave=suite.interleave,
+        )
+        assert len(plan) == 3 * (2 + 6)

@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: dense-flash-vs-paged-flash-varlen
+extends: _bases/varlen_attention.yaml
+description: >-
+  相同 FlashAttention 后端与连续批处理下对比 Dense Flash 与 Paged Flash（Varlen Prefill + Split-KV Decode），
+  量化 Varlen 无 Padding Prefill、按活跃请求真实 context_lens 执行 Decode、零 DenseSlotCache 重排拷贝与显存池削减收益。
+execution:
+  interleave: [caching_method, block_size]
+sweep:
+  system:
+    caching_spec:
+      - dense-kv-cache
+      - {kind: paged-kv-cache, block_size: 16}
+comparison:
+  group_by: [workload_id]
+  baseline: {caching_method: dense-kv-cache}
+  metrics:
+    - {path: metrics.e2e_model_ms, kind: speedup, name: model-time}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: schedule_metrics.prefill_ms_p50, kind: speedup, name: prefill-p50}
+    - {path: schedule_metrics.itl_ms_p50, kind: speedup, name: itl-p50}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: memory.kv_cache.accessed_kv_cache_tokens, kind: reduction, name: KV-read}
+    - {path: memory.kv_cache.peak_kv_cache_pool_mb, kind: reduction, name: kv-pool}
+    - {path: memory.peak_allocated_mb, kind: reduction, name: peak-mem}

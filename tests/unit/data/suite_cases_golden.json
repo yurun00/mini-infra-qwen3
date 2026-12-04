@@ -5095,6 +5095,1032 @@
           ]
         }
       ]
+    },
+    "paged-eager-vs-paged-flash-varlen": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 8,
+      "interleave": [
+        "attention_backend"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "metrics.e2e_model_ms",
+            "kind": "speedup",
+            "name": "model-time"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "schedule_metrics.prefill_ms_p50",
+            "kind": "speedup",
+            "name": "prefill-p50"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p50",
+            "kind": "speedup",
+            "name": "itl-p50"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          },
+          {
+            "path": "memory.peak_allocated_mb",
+            "kind": "reduction",
+            "name": "peak-mem"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "attention_backend": "eager"
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "varlen_prefill_skew",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              8,
+              0.0
+            ],
+            [
+              1,
+              "9048d253099086e2",
+              64,
+              8,
+              0.0
+            ],
+            [
+              2,
+              "22385357f0634103",
+              64,
+              8,
+              0.0
+            ],
+            [
+              3,
+              "7ce7fc8d61919829",
+              64,
+              8,
+              0.0
+            ],
+            [
+              4,
+              "9e7e6630eb7f6603",
+              64,
+              8,
+              0.0
+            ],
+            [
+              5,
+              "0f044264d51f451f",
+              64,
+              8,
+              0.0
+            ],
+            [
+              6,
+              "8450ce1a64c738ac",
+              64,
+              8,
+              0.0
+            ],
+            [
+              7,
+              "67468bbb2acc50fa",
+              64,
+              8,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "varlen_prefill_skew",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              8,
+              0.0
+            ],
+            [
+              1,
+              "9048d253099086e2",
+              64,
+              8,
+              0.0
+            ],
+            [
+              2,
+              "22385357f0634103",
+              64,
+              8,
+              0.0
+            ],
+            [
+              3,
+              "7ce7fc8d61919829",
+              64,
+              8,
+              0.0
+            ],
+            [
+              4,
+              "9e7e6630eb7f6603",
+              64,
+              8,
+              0.0
+            ],
+            [
+              5,
+              "0f044264d51f451f",
+              64,
+              8,
+              0.0
+            ],
+            [
+              6,
+              "8450ce1a64c738ac",
+              64,
+              8,
+              0.0
+            ],
+            [
+              7,
+              "67468bbb2acc50fa",
+              64,
+              8,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_context_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_context_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "mixed_continuous_serving",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              48,
+              0.0
+            ],
+            [
+              1,
+              "81dcecc4d5411fb8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "858ac73b48af1b17",
+              96,
+              48,
+              0.0
+            ],
+            [
+              3,
+              "6f36aac2921984a8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              4,
+              "03871eed25c9c921",
+              96,
+              48,
+              0.0
+            ],
+            [
+              5,
+              "6de7a85bb9bec8af",
+              96,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "4334f8920cee9c43",
+              1536,
+              32,
+              150.0
+            ],
+            [
+              7,
+              "c951db7785a7ea14",
+              96,
+              32,
+              150.0
+            ],
+            [
+              8,
+              "e58ec13d3f6ed96a",
+              96,
+              32,
+              150.0
+            ],
+            [
+              9,
+              "555213e00e564473",
+              96,
+              32,
+              150.0
+            ],
+            [
+              10,
+              "435972757cb8916d",
+              96,
+              32,
+              150.0
+            ],
+            [
+              11,
+              "c6649c98b9234724",
+              96,
+              32,
+              150.0
+            ],
+            [
+              12,
+              "b2d5efa5c4e20ccd",
+              96,
+              32,
+              150.0
+            ],
+            [
+              13,
+              "86c41757d31633a8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              14,
+              "e0db1c2f9a3a96b8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              15,
+              "997633d571e0621b",
+              96,
+              32,
+              150.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "mixed_continuous_serving",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              48,
+              0.0
+            ],
+            [
+              1,
+              "81dcecc4d5411fb8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "858ac73b48af1b17",
+              96,
+              48,
+              0.0
+            ],
+            [
+              3,
+              "6f36aac2921984a8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              4,
+              "03871eed25c9c921",
+              96,
+              48,
+              0.0
+            ],
+            [
+              5,
+              "6de7a85bb9bec8af",
+              96,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "4334f8920cee9c43",
+              1536,
+              32,
+              150.0
+            ],
+            [
+              7,
+              "c951db7785a7ea14",
+              96,
+              32,
+              150.0
+            ],
+            [
+              8,
+              "e58ec13d3f6ed96a",
+              96,
+              32,
+              150.0
+            ],
+            [
+              9,
+              "555213e00e564473",
+              96,
+              32,
+              150.0
+            ],
+            [
+              10,
+              "435972757cb8916d",
+              96,
+              32,
+              150.0
+            ],
+            [
+              11,
+              "c6649c98b9234724",
+              96,
+              32,
+              150.0
+            ],
+            [
+              12,
+              "b2d5efa5c4e20ccd",
+              96,
+              32,
+              150.0
+            ],
+            [
+              13,
+              "86c41757d31633a8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              14,
+              "e0db1c2f9a3a96b8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              15,
+              "997633d571e0621b",
+              96,
+              32,
+              150.0
+            ]
+          ]
+        }
+      ]
+    },
+    "dense-flash-vs-paged-flash-varlen": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 8,
+      "interleave": [
+        "caching_method",
+        "block_size"
+      ],
+      "engine_configs": [
+        "dense-kv-cache+continuous-batching+mrr=8+flash-attention",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "metrics.e2e_model_ms",
+            "kind": "speedup",
+            "name": "model-time"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "schedule_metrics.prefill_ms_p50",
+            "kind": "speedup",
+            "name": "prefill-p50"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p50",
+            "kind": "speedup",
+            "name": "itl-p50"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          },
+          {
+            "path": "memory.kv_cache.accessed_kv_cache_tokens",
+            "kind": "reduction",
+            "name": "KV-read"
+          },
+          {
+            "path": "memory.kv_cache.peak_kv_cache_pool_mb",
+            "kind": "reduction",
+            "name": "kv-pool"
+          },
+          {
+            "path": "memory.peak_allocated_mb",
+            "kind": "reduction",
+            "name": "peak-mem"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "caching_method": "dense-kv-cache"
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "varlen_prefill_skew",
+          "engine_config": "dense-kv-cache+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": null,
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              8,
+              0.0
+            ],
+            [
+              1,
+              "9048d253099086e2",
+              64,
+              8,
+              0.0
+            ],
+            [
+              2,
+              "22385357f0634103",
+              64,
+              8,
+              0.0
+            ],
+            [
+              3,
+              "7ce7fc8d61919829",
+              64,
+              8,
+              0.0
+            ],
+            [
+              4,
+              "9e7e6630eb7f6603",
+              64,
+              8,
+              0.0
+            ],
+            [
+              5,
+              "0f044264d51f451f",
+              64,
+              8,
+              0.0
+            ],
+            [
+              6,
+              "8450ce1a64c738ac",
+              64,
+              8,
+              0.0
+            ],
+            [
+              7,
+              "67468bbb2acc50fa",
+              64,
+              8,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "varlen_prefill_skew",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              8,
+              0.0
+            ],
+            [
+              1,
+              "9048d253099086e2",
+              64,
+              8,
+              0.0
+            ],
+            [
+              2,
+              "22385357f0634103",
+              64,
+              8,
+              0.0
+            ],
+            [
+              3,
+              "7ce7fc8d61919829",
+              64,
+              8,
+              0.0
+            ],
+            [
+              4,
+              "9e7e6630eb7f6603",
+              64,
+              8,
+              0.0
+            ],
+            [
+              5,
+              "0f044264d51f451f",
+              64,
+              8,
+              0.0
+            ],
+            [
+              6,
+              "8450ce1a64c738ac",
+              64,
+              8,
+              0.0
+            ],
+            [
+              7,
+              "67468bbb2acc50fa",
+              64,
+              8,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_context_decode",
+          "engine_config": "dense-kv-cache+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": null,
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_context_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "mixed_continuous_serving",
+          "engine_config": "dense-kv-cache+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": null,
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              48,
+              0.0
+            ],
+            [
+              1,
+              "81dcecc4d5411fb8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "858ac73b48af1b17",
+              96,
+              48,
+              0.0
+            ],
+            [
+              3,
+              "6f36aac2921984a8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              4,
+              "03871eed25c9c921",
+              96,
+              48,
+              0.0
+            ],
+            [
+              5,
+              "6de7a85bb9bec8af",
+              96,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "4334f8920cee9c43",
+              1536,
+              32,
+              150.0
+            ],
+            [
+              7,
+              "c951db7785a7ea14",
+              96,
+              32,
+              150.0
+            ],
+            [
+              8,
+              "e58ec13d3f6ed96a",
+              96,
+              32,
+              150.0
+            ],
+            [
+              9,
+              "555213e00e564473",
+              96,
+              32,
+              150.0
+            ],
+            [
+              10,
+              "435972757cb8916d",
+              96,
+              32,
+              150.0
+            ],
+            [
+              11,
+              "c6649c98b9234724",
+              96,
+              32,
+              150.0
+            ],
+            [
+              12,
+              "b2d5efa5c4e20ccd",
+              96,
+              32,
+              150.0
+            ],
+            [
+              13,
+              "86c41757d31633a8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              14,
+              "e0db1c2f9a3a96b8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              15,
+              "997633d571e0621b",
+              96,
+              32,
+              150.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "mixed_continuous_serving",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              48,
+              0.0
+            ],
+            [
+              1,
+              "81dcecc4d5411fb8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "858ac73b48af1b17",
+              96,
+              48,
+              0.0
+            ],
+            [
+              3,
+              "6f36aac2921984a8",
+              96,
+              48,
+              0.0
+            ],
+            [
+              4,
+              "03871eed25c9c921",
+              96,
+              48,
+              0.0
+            ],
+            [
+              5,
+              "6de7a85bb9bec8af",
+              96,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "4334f8920cee9c43",
+              1536,
+              32,
+              150.0
+            ],
+            [
+              7,
+              "c951db7785a7ea14",
+              96,
+              32,
+              150.0
+            ],
+            [
+              8,
+              "e58ec13d3f6ed96a",
+              96,
+              32,
+              150.0
+            ],
+            [
+              9,
+              "555213e00e564473",
+              96,
+              32,
+              150.0
+            ],
+            [
+              10,
+              "435972757cb8916d",
+              96,
+              32,
+              150.0
+            ],
+            [
+              11,
+              "c6649c98b9234724",
+              96,
+              32,
+              150.0
+            ],
+            [
+              12,
+              "b2d5efa5c4e20ccd",
+              96,
+              32,
+              150.0
+            ],
+            [
+              13,
+              "86c41757d31633a8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              14,
+              "e0db1c2f9a3a96b8",
+              96,
+              32,
+              150.0
+            ],
+            [
+              15,
+              "997633d571e0621b",
+              96,
+              32,
+              150.0
+            ]
+          ]
+        }
+      ]
     }
   },
   "vocab_size": 1000

@@ -1,0 +1,45 @@
+# *-varlen 系列的共同基底：面向 Paged Varlen FlashAttention + Split-KV FlashDecoding 的三类高区分度负载。
+# 1) varlen_prefill_skew：极度变长 Prefill 混批（32:1 长度比，1×2048 + 7×64，同时到达）
+#    - vs Dense Flash：Dense 左 Padding 膨胀至 8×2048=16384 tokens（真实仅 2496，6.56× 冗余算力）
+#    - vs Paged Eager：Eager 28 层逐层 gather [8, 8, 2048, 128] 并物化 [8, 16, 2048, 2048] Score/Softmax 矩阵
+# 2) long_context_decode：小并发长上下文多步 Decode（4 条并发，2×2048 + 2×128，各生成 64 tokens）
+#    - num_seqs=4 < 8（base_ctas=32 < 64）且 max_context=2112，触发 8 路 Split-KV FlashDecoding；
+#    - vs Dense Flash：Dense 仍按 capacity=8（含 4 个空闲 batch slot）× 2112 扫描且无 Split-KV；
+#    - vs Paged Eager：Eager 每步 28 层逐层 gather 全量物理块再做稠密注意力
+# 3) mixed_continuous_serving：动态到达长短混跑连续批处理（t=0 到 1×2048 + 5×96，t=150ms 到 1×1536 + 9×96）
+#    - 综合叠加异构 Varlen Prefill、Split-KV Decode（活跃数 < 8 时）、零 DenseSlotCache 重排拷贝与块复用
+# 本文件缺少 name，不是可运行 suite；仅供 extends 引用。
+execution:
+  warmup: 1
+  repeats: 3
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 8
+  attention_backend: flash
+sweep:
+  workload:
+    - scenario: varlen_prefill_skew
+      groups:
+        - {name: long_prefill, count: 1, prompt_len: 2048, output_len: 8, arrival_ms: 0}
+        - {name: short_prefill, count: 7, prompt_len: 64, output_len: 8, arrival_ms: 0}
+    - scenario: long_context_decode
+      groups:
+        - {name: long_ctx, count: 2, prompt_len: 2048, output_len: 64, arrival_ms: 0}
+        - {name: short_ctx, count: 2, prompt_len: 128, output_len: 64, arrival_ms: 0}
+    - scenario: mixed_continuous_serving
+      groups:
+        - {name: burst_long, count: 1, prompt_len: 2048, output_len: 48, arrival_ms: 0}
+        - {name: burst_short, count: 5, prompt_len: 96, output_len: 48, arrival_ms: 0}
+        - {name: late_skew, count: 1, prompt_len: 1536, output_len: 32, arrival_ms: 150}
+        - {name: late_short, count: 9, prompt_len: 96, output_len: 32, arrival_ms: 150}
+workload:
+  vars:
+    scenario: varlen_prefill_skew
+    groups:
+      - {name: long_prefill, count: 1, prompt_len: 2048, output_len: 8, arrival_ms: 0}
+      - {name: short_prefill, count: 7, prompt_len: 64, output_len: 8, arrival_ms: 0}
+  id: "${scenario}"
+  groups: "${groups}"
