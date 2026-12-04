@@ -18,7 +18,8 @@
 - **Token-Budget 迭代级组批调度**：在 `IterationScheduler` 中支持 `token-budget` 单步组批策略（batching policy），按 padded prompt tokens 预算控制单次 Prefill 规模并启用 decode protection，抑制突发到达请求对在途 Decode 尾延迟（ITL）的阻塞。
 - **Chunked Prefill 迭代级组批调度**：`chunked-prefill` 组批策略把长 Prompt 按 token budget 硬预算切成 chunk 跨步推进（仅 `paged-kv-cache` + `continuous-batching`），历史 K/V 经 block table 从 physical block pool 读回，新增 `num_prefill_chunks` / `max_prefill_step_tokens` / `max_prefill_step_ms` 指标，消除 oversize prefill 对在途 Decode 的整段阻塞。
 - **Prefix Caching（自动前缀缓存）**：`--prefix-caching enabled`（仅 `paged-kv-cache`）把写满的 physical block 按链式 block hash 登记为 cached block，新请求复用最长公共前缀的 K/V 并跳过其 Prefill；引用计数共享、惰性 LRU 淘汰（不额外占用显存），Decode 写满的块同样可被多轮对话命中。
-- **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V（Paged gather 视图零拷贝）、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
+- **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
+- **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward_paged`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流，层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`PagedFlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
 
 ### 规划中特性 (Roadmap)
 - [x] **Continuous Batching 调度**：支持多请求动态并发与动态组批（DenseSlotCache + `mini-infra bench scheduler`）
@@ -27,7 +28,8 @@
 - [x] **Chunked Prefill 迭代级组批调度**：按 token budget 硬预算将长 Prompt 切块跨步推进，消除 oversize prefill 对在途 Decode 的整段阻塞
 - [x] **Prefix Caching**：block hash 链匹配公共前缀，cached block 引用计数共享与惰性 LRU 淘汰
 - [x] **FlashAttention 算子融合**：Triton 手写 FlashAttention 前向 Kernel，消除 Score / Probability 物化的显存与访存瓶颈
-- [ ] **FlashAttention-Varlen**：针对可变长度输入的 FlashAttention  
+- [x] **FlashAttention-Varlen**：针对可变长度输入的 Paged Varlen FlashAttention 与 Split-KV FlashDecoding
+- [ ] **CUDA Graph**：捕获 Decode 步计算图以消除主机侧 Kernel Launch 墙
 - [ ] **Tensor Parallelism (TP)**：张量并行分布式推理
 
 ---
@@ -42,17 +44,20 @@ mini-infra-qwen3/
 │       ├── device.py                  # 通用硬件设备同步与显存统计工具
 │       ├── utils.py                   # 通用基础数学与统计工具（percentile 分位数计算等）
 │       ├── model/                     # 统一模型算子面（Pure Tensor-In, Tensor-Out）
-│       │   ├── attention/             # attention backend（AttentionBackend / CausalPaddingMask / get_attn_backend）
-│       │   │   ├── eager.py           # EagerAttentionBackend：显式物化 Score / Probability 的 baseline
-│       │   │   └── flash_attention.py # Triton 手写 FlashAttention 前向 Kernel 与 FlashAttentionBackend
+│       │   ├── attention/             # Dense / Paged 同构 attention backend 与 metadata builder
+│       │   │   ├── backend.py         # DenseAttentionBackend / PagedAttentionBackend 及 builder 抽象
+│       │   │   ├── selector.py        # get_dense_attn_backend / get_paged_attn_backend 选择器
+│       │   │   ├── dense_eager.py     # DenseEagerAttentionBackend：显式物化 Score 的 Dense baseline
+│       │   │   ├── dense_flash.py     # DenseFlashAttentionBackend：Triton 稠密 FlashAttention 前向 Kernel
+│       │   │   ├── paged_eager.py     # PagedEagerAttentionBackend：向量化按 block table 取块的 Paged 参考实现
+│       │   │   └── paged_flash.py     # PagedFlashAttentionBackend：Triton Paged Varlen & Split-KV Decode Kernel
 │       │   ├── config.py              # Qwen3Config 模型配置
 │       │   ├── loader.py              # 模型目录解析与 safetensors 权重加载（resolve_model_directory, load_model）
 │       │   └── qwen3.py               # RMSNorm, RotaryEmbedding, Attention, MLP, Qwen3ForCausalLM
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend 与左填充辅助）
-│       │   ├── types.py               # PrefillOutput 调度步 Prefill 共享产出契约
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
-│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（Prefill 散写 block pool / Decode 按 block table 寻址）
+│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（统一变长入口 execute_model 与物理池生命周期管理）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）
 │       ├── inputs/                    # 输入协议共享层（PromptInput：纯 Python，无 torch，不含 tokenize）

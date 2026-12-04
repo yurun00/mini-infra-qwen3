@@ -239,15 +239,22 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
             f"Allocator 预留碎片为 **{frag_mb:.1f} MiB**，Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**。"
         )
         engine_cfg_lower = str(w.get("engine_config", "")).lower()
+        release_feature_lower = str(
+            getattr(validated_target, "release_feature", "") or ""
+        ).lower()
+        has_varlen_attention = "varlen" in release_feature_lower
         has_flash_attention = "flash-attention" in engine_cfg_lower
         has_prefix_caching = "prefix_caching" in engine_cfg_lower or bool(
             (w.get("paged_cache_config") or {}).get("prefix_caching")
         )
-        is_paged = (
-            "paged" in engine_cfg_lower
-            or "paged" in str(getattr(validated_target, "release_feature", "")).lower()
-        )
-        if has_flash_attention:
+        is_paged = "paged" in engine_cfg_lower or "paged" in release_feature_lower
+        if has_varlen_attention:
+            lines.append(
+                "- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 步以消除主机侧 Kernel Launch 墙）**、"
+                "**P+D 混批（Unified Token-Budget 调度）** 与 **Split-KV Scratchpad 复用**，"
+                "进一步压缩小模型 Decode 步底噪并释放 Paged Varlen 引擎的端到端吞吐上限。"
+            )
+        elif has_flash_attention:
             lines.append(
                 "- 👉 **下一步核心演进方向**：引入 **FlashAttention-Varlen（变长无 Padding 前向与 P/D 混批）** 与 "
                 "**融合 Paged / Split-KV Attention Kernel**，"

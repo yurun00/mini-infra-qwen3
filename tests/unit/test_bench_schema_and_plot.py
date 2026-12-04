@@ -511,3 +511,13 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     )
     flash_guidance = generate_optimization_guidance(flash_dict)
     assert "FlashAttention-Varlen" in flash_guidance
+
+    varlen_dict = _make_single_case_scheduler_dict(
+        "v0.10.0",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+chunked-prefill(token_budget=512)+flash-attention",
+        1800.0,
+        38.0,
+    )
+    varlen_dict["release_feature"] = "varlen attention"
+    varlen_guidance = generate_optimization_guidance(varlen_dict)
+    assert "CUDA Graph" in varlen_guidance
