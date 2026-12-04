@@ -1,6 +1,6 @@
 """现代主干推理引擎核心（EngineCore，归属 ② engine 协调层）。
 
-对标 vLLM V1 EngineCore：直接编排 Control Plane（KVCacheManager + IterationScheduler）与
+直接编排 Control Plane（KVCacheManager + IterationScheduler）与
 Data Plane（PagedRunner），驱动「外部到达 → 迭代调度 → 统一单步前向 → 状态回写与块回收」主循环，
 并管理显存基线、分阶段快照与性能指标聚合。
 

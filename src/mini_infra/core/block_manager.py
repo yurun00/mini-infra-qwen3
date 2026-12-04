@@ -20,7 +20,7 @@ from typing import NamedTuple
 from mini_infra.core.request import Request, RequestState
 from mini_infra.core.types import PagedCacheConfig
 
-# vLLM 约定：block 0 为 null block，永不分配，仅用于 block table 右侧补齐，保证补齐位寻址合法。
+# block 0 为 null block，永不分配，仅用于 block table 右侧补齐，保证补齐位寻址合法。
 NULL_BLOCK_ID = 0
 # 首个逻辑块的父块哈希（block hash 链的根）
 _ROOT_PARENT_HASH_VALUE = 0

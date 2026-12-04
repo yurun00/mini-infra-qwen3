@@ -295,7 +295,7 @@ pytest tests/unit/test_compare_chunked_prefill.py
 ### 8. Prefix Caching 对照（prefix caching 关闭 vs 开启）
 
 * **对应源码**：[`src/mini_infra/verification/parity/compare_prefix_caching.py`](../../src/mini_infra/verification/parity/compare_prefix_caching.py)
-* **核心目标**：对应参考实现 chapter_08 的 `run_inference.py` / `compare_prefix_cache.py`。以单组 4 条自然语言请求同时覆盖冷启动、整块对齐前缀命中（288 Token）、非对齐前缀截断（290 → 288 Token）与「不同首块 + 相同后续 17 个满块」防误命中（命中 0 并触发紧凑池惰性淘汰），唯一变量为 `PagedCacheConfig.is_prefix_caching_enabled`，直接在 `chunked-prefill` 调度循环中对照逐请求输出、首 Token Logits 最大绝对误差、命中 Token 数、实际 Prefill 计算量与排空后的 physical block 引用归零。
+* **核心目标**：以单组 4 条自然语言请求同时覆盖冷启动、整块对齐前缀命中（288 Token）、非对齐前缀截断（290 → 288 Token）与「不同首块 + 相同后续 17 个满块」防误命中（命中 0 并触发紧凑池惰性淘汰），唯一变量为 `PagedCacheConfig.is_prefix_caching_enabled`，直接在 `chunked-prefill` 调度循环中对照逐请求输出、首 Token Logits 最大绝对误差、命中 Token 数、实际 Prefill 计算量与排空后的 physical block 引用归零。
 
 #### CLI 运行指令
 ```bash

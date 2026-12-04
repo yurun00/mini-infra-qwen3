@@ -3,7 +3,7 @@
 只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[int] 下发），
 不感知 request_id / 调度状态；新 K/V 在模型层按 slot_mapping 就地写入 physical block pool。
 Runner 只组装 backend 无关的 RawPagedAttentionMetadata，backend 专属 metadata 交由
-attn_backend.get_builder_cls() 给出的 PagedAttentionMetadataBuilder 构建（对标 vLLM V1 AttentionMetadataBuilder）。
+attn_backend.get_builder_cls() 给出的 PagedAttentionMetadataBuilder 构建。
 """
 
 import time
@@ -75,10 +75,10 @@ class PagedStepOutput(NamedTuple):
 class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
     """Paged KV Cache 场景专职执行器：持有 physical block pool 生命周期，统一驱动任意变长混批前向。
 
-    - attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例（对标 vLLM GPUModelRunner 持有
-      attention backend），并按 block_size 与模型 dtype 实例化配对的 attention metadata builder；
-    - physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 在 data plane 分配并私有持有
-      （对标 vLLM V1 GPUModelRunner.initialize_kv_cache），Engine 只下发块数等配置、不接触任何物理张量；
+    - attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例，并按 block_size 与模型 dtype
+      实例化配对的 attention metadata builder；
+    - physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 在 data plane 分配并私有持有，
+      Engine 只下发块数等配置、不接触任何物理张量；
     - 单一入口 execute_model(seq_inputs) 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批。
     """
 
@@ -102,8 +102,8 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
     def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
         """按上层下发的物理块数分配并持有 physical block pool，返回不含张量的纯元数据规格。
 
-        对标 vLLM V1 GPUModelRunner.initialize_kv_cache：物理张量生命周期归 Runner，
-        Engine 仅持返回的 PagedBlockPoolSpec 做显存计量，运行期无需经 Runner 查询池属性。
+        物理张量生命周期归 Runner，Engine 仅持返回的 PagedBlockPoolSpec 做显存计量，
+        运行期无需经 Runner 查询池属性。
         """
         config = self.model.config  # type: ignore[attr-defined]
         self._block_cache = PagedBlockCache(
@@ -260,7 +260,7 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         *,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
-        """统一单步执行入口（对标 vLLM V1 GPUModelRunner.execute_model）：组装输入、前向写池与按需采样。
+        """统一单步执行入口：组装输入、前向写池与按需采样。
 
         同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len == 1）；
         prepare_ms 覆盖 Host 侧变长组装 + 单次 H2D，model_ms 覆盖 backend metadata 构建、前向与采样。

@@ -12,7 +12,7 @@
 
 完整 Score / Probability 矩阵从不写入 GPU 全局显存：计算量仍为二次方，降低的是中间显存规模与全局显存读写量。
 
-相对 eager baseline 的结构性差异（对标 vLLM FLASH_ATTN backend）：
+相对 eager baseline 的结构性差异：
 - 原生 GQA：Query head h 直接读取 KV head h // num_kv_groups，不做 repeat_interleave 显存展开；
 - 任意 stride：K/V 只要求末维连续，transpose 视图可直接消费，零 contiguous() 拷贝；
 - 因果 Tile 跳过：Query Tile 只遍历 k <= past_len + 本 Tile 末行 的 Key 分块（Full Prefill 约省一半计算）；

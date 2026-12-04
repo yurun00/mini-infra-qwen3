@@ -279,7 +279,7 @@ def test_print_result_lockstep_has_no_schedule_metrics(diverse_model, capsys):
 
 
 def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model, capsys):
-    """对应 chapter_08 run_inference.py：其余参数不变，仅切换 prefix caching，输出一致且命中共享前缀。"""
+    """其余参数不变，仅切换 prefix caching，输出一致且命中共享前缀。"""
     args = parse_run_args(
         "--caching-method",
         "paged-kv-cache",

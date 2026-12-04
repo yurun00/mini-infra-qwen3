@@ -18,7 +18,7 @@
 - **Token-Budget 迭代级组批调度**：在 `IterationScheduler` 中支持 `token-budget` 单步组批策略（batching policy），按 padded prompt tokens 预算控制单次 Prefill 规模并启用 decode protection，抑制突发到达请求对在途 Decode 尾延迟（ITL）的阻塞。
 - **Chunked Prefill 迭代级组批调度**：`chunked-prefill` 组批策略把长 Prompt 按 token budget 硬预算切成 chunk 跨步推进（仅 `paged-kv-cache` + `continuous-batching`），历史 K/V 经 block table 从 physical block pool 读回，新增 `num_prefill_chunks` / `max_prefill_step_tokens` / `max_prefill_step_ms` 指标，消除 oversize prefill 对在途 Decode 的整段阻塞。
 - **Prefix Caching（自动前缀缓存）**：`--prefix-caching enabled`（仅 `paged-kv-cache`）把写满的 physical block 按链式 block hash 登记为 cached block，新请求复用最长公共前缀的 K/V 并跳过其 Prefill；引用计数共享、惰性 LRU 淘汰（不额外占用显存），Decode 写满的块同样可被多轮对话命中。
-- **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend（对标 vLLM `AttentionBackend`）接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V（Paged gather 视图零拷贝）、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
+- **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V（Paged gather 视图零拷贝）、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
 
 ### 规划中特性 (Roadmap)
 - [x] **Continuous Batching 调度**：支持多请求动态并发与动态组批（DenseSlotCache + `mini-infra bench scheduler`）
@@ -62,7 +62,7 @@ mini-infra-qwen3/
 │       │   ├── scheduler.py           # 三级队列（ArrivalQueue -> WaitingQueue -> RunningQueue）与 IterationScheduler / SchedulerOutput
 │       │   ├── types.py               # KVCacheConfig, SchedulerConfig, BatchingMethod, SequenceOutput, RequestMetrics 基础 control plane 类型
 │       │   └── legacy/                # Dense 基线专用控制面空对象（NullKVCacheManager）
-│       ├── entrypoints/               # 用户级推理入口域（对标 vLLM entrypoints）
+│       ├── entrypoints/               # 用户级推理入口域
 │       │   ├── offline.py             # 离线文本生成薄入口（Offline Entrypoint）：generate
 │       │   └── types.py               # GenerationOptions 专用配置结构体
 │       ├── engine/                    # 推理与调度执行引擎域

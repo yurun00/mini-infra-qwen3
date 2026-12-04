@@ -1,4 +1,4 @@
-"""Attention backend 选择器（对标 vLLM attention/selector.py，按 Dense / Paged 存储形态分离）。
+"""Attention backend 选择器（按 Dense / Paged 存储形态分离）。
 
 flash backend 依赖 Triton：dense_flash 与 paged_flash 模块仅在 kind == "flash" 时延迟导入，
 使 CPU-only 环境（未安装 Triton）仍可加载模型与 eager 路径。

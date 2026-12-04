@@ -1,13 +1,13 @@
 # FlashAttention（attention backend：eager vs flash）
 
-对应《超轻量 AI Infra 教程—推理篇》第 09 章「高性能 Attention」（参考实现：[SVDX-lab/miniinfra chapter_09](https://github.com/SVDX-lab/miniinfra/tree/main/inference/chapter_09)）。本期只改变一个核心变量：**Attention 核心是否物化完整 Score / Probability 矩阵**。Q/K/V 投影、QK Norm、RoPE、权重、Dense / Paged KV Cache、Chunked Prefill、调度策略、输入 Token 与 greedy decoding 全部共用；正式实现不调用 PyTorch SDPA，也不依赖第三方 `flash-attn`。
+FlashAttention backend 只改变一个核心变量：**Attention 核心是否物化完整 Score / Probability 矩阵**。Q/K/V 投影、QK Norm、RoPE、权重、Dense / Paged KV Cache、Chunked Prefill、调度策略、输入 Token 与 greedy decoding 全部共用；正式实现不调用 PyTorch SDPA，也不依赖第三方 `flash-attn`。
 
 | backend | 实现 | 中间显存 |
 |---|---|---|
 | `eager`（baseline） | 显式 `QK^T -> 加性 mask -> float32 softmax -> PV`，GQA 先 `repeat_interleave` 展开 K/V | `O(B · H · Q · K)` Score + Probability + 展开 K/V |
 | `flash` | Triton 手写前向 Kernel：分块读 K/V、Online Softmax 累加，Score 只活在寄存器 / 共享内存 | `O(B · Q · H · D)`（只有输出） |
 
-## 一、分层与职责（对标 vLLM attention backend）
+## 一、分层与职责
 
 ```mermaid
 flowchart TD
@@ -69,7 +69,7 @@ acc   = alpha * acc + P @ V_tile
 O     = acc / l
 ```
 
-相对 chapter_09 参考实现的工程化增强（vLLM FLASH_ATTN 语义）：
+相对基础分块实现的关键工程特性：
 
 - **原生 GQA**：Query head `h` 直接读 KV head `h // num_kv_groups`，不做 `repeat_interleave` 显存展开；
 - **任意 stride**：K/V 只要求末维连续，Paged Decode 按 block table gather 出的 `transpose` 视图直接消费，零 `contiguous()`；
@@ -84,7 +84,7 @@ O     = acc / l
 ## 四、使用
 
 ```bash
-# 推理（对应 chapter_09 run_inference.py --attention-backend flash）
+# 推理（启用 flash attention backend）
 mini-infra run --attention-backend flash \
   --caching-method paged-kv-cache --batching-method continuous-batching \
   --batching-policy chunked-prefill --token-budget 64 --max-new-tokens 16
@@ -94,16 +94,16 @@ mini-infra run --compare-feature attention-backend eager flash \
   --caching-method paged-kv-cache --batching-method continuous-batching \
   --batching-policy chunked-prefill --token-budget 64 --max-new-tokens 16
 
-# 正确性（对应 compare_attention.py + compare_model.py）
+# 正确性（Kernel 级与真实模型级数值对齐）
 mini-infra verify flash-attention --output tmp/parity_flash_attention.json
 
-# 真实模型 Chunked Prefill + Decode 端到端评测套件（对应 benchmark_engine.py）
+# 真实模型 Chunked Prefill + Decode 端到端评测套件
 mini-infra bench sweep --engine scheduler \
   --tag dev \
   --suite eager-vs-flash-chunked-prefill \
   --output tmp/benchmark_engine.local.json
 
-# 独立进程长序列微基准（对应 benchmark_attention.py）
+# 独立进程长序列微基准
 python scripts/benchmark/attention_kernel.py --lengths 256 1024 4096 8192 \
   --output tmp/attention_kernel_prefill.local.json
 python scripts/benchmark/attention_kernel.py --mode decode --batch-size 8 \

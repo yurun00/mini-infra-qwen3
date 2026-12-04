@@ -293,7 +293,7 @@ def test_kernel_case_mask_specs_build_expected_geometries():
     chunk_mask = chunk_case.build_mask(device)
     assert chunk_case.past_len == 256
     assert chunk_mask.shape == (4, 320)
-    # 第 1 行对齐 chapter_09 compare_attention.py：0..255 有效，256..266 为当前 chunk 左 padding 空洞，267..319 有效
+    # 第 1 行：0..255 有效，256..266 为当前 chunk 左 padding 空洞，267..319 有效
     assert torch.all(chunk_mask[1, :256])
     assert not torch.any(chunk_mask[1, 256:267])
     assert torch.all(chunk_mask[1, 267:])

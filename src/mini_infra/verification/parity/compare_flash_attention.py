@@ -1,4 +1,4 @@
-"""eager 与 flash attention backend 的 Kernel 级与真实模型级数值对齐验证（对应 chapter_09 compare_attention / compare_model）。
+"""eager 与 flash attention backend 的 Kernel 级与真实模型级数值对齐验证。
 
 入口：mini-infra verify flash-attention。
 

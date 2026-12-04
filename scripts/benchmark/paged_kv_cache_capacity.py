@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""固定显存容量实验脚本（对齐 https://github.com/SVDX-lab/miniinfra/tree/main/inference/ Chapter 05 §5.3.7 表 43）。
+r"""固定显存容量实验脚本。
 
 在固定显存 GPU 环境中，通过连续调度运行混合长短 Prompt 请求负载，
 扫描 Dense 与 Paged KV Cache 在多级并发档位（4/8/12/16）下的容量边界与吞吐表现。
@@ -10,7 +10,7 @@ r"""固定显存容量实验脚本（对齐 https://github.com/SVDX-lab/miniinfr
 1. 快速检查拓扑参数与执行计划（Dry Run，无需 GPU）：
     python scripts/benchmark/paged_kv_cache_capacity.py --dry-run
 
-2. 正式执行 GPU 容量实验（对齐教材 §5.3.7 默认参数）：
+2. 正式执行 GPU 容量实验：
     python scripts/benchmark/paged_kv_cache_capacity.py \
       --concurrencies 4 12 20 24\
       --total-requests 32 \
@@ -37,7 +37,7 @@ from typing import Any
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="扫描 Dense 与 Paged KV Cache 在不同并发档位下的显存容量与吞吐（表 43 对照实验）"
+        description="扫描 Dense 与 Paged KV Cache 在不同并发档位下的显存容量与吞吐"
     )
     parser.add_argument(
         "--concurrencies",
@@ -147,7 +147,7 @@ def print_table(rows: list[dict[str, Any]]) -> None:
 
     print()
     print("=" * len(header_line))
-    print("表 43: 固定显存容量实验 — 离散并发容量扫描结果")
+    print("固定显存容量实验 — 离散并发容量扫描结果")
     print("=" * len(header_line))
     print(header_line)
     print(separator_line)
@@ -389,8 +389,7 @@ def main() -> int:
     if not args.dry_run and args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         record = {
-            "experiment": "chapter_05_5_3_7_capacity_benchmark",
-            "table": "Table 43",
+            "experiment": "paged_kv_cache_capacity_benchmark",
             "parameters": {
                 "concurrencies": args.concurrencies,
                 "total_requests": args.total_requests,

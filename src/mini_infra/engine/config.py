@@ -42,14 +42,14 @@ class FeatureFlag(str, Enum):
 
 @dataclass(frozen=True)
 class EngineConfig:
-    """引擎集中式运行配置（对标 vLLM VllmConfig）：聚合 KV Cache 配置、批处理策略、特性标志与调度器配置。
+    """引擎集中式运行配置：聚合 KV Cache 配置、批处理策略、特性标志与调度器配置。
 
     - kv_cache_config: 互斥的 KV Cache 配置（NoCacheConfig / DenseCacheConfig / PagedCacheConfig）。
     - batching_method: 互斥的宏观批处理策略（BatchingMethod.NONE / FIXED / CONTINUOUS）。
     - flags: 正交的布尔型功能开关集合。
     - scheduler_config: 迭代级调度器配置（承载 max_running_requests 与 batching_policy；
-      TODO 后续可扩展聚合 queue_policy 与 preemption_mode，对标 vLLM SchedulerConfig）。
-    - attention_backend: attention 核心计算后端（eager / flash，对标 vLLM --attention-backend）；
+      TODO 后续可扩展聚合 queue_policy 与 preemption_mode）。
+    - attention_backend: attention 核心计算后端（eager / flash）；
       与 KV Cache、批处理、调度维度正交，由 worker 层 Runner 解析为 attn_backend 实例。
     """
 
@@ -134,8 +134,8 @@ def _validate_scheduler_config(
     """校验 SchedulerConfig 与批处理策略的组合；max_running_requests 为 None（未推导）时跳过预算下限校验。
 
     token-budget / chunked-prefill 仅对 continuous-batching 有意义（fixed 的 wave barrier 与 none 串行都不存在
-    跨步入场决策）；且 token_budget 不得小于并发上限，否则一次完整 Decode 即超预算（对标 vLLM
-    max_num_batched_tokens >= max_num_seqs），chunked-prefill 下还会使部分在途请求无法推进 1 个 Token。
+    跨步入场决策）；且 token_budget 不得小于并发上限，否则一次完整 Decode 即超预算，chunked-prefill
+    下还会使部分在途请求无法推进 1 个 Token。
     """
     policy = scheduler_config.batching_policy
     if not isinstance(policy, BudgetedBatchingPolicy):

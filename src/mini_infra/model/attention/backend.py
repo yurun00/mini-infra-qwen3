@@ -1,4 +1,4 @@
-"""Attention backend 抽象（对标 vLLM AttentionBackend / AttentionImpl / AttentionMetadataBuilder）。
+"""Attention backend 抽象（AttentionBackend / AttentionMetadata / AttentionMetadataBuilder）。
 
 Attention 核心计算（QK^T -> mask -> softmax -> PV）与 Q/K/V 投影、RoPE 解耦为按 KV 存储形态分离的
 两条同构单泛型无状态协议（均采用 Raw*Metadata -> *MetadataBuilder.build() -> backend 专属 *Metadata）：

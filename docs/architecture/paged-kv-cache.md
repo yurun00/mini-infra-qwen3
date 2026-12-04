@@ -1,6 +1,6 @@
 # Paged KV Cache（physical block pool + block table）
 
-[`DenseSlotCache`](continuous-batching.md) 为每个 batch slot 预留 `[capacity, H_kv, length, D]` 的稠密矩形，`length` 取全局最长序列：短请求被迫携带 Padding，长请求入场触发整块左侧扩容（`torch.cat` 拷贝），Decode 恒以 `capacity` 行执行。Paged KV Cache 参考 vLLM V1，把显存切成定长 physical block，请求只持有「logical block → physical block 号」的映射（block table）。
+[`DenseSlotCache`](continuous-batching.md) 为每个 batch slot 预留 `[capacity, H_kv, length, D]` 的稠密矩形，`length` 取全局最长序列：短请求被迫携带 Padding，长请求入场触发整块左侧扩容（`torch.cat` 拷贝），Decode 恒以 `capacity` 行执行。Paged KV Cache 把显存切成定长 physical block，请求只持有「logical block → physical block 号」的映射（block table）。
 
 ## 一、分层与职责
 
@@ -8,14 +8,14 @@
 |---|---|---|
 | ③ Core（CPU） | [`core/block_manager.py`](../../src/mini_infra/core/block_manager.py) | `FreeKVCacheBlockQueue`（free block queue，FIFO 空闲队列，block 0 为 null block）、`BlockPool`（引用计数与 cached block 索引）、`KVCacheManager`（请求级 block table、按需追加 physical block、整体释放引用、prefix caching）。纯 Python，无 `torch`。 |
 | ④ Worker（GPU） | [`worker/paged_block_cache.py`](../../src/mini_infra/worker/paged_block_cache.py) | `PagedBlockCache`（逐层 physical block pool，只认 `physical_block_id` / physical slot，由 `PagedRunner.initialize_kv_cache(num_blocks)` 分配并持有）与 `PagedBlockPoolSpec`（不含张量的纯元数据规格，供 Engine 独立计量显存）。 |
-| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：经 `initialize_kv_cache(num_blocks)` 分配并持有 `PagedBlockCache`、返回纯元数据 `PagedBlockPoolSpec`（对标 vLLM V1 `GPUModelRunner.initialize_kv_cache`）；单一变长入口 `execute_model(seq_inputs: Sequence[PagedSeqInput])` 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批，经 `prepare_step_inputs` 单次 H2D 打包 `RawPagedAttentionMetadata`，前向前由配对 builder 构建专属 metadata 并直接消费内部 `kv_pools`。 |
+| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：经 `initialize_kv_cache(num_blocks)` 分配并持有 `PagedBlockCache`、返回纯元数据 `PagedBlockPoolSpec`；单一变长入口 `execute_model(seq_inputs: Sequence[PagedSeqInput])` 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批，经 `prepare_step_inputs` 单次 H2D 打包 `RawPagedAttentionMetadata`，前向前由配对 builder 构建专属 metadata 并直接消费内部 `kv_pools`。 |
 | ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward_paged(input_ids, position_ids, attn_metadata, attn_backend, kv_pools, logits_indices)`：Prefill、Chunked Prefill 与 Decode 走同一条 `[1, num_tokens]` 路径，层内按 `slot_mapping` 就地写入 `PagedKVPool`，委托 `PagedAttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head` 直接返回 `logits`。 |
-| ② Engine | [`engine/engine_core.py`](../../src/mini_infra/engine/engine_core.py) | `EngineCore`：现代主干引擎核心（对标 vLLM V1 `EngineCore`），直接组装 `IterationScheduler`（含 `KVCacheManager`）与 `PagedRunner`，下发 `num_blocks` 并仅持有返回的纯元数据 `PagedBlockPoolSpec` 做显存计量，运行期不经 Runner 查询池属性、不接触任何物理 KV 张量。 |
+| ② Engine | [`engine/engine_core.py`](../../src/mini_infra/engine/engine_core.py) | `EngineCore`：现代主干引擎核心，直接组装 `IterationScheduler`（含 `KVCacheManager`）与 `PagedRunner`，下发 `num_blocks` 并仅持有返回的纯元数据 `PagedBlockPoolSpec` 做显存计量，运行期不经 Runner 查询池属性、不接触任何物理 KV 张量。 |
 
 ## 二、张量契约
 
 ```text
-key_pool / value_pool: [num_blocks, block_size, num_kv_heads, head_dim], model dtype, contiguous（每层一对，vLLM 布局）
+key_pool / value_pool: [num_blocks, block_size, num_kv_heads, head_dim], model dtype, contiguous（每层一对）
 input_ids / positions: [1, num_tokens]       long   紧凑拼接的全部有效输入 Token（无 Padding Token）
 slot_mapping:          [num_tokens]          long   physical_block_id * block_size + offset（每个输入 Token 的写入 physical slot）
 query_start_loc:       [num_seqs + 1]        long   各请求在 num_tokens 中的前缀和 [0, q_0, q_0 + q_1, ...]
@@ -56,7 +56,7 @@ mini-infra bench sweep --engine scheduler --tag dev --suite dense-vs-paged-block
 
 ## 四、Prefix Caching（自动前缀缓存）
 
-功能覆盖参考实现 [chapter_08](https://github.com/SVDX-lab/miniinfra/tree/main/chapter_08)（`paged_cache.py` / `scheduler.py` / `engine.py` / `run_inference.py`）。由 `PagedCacheConfig.is_prefix_caching_enabled` 开启（默认关闭，关闭时行为与 Baseline 完全一致）。
+由 `PagedCacheConfig.is_prefix_caching_enabled` 开启（默认关闭，关闭时行为与 Baseline 完全一致）。
 
 ### 1. 数据结构（`core/block_manager.py`，纯 CPU）
 
@@ -82,7 +82,7 @@ flowchart LR
 
 - **先计算后登记**：Prefill 的新 K/V 在前向层内按 `slot_mapping` 就地落盘，满块在本步结束后（`IterationScheduler.update_from_output`）统一登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
 - **Decode 块也会登记**：Decode 写满一个块时以「Prompt + 已写 K/V 的生成 Token」计算 block hash，多轮对话下一轮 Prompt（= 上一轮 Prompt + 输出 + 新问题）可命中上一轮 Decode 产生的块。
-- **惰性 LRU 淘汰**：cached block 只占用空闲块，不额外扩大 physical block pool（同等显存下与 Baseline 公平对照）；free block queue 次序即 LRU 次序，请求结束时逆序释放使尾块先被淘汰、公共前缀根块存活更久。需要更大的缓存容量时显式调大 `num_blocks`（对应 chapter_08 的 `prefix_cache_capacity_blocks`）。
+- **惰性 LRU 淘汰**：cached block 只占用空闲块，不额外扩大 physical block pool（同等显存下与 Baseline 公平对照）；free block queue 次序即 LRU 次序，请求结束时逆序释放使尾块先被淘汰、公共前缀根块存活更久。需要更大的缓存容量时显式调大 `num_blocks`。
 - **原子入场**：同一步新入场请求先全部 `allocate_computed_blocks`（引用命中块）再统一 `allocate_slots`，避免前一请求的新块分配从队首淘汰后一请求已规划命中的空闲 cached block。
 - **调度联动**：所有 batching policy 下新请求的 Prefill 区间都从命中长度起算（`PrefillChunk.start == prefix_cache_hit_tokens`），命中部分不计入 token budget / padded token 计费；Worker 侧沿用 chunked prefill 的「历史 K/V 经 block table 读回」路径，零改动。
 - **请求隔离**：命中长度块对齐，新 K/V 只写入位置 `≥ prefix_cache_hit_tokens` 的私有块；cached block 只读共享，不存在跨请求写污染。
@@ -104,7 +104,7 @@ EngineConfig(
 ```
 
 ```bash
-# 对应 chapter_08 run_inference.py：共享长背景的两条请求，对照 prefix caching 关闭 / 开启
+# 共享长背景的两条请求，对照 prefix caching 关闭 / 开启
 SHARED="请先阅读以下共同背景：Prefix Cache 会复用多个请求相同前缀已经计算出的 KV Cache，从而减少后续请求的 Prefill 计算。"
 mini-infra run \
   --caching-method paged-kv-cache --kv-block-size 16 \
@@ -117,7 +117,7 @@ mini-infra run \
 # float32 真实权重正确性对照（输出一致、首 Token Logits 误差、Prefill 计算量）
 mini-infra verify prefix-caching
 
-# 对应 chapter_08 benchmark_prefix_cache.py：8 个请求共享 2048-token 前缀的受控性能对比（warmup 1 + 交错 repeats 3）
+# 8 个请求共享 2048-token 前缀的受控性能对比（warmup 1 + 交错 repeats 3）
 mini-infra bench sweep --engine scheduler --tag dev \
   --suite prefix-caching-disabled-vs-enabled-shared-prefix \
   --output tmp/results/prefix-caching-shared-prefix.local.json
@@ -129,7 +129,7 @@ mini-infra bench sweep --engine scheduler --tag dev \
 - Prefix caching 的 block hash 采用 Python 内建 `hash`（进程内确定，cache 生命周期为单次 `run_scheduler`），不含 LoRA / 多模态 extra keys；同一步重复计算的块不去重（同一 block hash 只保留首个登记的 physical block）。
 - 当前仅支持 `continuous-batching` 与 `fixed-batching`；None 批处理与 `paged-kv-cache` 组合会被拒绝。
 - 默认 `attention_backend="eager"` 为纯 PyTorch 的「按 block table gather 后做稠密 Attention」（供 CPU 单测与 Golden Reference）；开启 `--attention-backend flash` 后切换为直接寻址 physical block pool 的 Triton Paged Attention Kernel（Prefill / Chunked Prefill 走 Varlen Kernel，Decode 走 GQA 头折叠 + Split-KV Kernel）。
-- 历史发版基准数据（`benchmarks/results/history/`）对齐受控发版计划维护，`bench scheduler` 已完整集成 Paged KV Cache 单用例与对比套件（含 prefix caching 受控对比套件 `prefix-caching-disabled-vs-enabled-shared-prefix`；cached block 与活跃请求共享同一 physical block pool，不像 chapter_08 那样额外追加 `prefix_cache_capacity_blocks`）。
+- 历史发版基准数据（`benchmarks/results/history/`）对齐受控发版计划维护，`bench scheduler` 已完整集成 Paged KV Cache 单用例与对比套件（含 prefix caching 受控对比套件 `prefix-caching-disabled-vs-enabled-shared-prefix`；cached block 与活跃请求共享同一 physical block pool）。
 
 ## 六、验证
 

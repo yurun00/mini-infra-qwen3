@@ -1,7 +1,7 @@
 """CLI 子命令：mini-infra bench sweep
 
 一次调用顺序运行多个 suite（内置、任意 YAML 或全部内置），共享同一份模型加载、正确性检查与环境信息，
-并在结尾汇总各 suite 的产物与对比结论。类比 `vllm bench sweep`：配置层面的 sweep 由 YAML 的 `sweep:` 块声明，
+并在结尾汇总各 suite 的产物与对比结论。配置层面的 sweep 由 YAML 的 `sweep:` 块声明，
 本命令负责「跨 suite 批量运行」与命令行 `--set` 覆盖。
 """
 
