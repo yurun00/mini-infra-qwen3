@@ -83,8 +83,9 @@
 | history mask | `DenseSlotCache.history_mask` | 标记各 batch slot 内历史 token 有效位置（右对齐）的布尔掩码 |
 | scheduler | `ArrivalQueue` / `WaitingQueue` / `RunningQueue` / `IterationScheduler` / `run_scheduler` | 调度器概念词统一小写；`Lockstep` 因对应 `LockstepState` / `LockstepRunner` 类保留大写 |
 | scheduler output | `SchedulerOutput` | 单步迭代调度的决策产出：承载本步阶段（`phase`）、被选中请求快照（`scheduled_requests`）、本步计费 Token 数（`num_scheduled_tokens`）、prefill chunk 列表（`prefill_chunks`）与 oversize prefill 标记（`is_oversize_prefill`） |
-| batching policy | `BatchingPolicy` / `BatchingPolicyKind`（`prefill-first` / `token-budget` / `chunked-prefill`） | `SchedulerConfig.batching_policy` 单步组批策略 |
-| token budget | `TokenBudgetConfig.token_budget` / `ChunkedPrefillConfig.token_budget` | 单次 Prefill 允许的 padded token 上限，须不小于 `max_running_requests`；token-budget 为软预算（oversize prefill），chunked-prefill 为硬预算 |
+| batching policy | `BatchingPolicy` / `BatchingPolicyKind`（`prefill-first` / `token-budget` / `chunked-prefill` / `ragged-batch`） | `SchedulerConfig.batching_policy` 单步组批策略 |
+| token budget | `TokenBudgetConfig.token_budget` / `ChunkedPrefillConfig.token_budget` / `RaggedBatchConfig.token_budget` | 单步允许的 Token 上限，须不小于 `max_running_requests`；`token-budget` 为 padded 软预算（oversize prefill），`chunked-prefill` 为 padded 硬预算，`ragged-batch` 为零 Padding 真实 Token 硬预算（先保障在途 Decode，剩余预算贪心混批 prefill chunk） |
+| ragged batch | `RaggedBatchConfig` / `SchedulePhase.MIXED` / `IterationScheduler._decide_ragged` | 统一 Token-Budget 混批范式：解除 P/D 相位互斥，将全部在途 Decode（1 Token/请求）与 FCFS 贪心切分的 prefill chunk 拼入同一紧凑 `[1, num_tokens]` 前向步执行 |
 | prefill chunk | `PrefillChunk(state, start, end)`、`RequestState.cache_length` | chunked-prefill 一次 Prefill 步为单个请求划定的 Prompt 区间 `[start, end)`；`cache_length < prompt_len` 的 RUNNING 请求处于 chunked prefill 中间态（不另设状态） |
 | prefix caching | `PagedCacheConfig.is_prefix_caching_enabled`、`KVCacheManager.num_computed_tokens` / `allocate_computed_blocks` / `cache_blocks` | Paged 路径复用多请求公共前缀 K/V 的特性；与 `batching_policy` 等调度维度正交 |
 | block hash | `BlockHash(hash_value, token_ids)`、`hash_block_tokens` | 满块的链式哈希（父块 `hash_value` + 本块 Token），覆盖从 Prompt 开头到本块的整段前缀 |
@@ -97,7 +98,7 @@
 
 - **禁中文别名**：physical block pool 不写「物理块池 / 块池」，block table 不写「页表」，batch slot 不写「请求槽位 / 执行槽」，cached block 不写「缓存块」；文档与注释用规范名，首次出现可附代码标识符。
 - **三个「行/位」语义严禁互混**：`slot_mapping` 的 token 级 slot（写入地址）≠ dense 的 batch slot（请求并发位）≠ 单步前向的 row（临时 batch 行）。
-- **调度正交维度严禁互混**：`batching_method`（跨步机制：`none` / `fixed-batching` / `continuous-batching`）≠ `batching_policy`（单步组批：`prefill-first` / `token-budget`）≠ `queue_policy`（排队序：`fcfs` / `priority` / `srtf`）≠ `preemption_mode`（抢占：`recompute` / `swap`）；`attention_backend`（`eager` / `flash`）只替换 Attention 核心计算，与上述调度维度及 `kv_cache_config` 均正交。
+- **调度正交维度严禁互混**：`batching_method`（跨步机制：`none` / `fixed-batching` / `continuous-batching`）≠ `batching_policy`（单步组批：`prefill-first` / `token-budget` / `chunked-prefill` / `ragged-batch`）≠ `queue_policy`（排队序：`fcfs` / `priority` / `srtf`）≠ `preemption_mode`（抢占：`recompute` / `swap`）；`attention_backend`（`eager` / `flash`）只替换 Attention 核心计算，与上述调度维度及 `kv_cache_config` 均正交。
 
 ---
 

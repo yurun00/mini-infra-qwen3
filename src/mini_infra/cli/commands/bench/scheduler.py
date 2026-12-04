@@ -88,14 +88,14 @@ def _add_scheduler_case_args(
         "--batching-policy",
         choices=list(BATCHING_POLICY_KINDS),
         default=PrefillFirstConfig.kind,
-        help="迭代级单步组批策略：token-budget / chunked-prefill 仅支持 continuous-batching，"
-        "chunked-prefill 另需 paged-kv-cache（默认: %(default)s）",
+        help="迭代级单步组批策略：token-budget / chunked-prefill / ragged-batch 仅支持 continuous-batching，"
+        "chunked-prefill / ragged-batch 另需 paged-kv-cache（默认: %(default)s）",
     )
     p.add_argument(
         "--token-budget",
         type=int,
         default=None,
-        help="token-budget / chunked-prefill 策略下单次 Prefill 的 padded token 上限，须不小于 --max-running-requests",
+        help="token-budget / chunked-prefill / ragged-batch 策略的单步 token 上限，须不小于 --max-running-requests",
     )
     p.add_argument(
         "--attention-backend",

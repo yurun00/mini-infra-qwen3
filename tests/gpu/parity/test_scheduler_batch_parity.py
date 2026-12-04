@@ -13,6 +13,7 @@ from mini_infra.core import (
     ChunkedPrefillConfig,
     DenseCacheConfig,
     PagedCacheConfig,
+    RaggedBatchConfig,
     SchedulerConfig,
     TokenBudgetConfig,
     make_requests,
@@ -133,6 +134,28 @@ def test_continuous_batching_gpu_parity() -> None:
         for token_budget in (2, 8, 256)
     }
 
+    # ragged-batch 调度（仅 Paged，覆盖 eager 与 flash 两种 attention backend）：
+    # 预算 2（= 并发上限，极限混批）、8（多 chunk 与 Decode 混批）、256（单步吸收长 Prompt）
+    ragged_results = {
+        (attention_backend, token_budget): run_scheduler(
+            EngineConfig(
+                PagedCacheConfig(block_size=16),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=2,
+                    batching_policy=RaggedBatchConfig(token_budget),
+                ),
+                attention_backend=attention_backend,
+            ),
+            model,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+        )
+        for attention_backend in ("eager", "flash")
+        for token_budget in (2, 8, 256)
+    }
+
     # 3. 逐个请求运行单请求 generate 作为 Golden Truth
     single_config = EngineConfig(DenseCacheConfig())
     single_opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=False)
@@ -169,9 +192,21 @@ def test_continuous_batching_gpu_parity() -> None:
             assert chunked.sequences[request_idx].token_ids == expected, (
                 f"chunked-prefill token_budget={token_budget} output divergence for req {request_idx}"
             )
+
+        for (attention_backend, token_budget), ragged in ragged_results.items():
+            assert ragged.sequences[request_idx].token_ids == expected, (
+                f"ragged-batch backend={attention_backend} token_budget={token_budget} "
+                f"output divergence for req {request_idx}"
+            )
     for token_budget, chunked in chunked_results.items():
         assert chunked.schedule_metrics.max_prefill_step_tokens <= token_budget
         assert chunked.schedule_metrics.num_oversize_prefill_steps == 0
+    for (_, token_budget), ragged in ragged_results.items():
+        assert ragged.schedule_metrics.max_prefill_step_tokens <= token_budget
+        assert ragged.schedule_metrics.num_oversize_prefill_steps == 0
+        assert ragged.batch_info.padding_efficiency == pytest.approx(1.0)
+    assert ragged_results[("eager", 8)].schedule_metrics.num_mixed_steps > 0
+    assert ragged_results[("flash", 8)].schedule_metrics.num_mixed_steps > 0
     # 预算 2 把每个 Prompt 逐 Token 切分：chunk 数远多于请求数
     assert chunked_results[2].schedule_metrics.num_prefill_chunks > len(requests)
     assert chunked_results[256].schedule_metrics.num_prefill_chunks == len(requests)
@@ -224,6 +259,27 @@ def test_compare_chunked_prefill_cli():
             [
                 "verify",
                 "chunked-prefill",
+                "--max-new-tokens",
+                "4",
+                "--token-budget",
+                "32",
+                "--block-size",
+                "16",
+            ]
+        )
+        == 0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
+def test_compare_ragged_batch_cli():
+    from mini_infra.cli import main
+
+    assert (
+        main(
+            [
+                "verify",
+                "ragged-batch",
                 "--max-new-tokens",
                 "4",
                 "--token-budget",
@@ -299,7 +355,12 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
         for p_tokens, budget in zip(prompt_tokens, budgets)
     ]
 
-    for policy in (None, TokenBudgetConfig(128), ChunkedPrefillConfig(32)):
+    for policy in (
+        None,
+        TokenBudgetConfig(128),
+        ChunkedPrefillConfig(32),
+        RaggedBatchConfig(32),
+    ):
         for max_running_requests in (1, 2):
             scheduler_config = SchedulerConfig(max_running_requests=max_running_requests)
             if policy is not None:

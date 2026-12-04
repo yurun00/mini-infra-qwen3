@@ -19,6 +19,7 @@ from mini_infra.bench.spec.common.schema import (
     LockstepEngineSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
+    RaggedBatchSpec,
     SuiteEngine,
     SystemSpec,
     _Strict,
@@ -95,11 +96,11 @@ class ReleaseSpec(_Strict):
                     raise ValueError(
                         f"token_budget={policy.token_budget} 不能小于 max_running_requests={mrr}"
                     )
-                if isinstance(policy, ChunkedPrefillSpec) and not isinstance(
-                    self.system.caching_spec, PagedCacheSpec
-                ):
+                if isinstance(
+                    policy, (ChunkedPrefillSpec, RaggedBatchSpec)
+                ) and not isinstance(self.system.caching_spec, PagedCacheSpec):
                     raise ValueError(
-                        "chunked-prefill 调度策略要求 caching_spec 为 paged-kv-cache"
+                        f"{policy.kind} 调度策略要求 caching_spec 为 paged-kv-cache"
                     )
         return self
 

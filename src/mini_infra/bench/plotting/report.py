@@ -192,11 +192,18 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
         if pf_streak is not None:
             num_prefill = float((sched.get("num_prefill_steps") or {}).get("median", 0.0))
             num_decode = float((sched.get("num_decode_steps") or {}).get("median", 0.0))
+            num_mixed_raw = sched.get("num_mixed_steps")
+            num_mixed = (
+                float(num_mixed_raw.get("median", 0.0))
+                if num_mixed_raw is not None
+                else 0.0
+            )
+            mixed_text = f" / Mixed `{num_mixed:.0f}` 步" if num_mixed > 0 else ""
             num_oversize = float(
                 (sched.get("num_oversize_prefill_steps") or {}).get("median", 0.0)
             )
             lines.append(
-                f"- 🔹 **迭代调度步数**：Prefill `{num_prefill:.0f}` 步 / Decode `{num_decode:.0f}` 步，"
+                f"- 🔹 **迭代调度步数**：Prefill `{num_prefill:.0f}` 步 / Decode `{num_decode:.0f}` 步{mixed_text}，"
                 f"最长连续 Prefill `{float(pf_streak.get('median', 0.0)):.0f}` 步，"
                 f"oversize prefill `{num_oversize:.0f}` 次。"
             )
@@ -212,10 +219,15 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
             )
         if itl_max > itl_p50 * 1.4:
             engine_config = str(w.get("engine_config", ""))
-            if "chunked-prefill" in engine_config:
+            if "ragged-batch" in engine_config:
                 next_step = (
-                    "**更小的 token_budget** 以缩短单步 Prefill，或演进到 **chunk 与 Decode 同一次前向混批**"
-                    "（需 varlen Attention）。"
+                    "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，并结合 **CUDA Graph** "
+                    "压低纯 Decode 步发射底噪。"
+                )
+            elif "chunked-prefill" in engine_config:
+                next_step = (
+                    "**Ragged Batch 统一混批策略**（`--batching-policy ragged-batch`，解除 P/D 相位互斥，"
+                    "在单步内与在途 Decode 混批执行），或调小 `token_budget`。"
                 )
             elif "token-budget" in engine_config:
                 next_step = (

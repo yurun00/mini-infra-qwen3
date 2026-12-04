@@ -20,6 +20,7 @@ from mini_infra.core import (
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     SchedulerConfig,
     TokenBudgetConfig,
 )
@@ -400,7 +401,18 @@ class ChunkedPrefillSpec(_Strict):
         return ChunkedPrefillConfig(self.token_budget)
 
 
-BudgetedBatchingPolicySpec = TokenBudgetSpec | ChunkedPrefillSpec
+class RaggedBatchSpec(_Strict):
+    """ragged-batch 单步组批策略：统一 Token-Budget 范式，真实 Token 硬预算混批 Decode 与 Prefill chunk。"""
+
+    kind: Literal["ragged-batch"] = RaggedBatchConfig.kind
+    token_budget: PositiveInt
+
+    @property
+    def batching_policy(self) -> RaggedBatchConfig:
+        return RaggedBatchConfig(self.token_budget)
+
+
+BudgetedBatchingPolicySpec = TokenBudgetSpec | ChunkedPrefillSpec | RaggedBatchSpec
 
 
 def _normalize_batching_policy(raw: Any) -> Any:
@@ -411,7 +423,7 @@ def _normalize_batching_policy(raw: Any) -> Any:
 
 
 BatchingPolicySpec = Annotated[
-    PrefillFirstSpec | TokenBudgetSpec | ChunkedPrefillSpec,
+    PrefillFirstSpec | TokenBudgetSpec | ChunkedPrefillSpec | RaggedBatchSpec,
     Field(discriminator="kind"),
     BeforeValidator(_normalize_batching_policy),
 ]
@@ -494,6 +506,7 @@ __all__ = [
     "PoissonArrival",
     "PositiveInt",
     "PrefillFirstSpec",
+    "RaggedBatchSpec",
     "SchedulerEngineSpec",
     "SchedulerSpec",
     "SuiteEngine",

@@ -11,18 +11,18 @@
 | 决策维度 | 解决的核心问题 | 本项目规范命名 | 业界对照与规划取值 |
 |---|---|---|---|
 | **1. 请求排队序**<br>*(Queue Ordering)* | `WaitingQueue` 先看谁？`RunningQueue` 满载抢占时先踢谁？ | `queue_policy` (`QueuePolicyKind`)<br>*(TODO)* | 对应 vLLM `--scheduling-policy`：`fcfs`（当前默认）、`priority`（优先级）、`srtf`（最短剩余时间优先） |
-| **2. 单步组批与阶段准入**<br>*(Batching / Phase Policy)* | 本轮 Step 如何划定 Prefill / Decode 阶段与单步 Token 预算？ | `batching_policy` (`BatchingPolicyKind`)<br>*(已实现)* | `prefill-first`（默认）、`token-budget`（已实现）、`chunked-prefill`（已实现，P/D 相位互斥；TODO：chunk 与 Decode 同一次前向混批） |
+| **2. 单步组批与阶段准入**<br>*(Batching / Phase Policy)* | 本轮 Step 如何划定 Prefill / Decode 阶段与单步 Token 预算？ | `batching_policy` (`BatchingPolicyKind`)<br>*(已实现)* | `prefill-first`（默认）、`token-budget`（已实现）、`chunked-prefill`（已实现，P/D 相位互斥）、`ragged-batch`（已实现，统一 Token-Budget 混批范式） |
 | **3. 抢占/驱逐模式**<br>*(Preemption Mode)* | Decode 步物理块耗尽时，被选中的 Victim 请求如何处置？ | `preemption_mode` (`PreemptionMode`)<br>*(TODO)* | 对应 vLLM `--preemption-mode`：`recompute`（释放块并退回 `WaitingQueue` 重算）、`swap`（换出至 CPU Host Swap Pool） |
 | **4. 准入容量水印**<br>*(Admission Watermark)* | Prefill 准入时预留多少空闲块作为安全垫防抢占抖动？ | `watermark`<br>*(TODO)* | 预留空闲 physical blocks 比例（如 `0.05`） |
 
 > [!IMPORTANT]
-> **区分 `batching_method` 与 `batching_policy`**：`batching_method`（`none` / `fixed-batching` / `continuous-batching`）决定跨步生命周期机制（是否存在 wave barrier）；`batching_policy`（`prefill-first` / `token-budget` / `chunked-prefill`）决定 `continuous-batching` 下单步如何切分阶段与控制 Prefill 规模。
+> **区分 `batching_method` 与 `batching_policy`**：`batching_method`（`none` / `fixed-batching` / `continuous-batching`）决定跨步生命周期机制（是否存在 wave barrier）；`batching_policy`（`prefill-first` / `token-budget` / `chunked-prefill` / `ragged-batch`）决定 `continuous-batching` 下单步如何切分阶段与控制单步 Token 规模。
 
 ---
 
 ## 一、状态与入场决策收敛于 `IterationScheduler`
 
-对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `update_from_output()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
+对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `commit_step()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
 
 ```mermaid
 sequenceDiagram
@@ -35,7 +35,7 @@ sequenceDiagram
     alt output is not None
         E->>R: execute_model(seq_inputs)
         R-->>E: PagedStepOutput
-        E->>S: update_from_output(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
+        E->>S: commit_step(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
         S-->>E: finished
     else None
         E->>E: clock_ms = arrival_queue.next_arrival_ms()
@@ -48,23 +48,24 @@ sequenceDiagram
   3. KV 显存约束：`kv_cache_manager.num_admissible` 在预留 chunked prefill 在途请求尚未写入的 Prompt 块之后可容纳的前缀（Dense 路径注入 `NullKVCacheManager`，不施加块约束）；
   4. 策略约束：token budget 截断与 decode protection（见下文）。
 - 所有约束都是 **FCFS 前缀截断**，可交换、可组合；**不跳过队头**：队头放不下就停，不往后找更短的请求。
-- **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`update_from_output(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`PagedRunner` 只认物理索引与裸张量，对 `RunningQueue` 与业务请求对象完全无感知。
+- **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`commit_step(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`PagedRunner` 只认物理索引与裸张量，对 `RunningQueue` 与业务请求对象完全无感知。
 
 ## 二、scheduler config
 
-通过 `EngineConfig.scheduler_config`（`SchedulerConfig(max_running_requests=..., batching_policy=...)`）统一承载并发上限 `max_running_requests` 与单步组批策略 `batching_policy`（判别式联合 `BatchingPolicy = PrefillFirstConfig | TokenBudgetConfig | ChunkedPrefillConfig`）：
+通过 `EngineConfig.scheduler_config`（`SchedulerConfig(max_running_requests=..., batching_policy=...)`）统一承载并发上限 `max_running_requests` 与单步组批策略 `batching_policy`（判别式联合 `BatchingPolicy = PrefillFirstConfig | TokenBudgetConfig | ChunkedPrefillConfig | RaggedBatchConfig`）：
 
 | `SchedulerConfig` | `batching_policy` | 行为 |
 |---|---|---|
 | `SchedulerConfig(max_running_requests=N, batching_policy=PrefillFirstConfig())`（默认策略） | `prefill-first` | 入场上限内的 FCFS 前缀整批 Prefill；无可入场请求才 Decode |
 | `SchedulerConfig(max_running_requests=N, batching_policy=TokenBudgetConfig(token_budget))` | `token-budget` | 入场上限内再按 token budget 截断 FCFS 前缀，并启用 decode protection |
-| `SchedulerConfig(max_running_requests=N, batching_policy=ChunkedPrefillConfig(token_budget))` | `chunked-prefill` | 入场上限内的 FCFS 前缀与在途 chunked prefill 请求共享 token budget，长 Prompt 切成 chunk 跨步推进，并启用 decode protection |
+| `SchedulerConfig(max_running_requests=N, batching_policy=ChunkedPrefillConfig(token_budget))` | `chunked-prefill` | 入场上限内的 FCFS 前缀与在途 chunked prefill 请求共享 token budget，长 Prompt 切成 chunk 跨步推进，并启用 decode protection（P/D 相位互斥） |
+| `SchedulerConfig(max_running_requests=N, batching_policy=RaggedBatchConfig(token_budget))` | `ragged-batch` | 统一 Token-Budget 范式：先保障全部在途 Decode（1 Token/请求），剩余真实 Token 预算按 FCFS 贪心切分并混批在途与新入场 Prefill chunk（零 Padding 计费、无 P/D 相位互斥） |
 
 约束（`validate_engine_config` 与 `run_scheduler` 校验）：
 
-- `token-budget` / `chunked-prefill` 仅支持 `continuous-batching`（fixed 的 wave barrier 与 none 串行不存在跨步入场决策）；`chunked-prefill` 另需 `paged-kv-cache`（chunk 的历史 K/V 取自 physical block pool）。
+- `token-budget` / `chunked-prefill` / `ragged-batch` 仅支持 `continuous-batching`（fixed 的 wave barrier 与 none 串行不存在跨步入场决策）；`chunked-prefill` / `ragged-batch` 另需 `paged-kv-cache`（chunk 与混批历史 K/V 取自 physical block pool）。
 - `token_budget ≥ max_running_requests`（`run_scheduler` 按实际生效的并发上限再校验一次），否则一次完整 Decode 即超预算。
-- 默认 `prefill-first` 不进入 `str(EngineConfig)`，历史 Record 的 `engine_config` 标识不变；`token-budget` 追加 `+token-budget(token_budget=N)` 后缀，`chunked-prefill` 追加 `+chunked-prefill(token_budget=N)` 后缀。
+- 默认 `prefill-first` 不进入 `str(EngineConfig)`，历史 Record 的 `engine_config` 标识不变；`token-budget` / `chunked-prefill` / `ragged-batch` 分别追加 `+<kind>(token_budget=N)` 后缀。
 
 ## 三、token-budget 策略
 
@@ -107,7 +108,7 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 
 ### 3. decode protection 与 P/D 相位互斥
 
-存在 `decoding_requests` 且上一步是 PREFILL 时强制执行 DECODE（半截 Prefill 请求不算 Decode 请求，只有 Prefill 在途时可连续 PREFILL 直到写满）。本地 Attention 不支持 varlen，chunk 与 Decode 无法同一次前向混批，仍是相位交替；Decode 被 Prefill 阻塞的上界由 `max_prefill_step_ms` 观测，随 `token_budget` 减小而下降（TODO(mixed-batching)：统一 Token-Budget 范式）。
+存在 `decoding_requests` 且上一步是 PREFILL 时强制执行 DECODE（半截 Prefill 请求不算 Decode 请求，只有 Prefill 在途时可连续 PREFILL 直到写满）。`chunked-prefill` 保留 P/D 相位交替作为对照基线；Decode 被 Prefill 阻塞的上界由 `max_prefill_step_ms` 观测，随 `token_budget` 减小而下降。解除相位互斥的统一混批范式由下文 `ragged-batch` 承载。
 
 示例（`token_budget=8`，`max_running_requests=4`，同时到达 Prompt 长度 `[10, 10, 3]`）：
 
@@ -122,7 +123,26 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 
 - **逐 chunk 分配**：`schedule()` 对每个 chunk 调用 `KVCacheManager.allocate_slots(request_idx, chunk.num_tokens)` 追加块（累计 Token 数判定是否跨块边界）。
 - **入场预留**：`num_admissible(requests, prefilling_states)` 先扣除在途 chunked prefill 请求尚未写入的 Prompt 块，保证新请求不抢占其后续 chunk 的块，避免两个半截 Prefill 互相等块而卡死。Decode 增长吞掉预留块时 `allocate_slots` 失败，显式 `RuntimeError`（未实现抢占，见 `preemption_mode` TODO）。
-- **worker 路径**：`PagedRunner.run_prefill_chunk_step` 把各行 chunk 左 Padding，历史 K/V 经 block table 由 `PagedBlockCache.gather_blocks` 读回并作为 `DenseAttentionMetadata.past_key_values` 喂模型（模型层无感知，仍是 Tensor-In / Tensor-Out）；`attention_mask` 的历史部分只放行前 `start` 个位置，真实 Token 的 `position_ids` 从 `start` 连续递增，与整段 Prompt 一次 Prefill 严格等价；全部行 `start == 0` 时无历史，与整段 Prompt 走同一前向路径。前向后 `PagedRunner.store_prefill` 按各行 `start_positions` 把 chunk 的 K/V 散写入 physical block pool。
+- **worker 路径**：`PagedRunner.execute_model` 将每步有效 Token 紧凑展平为一维无 Padding `[1, num_tokens]` 流，经 `Qwen3Model.forward_paged` 层内按 `slot_mapping` 就地写池并由 `PagedAttentionBackend`（`eager` / `flash`）直接按 `query_start_loc` 与 `block_tables` 寻址历史 K/V。
+
+## 四之二、ragged-batch 策略（统一 Token-Budget 混批）
+
+在 Paged Varlen Attention（`PagedRunner.execute_model` + `Qwen3Model.forward_paged`）之上，`ragged-batch`（`RaggedBatchConfig(token_budget)`）实现统一的 P+D 迭代调度策略：
+
+1. **解除 P/D 相位互斥（`SchedulePhase.MIXED`）**：不再在 PREFILL 与 DECODE 间相位交替；同一步可同时包含在途 Decode 请求与多个 Prefill chunk，使 Decode token 搭便车共享 Prefill 的模型权重 GEMM 读取，同时消除 Decode 停顿。
+2. **三段优先级 + 真实 Token 贪心填充（零 Padding 计费）**：单步硬预算 `sum(num_tokens) <= token_budget`：
+   - ① **在途 Decode 优先**：先扣除全部 `running_queue.decoding_requests`（1 Token/请求）；因 `len(decoding) ≤ max_running_requests ≤ token_budget`，每步零 Decode 停顿；
+   - ② **在途 chunked prefill 贪心推进**：按入场 FCFS 次序把剩余预算逐个填满在途 prefill 请求（不按 `budget // n` 均分，短请求可立即写满出首字并释放物理块）；
+   - ③ **WaitingQueue FCFS 贪心接纳**：仍有剩余预算时，先扣除同步 Decode 跨块边界（`cache_length % block_size == 0`）与在途 prefill 预留块，再按 prefix caching 命中后的剩余长度消耗预算；未分得预算的候选不提前入场。
+3. **活性与统一执行契约**：当存在任一在途 prefill 请求时，`len(decoding) ≤ max_running_requests - 1 < token_budget`，故 `remaining_budget ≥ 1` 恒成立，无活锁。`SchedulerOutput.scheduled_requests` 按 `(*decode_requests, *(c.state for c in prefill_chunks))` 排列，`EngineCore._execute_step` 与 `commit_step` 无需按阶段分叉。
+
+示例（`token_budget=12`，`max_running_requests=4`，同时到达 Prompt 长度 `[10, 10, 3]`）：
+
+| 步 | 相位 | Decode 请求 | Prefill chunk（请求 `[start, end)`） | 真实 Token 总数 |
+|---|---|---|---|---:|
+| 1 | `PREFILL` | — | 0 `[0,10)`（写满出首字）、1 `[0,2)` | 12 |
+| 2 | `MIXED` | 0（1 Token） | 1 `[2,10)`（写满）、2 `[0,3)`（写满） | 12 |
+| 3 | `DECODE` | 0、1、2 | — | 3 |
 
 ## 五、迭代调度步数与 Prefill 步规模类指标
 
@@ -130,7 +150,7 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 
 | 指标 | 含义 |
 |---|---|
-| `num_prefill_steps` / `num_decode_steps` | PREFILL / DECODE 事件数 |
+| `num_prefill_steps` / `num_decode_steps` / `num_mixed_steps` | 纯 PREFILL / 纯 DECODE / P+D 混批 MIXED 事件数 |
 | `max_consecutive_prefill_steps` | 最长连续 PREFILL 事件数：衡量 Prefill burst 对在途 Decode 的阻塞；token-budget 在 RunningQueue 非空时恒为 1（decode protection） |
 | `num_oversize_prefill_steps` | oversize prefill 事件数：预算过小（或长 Prompt 过多）时偏高；chunked-prefill 恒为 0 |
 | `num_prefill_chunks` | PREFILL 事件内各请求 Prompt 区间总数（`ScheduleEvent.physical_batch_size` 在 PREFILL 上的和）；非 chunked 策略下等于请求数 |
@@ -160,9 +180,15 @@ mini-infra run --batching-method continuous-batching \
 # 启用 chunked-prefill（须 paged-kv-cache + continuous-batching）；对比 token-budget 与 chunked-prefill
 mini-infra run --batching-method continuous-batching --caching-method paged-kv-cache \
   --batching-policy chunked-prefill --token-budget 256 --max-running-requests 4
+# 启用 ragged-batch（统一 Token-Budget 混批，须 paged-kv-cache + continuous-batching）
 mini-infra run --batching-method continuous-batching --caching-method paged-kv-cache \
-  --compare-feature batching-policy token-budget chunked-prefill --token-budget 256 \
+  --batching-policy ragged-batch --token-budget 256 --max-running-requests 4
+# 对比 chunked-prefill（P/D 相位互斥）与 ragged-batch（P+D 混批）
+mini-infra run --batching-method continuous-batching --caching-method paged-kv-cache \
+  --compare-feature batching-policy chunked-prefill ragged-batch --token-budget 256 \
   --max-running-requests 4
+# float32 真实权重数值对齐验证
+mini-infra verify ragged-batch
 ```
 
 ```python

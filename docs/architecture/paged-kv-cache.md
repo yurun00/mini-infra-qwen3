@@ -74,13 +74,13 @@ flowchart LR
     A["WAITING 请求"] -->|"num_admissible：新块 + 被引用的空闲 cached block 计费"| B["入场 allocate_computed_blocks：touch 命中块 ref_cnt+1"]
     B --> C["allocate_slots：为 [prefix_cache_hit_tokens, end) 追加新块"]
     C --> D["Prefill / Decode 前向 + K/V 落盘"]
-    D -->|"update_from_output：cache_blocks 登记新写满块"| E["cached block"]
+    D -->|"commit_step：cache_blocks 登记新写满块"| E["cached block"]
     E -->|"请求结束 free：逆序 ref_cnt-1，归零入 free block queue 尾部（保留 block hash）"| F["空闲 cached block（可命中、可淘汰）"]
     F -->|"新请求命中：移出 free block queue"| B
     F -->|"从队首被重新分配：淘汰 block hash"| G["普通空闲块"]
 ```
 
-- **先计算后登记**：Prefill 的新 K/V 在前向层内按 `slot_mapping` 就地落盘，满块在本步结束后（`IterationScheduler.update_from_output`）统一登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
+- **先计算后登记**：Prefill 的新 K/V 在前向层内按 `slot_mapping` 就地落盘，满块在本步结束后（`IterationScheduler.commit_step`）统一登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
 - **Decode 块也会登记**：Decode 写满一个块时以「Prompt + 已写 K/V 的生成 Token」计算 block hash，多轮对话下一轮 Prompt（= 上一轮 Prompt + 输出 + 新问题）可命中上一轮 Decode 产生的块。
 - **惰性 LRU 淘汰**：cached block 只占用空闲块，不额外扩大 physical block pool（同等显存下与 Baseline 公平对照）；free block queue 次序即 LRU 次序，请求结束时逆序释放使尾块先被淘汰、公共前缀根块存活更久。需要更大的缓存容量时显式调大 `num_blocks`。
 - **原子入场**：同一步新入场请求先全部 `allocate_computed_blocks`（引用命中块）再统一 `allocate_slots`，避免前一请求的新块分配从队首淘汰后一请求已规划命中的空闲 cached block。

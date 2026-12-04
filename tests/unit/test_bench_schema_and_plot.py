@@ -446,6 +446,7 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
         ("prefill_ms_p95", 36.0),
         ("num_prefill_steps", 6.0),
         ("num_decode_steps", 40.0),
+        ("num_mixed_steps", 4.0),
         ("max_consecutive_prefill_steps", 1.0),
         ("num_oversize_prefill_steps", 2.0),
         ("num_prefill_chunks", 9.0),

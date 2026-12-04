@@ -110,9 +110,24 @@ class EngineCore:
         *,
         should_capture_first_token_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput，组装统一变长 PagedSeqInput 并经 PagedRunner.execute_model 执行。"""
-        if output.phase is SchedulePhase.PREFILL:
-            seq_inputs = [
+        """消费单步 SchedulerOutput，组装统一变长 PagedSeqInput 并经 PagedRunner.execute_model 执行。
+
+        支持纯 PREFILL、纯 DECODE 与 ragged-batch 的 P+D 混批（MIXED）：Decode 请求排列在前、
+        Prefill chunk 排列在后，与 SchedulerOutput.scheduled_requests 及 commit_step 次序严格一致。
+        """
+        decode_requests = output.decode_requests
+        prefill_chunks = output.prefill_chunks
+        seq_inputs = [
+            *(
+                PagedSeqInput(
+                    token_ids=(s.generated[-1],),
+                    start_pos=s.cache_length,
+                    block_table=self.kv_cache_manager.block_table(s.request.request_idx),
+                    should_sample=True,
+                )
+                for s in decode_requests
+            ),
+            *(
                 PagedSeqInput(
                     token_ids=c.state.request.token_ids[c.start : c.end],
                     start_pos=c.start,
@@ -121,35 +136,29 @@ class EngineCore:
                     ),
                     should_sample=c.is_last,
                 )
-                for c in output.prefill_chunks
-            ]
-            accessed_kv_cache_tokens = sum(c.start for c in output.prefill_chunks)
-            should_capture = should_capture_first_token_logits
-        else:
-            seq_inputs = [
-                PagedSeqInput(
-                    token_ids=(s.generated[-1],),
-                    start_pos=s.cache_length,
-                    block_table=self.kv_cache_manager.block_table(s.request.request_idx),
-                    should_sample=True,
-                )
-                for s in output.scheduled_requests
-            ]
-            accessed_kv_cache_tokens = sum(
-                s.cache_length + 1 for s in output.scheduled_requests
-            )
-            should_capture = False
+                for c in prefill_chunks
+            ),
+        ]
+        accessed_kv_cache_tokens = sum(s.cache_length + 1 for s in decode_requests) + sum(
+            c.start for c in prefill_chunks
+        )
+        has_completed_prefill = any(c.is_last for c in prefill_chunks)
+        should_capture = should_capture_first_token_logits and has_completed_prefill
 
         step_out = self.runner.execute_model(
             seq_inputs,
             should_capture_logits=should_capture,
         )
-        if output.phase is SchedulePhase.PREFILL:
-            self.snapshot_tracker.record_stage("02_paged_prefill_step")
-        else:
+        if output.phase is SchedulePhase.DECODE:
             self.snapshot_tracker.record_stage("03_paged_decode_step", dump=False)
+        elif output.phase is SchedulePhase.MIXED:
+            self.snapshot_tracker.record_stage("02_paged_mixed_step", dump=False)
+        else:
+            self.snapshot_tracker.record_stage("02_paged_prefill_step")
+        # captured_logits 与 seq_inputs 中 should_sample=True 的项一一对应：前 len(decode_requests) 项为 Decode，
+        # 其后各行依次对应 is_last=True 的 prefill chunk 的首 Token logits。
         first_token_logits = (
-            list(step_out.captured_logits)
+            list(step_out.captured_logits[len(decode_requests) :])
             if step_out.captured_logits is not None
             else None
         )
@@ -226,31 +235,28 @@ class EngineCore:
                 output,
                 should_capture_first_token_logits=should_capture_first_token_logits,
             )
-            if output.phase is SchedulePhase.PREFILL:
-                admitted_request_ids = tuple(
+            admitted_request_ids = tuple(
+                c.state.request.request_idx for c in output.prefill_chunks if c.is_first
+            )
+            if (
+                first_token_logits_by_request_idx is not None
+                and step_exec.first_token_logits is not None
+            ):
+                completed_prefill_ids = (
                     c.state.request.request_idx
                     for c in output.prefill_chunks
-                    if c.is_first
+                    if c.is_last
                 )
-                if first_token_logits_by_request_idx is not None:
-                    assert step_exec.first_token_logits is not None
-                    completed_prefill_ids = (
-                        c.state.request.request_idx
-                        for c in output.prefill_chunks
-                        if c.is_last
-                    )
-                    for request_idx, req_logits in zip(
-                        completed_prefill_ids, step_exec.first_token_logits
-                    ):
-                        first_token_logits_by_request_idx[request_idx] = req_logits
-            else:
-                admitted_request_ids = ()
+                for request_idx, req_logits in zip(
+                    completed_prefill_ids, step_exec.first_token_logits
+                ):
+                    first_token_logits_by_request_idx[request_idx] = req_logits
 
             # 4. 推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、逻辑块与 batch slot 释放）
             step_ms = step_exec.model_ms + step_exec.cache_ms
             clock_ms += step_ms
             update_start = time.perf_counter()
-            finished = self.scheduler.update_from_output(
+            finished = self.scheduler.commit_step(
                 output, step_exec.next_tokens, clock_ms, eos_token_id, stop_on_eos
             )
             scheduler_ms = (
@@ -278,6 +284,8 @@ class EngineCore:
                     cache_realign_moved_bytes=0,
                     accessed_kv_cache_tokens=step_exec.accessed_kv_cache_tokens,
                     is_oversize_prefill=output.is_oversize_prefill,
+                    num_prefill_chunks=len(output.prefill_chunks),
+                    num_prefill_tokens=output.num_prefill_tokens,
                 )
             )
 

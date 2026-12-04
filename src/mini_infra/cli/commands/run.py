@@ -88,13 +88,13 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
     "--batching-policy": {
         "default": PrefillFirstConfig.kind,
         "choices": list(BATCHING_POLICY_KINDS),
-        "help": "迭代级单步组批策略：token-budget / chunked-prefill 仅支持 continuous-batching，"
-        "chunked-prefill 另需 paged-kv-cache（默认: %(default)s）",
+        "help": "迭代级单步组批策略：token-budget / chunked-prefill / ragged-batch 仅支持 continuous-batching，"
+        "chunked-prefill / ragged-batch 另需 paged-kv-cache（默认: %(default)s）",
     },
     "--token-budget": {
         "type": int,
         "default": None,
-        "help": "token-budget / chunked-prefill 策略下单次 Prefill 的 padded token 上限，须不小于并发上限",
+        "help": "token-budget / chunked-prefill / ragged-batch 策略的单步 token 上限，须不小于并发上限",
     },
     "--attention-backend": {
         "default": "eager",
@@ -309,11 +309,13 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
         "ITL p50/p95/max: %.2f / %.2f / %.2f ms"
         % (sm.itl_ms_p50, sm.itl_ms_p95, sm.itl_ms_max)
     )
+    mixed_info = f" / Mixed: {sm.num_mixed_steps}" if sm.num_mixed_steps else ""
     print(
-        "调度步数 Prefill/Decode: %d / %d，最长连续 Prefill: %d 步，oversize prefill: %d 次"
+        "调度步数 Prefill/Decode: %d / %d%s，最长连续 Prefill: %d 步，oversize prefill: %d 次"
         % (
             sm.num_prefill_steps,
             sm.num_decode_steps,
+            mixed_info,
             sm.max_consecutive_prefill_steps,
             sm.num_oversize_prefill_steps,
         )

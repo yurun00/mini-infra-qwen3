@@ -9,5 +9,6 @@
 - compare_batch_scheduler：Scheduler 批处理（Fixed 与 Continuous）动态请求归属与输出一致性验证
 - compare_schedulers_token_budget：prefill-first 与 token-budget 两种迭代级调度策略的输出一致性与调度轨迹验证
 - compare_chunked_prefill：token-budget 与 chunked-prefill 的输出一致性、首 Token Logits 误差与调度轨迹验证
+- compare_ragged_batch：chunked-prefill 与 ragged-batch（P+D 混批）的输出一致性、首 Token Logits 误差与调度轨迹验证
 - compare_prefix_caching：prefix caching 关闭 / 开启的输出一致性、首 Token Logits 误差与 Prefill 计算量对照
 """

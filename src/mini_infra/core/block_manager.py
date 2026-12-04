@@ -250,8 +250,13 @@ class BaseKVCacheManager(abc.ABC):
         self,
         requests: Sequence[Request],
         prefilling_states: Sequence[RequestState],
+        decoding_states: Sequence[RequestState] = (),
     ) -> int:
-        """按 FCFS 次序返回 requests 中逻辑块容量可接纳的最长前缀长度（prefilling_states 为需预留后续块的在途请求）。"""
+        """按 FCFS 次序返回 requests 中逻辑块容量可接纳的最长前缀长度。
+
+        prefilling_states 为需预留后续 Prompt 块的在途请求；decoding_states 为同一步将参与 Decode
+        且可能跨块边界追加 1 块的在途请求（ragged-batch 混批场景）。
+        """
         ...
 
     @abc.abstractmethod
@@ -352,11 +357,14 @@ class KVCacheManager(BaseKVCacheManager):
         self,
         requests: Sequence[Request],
         prefilling_states: Sequence[RequestState],
+        decoding_states: Sequence[RequestState] = (),
     ) -> int:
-        """按 FCFS 次序，扣除在途 chunked prefill 预留块后的空闲块最多能为前多少个请求容纳 Prompt。
+        """按 FCFS 次序，扣除在途 chunked prefill 预留块与同步 Decode 跨块增长后的空闲块最多能为前多少个请求容纳 Prompt。
 
         prefilling_states：已入场但 Prompt 尚未写满的 chunked prefill 请求，先行预留其尚需追加的 Prompt 块数，
         保证后续 chunk 的块分配不会被新入场请求抢占而卡死。
+        decoding_states：同一步将参与 Decode 的在途请求，扣除其跨块边界（cache_length % block_size == 0）
+        本步需立即追加的 1 块，防止混批接纳新请求挤占同步 Decode 的新块。
         prefix cache 命中的块无需新分配；但其中引用计数为 0 的空闲 cached block 被引用后会离开 free block queue，
         同样消耗空闲额度（同批多个请求命中同一块只计一次）。
         """
@@ -365,7 +373,10 @@ class KVCacheManager(BaseKVCacheManager):
             - num_blocks_for_tokens(s.cache_length, self.block_size)
             for s in prefilling_states
         )
-        budget = self.num_free_blocks - num_reserved_blocks
+        num_decode_new_blocks = sum(
+            1 for s in decoding_states if s.cache_length % self.block_size == 0
+        )
+        budget = self.num_free_blocks - num_reserved_blocks - num_decode_new_blocks
         touched_block_ids: set[int] = set()
         admissible = 0
         for request in requests:

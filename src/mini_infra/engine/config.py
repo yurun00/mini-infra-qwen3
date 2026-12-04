@@ -12,6 +12,7 @@ from mini_infra.core.types import (
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     SchedulerConfig,
 )
 from mini_infra.model.attention import AttentionBackendKind
@@ -167,10 +168,12 @@ def validate_engine_config(config: EngineConfig) -> None:
             "continuous-batching 依赖 KV Cache，请将 kv_cache_config 设为 DenseCacheConfig 或 PagedCacheConfig"
         )
     if isinstance(
-        config.scheduler_config.batching_policy, ChunkedPrefillConfig
+        config.scheduler_config.batching_policy,
+        (ChunkedPrefillConfig, RaggedBatchConfig),
     ) and not isinstance(config.kv_cache_config, PagedCacheConfig):
+        policy_kind = config.scheduler_config.batching_policy.kind
         raise ValueError(
-            "chunked-prefill 组批策略仅支持 paged-kv-cache（chunk 的历史 K/V 取自 physical block pool）"
+            f"{policy_kind} 组批策略仅支持 paged-kv-cache（chunk 的历史 K/V 取自 physical block pool）"
         )
     _validate_scheduler_config(config.scheduler_config, config.batching_method)
 

@@ -321,6 +321,10 @@ class ScheduleEvent:
     is_oversize_prefill: bool = (
         False  # 透传 SchedulerOutput：token-budget 下队头单独超预算放行的 PREFILL
     )
+    num_prefill_chunks: int = 0  # 本事件内的 prefill chunk 数（纯 DECODE 为 0）
+    num_prefill_tokens: int = (
+        0  # 本事件计入 Prefill 的 Token 数（MIXED 下扣除 Decode 的 1 Token/请求）
+    )
 
 
 def _serialize_metric(val: Any) -> Any:
@@ -405,13 +409,16 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     scheduler_ms: _MetricT
     num_prefill_steps: _MetricT
     num_decode_steps: _MetricT
-    max_consecutive_prefill_steps: (
-        _MetricT  # 最长连续 PREFILL 事件数：衡量 Prefill burst 对在途 Decode 的阻塞
+    num_mixed_steps: (
+        _MetricT  # ragged-batch 下同一步同时包含 Decode 与 Prefill chunk 的混批步数
     )
+    max_consecutive_prefill_steps: _MetricT  # 最长连续纯 PREFILL 事件数：衡量 Prefill burst 对在途 Decode 的阻塞（MIXED 不阻塞 Decode）
     num_oversize_prefill_steps: _MetricT
-    num_prefill_chunks: _MetricT  # PREFILL 步内各请求的 Prompt 区间总数；非 chunked-prefill 策略下等于请求数
-    max_prefill_step_tokens: _MetricT  # 单个 PREFILL 步的最大 padded chunk token 数（chunked-prefill 下 <= token_budget）
-    max_prefill_step_ms: _MetricT  # 单个 PREFILL 步的最长耗时：在途 Decode 被 Prefill 阻塞的上界，直接决定 itl_ms_max
+    num_prefill_chunks: (
+        _MetricT  # 含 Prefill 的步内各请求的 Prompt 区间总数；非 chunked 策略下等于请求数
+    )
+    max_prefill_step_tokens: _MetricT  # 含 Prefill 的单步最大计费 token 数（chunked-prefill / ragged-batch 下 <= token_budget）
+    max_prefill_step_ms: _MetricT  # 含 Prefill 的单步最长耗时：在途 Decode 延迟波动的上界
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -426,6 +433,7 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             "scheduler_ms": _serialize_metric(self.scheduler_ms),
             "num_prefill_steps": _serialize_metric(self.num_prefill_steps),
             "num_decode_steps": _serialize_metric(self.num_decode_steps),
+            "num_mixed_steps": _serialize_metric(self.num_mixed_steps),
             "max_consecutive_prefill_steps": _serialize_metric(
                 self.max_consecutive_prefill_steps
             ),
@@ -489,8 +497,12 @@ def summarize_schedule(
     model_ms = sum(e.model_ms for e in events)
     cache_ms = sum(e.cache_management_ms for e in events)
     scheduler_ms = sum(e.scheduler_ms for e in events)
-    prefill_events = [e for e in events if e.phase is SchedulePhase.PREFILL]
-    total_prefill_step_ms = sum(e.step_ms for e in prefill_events)
+    pure_prefill_events = [e for e in events if e.phase is SchedulePhase.PREFILL]
+    mixed_events = [e for e in events if e.phase is SchedulePhase.MIXED]
+    prefill_bearing_events = [
+        e for e in events if e.phase in (SchedulePhase.PREFILL, SchedulePhase.MIXED)
+    ]
+    total_prefill_step_ms = sum(e.step_ms for e in prefill_bearing_events)
     e2e_wall_ms = e2e_wall_ms if e2e_wall_ms is not None else busy_ms
     num_output_tokens = sum(r.num_output_tokens for r in requests)
     total_executed_slots = sum(e.physical_batch_size for e in events)
@@ -510,7 +522,10 @@ def summarize_schedule(
     num_prompt_tokens = sum(state.request.prompt_len for state in states)
     # 实际送入前向的有效 Prompt Token 数：prefix cache 命中部分不参与 Prefill 计算（未启用时等于 num_prompt_tokens）
     num_computed_prompt_tokens = int(req_agg_metrics.num_computed_prompt_tokens)
-    num_padded_prompt_tokens = sum(e.num_scheduled_tokens for e in prefill_events)
+    num_padded_prompt_tokens = sum(
+        e.num_prefill_tokens if e.num_prefill_tokens > 0 else e.num_scheduled_tokens
+        for e in prefill_bearing_events
+    )
     if num_padded_prompt_tokens == 0:
         num_padded_prompt_tokens = num_computed_prompt_tokens
     padding_efficiency = (
@@ -559,15 +574,19 @@ def summarize_schedule(
         cache_management_ms=cache_ms,
         cache_management_fraction=cache_ms / busy_ms if busy_ms else 0.0,
         scheduler_ms=scheduler_ms,
-        num_prefill_steps=len(prefill_events),
+        num_prefill_steps=len(pure_prefill_events),
         num_decode_steps=sum(1 for e in events if e.phase is SchedulePhase.DECODE),
+        num_mixed_steps=len(mixed_events),
         max_consecutive_prefill_steps=_max_consecutive_prefill_steps(events),
         num_oversize_prefill_steps=sum(1 for e in events if e.is_oversize_prefill),
-        num_prefill_chunks=sum(e.physical_batch_size for e in prefill_events),
-        max_prefill_step_tokens=max(
-            (e.num_scheduled_tokens for e in prefill_events), default=0
+        num_prefill_chunks=sum(
+            e.num_prefill_chunks if e.num_prefill_chunks > 0 else e.physical_batch_size
+            for e in prefill_bearing_events
         ),
-        max_prefill_step_ms=max((e.step_ms for e in prefill_events), default=0.0),
+        max_prefill_step_tokens=max(
+            (e.num_scheduled_tokens for e in prefill_bearing_events), default=0
+        ),
+        max_prefill_step_ms=max((e.step_ms for e in prefill_bearing_events), default=0.0),
     )
     trace = GenerationTrace(
         step_latencies_ms=[event.step_ms for event in events],

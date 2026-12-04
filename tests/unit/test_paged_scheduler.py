@@ -11,6 +11,7 @@ from mini_infra.core import (
     DenseCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     SchedulePhase,
     SchedulerConfig,
     TokenBudgetConfig,
@@ -60,10 +61,13 @@ def run_paged(
     stop_on_eos=False,
     token_budget=None,
     chunked=False,
+    ragged=False,
     **config,
 ):
     if token_budget is None:
         policy = PrefillFirstConfig()
+    elif ragged:
+        policy = RaggedBatchConfig(token_budget)
     else:
         policy = (
             ChunkedPrefillConfig(token_budget)
@@ -723,6 +727,14 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model):
                 batching_policy=ChunkedPrefillConfig(4),
             ),
         ),
+        EngineConfig(
+            PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2,
+                batching_policy=RaggedBatchConfig(4),
+            ),
+        ),
     ]
     for cfg in configs:
         res = run_scheduler(
@@ -738,3 +750,184 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model):
         for captured, ref in zip(res.first_token_logits, expected):
             assert captured.device.type == "cpu" and captured.dtype is torch.float32
             assert torch.allclose(captured, ref, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# ragged-batch 端到端测试（统一 Token-Budget P+D 混批）
+# ---------------------------------------------------------------------------
+
+
+def _assert_ragged_batch_invariants(result, token_budget: int) -> None:
+    """ragged-batch 核心不变量：硬预算、零 Padding 计费、零 oversize、首尾完备与指标自洽。"""
+    prefill_bearing = [
+        e
+        for e in result.events
+        if e.phase in (SchedulePhase.PREFILL, SchedulePhase.MIXED)
+    ]
+    assert prefill_bearing
+    for event in result.events:
+        assert event.num_scheduled_tokens <= token_budget
+        assert not event.is_oversize_prefill
+        assert event.physical_batch_size >= 1
+    num_requests = len(result.sequences)
+    assert sorted(i for e in result.events for i in e.admitted_request_ids) == list(
+        range(num_requests)
+    )
+    assert sorted(i for e in result.events for i in e.finished_request_ids) == list(
+        range(num_requests)
+    )
+    assert sum(e.num_generated_tokens for e in result.events) == sum(
+        s.output_len for s in result.sequences
+    )
+    sm = result.schedule_metrics
+    assert sm.num_prefill_steps == sum(
+        1 for e in result.events if e.phase is SchedulePhase.PREFILL
+    )
+    assert sm.num_decode_steps == sum(
+        1 for e in result.events if e.phase is SchedulePhase.DECODE
+    )
+    assert sm.num_mixed_steps == sum(
+        1 for e in result.events if e.phase is SchedulePhase.MIXED
+    )
+    assert sm.num_prefill_chunks == sum(e.num_prefill_chunks for e in prefill_bearing)
+    assert sm.max_prefill_step_tokens == max(
+        e.num_scheduled_tokens for e in prefill_bearing
+    )
+    assert sm.max_prefill_step_tokens <= token_budget
+    assert sm.max_prefill_step_ms == max(e.step_ms for e in prefill_bearing)
+    assert sm.num_oversize_prefill_steps == 0
+    assert result.batch_info.padding_efficiency == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("block_size", [1, 4, 16])
+@pytest.mark.parametrize("case", list(CASES))
+def test_ragged_batch_outputs_match_serial(model, case, block_size):
+    lengths, budgets, arrivals, capacity = CASES[case]
+    prompts = make_prompts(lengths)
+    token_budget = max(capacity, 8)
+    requests = make_requests(prompts, budgets, arrivals)
+
+    result = run_paged(
+        model,
+        requests,
+        capacity,
+        block_size=block_size,
+        token_budget=token_budget,
+        ragged=True,
+    )
+
+    assert [s.token_ids for s in result.sequences] == serial_outputs(
+        model, prompts, budgets
+    )
+    _assert_ragged_batch_invariants(result, token_budget)
+
+
+@pytest.mark.parametrize("token_budget", [2, 3, 5, 7, 64])
+def test_ragged_batch_matches_serial_across_budgets(model, token_budget):
+    """预算从最小极限（== max_running_requests）到整批一步写满：输出与串行逐位一致。"""
+    prompts = make_prompts([13, 4, 9, 2, 16])
+    budgets = [5, 7, 3, 6, 4]
+    requests = make_requests(prompts, budgets, [0.0, 0.0, 0.0, 0.0001, 0.0002])
+
+    result = run_paged(
+        model,
+        requests,
+        2,
+        block_size=4,
+        token_budget=token_budget,
+        ragged=True,
+    )
+
+    assert [s.token_ids for s in result.sequences] == serial_outputs(
+        model, prompts, budgets
+    )
+    _assert_ragged_batch_invariants(result, token_budget)
+
+
+def test_ragged_batch_co_schedules_long_prefill_with_decode_in_fewer_steps(model):
+    """长 Prompt 到达时直接与在途 Decode 在同一步 MIXED 混批执行，步数显著少于 P/D 相位交替的 chunked-prefill。"""
+    prompts = make_prompts([4, 40])
+    requests = make_requests(prompts, [20, 3], [0.0, 0.0001])
+    token_budget = 8
+
+    ragged = run_paged(
+        model,
+        requests,
+        2,
+        block_size=4,
+        token_budget=token_budget,
+        ragged=True,
+    )
+    chunked = run_paged(
+        model,
+        requests,
+        2,
+        block_size=4,
+        token_budget=token_budget,
+        chunked=True,
+    )
+
+    assert [s.token_ids for s in ragged.sequences] == [
+        s.token_ids for s in chunked.sequences
+    ]
+    assert ragged.schedule_metrics.num_mixed_steps > 0
+    assert chunked.schedule_metrics.num_mixed_steps == 0
+    assert len(ragged.events) < len(chunked.events)
+    _assert_ragged_batch_invariants(ragged, token_budget)
+
+
+def test_ragged_batch_eos_stops_request_and_releases_its_blocks(model):
+    prompts = make_prompts([9, 6, 11])
+    budgets = [8, 8, 8]
+    eos = serial_outputs(model, prompts, budgets)[0][2]
+    requests = make_requests(prompts, budgets)
+
+    result = run_paged(
+        model,
+        requests,
+        2,
+        eos,
+        stop_on_eos=True,
+        block_size=4,
+        token_budget=4,
+        ragged=True,
+    )
+
+    assert [s.token_ids for s in result.sequences] == serial_outputs(
+        model, prompts, budgets, eos, stop_on_eos=True
+    )
+    assert result.sequences[0].finish_reason == "stop"
+    _assert_ragged_batch_invariants(result, 4)
+
+
+def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(model):
+    requests = make_requests(make_prompts([4]), [2])
+    policy = RaggedBatchConfig(4)
+    with pytest.raises(ValueError, match="仅支持 paged-kv-cache"):
+        run_scheduler(
+            EngineConfig(
+                DenseCacheConfig(),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=2, batching_policy=policy
+                ),
+            ),
+            model,
+            requests,
+            -1,
+        )
+    with pytest.raises(ValueError, match="仅支持 continuous-batching"):
+        run_scheduler(
+            EngineConfig(
+                PagedCacheConfig(block_size=4),
+                batching_method=BatchingMethod.FIXED,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=2, batching_policy=policy
+                ),
+            ),
+            model,
+            requests,
+            -1,
+        )
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        run_paged(model, requests, 8, block_size=4, token_budget=4, ragged=True)

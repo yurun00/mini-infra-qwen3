@@ -31,6 +31,7 @@ from mini_infra.bench.spec.common.schema import (
     GroupSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
+    RaggedBatchSpec,
     SchedulerEngineSpec,
     SchedulerSpec,
     SuiteEngine,
@@ -246,12 +247,17 @@ class SuiteSpec(_Strict):
             raise ValueError(
                 f"{'/'.join(kinds)} 调度策略要求生效的 batching_method 全部为 continuous-batching"
             )
-        if any(
-            isinstance(spec.batching_policy, ChunkedPrefillSpec)
+        paged_only_specs = [
+            spec
             for spec in budgeted_specs
-        ) and any(not isinstance(c, PagedCacheSpec) for c in effective_caching_specs):
+            if isinstance(spec.batching_policy, (ChunkedPrefillSpec, RaggedBatchSpec))
+        ]
+        if paged_only_specs and any(
+            not isinstance(c, PagedCacheSpec) for c in effective_caching_specs
+        ):
+            kinds = sorted({spec.batching_policy.kind for spec in paged_only_specs})
             raise ValueError(
-                "chunked-prefill 调度策略要求生效的 caching_spec 全部为 paged-kv-cache"
+                f"{'/'.join(kinds)} 调度策略要求生效的 caching_spec 全部为 paged-kv-cache"
             )
         for spec in budgeted_specs:
             assert spec.max_running_requests is not None
