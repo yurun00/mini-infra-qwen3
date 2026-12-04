@@ -9,14 +9,32 @@ from typing import NamedTuple
 import torch
 
 from mini_infra.device import StepTimer
-from mini_infra.model import DenseAttentionMetadata
+from mini_infra.model import (
+    AttentionBackendKind,
+    DenseAttentionBackend,
+    PastKeyValue,
+    RawDenseAttentionMetadata,
+    get_dense_attn_backend,
+)
 from mini_infra.worker.base_runner import (
     BaseModelRunner,
     _left_pad_sequences,
 )
 from mini_infra.worker.legacy.dense_slot_cache import DenseSlotCache
 from mini_infra.worker.sampler import greedy_sample
-from mini_infra.worker.types import PrefillOutput
+
+
+class PrefillOutput(NamedTuple):
+    """Dense Prefill 单步产出：各请求首个 Token ID 列表、逐层 present_key_values、模型耗时（ms）与可选末位 Logits。
+
+    present_key_values: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype, contiguous
+    last_logits:        [B, vocab_size], float32, cpu, contiguous（should_capture_logits=False 时为 None）
+    """
+
+    next_tokens: list[int]
+    present_key_values: tuple[PastKeyValue, ...]
+    model_ms: float
+    last_logits: torch.Tensor | None = None
 
 
 class SlotDecodeOutput(NamedTuple):
@@ -66,8 +84,26 @@ def _prepare_decode_inputs(
     return input_ids, position_ids, attention_mask
 
 
-class SlotRunner(BaseModelRunner):
-    """连续批处理 batch slot 调度场景专职执行器：无状态，驱动 DenseSlotCache 完成 Prefill 与 Decode。"""
+class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
+    """连续批处理 batch slot 调度场景专职执行器：无状态，驱动 DenseSlotCache 完成 Prefill 与 Decode。
+
+    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对 builder，
+    每次前向在计时区内先构建 backend 专属 DenseAttentionMetadata 再透传给模型。
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        pad_token_id: int = 0,
+        attention_backend: AttentionBackendKind = "eager",
+    ):
+        super().__init__(model, pad_token_id, attention_backend)
+        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
+            next(model.parameters()).dtype
+        )
+
+    def _resolve_attn_backend(self, kind: AttentionBackendKind) -> DenseAttentionBackend:
+        return get_dense_attn_backend(kind)
 
     def run_prefill_step(
         self,
@@ -84,10 +120,13 @@ class SlotRunner(BaseModelRunner):
             prompt_sequences, self.pad_token_id, self.device
         )
         with StepTimer(self.device) as timer:
+            attn_metadata = self.attn_metadata_builder.build(
+                RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=0)
+            )
             logits, present_key_values = self.model(
                 input_ids,
-                attention_mask=attention_mask,
                 position_ids=position_ids,
+                attn_metadata=attn_metadata,
                 attn_backend=self.attn_backend,
             )
             next_token, last_logits = greedy_sample(logits)
@@ -139,12 +178,18 @@ class SlotRunner(BaseModelRunner):
         position_ids:   [capacity, 1],            long, contiguous
         """
         with StepTimer(self.device) as timer:
+            attn_metadata = self.attn_metadata_builder.build(
+                RawDenseAttentionMetadata(
+                    attention_mask=attention_mask,
+                    past_len=dense_slot_cache.length,
+                )
+            )
             logits, present_key_values = self.model(
                 input_ids,
-                attention_mask=attention_mask,
                 position_ids=position_ids,
-                attn_metadata=DenseAttentionMetadata(dense_slot_cache.past_key_values),
+                attn_metadata=attn_metadata,
                 attn_backend=self.attn_backend,
+                past_key_values=dense_slot_cache.past_key_values,
             )
             next_token, _ = greedy_sample(logits)
         dense_slot_cache.commit_decode_step(attention_mask, present_key_values)
@@ -155,6 +200,7 @@ class SlotRunner(BaseModelRunner):
 
 
 __all__ = [
+    "PrefillOutput",
     "SlotDecodeOutput",
     "SlotRunner",
 ]

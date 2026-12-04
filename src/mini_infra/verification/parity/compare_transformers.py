@@ -14,6 +14,7 @@ from mini_infra.verification.parity._common import (
     prepare_cuda_model,
     run_stepwise_greedy_compare,
 )
+from mini_infra.verification.smoke import dense_eager_forward
 
 
 @torch.inference_mode()
@@ -29,7 +30,9 @@ def _compare_transformers_step_by_step(
     def step_fn():
         nonlocal current_input_ids
         # 1. 手写模型单步前向：只取最后一个 Token 的 Logits 进行贪心选取（返回的历史键值这里用不到）。
-        handwritten_logits = handwritten_model(current_input_ids)[0][:, -1, :]
+        handwritten_logits = dense_eager_forward(handwritten_model, current_input_ids)[0][
+            :, -1, :
+        ]
         # 2. Transformers 参考实现前向：同样关闭所有采样策略，执行确定性贪心解码。
         reference_logits = reference_model(input_ids=current_input_ids).logits[:, -1, :]
 

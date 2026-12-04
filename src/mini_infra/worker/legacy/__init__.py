@@ -6,13 +6,18 @@ from mini_infra.worker.legacy.lockstep_runner import (
     LockstepOutput,
     LockstepRunner,
 )
-from mini_infra.worker.legacy.slot_runner import SlotDecodeOutput, SlotRunner
+from mini_infra.worker.legacy.slot_runner import (
+    PrefillOutput,
+    SlotDecodeOutput,
+    SlotRunner,
+)
 
 __all__ = [
     "DenseSlotCache",
     "LockstepInputBatch",
     "LockstepOutput",
     "LockstepRunner",
+    "PrefillOutput",
     "SlotDecodeOutput",
     "SlotRunner",
 ]

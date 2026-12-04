@@ -5,12 +5,15 @@
 再用 `greedy_sample(logits)` 采样。
 """
 
+import abc
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import torch
 
-from mini_infra.model.attention import AttentionBackendKind, get_attn_backend
+from mini_infra.model.attention import AttentionBackend, AttentionBackendKind
+
+BackendT = TypeVar("BackendT", bound=AttentionBackend)
 
 
 def _left_pad_sequences(
@@ -62,11 +65,11 @@ def _left_pad_sequences(
     )
 
 
-class BaseModelRunner:
-    """基础无状态模型执行器：只持有模型、硬件配置与 attention backend，不承载请求批次状态。
+class BaseModelRunner(abc.ABC, Generic[BackendT]):
+    """基础模型执行器：持有底层模型、硬件配置与 attention backend，不承载请求批次状态。
 
-    attention_backend 在构造时解析为无状态 attn_backend 实例（对标 vLLM GPUModelRunner 持有 attention backend），
-    每次模型前向经 attn_backend= 透传给模型，模型本身不感知 backend 选择来源。
+    构造时统一接收 attention_backend，经子类覆写的 _resolve_attn_backend 按各自 KV 存储形态
+    静态解析为具体的 PagedAttentionBackend 或 DenseAttentionBackend 实例。
     """
 
     def __init__(
@@ -76,9 +79,15 @@ class BaseModelRunner:
         attention_backend: AttentionBackendKind = "eager",
     ):
         self.model = model
-        self.device = next(model.parameters()).device
+        param = next(model.parameters())
+        self.device = param.device
+        self.dtype = param.dtype
         self.pad_token_id = pad_token_id
-        self.attn_backend = get_attn_backend(attention_backend)
+        self.attn_backend: BackendT = self._resolve_attn_backend(attention_backend)
+
+    @abc.abstractmethod
+    def _resolve_attn_backend(self, kind: AttentionBackendKind) -> BackendT:
+        """按子类的 KV 存储形态将 AttentionBackendKind 解析为具体 attention backend 实例。"""
 
 
 __all__ = [

@@ -1,6 +1,6 @@
 """文本生成用户级入口（Generation Entrypoint）。
 
-对标 vLLM entrypoints/llm.py，仅负责：
+仅负责：
 - 解析与校验用户级配置（EngineConfig / GenerationOptions）与多样化 Prompt 输入；
 - 按 EngineConfig 分发到底层引擎执行（run_lockstep / run_scheduler）；
 - 包装 Profiler 上下文并组装返回 GenerationResult。

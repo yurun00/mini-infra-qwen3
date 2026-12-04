@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mini-infra-qwen3"
 version = "0.9.0"
-description = "超轻量 AI Infra 教程 — 手写 Qwen3 推理与性能工程"
+description = "超轻量 AI Infra — 手写 Qwen3 推理与性能工程"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

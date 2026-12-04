@@ -5,13 +5,13 @@ import torch
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    DenseAttentionMetadata,
 )
 from mini_infra.verification.parity._common import (
     finalize_stepwise_compare,
     prepare_prompt_compare,
     run_stepwise_greedy_compare,
 )
+from mini_infra.verification.smoke import dense_eager_forward
 
 
 @torch.inference_mode()
@@ -23,15 +23,12 @@ def _compare_cache_step_by_step(model, input_ids, max_new_tokens, eos_token_id):
 
     def step_fn():
         nonlocal generated_ids, cached_input, past_key_values
-        # baseline 路径：全量历史重新计算，attn_metadata=None 即不使用 Cache
-        baseline_logits, _ = model(generated_ids)
-        # cached 路径：首步 attn_metadata=None 即 Prefill，其后用上一步返回的历史增量追加
-        attn_metadata = (
-            None
-            if past_key_values is None
-            else DenseAttentionMetadata(tuple(past_key_values))
+        # baseline 路径：全量历史重新计算，past_key_values=None 即不使用 Cache
+        baseline_logits, _ = dense_eager_forward(model, generated_ids)
+        # cached 路径：首步 past_key_values=None 即 Prefill，其后直接传入上一步返回的历史键值增量追加
+        cached_logits, past_key_values = dense_eager_forward(
+            model, cached_input, past_key_values=past_key_values
         )
-        cached_logits, past_key_values = model(cached_input, attn_metadata=attn_metadata)
 
         baseline_last = baseline_logits[:, -1, :]
         next_token = torch.argmax(baseline_last, dim=-1, keepdim=True)

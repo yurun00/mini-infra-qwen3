@@ -1,17 +1,19 @@
-"""eager 与 flash attention backend 的 Kernel 级与真实模型级数值对齐验证（对应 chapter_09 compare_attention / compare_model）。
+"""eager 与 flash attention backend 的 Kernel 级与真实模型级数值对齐验证。
 
 入口：mini-infra verify flash-attention。
 
-1. Kernel 级：以真实模型的 head 配置构造随机 Q/K/V（K/V 取 transpose 视图以覆盖 Paged gather 的非连续布局），
-   覆盖 Full Prefill、非整 Tile 长度、Q < K 的 Chunked Prefill、左 Padding Chunk Batch（含有效历史前缀 +
-   中间 Padding 空洞）、左 Padding Prefill Batch、Dense Decode 与 Paged Decode（context_lens 右侧屏蔽），
-   Reference 为 float32 升维后的 eager backend（显式物化 Score，无 SDPA）；只比较有效 Query 行。
+1. Kernel 级：以真实模型的 head 配置分别验证 Dense 与 Paged 两条算子通路，Reference 均为 float32 升维后的
+   对应 eager backend（显式物化 Score，无 SDPA）：
+   - Dense 通路：K/V 取 transpose 视图覆盖非连续布局，覆盖 Full Prefill、非整 Tile 长度、Q < K 的 Chunked Prefill、
+     左 Padding Chunk Batch（含有效历史前缀 + 中间 Padding 空洞）、左 Padding Prefill Batch 与 Dense Decode，只比较有效 Query 行；
+   - Paged 通路：覆盖非连续物理块寻址下的 Varlen Prefill、异构 Chunked Prefill、小 block_size 与 Split-KV / 大并发 Decode。
 2. 模型级：同一模型、同一负载分别以 eager / flash backend 运行 Lockstep（dense-kv-cache + fixed-batching，
    逐步 Logits）与 Paged chunked-prefill（首 Token Logits），校验输出 Logits 有限性、Greedy Token 与 Logits 误差。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, NamedTuple
 
 import torch
@@ -31,9 +33,11 @@ from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    CausalPaddingMask,
     Qwen3Config,
-    get_attn_backend,
+    RawDenseAttentionMetadata,
+    RawPagedAttentionMetadata,
+    get_dense_attn_backend,
+    get_paged_attn_backend,
 )
 from mini_infra.verification.numerics import (
     are_tensors_finite,
@@ -62,20 +66,18 @@ _KERNEL_ATOL_BY_DTYPE = {
 
 
 class _Unpadded(NamedTuple):
-    """无 Padding 掩码规格：key_valid / query_valid 全 True。"""
+    """无 Padding 掩码规格：attention_mask 全 True。"""
 
     batch_size: int
 
     def build_mask(
         self, query_len: int, kv_len: int, device: torch.device
-    ) -> CausalPaddingMask:
-        causal_offset = kv_len - query_len
-        key_valid = torch.ones((self.batch_size, kv_len), dtype=torch.bool, device=device)
-        return CausalPaddingMask(key_valid, key_valid[:, causal_offset:], causal_offset)
+    ) -> torch.Tensor:
+        return torch.ones((self.batch_size, kv_len), dtype=torch.bool, device=device)
 
 
 class _LeftPad(NamedTuple):
-    """左侧连续 Padding 规格（Full Prefill / Dense Decode）：key_valid = positions >= pad_lens。"""
+    """左侧连续 Padding 规格（Full Prefill / Dense Decode）：attention_mask = positions >= pad_lens。"""
 
     pad_lens: tuple[int, ...]
 
@@ -85,19 +87,17 @@ class _LeftPad(NamedTuple):
 
     def build_mask(
         self, query_len: int, kv_len: int, device: torch.device
-    ) -> CausalPaddingMask:
-        causal_offset = kv_len - query_len
+    ) -> torch.Tensor:
         key_positions = torch.arange(kv_len, device=device).unsqueeze(0)
         pad_lens = torch.tensor(self.pad_lens, dtype=torch.long, device=device)
-        key_valid = key_positions >= pad_lens.unsqueeze(1)
-        return CausalPaddingMask(key_valid, key_valid[:, causal_offset:], causal_offset)
+        return key_positions >= pad_lens.unsqueeze(1)
 
 
 class _ChunkSpans(NamedTuple):
     """Chunked Prefill 两段式掩码规格：每行 (history_valid_len, query_left_pad)。
 
-    历史区 [0, causal_offset) 前 history_valid_len 位有效、尾位（未写满块 / null block）屏蔽；
-    当前区 [causal_offset, kv_len) 左侧 query_left_pad 位屏蔽（构造中间 Padding 空洞）。
+    历史区 [0, past_len) 前 history_valid_len 位有效、尾位（未写满块 / null block）屏蔽；
+    当前区 [past_len, kv_len) 左侧 query_left_pad 位屏蔽（构造中间 Padding 空洞）。
     """
 
     spans: tuple[tuple[int, int], ...]
@@ -108,45 +108,22 @@ class _ChunkSpans(NamedTuple):
 
     def build_mask(
         self, query_len: int, kv_len: int, device: torch.device
-    ) -> CausalPaddingMask:
-        causal_offset = kv_len - query_len
-        history_positions = torch.arange(causal_offset, device=device).unsqueeze(0)
+    ) -> torch.Tensor:
+        past_len = kv_len - query_len
+        history_positions = torch.arange(past_len, device=device).unsqueeze(0)
         query_positions = torch.arange(query_len, device=device).unsqueeze(0)
         spans = torch.tensor(self.spans, dtype=torch.long, device=device)
         history_valid = history_positions < spans[:, 0:1]
         query_valid = query_positions >= spans[:, 1:2]
-        key_valid = torch.cat((history_valid, query_valid), dim=1)
-        return CausalPaddingMask(key_valid, query_valid, causal_offset)
+        return torch.cat((history_valid, query_valid), dim=1)
 
 
-class _PagedContextLens(NamedTuple):
-    """Paged Decode 右侧屏蔽规格：key_valid = positions < context_lens，query_valid 全 True。"""
-
-    context_lens: tuple[int, ...]
-
-    @property
-    def batch_size(self) -> int:
-        return len(self.context_lens)
-
-    def build_mask(
-        self, query_len: int, kv_len: int, device: torch.device
-    ) -> CausalPaddingMask:
-        causal_offset = kv_len - query_len
-        key_positions = torch.arange(kv_len, device=device).unsqueeze(0)
-        lengths = torch.tensor(self.context_lens, dtype=torch.long, device=device)
-        key_valid = key_positions < lengths.unsqueeze(1)
-        query_valid = torch.ones(
-            (self.batch_size, query_len), dtype=torch.bool, device=device
-        )
-        return CausalPaddingMask(key_valid, query_valid, causal_offset)
-
-
-_MaskSpec = _Unpadded | _LeftPad | _ChunkSpans | _PagedContextLens
+_MaskSpec = _Unpadded | _LeftPad | _ChunkSpans
 
 
 @dataclass(frozen=True)
 class _KernelCase:
-    """单个 Kernel 对齐用例：由封闭联合类型 mask_spec 唯一指定掩码几何。"""
+    """单个稠密 Kernel 对齐用例：由封闭联合类型 mask_spec 唯一指定掩码几何。"""
 
     name: str
     query_len: int
@@ -157,8 +134,12 @@ class _KernelCase:
     def batch_size(self) -> int:
         return self.mask_spec.batch_size
 
-    def build_mask(self, device: torch.device) -> CausalPaddingMask:
-        """在指定设备上构造当前用例的 CausalPaddingMask。"""
+    @property
+    def past_len(self) -> int:
+        return self.kv_len - self.query_len
+
+    def build_mask(self, device: torch.device) -> torch.Tensor:
+        """在指定设备上构造当前用例的 attention_mask。"""
         return self.mask_spec.build_mask(self.query_len, self.kv_len, device)
 
 
@@ -167,7 +148,7 @@ _KERNEL_CASES: tuple[_KernelCase, ...] = (
     _KernelCase("non-tile-full-prefill", 257, 257, _Unpadded(2)),
     _KernelCase("chunked-prefill", 64, 320, _Unpadded(2)),
     # 同批覆盖：完整历史+完整 chunk、完整历史+当前 chunk 左 padding（对齐 compare_attention.py）、
-    # 部分历史尾块空洞+chunk 左 padding（PagedRunner 多请求混批）、零历史新入场请求+chunk 左 padding。
+    # 部分历史尾空洞+chunk 左 padding、零历史新入场请求+chunk 左 padding。
     _KernelCase(
         "left-padded-chunk-batch",
         64,
@@ -176,23 +157,93 @@ _KERNEL_CASES: tuple[_KernelCase, ...] = (
     ),
     _KernelCase("left-padded-prefill-batch", 200, 200, _LeftPad((0, 70, 150))),
     _KernelCase("decode", 1, 1025, _LeftPad((0, 3, 500, 1000))),
-    _KernelCase("paged-decode", 1, 1024, _PagedContextLens((1024, 1021, 525, 25))),
 )
 
 
-@torch.inference_mode()
-def run_kernel_cases(
-    config: Qwen3Config, device: torch.device, dtype: torch.dtype
+@dataclass(frozen=True)
+class _PagedKernelCase:
+    """单个 Paged Attention Kernel 对齐用例（覆盖 Varlen Prefill / 异构 Chunked Prefill / Split-KV Decode）。"""
+
+    name: str
+    query_lens: tuple[int, ...]
+    context_lens: tuple[int, ...]
+    block_size: int
+
+
+_PAGED_KERNEL_CASES: tuple[_PagedKernelCase, ...] = (
+    _PagedKernelCase("paged-varlen-prefill", (128, 37), (128, 37), 16),
+    _PagedKernelCase(
+        "paged-chunked-hetero",
+        (64, 19, 48),
+        (320, 19, 200),
+        16,
+    ),
+    _PagedKernelCase("paged-chunked-small-block", (33, 12), (105, 12), 3),
+    _PagedKernelCase(
+        "paged-decode-split-kv",
+        (1, 1, 1, 1),
+        (1024, 1021, 525, 25),
+        16,
+    ),
+    _PagedKernelCase(
+        "paged-decode-large-batch",
+        (1,) * 16,
+        tuple(64 + seq_idx * 17 for seq_idx in range(16)),
+        8,
+    ),
+)
+
+
+def _record_kernel_case(
+    *,
+    name: str,
+    batch_size: int,
+    query_len: int,
+    kv_len: int,
+    causal_offset: int,
+    candidate: torch.Tensor,
+    difference: torch.Tensor,
+) -> dict[str, Any]:
+    """汇总单个 Kernel 对齐用例的有限性与误差指标并打印对照行。"""
+    row: dict[str, Any] = {
+        "name": name,
+        "batch_size": batch_size,
+        "query_len": query_len,
+        "kv_len": kv_len,
+        "causal_offset": causal_offset,
+        "is_finite": bool(torch.isfinite(candidate).all().item()),
+        "max_abs_error": difference.max().item(),
+        "mean_abs_error": difference.mean().item(),
+    }
+    print(
+        "Kernel %-26s | Q=%4d K=%5d B=%d | 最大误差=%.3e | 平均误差=%.3e"
+        % (
+            name,
+            query_len,
+            kv_len,
+            batch_size,
+            row["max_abs_error"],
+            row["mean_abs_error"],
+        )
+    )
+    return row
+
+
+def _run_dense_kernel_cases(
+    config: Qwen3Config,
+    device: torch.device,
+    dtype: torch.dtype,
+    generator: torch.Generator,
 ) -> list[dict[str, Any]]:
-    """逐用例比较 flash backend 与 float32 eager Reference 的 Attention 输出误差。"""
-    eager = get_attn_backend("eager")
-    flash = get_attn_backend("flash")
+    """逐用例比较 Dense flash backend 与 float32 Dense eager Reference 的输出误差。"""
+    eager = get_dense_attn_backend("eager")
+    flash = get_dense_attn_backend("flash")
     num_heads = config.num_attention_heads
     num_kv_heads = config.num_key_value_heads
     head_dim = config.head_dim
     scaling = head_dim**-0.5
-    generator = torch.Generator(device=device).manual_seed(0)
-    rows = []
+    rows: list[dict[str, Any]] = []
+
     for case in _KERNEL_CASES:
         batch_size = case.batch_size
         # query: [batch_size, num_heads, query_len, head_dim], contiguous
@@ -212,44 +263,151 @@ def run_kernel_cases(
             ).transpose(1, 2)
             for _ in range(2)
         )
-        mask = case.build_mask(device)
+        attention_mask = case.build_mask(device)
 
+        raw_attn_metadata = RawDenseAttentionMetadata(
+            attention_mask=attention_mask,
+            past_len=case.past_len,
+        )
         reference = eager.forward(
             query.float(),
             key.float(),
             value.float(),
-            eager.prepare_inputs(mask, torch.float32),
+            eager.get_builder_cls()(torch.float32).build(raw_attn_metadata),
             scaling,
         )
         candidate = flash.forward(
-            query, key, value, flash.prepare_inputs(mask, dtype), scaling
+            query,
+            key,
+            value,
+            flash.get_builder_cls()(dtype).build(raw_attn_metadata),
+            scaling,
         )
-        # 只比较有效 Query 行：[batch_size, query_len, num_heads * head_dim] 中 query_valid 为 True 的行
-        is_query_valid = mask.query_valid
+        # 只比较有效 Query 行：[batch_size, query_len, num_heads * head_dim] 中当前步有效行
+        is_query_valid = attention_mask[:, case.past_len :]
         difference = (candidate.float() - reference).abs()[is_query_valid]
-        row = {
-            "name": case.name,
-            "batch_size": batch_size,
-            "query_len": case.query_len,
-            "kv_len": case.kv_len,
-            "causal_offset": mask.causal_offset,
-            "is_finite": bool(torch.isfinite(candidate).all().item()),
-            "max_abs_error": difference.max().item(),
-            "mean_abs_error": difference.mean().item(),
-        }
-        rows.append(row)
-        print(
-            "Kernel %-26s | Q=%4d K=%5d B=%d | 最大误差=%.3e | 平均误差=%.3e"
-            % (
-                case.name,
-                case.query_len,
-                case.kv_len,
-                batch_size,
-                row["max_abs_error"],
-                row["mean_abs_error"],
+        rows.append(
+            _record_kernel_case(
+                name=case.name,
+                batch_size=batch_size,
+                query_len=case.query_len,
+                kv_len=case.kv_len,
+                causal_offset=case.past_len,
+                candidate=candidate,
+                difference=difference,
             )
         )
     return rows
+
+
+def _run_paged_kernel_cases(
+    config: Qwen3Config,
+    device: torch.device,
+    dtype: torch.dtype,
+    generator: torch.Generator,
+) -> list[dict[str, Any]]:
+    """逐用例比较 Paged flash backend 与 float32 Paged eager backend 的输出误差。"""
+    eager = get_paged_attn_backend("eager")
+    flash = get_paged_attn_backend("flash")
+    num_heads = config.num_attention_heads
+    num_kv_heads = config.num_key_value_heads
+    head_dim = config.head_dim
+    scaling = head_dim**-0.5
+    rows: list[dict[str, Any]] = []
+
+    for case in _PAGED_KERNEL_CASES:
+        num_seqs = len(case.query_lens)
+        num_tokens = sum(case.query_lens)
+        max_query_len = max(case.query_lens)
+        blocks_per_seq = [
+            (ctx_len + case.block_size - 1) // case.block_size
+            for ctx_len in case.context_lens
+        ]
+        max_blocks = max(blocks_per_seq)
+        # block 0 留作 null block，其余按逆序跳块分配覆盖非连续物理块寻址
+        total_blocks = sum(blocks_per_seq) + 1
+        perm = list(range(total_blocks - 1, 0, -1))
+        cursor = 0
+        table_rows: list[list[int]] = []
+        for count in blocks_per_seq:
+            seq_blocks = perm[cursor : cursor + count]
+            cursor += count
+            table_rows.append(seq_blocks + [0] * (max_blocks - count))
+
+        query = torch.randn(
+            (num_tokens, num_heads, head_dim),
+            dtype=dtype,
+            device=device,
+            generator=generator,
+        )
+        key_pool, value_pool = (
+            torch.randn(
+                (total_blocks, case.block_size, num_kv_heads, head_dim),
+                dtype=dtype,
+                device=device,
+                generator=generator,
+            )
+            for _ in range(2)
+        )
+        # null block 置 0（与 PagedBlockCache 不变量一致）
+        key_pool[0].zero_()
+        value_pool[0].zero_()
+
+        query_start_loc = torch.tensor(
+            list(accumulate(case.query_lens, initial=0)),
+            dtype=torch.long,
+            device=device,
+        )
+        block_tables = torch.tensor(table_rows, dtype=torch.long, device=device)
+        context_lens = torch.tensor(case.context_lens, dtype=torch.long, device=device)
+
+        # Kernel 级对比只读 physical block pool，不写池：slot_mapping 仅满足 metadata 契约。
+        raw_attn_metadata = RawPagedAttentionMetadata(
+            slot_mapping=torch.zeros(num_tokens, dtype=torch.long, device=device),
+            query_start_loc=query_start_loc,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            max_query_len=max_query_len,
+        )
+        reference = eager.forward(
+            query.float(),
+            (key_pool.float(), value_pool.float()),
+            eager.get_builder_cls()(case.block_size, torch.float32).build(
+                raw_attn_metadata
+            ),
+            scaling,
+        )
+        candidate = flash.forward(
+            query,
+            (key_pool, value_pool),
+            flash.get_builder_cls()(case.block_size, dtype).build(raw_attn_metadata),
+            scaling,
+        )
+        difference = (candidate.float() - reference).abs()
+        rows.append(
+            _record_kernel_case(
+                name=case.name,
+                batch_size=num_seqs,
+                query_len=max_query_len,
+                kv_len=max(case.context_lens),
+                causal_offset=0,
+                candidate=candidate,
+                difference=difference,
+            )
+        )
+    return rows
+
+
+@torch.inference_mode()
+def run_kernel_cases(
+    config: Qwen3Config, device: torch.device, dtype: torch.dtype
+) -> list[dict[str, Any]]:
+    """逐用例比较 Dense 与 Paged flash backend 相对 float32 eager Reference 的输出误差。"""
+    generator = torch.Generator(device=device).manual_seed(0)
+    return [
+        *_run_dense_kernel_cases(config, device, dtype, generator),
+        *_run_paged_kernel_cases(config, device, dtype, generator),
+    ]
 
 
 def _summarize_result_logits(

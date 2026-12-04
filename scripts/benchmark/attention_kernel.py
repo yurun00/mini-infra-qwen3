@@ -33,7 +33,7 @@ from typing import Any
 
 import torch
 
-from mini_infra.model import CausalPaddingMask, get_attn_backend
+from mini_infra.model import RawDenseAttentionMetadata, get_dense_attn_backend
 from mini_infra.utils import percentile
 
 
@@ -90,19 +90,28 @@ def run_case(args: argparse.Namespace) -> dict[str, Any]:
         * 0.25
         for _ in range(2)
     )
-    key_valid = torch.ones((args.batch_size, kv_len), dtype=torch.bool, device=device)
-    mask = CausalPaddingMask(
-        key_valid, key_valid[:, kv_len - query_len :], kv_len - query_len
+    attention_mask = torch.ones(
+        (args.batch_size, kv_len), dtype=torch.bool, device=device
     )
-    backend = get_attn_backend(args.backend)
+    past_len = kv_len - query_len
+    backend = get_dense_attn_backend(args.backend)
+    builder = backend.get_builder_cls()(dtype)
+    raw_attn_metadata = RawDenseAttentionMetadata(
+        attention_mask=attention_mask,
+        past_len=past_len,
+    )
     scaling = args.head_dim**-0.5
     row: dict[str, Any] = {"backend": args.backend, "length": kv_len}
     try:
         with torch.inference_mode():
-            # prepare_inputs 计入单次 Attention 成本：eager 的 attn_bias 物化本身就是其显存开销的一部分
+            # builder.build 计入单次 Attention 成本：eager 的 attn_bias 物化本身就是其显存开销的一部分
             for _ in range(args.warmup):
                 output = backend.forward(
-                    query, key, value, backend.prepare_inputs(mask, dtype), scaling
+                    query,
+                    key,
+                    value,
+                    builder.build(raw_attn_metadata),
+                    scaling,
                 )
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats(device)
@@ -117,7 +126,11 @@ def run_case(args: argparse.Namespace) -> dict[str, Any]:
             for start, end in events:
                 start.record()
                 output = backend.forward(
-                    query, key, value, backend.prepare_inputs(mask, dtype), scaling
+                    query,
+                    key,
+                    value,
+                    builder.build(raw_attn_metadata),
+                    scaling,
                 )
                 end.record()
             torch.cuda.synchronize()

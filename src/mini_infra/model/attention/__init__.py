@@ -1,42 +1,65 @@
-"""Attention backend 注册与选择（对标 vLLM get_attn_backend）。
-
-flash backend 依赖 Triton：其模块仅在 get_attn_backend("flash") 时延迟导入，
-使 CPU-only 环境（未安装 Triton）仍可加载模型与 eager 路径。
-"""
+"""Attention backend 公共导出入口（按 Dense / Paged 存储形态分离）。"""
 
 from mini_infra.model.attention.backend import (
     ATTENTION_BACKEND_KINDS,
     AttentionBackend,
     AttentionBackendKind,
-    AttentionInputs,
-    CausalPaddingMask,
+    DenseAttentionBackend,
+    DenseAttentionMetadata,
+    DenseAttentionMetadataBuilder,
+    DenseMetadataT,
+    PagedAttentionBackend,
+    PagedAttentionMetadata,
+    PagedAttentionMetadataBuilder,
+    PagedKVPool,
+    PagedMetadataT,
+    PastKeyValue,
+    RawDenseAttentionMetadata,
+    RawPagedAttentionMetadata,
     parse_attention_backend_kind,
 )
-from mini_infra.model.attention.eager import (
-    EAGER_ATTENTION_BACKEND,
-    EagerAttentionBackend,
-    EagerAttentionInputs,
+from mini_infra.model.attention.dense_eager import (
+    DENSE_EAGER_ATTENTION_BACKEND,
+    DenseEagerAttentionBackend,
+    DenseEagerAttentionMetadata,
+    DenseEagerAttentionMetadataBuilder,
 )
-
-
-def get_attn_backend(kind: AttentionBackendKind) -> AttentionBackend:
-    """按 AttentionBackendKind 返回无状态 attention backend 实例。"""
-    if kind == "eager":
-        return EAGER_ATTENTION_BACKEND
-    from mini_infra.model.attention.flash_attention import FlashAttentionBackend
-
-    return FlashAttentionBackend()
-
+from mini_infra.model.attention.paged_eager import (
+    PAGED_EAGER_ATTENTION_BACKEND,
+    PagedEagerAttentionBackend,
+    PagedEagerAttentionMetadata,
+    PagedEagerAttentionMetadataBuilder,
+)
+from mini_infra.model.attention.selector import (
+    get_dense_attn_backend,
+    get_paged_attn_backend,
+)
 
 __all__ = [
     "ATTENTION_BACKEND_KINDS",
-    "EAGER_ATTENTION_BACKEND",
+    "DENSE_EAGER_ATTENTION_BACKEND",
+    "PAGED_EAGER_ATTENTION_BACKEND",
     "AttentionBackend",
     "AttentionBackendKind",
-    "AttentionInputs",
-    "CausalPaddingMask",
-    "EagerAttentionBackend",
-    "EagerAttentionInputs",
-    "get_attn_backend",
+    "DenseAttentionBackend",
+    "DenseAttentionMetadata",
+    "DenseAttentionMetadataBuilder",
+    "DenseEagerAttentionBackend",
+    "DenseEagerAttentionMetadata",
+    "DenseEagerAttentionMetadataBuilder",
+    "DenseMetadataT",
+    "PagedAttentionBackend",
+    "PagedAttentionMetadata",
+    "PagedAttentionMetadataBuilder",
+    "PagedEagerAttentionBackend",
+    "PagedEagerAttentionMetadata",
+    "PagedEagerAttentionMetadataBuilder",
+    "PagedKVPool",
+    "PagedMetadataT",
+    "PastKeyValue",
+    "RawDenseAttentionMetadata",
+    "RawPagedAttentionMetadata",
+    "get_dense_attn_backend",
+    "get_paged_attn_backend",
     "parse_attention_backend_kind",
 ]

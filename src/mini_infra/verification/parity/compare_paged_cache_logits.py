@@ -11,7 +11,6 @@ from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    DenseAttentionMetadata,
 )
 from mini_infra.verification.numerics import resolve_logits_atol
 from mini_infra.verification.parity._common import (
@@ -20,7 +19,8 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model,
 )
-from mini_infra.worker import PagedBlockCache, PagedRunner
+from mini_infra.verification.smoke import dense_eager_forward
+from mini_infra.worker import PagedRunner, PagedSeqInput
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -42,7 +42,7 @@ def compare_paged_prompt(
     input_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
 
     # 1. Prefill 阶段（得到第 1 个输出 token 以及初始 dense_cache）
-    logits, dense_cache = model(input_ids)
+    logits, dense_cache = dense_eager_forward(model, input_ids)
     next_token = int(torch.argmax(logits[0, -1]).item())
     generated = [next_token]
 
@@ -51,30 +51,27 @@ def compare_paged_prompt(
     blocks_needed = math.ceil(max_length / block_size)
     num_blocks = blocks_needed + 1  # 包含 null block 0
 
-    block_cache = PagedBlockCache(
-        num_layers=model.config.num_hidden_layers,
-        num_blocks=num_blocks,
-        block_size=block_size,
-        num_kv_heads=model.config.num_key_value_heads,
-        head_dim=model.config.head_dim,
-        dtype=next(model.parameters()).dtype,
-        device=device,
-    )
     manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
     if not manager.allocate_slots(0, num_new_tokens=len(token_ids)):
         raise RuntimeError("分配 Prefill 物理块失败")
 
-    runner = PagedRunner(model)
-    present_key_values = [(k.clone(), v.clone()) for k, v in dense_cache]
-    runner.store_prefill(
-        block_cache,
-        present_key_values=present_key_values,
-        block_tables=[manager.block_table(0)],
-        chunk_lens=[len(token_ids)],
-        start_positions=[0],
+    runner = PagedRunner(model, block_size)
+    runner.initialize_kv_cache(num_blocks)
+    prefill_inputs = runner.prepare_step_inputs(
+        [PagedSeqInput(token_ids, 0, manager.block_table(0))]
     )
+    paged_prefill_logits = runner.run_forward(prefill_inputs)
 
+    prefill_cmp = compare_logits(
+        logits[0, -1],
+        paged_prefill_logits[0],
+        step=0,
+        reference_name="dense",
+        candidate_name="paged",
+        extra="phase=prefill",
+    )
     steps: list[dict[str, Any]] = []
+
     # 3. 逐步 Decode 比较
     for step in range(max_new_tokens - 1):
         position = len(token_ids) + step
@@ -82,29 +79,23 @@ def compare_paged_prompt(
         if not manager.allocate_slots(0, num_new_tokens=1):
             raise RuntimeError(f"步骤 {step + 1} 分配 Decode 物理块失败")
 
-        inp, pos, metadata = runner.prepare_decode_inputs(
-            block_tables=[manager.block_table(0)],
-            last_tokens=[next_token],
-            positions=[position],
-            block_size=block_size,
+        decode_inputs = runner.prepare_step_inputs(
+            [PagedSeqInput((next_token,), position, manager.block_table(0))]
         )
-        attn_metadata = metadata._replace(kv_pools=tuple(block_cache.kv_pools))
-        paged_logits, _ = model(inp, position_ids=pos, attn_metadata=attn_metadata)
+        paged_logits = runner.run_forward(decode_inputs)
 
-        # Dense Decode
+        # Dense Decode（单请求无 Padding，直接传 past_key_values）
         dense_input = torch.tensor([[next_token]], dtype=torch.long, device=device)
         dense_pos = torch.tensor([[position]], dtype=torch.long, device=device)
-        attention_mask = torch.ones((1, position + 1), dtype=torch.bool, device=device)
-        dense_meta = DenseAttentionMetadata(tuple(dense_cache))
-        dense_logits, dense_cache = model(
+        dense_logits, dense_cache = dense_eager_forward(
+            model,
             dense_input,
             position_ids=dense_pos,
-            attention_mask=attention_mask,
-            attn_metadata=dense_meta,
+            past_key_values=dense_cache,
         )
 
         dense_last = dense_logits[0, -1]
-        paged_last = paged_logits[0, -1]
+        paged_last = paged_logits[0]
 
         comparison = compare_logits(
             dense_last,
@@ -134,8 +125,12 @@ def compare_paged_prompt(
         "prompt": prompt,
         "prompt_tokens": len(token_ids),
         "generated_token_ids": generated,
-        "all_tokens_match": all(item["token_match"] for item in steps),
-        "max_abs_error": max((item["max_abs_error"] for item in steps), default=0.0),
+        "all_tokens_match": prefill_cmp.matches
+        and all(item["token_match"] for item in steps),
+        "max_abs_error": max(
+            prefill_cmp.max_abs_error,
+            *(item["max_abs_error"] for item in steps),
+        ),
         "steps": steps,
     }
 

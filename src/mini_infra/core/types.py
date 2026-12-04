@@ -114,11 +114,10 @@ def kv_cache_config_from_str(
 # SchedulerConfig 与正交调度维度演进路线（防概念冲突契约）
 #
 # 单步迭代调度（IterationScheduler.schedule）由四个彼此正交的决策维度组合而成，
-# 严禁将不同维度的策略拍平塞入同一个 Enum（避免笛卡尔积爆炸与与 vLLM 术语冲突）：
+# 严禁将不同维度的策略拍平塞入同一个 Enum（避免笛卡尔积爆炸与概念混用）：
 #
 #   1. 队列排序策略 `queue_policy` (QueuePolicyKind) — [TODO: 待演进]
 #      - 回答问题：WaitingQueue 按什么次序接纳请求？RunningQueue 满载时按什么逆序选 Victim？
-#      - 业界对齐：对应 vLLM 的 `--scheduling-policy` (`SchedulerConfig.policy`)。
 #      - 规划取值："fcfs"（默认，按 arrival_ms 稳定排序）| "priority"（按业务优先级）| "srtf"（最短剩余时间优先）。
 #
 #   2. 单步组批与阶段准入策略 `batching_policy` (BatchingPolicyKind) — [当前已实现]
@@ -128,11 +127,10 @@ def kv_cache_config_from_str(
 #      - 当前取值："prefill-first"（有可入场请求即整批 Prefill）| "token-budget"（受单步 padded prompt token
 #        软预算约束并启用 decode protection）| "chunked-prefill"（长 Prompt 按 token budget 硬预算切成 chunk，
 #        跨多步推进 Prefill，并沿用 decode protection；仍为 P/D 相位互斥，仅支持 paged-kv-cache）。
-#      - TODO 演进：chunk 与 Decode 同一次前向混批（vLLM V1 统一 Token-Budget 范式，需 varlen Attention 支持）。
+#      - TODO 演进：chunk 与 Decode 同一次前向混批（统一 Token-Budget 范式，需 varlen Attention 支持）。
 #
 #   3. 抢占/驱逐模式 `preemption_mode` (PreemptionMode) — [TODO: 待演进]
 #      - 回答问题：Decode 步追加新 Token 导致 free_block_queue 耗尽时，被选中的 Victim 请求如何处置？
-#      - 业界对齐：对应 vLLM 的 `--preemption-mode`。
 #      - 规划取值："recompute"（释放物理 KV blocks 并退回 WaitingQueue 重算 Prefill）
 #        | "swap"（通过 PCIe 将物理 KV blocks 换出至 CPU Host Swap Pool，恢复时换回）。
 #
@@ -229,9 +227,9 @@ def batching_policy_from_str(
 
 @dataclass(frozen=True)
 class SchedulerConfig:
-    """迭代级调度器配置（对标 vLLM SchedulerConfig）。
+    """迭代级调度器配置。
 
-    - max_running_requests: 调度队列最大并发请求数（None 表示不限，按工作负载请求总数推导；对标 vLLM max_num_seqs）。
+    - max_running_requests: 调度队列最大并发请求数（None 表示不限，按工作负载请求总数推导）。
     - batching_policy: 单步组批与阶段准入策略（PrefillFirstConfig / TokenBudgetConfig / ChunkedPrefillConfig）。
     - TODO: 后续聚合 queue_policy（priority / srtf）、
       preemption_mode（recompute / swap）与 watermark。

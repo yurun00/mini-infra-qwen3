@@ -4,7 +4,7 @@
 - ArrivalQueue：外部到达流（arrival_ms > clock_ms 的未来请求，按到达时间排序）；
 - WaitingQueue：已到达但未分配 batch slot 的就绪等待队列（RequestStatus.WAITING）；
 - RunningQueue：已分配 batch slot 并在计算中的活跃队列（RequestStatus.RUNNING，batch slot 池上限为 capacity），
-  含 Prompt 尚未写满 KV Cache 的 chunked prefill 请求（对标 vLLM V1 running 列表含部分 Prefill 请求）；
+  含 Prompt 尚未写满 KV Cache 的 chunked prefill 请求；
 - IterationScheduler：按 SchedulerConfig 的 batching policy（prefill-first / token-budget / chunked-prefill）
   逐步产出 SchedulerOutput。
 
@@ -305,7 +305,7 @@ def _select_within_budget(
 
 
 class IterationScheduler:
-    """迭代级请求调度器（对标 vLLM V1 Scheduler）：持有等待/运行队列与逻辑块管理器，驱动单步调度与状态闭环。
+    """迭代级请求调度器：持有等待/运行队列与逻辑块管理器，驱动单步调度与状态闭环。
 
     入场决策全部收敛于此，依次取 WaitingQueue 就绪前缀的交集（均为前缀截断，可交换、可组合）：
     1. batching method 约束：continuous-batching 有 free batch slot 即可入场；fixed-batching / none 须等

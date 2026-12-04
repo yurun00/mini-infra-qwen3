@@ -407,20 +407,20 @@ def test_same_middle_block_under_different_prefix_never_hits(model):
     assert [s.prefix_cache_hit_tokens for s in result.sequences] == [0, 0]
 
 
-def test_paged_backend_retire_rejects_unreleased_blocks_when_idle(model):
-    from mini_infra.engine.paged_schedule_backend import PagedScheduleBackend
+def test_engine_core_rejects_unreleased_blocks_when_idle(model):
+    from mini_infra.engine import EngineCore
 
-    requests = make_requests([[1, 2, 3, 4, 5]], [2])
-    backend = PagedScheduleBackend(
+    engine = EngineCore(
         model=model,
-        requests=requests,
+        num_blocks=4,
         max_running_requests=1,
         paged_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+        scheduler_config=SchedulerConfig(max_running_requests=1),
     )
-    assert backend.kv_cache_manager.allocate_slots(0, 5)
-    # 仍有活跃请求时（is_idle=False）不报错；RunningQueue 排空时若仍有未释放块则触发守恒断言
-    backend.retire((), is_idle=False)
+    assert engine.scheduler.kv_cache_manager is engine.kv_cache_manager
+    assert engine.kv_cache_manager.allocate_slots(0, 5)
+    # RunningQueue 排空时若仍有未释放块则触发守恒断言
     with pytest.raises(AssertionError, match="num_used_blocks="):
-        backend.retire((), is_idle=True)
-    backend.kv_cache_manager.free(0)
-    backend.retire((), is_idle=True)
+        engine._assert_idle_blocks_released()
+    engine.kv_cache_manager.free(0)
+    engine._assert_idle_blocks_released()

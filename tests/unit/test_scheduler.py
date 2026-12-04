@@ -390,7 +390,7 @@ def test_scheduler_prefill_first_has_no_decode_protection():
 
 
 def test_scheduler_token_budget_decisions():
-    """移植 chapter_06 check_scheduler_decisions：padded token 预算、decode protection 与 oversize prefill。"""
+    """验证 token-budget 调度决策：padded token 预算、decode protection 与 oversize prefill。"""
     # prefill-first：free batch slot 内整批入场
     pf_scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=4, batching_policy=PrefillFirstConfig()),

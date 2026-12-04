@@ -1,6 +1,6 @@
 """使用真实 Qwen3 权重比较 prefix caching 关闭 / 开启时的输出、首 Token Logits 与 Prefill 计算量。
 
-入口：mini-infra verify prefix-caching（对应参考实现 chapter_08 的 run_inference.py / compare_prefix_cache.py）。
+入口：mini-infra verify prefix-caching。
 两条路径共用完全相同的调度配置（chunked-prefill、FCFS、硬 token budget 与 decode protection），唯一变量是
 PagedCacheConfig.is_prefix_caching_enabled。
 """

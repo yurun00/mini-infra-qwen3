@@ -9,7 +9,13 @@ from typing import NamedTuple
 
 import torch
 
-from mini_infra.model import DenseAttentionMetadata, PastKeyValue
+from mini_infra.model import (
+    AttentionBackendKind,
+    DenseAttentionBackend,
+    PastKeyValue,
+    RawDenseAttentionMetadata,
+    get_dense_attn_backend,
+)
 from mini_infra.worker.base_runner import BaseModelRunner, _left_pad_sequences
 from mini_infra.worker.sampler import greedy_sample
 
@@ -109,8 +115,26 @@ class LockstepInputBatch:
         )
 
 
-class LockstepRunner(BaseModelRunner):
-    """齐步（Lockstep）场景专职执行器：无状态，驱动 LockstepInputBatch 完成单步推理与输入张量迭代。"""
+class LockstepRunner(BaseModelRunner[DenseAttentionBackend]):
+    """齐步（Lockstep）场景专职执行器：无状态，驱动 LockstepInputBatch 完成单步推理与输入张量迭代。
+
+    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对 builder，
+    每次前向先构建 backend 专属 DenseAttentionMetadata 再透传给模型。
+    """
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        pad_token_id: int = 0,
+        attention_backend: AttentionBackendKind = "eager",
+    ):
+        super().__init__(model, pad_token_id, attention_backend)
+        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
+            next(model.parameters()).dtype
+        )
+
+    def _resolve_attn_backend(self, kind: AttentionBackendKind) -> DenseAttentionBackend:
+        return get_dense_attn_backend(kind)
 
     def init_input_batch(
         self,
@@ -150,13 +174,16 @@ class LockstepRunner(BaseModelRunner):
         model_input, attention_mask, position_ids, past_kvs = batch.get_model_inputs(
             use_cache
         )
-        attn_metadata = None if past_kvs is None else DenseAttentionMetadata(past_kvs)
+        past_len = 0 if past_kvs is None else past_kvs[0][0].shape[2]
+        attn_metadata = self.attn_metadata_builder.build(
+            RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=past_len)
+        )
         logits, present_key_values = self.model(
             model_input,
-            attention_mask=attention_mask,
             position_ids=position_ids,
             attn_metadata=attn_metadata,
             attn_backend=self.attn_backend,
+            past_key_values=past_kvs,
         )
         next_token, last_logits = greedy_sample(logits)
         if use_cache:

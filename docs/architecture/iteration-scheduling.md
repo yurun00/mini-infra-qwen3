@@ -22,27 +22,24 @@
 
 ## 一、状态与入场决策收敛于 `IterationScheduler`
 
-对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `update_from_output()` 内闭环完成队列状态流转与逻辑块分配/释放。调度主循环（`engine/scheduler_loop.py`）每一步按以下顺序执行：
+对齐 vLLM V1 `Scheduler`，`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `update_from_output()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
 
 ```mermaid
 sequenceDiagram
-    participant L as engine._run_schedule_loop
-    participant B as ScheduleBackend
+    participant E as engine.EngineCore
     participant S as core.IterationScheduler
-    L->>S: add_requests(arrival_queue.pop_arrived(clock_ms))
-    L->>S: schedule(clock_ms)
-    S-->>L: SchedulerOutput(phase, scheduled_requests, num_scheduled_tokens, is_oversize_prefill, prefill_chunks) | None
-    alt PREFILL
-        L->>B: execute_prefill(output.prefill_chunks)
-    else DECODE
-        L->>B: execute_decode(output.scheduled_requests)
+    participant R as worker.PagedRunner
+    E->>S: add_requests(arrival_queue.pop_arrived(clock_ms))
+    E->>S: schedule(clock_ms)
+    S-->>E: SchedulerOutput(phase, scheduled_requests, num_scheduled_tokens, is_oversize_prefill, prefill_chunks) | None
+    alt output is not None
+        E->>R: execute_model(seq_inputs)
+        R-->>E: PagedStepOutput
+        E->>S: update_from_output(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
+        S-->>E: finished
     else None
-        L->>L: clock_ms = arrival_queue.next_arrival_ms()
+        E->>E: clock_ms = arrival_queue.next_arrival_ms()
     end
-    B-->>L: ScheduleStepOutput
-    L->>S: update_from_output(output, next_tokens, clock_ms, eos_token_id, stop_on_eos)
-    S-->>L: finished
-    L->>B: retire(finished, is_idle=not scheduler.running_queue)
 ```
 
 - **`IterationScheduler(scheduler_config, batching_method, kv_cache_manager)`**（纯 CPU control plane）在 `schedule(clock_ms)` 内一次完成全部入场决策与逻辑资源分配，依次在 `waiting_queue` 的 FCFS 前缀上取交集：
@@ -50,8 +47,8 @@ sequenceDiagram
   2. batch slot 约束：至多 `running_queue.num_free_batch_slots` 个；
   3. KV 显存约束：`kv_cache_manager.num_admissible` 在预留 chunked prefill 在途请求尚未写入的 Prompt 块之后可容纳的前缀（Dense 路径注入 `NullKVCacheManager`，不施加块约束）；
   4. 策略约束：token budget 截断与 decode protection（见下文）。
-- 所有约束都是 **FCFS 前缀截断**，可交换、可组合；**不跳过队头**：队头放不下就停，不往后找更短的请求（与 vLLM V1 一致）。
-- **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`update_from_output(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`ScheduleBackend` 只消费 `PrefillChunk` / `Sequence[RequestState]` 执行算子与物理缓存读写，对 `RunningQueue` 完全无感知。
+- 所有约束都是 **FCFS 前缀截断**，可交换、可组合；**不跳过队头**：队头放不下就停，不往后找更短的请求。
+- **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`update_from_output(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`PagedRunner` 只认物理索引与裸张量，对 `RunningQueue` 与业务请求对象完全无感知。
 
 ## 二、scheduler config
 
@@ -66,14 +63,14 @@ sequenceDiagram
 约束（`validate_engine_config` 与 `run_scheduler` 校验）：
 
 - `token-budget` / `chunked-prefill` 仅支持 `continuous-batching`（fixed 的 wave barrier 与 none 串行不存在跨步入场决策）；`chunked-prefill` 另需 `paged-kv-cache`（chunk 的历史 K/V 取自 physical block pool）。
-- `token_budget ≥ max_running_requests`（`run_scheduler` 按实际生效的并发上限再校验一次），否则一次完整 Decode 即超预算（对标 vLLM `max_num_batched_tokens ≥ max_num_seqs`）。
+- `token_budget ≥ max_running_requests`（`run_scheduler` 按实际生效的并发上限再校验一次），否则一次完整 Decode 即超预算。
 - 默认 `prefill-first` 不进入 `str(EngineConfig)`，历史 Record 的 `engine_config` 标识不变；`token-budget` 追加 `+token-budget(token_budget=N)` 后缀，`chunked-prefill` 追加 `+chunked-prefill(token_budget=N)` 后缀。
 
 ## 三、token-budget 策略
 
 ### 1. 成本模型：padded prompt tokens
 
-本地 Batched Prefill 采用左 Padding，实际送入模型的 Token 数为 `len(batch) × max(prompt_len)`。vLLM 用 varlen 拼接、按真实 Token 计费；此处按 padded prompt tokens 计费才能反映 Compute-Bound Prefill 的真实开销。该值即 `SchedulerOutput.num_scheduled_tokens`（DECODE 时为运行中请求数），经 `ScheduleEvent.num_scheduled_tokens` 透传给 `summarize_schedule` 计算 `padding_efficiency`，是 padded prompt tokens 的单一事实源。
+本地 Batched Prefill 采用左 Padding，实际送入模型的 Token 数为 `len(batch) × max(prompt_len)`。与按 varlen 拼接、按真实 Token 计费的方式不同，此处按 padded prompt tokens 计费才能反映 Compute-Bound Prefill 的真实开销。该值即 `SchedulerOutput.num_scheduled_tokens`（DECODE 时为运行中请求数），经 `ScheduleEvent.num_scheduled_tokens` 透传给 `summarize_schedule` 计算 `padding_efficiency`，是 padded prompt tokens 的单一事实源。
 
 ### 2. 软预算与 oversize prefill
 
@@ -81,7 +78,7 @@ sequenceDiagram
 
 ### 3. decode protection
 
-RunningQueue 非空且上一步是 PREFILL 时，强制执行一步 DECODE。本地无法把 Prefill 与 Decode 放进同一次前向，只能用相位交替近似 vLLM V1「先排 running、再排 waiting」的做法，限制 Prefill burst 对在途请求 ITL 的冲击。
+RunningQueue 非空且上一步是 PREFILL 时，强制执行一步 DECODE。本地无法把 Prefill 与 Decode 放进同一次前向，采用相位交替限制 Prefill burst 对在途请求 ITL 的冲击。
 
 示例（6 个同时到达的 3-token 请求，`max_running_requests=4`，`token_budget=6`）：
 
@@ -93,7 +90,7 @@ RunningQueue 非空且上一步是 PREFILL 时，强制执行一步 DECODE。本
 
 ## 四、chunked-prefill 策略
 
-token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能 oversize prefill，整段阻塞在途 Decode。chunked-prefill 把 Prompt 切成 chunk，让 `max_prefill_step_tokens` 恒不超过 `token_budget`（硬预算）。本地实现对标 vLLM V1 的 chunked prefill 语义：请求进入 `RunningQueue` 后以 `cache_length` 记录已写入 KV Cache 的 Prompt 进度（对标 `num_computed_tokens`），部分 Prefill 请求与 Decode 请求同属 `RunningQueue`。
+token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能 oversize prefill，整段阻塞在途 Decode。chunked-prefill 把 Prompt 切成 chunk，让 `max_prefill_step_tokens` 恒不超过 `token_budget`（硬预算）。请求进入 `RunningQueue` 后以 `cache_length` 记录已写入 KV Cache 的 Prompt 进度，部分 Prefill 请求与 Decode 请求同属 `RunningQueue`。
 
 ### 1. 状态与数据结构
 
@@ -126,21 +123,6 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 - **逐 chunk 分配**：`schedule()` 对每个 chunk 调用 `KVCacheManager.allocate_slots(request_idx, chunk.num_tokens)` 追加块（累计 Token 数判定是否跨块边界）。
 - **入场预留**：`num_admissible(requests, prefilling_states)` 先扣除在途 chunked prefill 请求尚未写入的 Prompt 块，保证新请求不抢占其后续 chunk 的块，避免两个半截 Prefill 互相等块而卡死。Decode 增长吞掉预留块时 `allocate_slots` 失败，显式 `RuntimeError`（未实现抢占，见 `preemption_mode` TODO）。
 - **worker 路径**：`PagedRunner.run_prefill_chunk_step` 把各行 chunk 左 Padding，历史 K/V 经 block table 由 `PagedBlockCache.gather_blocks` 读回并作为 `DenseAttentionMetadata.past_key_values` 喂模型（模型层无感知，仍是 Tensor-In / Tensor-Out）；`attention_mask` 的历史部分只放行前 `start` 个位置，真实 Token 的 `position_ids` 从 `start` 连续递增，与整段 Prompt 一次 Prefill 严格等价；全部行 `start == 0` 时无历史，与整段 Prompt 走同一前向路径。前向后 `PagedRunner.store_prefill` 按各行 `start_positions` 把 chunk 的 K/V 散写入 physical block pool。
-
-### 5. 与参考实现 chapter_07 的功能对照
-
-| chapter_07 | 本地实现 |
-|---|---|
-| `SchedulerConfig.mode = full / chunked` | 不引入 `mode`：`full` 即 `token-budget`（软预算、oversize prefill），`chunked` 即 `chunked-prefill`（硬预算） |
-| `PrefillPlan(state, start, end)`、`SchedulerOutput.prefill_plans` | `PrefillChunk`、`SchedulerOutput.prefill_chunks` |
-| `RequestState.prefill_cursor` / `status = prefilling` | `RequestState.cache_length` / `is_prefilling`（对标 vLLM `num_computed_tokens`，不另设状态枚举） |
-| `waiting` / `prefilling` / `running` 三个列表 | `WaitingQueue`；`RunningQueue.prefilling_requests` / `decoding_requests` |
-| `PagedKVCache.append_prefill` + `dense_request_cache`（按 chunk 追加、重建单请求 dense 历史） | `store_prefill(start_positions=...)` + `PagedBlockCache.gather_blocks`（按 block table 批量取历史） |
-| 按 `start` 分组、每组一次前向 | 单次前向：历史按最长块数 null block 补齐，`attention_mask` 屏蔽 |
-| `prefill_chunk_count` / `max_prefill_tokens_per_iteration` / `max_prefill_iteration_ms` | `num_prefill_chunks` / `max_prefill_step_tokens` / `max_prefill_step_ms` |
-| `hard_budget_violations` / `oversize_prefill_iterations` | 硬预算由构造保证（单测与 smoke 断言 `num_scheduled_tokens ≤ token_budget`）/ `num_oversize_prefill_steps`（恒为 0） |
-| `padding_fraction` / `budget_utilization` | `1 - padding_efficiency`（既有）；预算利用率可由事件流 `num_scheduled_tokens` 推导 |
-| `prefill_started_ms` / `prefill_completed_ms` / `first_token_ms` | `admitted_ms`（入场即开始 Prefill）/ `first_token_ms`（Prompt 写满当步产出首 Token，二者同一时钟点） |
 
 ## 五、迭代调度步数与 Prefill 步规模类指标
 

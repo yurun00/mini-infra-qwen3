@@ -19,9 +19,9 @@ from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    CausalPaddingMask,
     Qwen3Config,
-    get_attn_backend,
+    RawDenseAttentionMetadata,
+    get_dense_attn_backend,
     load_model,
     resolve_model_directory,
 )
@@ -73,16 +73,21 @@ def test_flash_kernel_matches_eager_reference(
 def test_flash_kernel_zeroes_padding_query_rows() -> None:
     """padding Query 行输出置 0，有效行不受影响；整块左 padding 不产生 NaN。"""
     device = torch.device("cuda")
-    flash = get_attn_backend("flash")
+    flash = get_dense_attn_backend("flash")
     query = torch.randn((2, 4, 80, 64), device=device)
     key = torch.randn((2, 2, 80, 64), device=device)
     value = torch.randn((2, 2, 80, 64), device=device)
-    key_valid = torch.ones((2, 80), dtype=torch.bool, device=device)
-    key_valid[1, :70] = False  # 跨越多个 BLOCK_N 的左 padding
-    mask = CausalPaddingMask(key_valid, key_valid, 0)
+    attention_mask = torch.ones((2, 80), dtype=torch.bool, device=device)
+    attention_mask[1, :70] = False  # 跨越多个 BLOCK_N 的左 padding
     with torch.inference_mode():
         output = flash.forward(
-            query, key, value, flash.prepare_inputs(mask, query.dtype), 0.125
+            query,
+            key,
+            value,
+            flash.get_builder_cls()(query.dtype).build(
+                RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=0)
+            ),
+            0.125,
         )
     output = output.view(2, 80, 4, 64)
     assert torch.isfinite(output).all()
@@ -91,17 +96,28 @@ def test_flash_kernel_zeroes_padding_query_rows() -> None:
 
 
 def test_flash_kernel_rejects_invalid_inputs() -> None:
-    from mini_infra.model.attention.flash_attention import flash_attention_forward
+    from mini_infra.model.attention.dense_flash import flash_attention_forward
+    from mini_infra.model.attention.paged_flash import paged_flash_attention_forward
 
     device = torch.device("cuda")
     query = torch.randn((1, 4, 8, 48), device=device)
     key = torch.randn((1, 2, 8, 48), device=device)
     valid = torch.ones((1, 8), dtype=torch.bool, device=device)
     with pytest.raises(ValueError, match="head_dim"):
-        flash_attention_forward(query, key, key, valid, valid, 0)
+        flash_attention_forward(query, key, key, valid, 0)
     with pytest.raises(RuntimeError, match="CUDA"):
         cpu = torch.randn((1, 4, 8, 64))
-        flash_attention_forward(cpu, cpu, cpu, valid.cpu(), valid.cpu(), 0)
+        flash_attention_forward(cpu, cpu, cpu, valid.cpu(), 0)
+    with pytest.raises(ValueError, match="head_dim"):
+        paged_flash_attention_forward(
+            torch.randn((2, 4, 48), device=device),
+            torch.randn((2, 4, 2, 48), device=device),
+            torch.randn((2, 4, 2, 48), device=device),
+            torch.tensor([0, 2], device=device),
+            torch.tensor([[1]], device=device),
+            torch.tensor([2], device=device),
+            2,
+        )
 
 
 def test_compare_flash_attention_model_direct() -> None:
