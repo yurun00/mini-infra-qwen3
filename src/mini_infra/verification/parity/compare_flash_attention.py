@@ -6,9 +6,11 @@
    对应 eager backend（显式物化 Score，无 SDPA）：
    - Dense 通路：K/V 取 transpose 视图覆盖非连续布局，覆盖 Full Prefill、非整 Tile 长度、Q < K 的 Chunked Prefill、
      左 Padding Chunk Batch（含有效历史前缀 + 中间 Padding 空洞）、左 Padding Prefill Batch 与 Dense Decode，只比较有效 Query 行；
-   - Paged 通路：覆盖非连续物理块寻址下的 Varlen Prefill、异构 Chunked Prefill、小 block_size 与 Split-KV / 大并发 Decode。
+   - Paged 通路：覆盖非连续物理块寻址下的 Varlen Prefill、异构 Chunked Prefill、小 block_size、
+     Split-KV / 大并发 Decode 以及 P+D 混批内部分流（前缀 Split-KV / GQA Decode + 后缀 Varlen Flash）。
 2. 模型级：同一模型、同一负载分别以 eager / flash backend 运行 Lockstep（dense-kv-cache + fixed-batching，
-   逐步 Logits）与 Paged chunked-prefill（首 Token Logits），校验输出 Logits 有限性、Greedy Token 与 Logits 误差。
+   逐步 Logits）、Paged chunked-prefill 与 Paged ragged-batch（首 Token Logits），校验输出 Logits 有限性、
+   Greedy Token 与 Logits 误差。
 """
 
 from collections.abc import Sequence
@@ -22,6 +24,7 @@ from mini_infra.core import (
     ChunkedPrefillConfig,
     DenseCacheConfig,
     PagedCacheConfig,
+    RaggedBatchConfig,
     SchedulerConfig,
 )
 from mini_infra.engine import (
@@ -34,10 +37,10 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
     Qwen3Config,
+    RawAttentionMetadata,
     RawDenseAttentionMetadata,
-    RawPagedAttentionMetadata,
+    get_attn_backend,
     get_dense_attn_backend,
-    get_paged_attn_backend,
 )
 from mini_infra.verification.numerics import (
     are_tensors_finite,
@@ -191,6 +194,18 @@ _PAGED_KERNEL_CASES: tuple[_PagedKernelCase, ...] = (
         tuple(64 + seq_idx * 17 for seq_idx in range(16)),
         8,
     ),
+    _PagedKernelCase(
+        "paged-mixed-split-kv-varlen",
+        (1, 1, 1, 65, 19),
+        (1024, 525, 25, 193, 19),
+        16,
+    ),
+    _PagedKernelCase(
+        "paged-mixed-decode-and-chunk",
+        (*(1,) * 12, 48, 1, 17),
+        (*(64 + seq_idx * 13 for seq_idx in range(12)), 144, 33, 17),
+        8,
+    ),
 )
 
 
@@ -306,9 +321,9 @@ def _run_paged_kernel_cases(
     dtype: torch.dtype,
     generator: torch.Generator,
 ) -> list[dict[str, Any]]:
-    """逐用例比较 Paged flash backend 与 float32 Paged eager backend 的输出误差。"""
-    eager = get_paged_attn_backend("eager")
-    flash = get_paged_attn_backend("flash")
+    """逐用例比较主干 flash backend 与 float32 eager backend 的输出误差。"""
+    eager = get_attn_backend("eager")
+    flash = get_attn_backend("flash")
     num_heads = config.num_attention_heads
     num_kv_heads = config.num_key_value_heads
     head_dim = config.head_dim
@@ -319,6 +334,11 @@ def _run_paged_kernel_cases(
         num_seqs = len(case.query_lens)
         num_tokens = sum(case.query_lens)
         max_query_len = max(case.query_lens)
+        num_decode_seqs = 0
+        for q_len in case.query_lens:
+            if q_len != 1:
+                break
+            num_decode_seqs += 1
         blocks_per_seq = [
             (ctx_len + case.block_size - 1) // case.block_size
             for ctx_len in case.context_lens
@@ -362,12 +382,13 @@ def _run_paged_kernel_cases(
         context_lens = torch.tensor(case.context_lens, dtype=torch.long, device=device)
 
         # Kernel 级对比只读 physical block pool，不写池：slot_mapping 仅满足 metadata 契约。
-        raw_attn_metadata = RawPagedAttentionMetadata(
+        raw_attn_metadata = RawAttentionMetadata(
             slot_mapping=torch.zeros(num_tokens, dtype=torch.long, device=device),
             query_start_loc=query_start_loc,
             block_tables=block_tables,
             context_lens=context_lens,
             max_query_len=max_query_len,
+            num_decode_seqs=num_decode_seqs,
         )
         reference = eager.forward(
             query.float(),
@@ -446,8 +467,13 @@ def run_compare_flash_attention_model(
     block_size: int = 16,
     max_running_requests: int = 4,
 ) -> list[dict[str, Any]]:
-    """同一负载分别以 eager / flash backend 运行两种引擎配置，返回逐配置的 Token 一致性与 Logits 误差。"""
+    """同一负载分别以 eager / flash backend 运行三种引擎配置，返回逐配置的 Token 一致性与 Logits 误差。"""
     scheduler_config = SchedulerConfig(max_running_requests=max_running_requests)
+    first_token_options = GenerationOptions(
+        eos_token_id=eos_token_id,
+        stop_on_eos=False,
+        logits_capture="first-token",
+    )
     targets: tuple[tuple[EngineConfig, GenerationOptions], ...] = (
         (
             EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
@@ -465,11 +491,17 @@ def run_compare_flash_attention_model(
                     ChunkedPrefillConfig(token_budget)
                 ),
             ),
-            GenerationOptions(
-                eos_token_id=eos_token_id,
-                stop_on_eos=False,
-                logits_capture="first-token",
+            first_token_options,
+        ),
+        (
+            EngineConfig(
+                PagedCacheConfig(block_size=block_size),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=scheduler_config.with_batching_policy(
+                    RaggedBatchConfig(token_budget)
+                ),
             ),
+            first_token_options,
         ),
     )
 

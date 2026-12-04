@@ -21,7 +21,7 @@
 实现边界：CUDA；bfloat16 / float16 / float32（float32 走 IEEE 精度 tl.dot，供 float32 Parity）；head_dim 为不小于 16
 的 2 的幂；forward-only；任意 batch / head / GQA 分组；Full Prefill、Q < K 的 Chunked Prefill 与 Decode；
 因果 Mask、尾 Tile Mask 与逐序列 padding Mask（attention_mask）。
-不含 backward、dropout 与任意稠密 Mask（直接寻址 physical block pool 的 Paged Kernel 见 paged_flash.py）。
+不含 backward、dropout 与任意稠密 Mask（直接寻址 physical block pool 的扁平变长 Kernel 见 flash.py）。
 """
 
 import math

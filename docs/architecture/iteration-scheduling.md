@@ -123,7 +123,7 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 
 - **逐 chunk 分配**：`schedule()` 对每个 chunk 调用 `KVCacheManager.allocate_slots(request_idx, chunk.num_tokens)` 追加块（累计 Token 数判定是否跨块边界）。
 - **入场预留**：`num_admissible(requests, prefilling_states)` 先扣除在途 chunked prefill 请求尚未写入的 Prompt 块，保证新请求不抢占其后续 chunk 的块，避免两个半截 Prefill 互相等块而卡死。Decode 增长吞掉预留块时 `allocate_slots` 失败，显式 `RuntimeError`（未实现抢占，见 `preemption_mode` TODO）。
-- **worker 路径**：`PagedRunner.execute_model` 将每步有效 Token 紧凑展平为一维无 Padding `[1, num_tokens]` 流，经 `Qwen3Model.forward_paged` 层内按 `slot_mapping` 就地写池并由 `PagedAttentionBackend`（`eager` / `flash`）直接按 `query_start_loc` 与 `block_tables` 寻址历史 K/V。
+- **worker 路径**：`PagedRunner.execute_model` 将每步有效 Token 紧凑展平为一维无 Padding `[1, num_tokens]` 流，经 `Qwen3Model.forward_paged` 层内按 `slot_mapping` 就地写池并由 `AttentionBackend`（`eager` / `flash`）直接按 `query_start_loc` 与 `block_tables` 寻址历史 K/V。
 
 ## 四之二、ragged-batch 策略（统一 Token-Budget 混批）
 
@@ -134,7 +134,7 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
    - ① **在途 Decode 优先**：先扣除全部 `running_queue.decoding_requests`（1 Token/请求）；因 `len(decoding) ≤ max_running_requests ≤ token_budget`，每步零 Decode 停顿；
    - ② **在途 chunked prefill 贪心推进**：按入场 FCFS 次序把剩余预算逐个填满在途 prefill 请求（不按 `budget // n` 均分，短请求可立即写满出首字并释放物理块）；
    - ③ **WaitingQueue FCFS 贪心接纳**：仍有剩余预算时，先扣除同步 Decode 跨块边界（`cache_length % block_size == 0`）与在途 prefill 预留块，再按 prefix caching 命中后的剩余长度消耗预算；未分得预算的候选不提前入场。
-3. **活性与统一执行契约**：当存在任一在途 prefill 请求时，`len(decoding) ≤ max_running_requests - 1 < token_budget`，故 `remaining_budget ≥ 1` 恒成立，无活锁。`SchedulerOutput.scheduled_requests` 按 `(*decode_requests, *(c.state for c in prefill_chunks))` 排列，`EngineCore._execute_step` 与 `commit_step` 无需按阶段分叉。
+3. **活性与统一执行契约**：当存在任一在途 prefill 请求时，`len(decoding) ≤ max_running_requests - 1 < token_budget`，故 `remaining_budget ≥ 1` 恒成立，无活锁。`SchedulerOutput.scheduled_requests` 按 `(*decode_requests, *(c.state for c in prefill_chunks))` 排列，`EngineCore._execute_step` 与 `commit_step` 无需按阶段分叉；同时因 Decode 恒排在 `seq_inputs` 前缀，`PagedRunner` 统计前导单 Token 数 `num_decode_seqs`，使 `AttentionBackend`（`eager` / `flash`）在混批步内零拷贝分流前半段 Decode 快路径（GQA 头折叠 + Split-KV）与后半段 Varlen 通路。
 
 示例（`token_budget=12`，`max_running_requests=4`，同时到达 Prompt 长度 `[10, 10, 3]`）：
 

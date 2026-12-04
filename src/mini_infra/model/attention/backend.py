@@ -1,10 +1,10 @@
 """Attention backend 抽象（AttentionBackend / AttentionMetadata / AttentionMetadataBuilder）。
 
-Attention 核心计算（QK^T -> mask -> softmax -> PV）与 Q/K/V 投影、RoPE 解耦为按 KV 存储形态分离的
-两条同构单泛型无状态协议（均采用 Raw*Metadata -> *MetadataBuilder.build() -> backend 专属 *Metadata）：
-- DenseAttentionBackend：消费 4D 矩形 Q/K/V 与 backend 专属 DenseAttentionMetadata（覆盖 No-Cache 与 Dense KV Cache）；
-- PagedAttentionBackend：消费 3D 紧凑 varlen Query、逐层 physical block pool 与 backend 专属
-  PagedAttentionMetadata（统一覆盖 Paged Full Prefill、Chunked Prefill 与 Decode）。
+Attention 核心计算（QK^T -> mask -> softmax -> PV）与 Q/K/V 投影、RoPE 解耦为两条同构单泛型无状态协议
+（均采用 Raw*Metadata -> *MetadataBuilder.build() -> backend 专属 *Metadata）：
+- AttentionBackend（现代主干）：消费一维扁平 varlen Query（[num_tokens, H, D]）、逐层 physical block pool 与
+  backend 专属 AttentionMetadata（统一覆盖 Full Prefill、Chunked Prefill、Decode 与 ragged-batch P+D 混批）；
+- DenseAttentionBackend（历史 Dense / No-Cache 基线）：消费 4D 矩形 Q/K/V 与 backend 专属 DenseAttentionMetadata。
 
 每条协议均提供两类计算实现：
 - eager：在 builder.build() 中预计算加性 attn_bias，显式物化 Score / Probability 矩阵的纯 PyTorch baseline；
@@ -80,8 +80,8 @@ class DenseAttentionMetadataBuilder(abc.ABC, Generic[DenseMetadataT]):
         """基于可见性掩码与历史长度构建跨层共享的专属 metadata。"""
 
 
-class RawPagedAttentionMetadata(NamedTuple):
-    """PagedRunner 单次 H2D 组装的 backend 无关分页寻址描述（attention metadata builder 的输入）。
+class RawAttentionMetadata(NamedTuple):
+    """PagedRunner 单次 H2D 组装的 backend 无关扁平分页寻址描述（AttentionMetadataBuilder 的输入）。
 
     全部有效输入 Token 展平为 [1, num_tokens] 紧凑序列（无 Padding Token）：
     slot_mapping:    [num_tokens],           long, contiguous；每个输入 Token K/V 写入的
@@ -92,6 +92,8 @@ class RawPagedAttentionMetadata(NamedTuple):
                                              （右侧以 null block 0 补齐）
     context_lens:    [num_seqs],             long, contiguous；各请求含本步新 Token 在内的有效上下文长度
     max_query_len:   int；当前步单请求最大 Query 长度 max(q_i)（纯 Decode 恒为 1，零 Host-Device 同步）
+    num_decode_seqs: int；前导单 Token（q_i == 1）序列数（0 <= num_decode_seqs <= num_seqs；纯 Decode 为
+                     num_seqs，纯 Prefill 为 0，混批下供 attention backend 将前半段分流至 Decode 快路径）
     """
 
     slot_mapping: torch.Tensor
@@ -99,11 +101,12 @@ class RawPagedAttentionMetadata(NamedTuple):
     block_tables: torch.Tensor
     context_lens: torch.Tensor
     max_query_len: int
+    num_decode_seqs: int
 
 
 @dataclass(frozen=True)
-class PagedAttentionMetadata:
-    """Paged backend 专属 attention metadata 基类（模型入口入参，由 PagedAttentionMetadataBuilder 构建）。
+class AttentionMetadata:
+    """现代主干 backend 专属 attention metadata 基类（模型入口入参，由 AttentionMetadataBuilder 构建）。
 
     slot_mapping: [num_tokens], long, contiguous；模型层按其将本步新 K/V 就地写入 physical block pool，
                   是模型入口唯一直接读取的字段，其余字段仅由配对 backend 的 forward 消费。
@@ -112,11 +115,11 @@ class PagedAttentionMetadata:
     slot_mapping: torch.Tensor
 
 
-PagedMetadataT = TypeVar("PagedMetadataT", bound=PagedAttentionMetadata)
+AttentionMetadataT = TypeVar("AttentionMetadataT", bound=AttentionMetadata)
 
 
-class PagedAttentionMetadataBuilder(abc.ABC, Generic[PagedMetadataT]):
-    """按 backend 需要将 RawPagedAttentionMetadata 组装为专属 PagedAttentionMetadata（每步一次）。
+class AttentionMetadataBuilder(abc.ABC, Generic[AttentionMetadataT]):
+    """按 backend 需要将 RawAttentionMetadata 组装为专属 AttentionMetadata（每步一次）。
 
     由 PagedRunner 构造时按引擎静态配置实例化一次：
     block_size: 每个 physical block 容纳的 Token 数
@@ -128,7 +131,7 @@ class PagedAttentionMetadataBuilder(abc.ABC, Generic[PagedMetadataT]):
         self.dtype = dtype
 
     @abc.abstractmethod
-    def build(self, raw_attn_metadata: RawPagedAttentionMetadata) -> PagedMetadataT:
+    def build(self, raw_attn_metadata: RawAttentionMetadata) -> AttentionMetadataT:
         """基于本步 backend 无关寻址描述构建跨层共享的专属 metadata（零 Host-Device 同步）。"""
 
 
@@ -159,25 +162,25 @@ class DenseAttentionBackend(abc.ABC, Generic[DenseMetadataT]):
         """
 
 
-class PagedAttentionBackend(abc.ABC, Generic[PagedMetadataT]):
-    """Paged 无状态 attention backend 基类：专属 metadata 由配对 builder 每步构建一次，forward 每层一次。"""
+class AttentionBackend(abc.ABC, Generic[AttentionMetadataT]):
+    """现代主干无状态 attention backend 基类：消费扁平变长 Query 与 physical block pool。"""
 
     kind: ClassVar[AttentionBackendKind]
 
     @classmethod
     @abc.abstractmethod
-    def get_builder_cls(cls) -> type[PagedAttentionMetadataBuilder[PagedMetadataT]]:
-        """返回与本 backend 配对的 PagedAttentionMetadataBuilder 子类。"""
+    def get_builder_cls(cls) -> type[AttentionMetadataBuilder[AttentionMetadataT]]:
+        """返回与本 backend 配对的 AttentionMetadataBuilder 子类。"""
 
     @abc.abstractmethod
     def forward(
         self,
         query: torch.Tensor,
         kv_pool: PagedKVPool,
-        attn_metadata: PagedMetadataT,
+        attn_metadata: AttentionMetadataT,
         scaling: float,
     ) -> torch.Tensor:
-        """直接基于 physical block pool 执行 Paged GQA Attention（统一覆盖 Prefill / Chunk / Decode）。
+        """直接基于 physical block pool 执行扁平变长 GQA Attention（覆盖 Prefill / Chunk / Decode / 混批）。
 
         query:   [num_tokens, num_heads, head_dim], model_dtype, contiguous
         kv_pool: (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
@@ -186,24 +189,20 @@ class PagedAttentionBackend(abc.ABC, Generic[PagedMetadataT]):
         """
 
 
-AttentionBackend = DenseAttentionBackend | PagedAttentionBackend
-
-
 __all__ = [
     "ATTENTION_BACKEND_KINDS",
     "AttentionBackend",
     "AttentionBackendKind",
+    "AttentionMetadata",
+    "AttentionMetadataBuilder",
+    "AttentionMetadataT",
     "DenseAttentionBackend",
     "DenseAttentionMetadata",
     "DenseAttentionMetadataBuilder",
     "DenseMetadataT",
-    "PagedAttentionBackend",
-    "PagedAttentionMetadata",
-    "PagedAttentionMetadataBuilder",
     "PagedKVPool",
-    "PagedMetadataT",
     "PastKeyValue",
+    "RawAttentionMetadata",
     "RawDenseAttentionMetadata",
-    "RawPagedAttentionMetadata",
     "parse_attention_backend_kind",
 ]
