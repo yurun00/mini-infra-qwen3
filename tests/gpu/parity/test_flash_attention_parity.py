@@ -97,7 +97,7 @@ def test_flash_kernel_zeroes_padding_query_rows() -> None:
 
 def test_flash_kernel_rejects_invalid_inputs() -> None:
     from mini_infra.model.attention.dense_flash import flash_attention_forward
-    from mini_infra.model.attention.paged_flash import paged_flash_attention_forward
+    from mini_infra.model.attention.flash import paged_flash_attention_forward
 
     device = torch.device("cuda")
     query = torch.randn((1, 4, 8, 48), device=device)
@@ -117,11 +117,34 @@ def test_flash_kernel_rejects_invalid_inputs() -> None:
             torch.tensor([[1]], device=device),
             torch.tensor([2], device=device),
             2,
+            0,
+        )
+    with pytest.raises(ValueError, match="num_decode_seqs"):
+        paged_flash_attention_forward(
+            torch.randn((2, 4, 64), device=device),
+            torch.randn((2, 4, 2, 64), device=device),
+            torch.randn((2, 4, 2, 64), device=device),
+            torch.tensor([0, 2], device=device),
+            torch.tensor([[1]], device=device),
+            torch.tensor([2], device=device),
+            2,
+            2,
+        )
+    with pytest.raises(ValueError, match="query Token 总数"):
+        paged_flash_attention_forward(
+            torch.randn((3, 4, 64), device=device),
+            torch.randn((2, 4, 2, 64), device=device),
+            torch.randn((2, 4, 2, 64), device=device),
+            torch.tensor([0, 1, 3], device=device),
+            torch.tensor([[1], [1]], device=device),
+            torch.tensor([1, 2], device=device),
+            2,
+            2,
         )
 
 
 def test_compare_flash_attention_model_direct() -> None:
-    """float32 真实权重：两条引擎路径 eager 与 flash 的 Greedy Token 完全一致且 Logits 误差 <= 1e-4。"""
+    """float32 真实权重：三条引擎路径（含 ragged-batch 混批分流）eager 与 flash 的 Token 完全一致且误差 <= 1e-4。"""
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
     model = load_model(model_dir, device=torch.device("cuda"), dtype=torch.float32)
@@ -136,7 +159,7 @@ def test_compare_flash_attention_model_direct() -> None:
         block_size=4,
         max_running_requests=2,
     )
-    assert len(rows) == 2
+    assert len(rows) == 3
     for row in rows:
         assert row["is_logits_finite"], row["engine_config"]
         assert row["tokens_match"], row["engine_config"]

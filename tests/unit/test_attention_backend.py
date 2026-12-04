@@ -18,18 +18,18 @@ from mini_infra.engine import BatchingMethod, EngineConfig
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     DENSE_EAGER_ATTENTION_BACKEND,
-    PAGED_EAGER_ATTENTION_BACKEND,
+    EAGER_ATTENTION_BACKEND,
+    get_attn_backend,
     get_dense_attn_backend,
-    get_paged_attn_backend,
     parse_attention_backend_kind,
 )
 from mini_infra.model.attention import (
     DenseEagerAttentionMetadata,
     DenseEagerAttentionMetadataBuilder,
-    PagedEagerAttentionMetadata,
-    PagedEagerAttentionMetadataBuilder,
+    EagerAttentionMetadata,
+    EagerAttentionMetadataBuilder,
+    RawAttentionMetadata,
     RawDenseAttentionMetadata,
-    RawPagedAttentionMetadata,
 )
 from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import PagedBlockCache, PagedRunner, PagedSeqInput
@@ -44,14 +44,14 @@ def test_parse_attention_backend_kind():
         parse_attention_backend_kind("sdpa")
 
 
-def test_get_dense_and_paged_eager_backends_are_distinct_singletons():
+def test_get_dense_and_spine_eager_backends_are_distinct_singletons():
     dense_backend = get_dense_attn_backend("eager")
-    paged_backend = get_paged_attn_backend("eager")
+    spine_backend = get_attn_backend("eager")
     assert dense_backend is DENSE_EAGER_ATTENTION_BACKEND
-    assert paged_backend is PAGED_EAGER_ATTENTION_BACKEND
-    assert dense_backend is not paged_backend
+    assert spine_backend is EAGER_ATTENTION_BACKEND
+    assert dense_backend is not spine_backend
     assert dense_backend.kind == "eager"
-    assert paged_backend.kind == "eager"
+    assert spine_backend.kind == "eager"
 
 
 def test_dense_eager_metadata_builder_causal_with_left_padding_and_past_len():
@@ -85,28 +85,28 @@ def test_dense_eager_metadata_builder_causal_with_left_padding_and_past_len():
     assert torch.all(attn_bias[~is_allowed] == torch.finfo(torch.float32).min)
 
 
-def test_paged_eager_metadata_builder_decode_and_varlen_bias():
-    """PagedEagerAttentionMetadataBuilder 分别对 max_query_len == 1 与 > 1 预计算预期的加性偏置与行映射。"""
-    assert (
-        PAGED_EAGER_ATTENTION_BACKEND.get_builder_cls()
-        is PagedEagerAttentionMetadataBuilder
-    )
-    builder = PagedEagerAttentionMetadataBuilder(block_size=4, dtype=torch.float32)
+def test_eager_metadata_builder_decode_varlen_and_mixed_split():
+    """EagerAttentionMetadataBuilder 按 num_decode_seqs 预计算纯 Decode、纯 Varlen 与 P+D 混批分流偏置。"""
+    assert EAGER_ATTENTION_BACKEND.get_builder_cls() is EagerAttentionMetadataBuilder
+    builder = EagerAttentionMetadataBuilder(block_size=4, dtype=torch.float32)
     decode_metadata = builder.build(
-        RawPagedAttentionMetadata(
+        RawAttentionMetadata(
             slot_mapping=torch.tensor([5, 6]),
             query_start_loc=torch.tensor([0, 1, 2]),
             block_tables=torch.tensor([[1, 2], [1, 0]]),
             context_lens=torch.tensor([5, 3]),
             max_query_len=1,
+            num_decode_seqs=2,
         )
     )
-    assert isinstance(decode_metadata, PagedEagerAttentionMetadata)
-    assert decode_metadata.max_query_len == 1
+    assert isinstance(decode_metadata, EagerAttentionMetadata)
+    assert decode_metadata.num_decode_seqs == 2
+    assert decode_metadata.max_prefill_query_len == 0
     assert decode_metadata.slot_mapping.tolist() == [5, 6]
-    decode_bias = decode_metadata.attn_bias
-    assert decode_bias.dtype == torch.float32
-    assert decode_metadata.padded_row_indices is None
+    decode_bias = decode_metadata.decode_attn_bias
+    assert decode_bias is not None and decode_bias.dtype == torch.float32
+    assert decode_metadata.prefill_attn_bias is None
+    assert decode_metadata.prefill_padded_row_indices is None
     assert decode_bias.shape == (2, 1, 1, 8)
     assert torch.equal(
         decode_bias[:, 0, 0] == 0.0,
@@ -119,19 +119,126 @@ def test_paged_eager_metadata_builder_decode_and_varlen_bias():
     )
 
     varlen_metadata = builder.build(
-        RawPagedAttentionMetadata(
+        RawAttentionMetadata(
             slot_mapping=torch.tensor([4, 5, 8]),
             query_start_loc=torch.tensor([0, 2, 3]),
             block_tables=torch.tensor([[1, 0], [2, 0]]),
             context_lens=torch.tensor([2, 1]),
             max_query_len=2,
+            num_decode_seqs=0,
         )
     )
-    assert varlen_metadata.max_query_len == 2
-    assert varlen_metadata.attn_bias.shape == (2, 1, 2, 8)
-    varlen_rows = varlen_metadata.padded_row_indices
+    assert varlen_metadata.num_decode_seqs == 0
+    assert varlen_metadata.max_prefill_query_len == 2
+    assert varlen_metadata.decode_attn_bias is None
+    assert (
+        varlen_metadata.prefill_attn_bias is not None
+        and varlen_metadata.prefill_attn_bias.shape == (2, 1, 2, 8)
+    )
+    varlen_rows = varlen_metadata.prefill_padded_row_indices
     assert varlen_rows is not None
     assert varlen_rows.tolist() == [0, 1, 2]
+
+    # P+D 混批：前 2 条为 Decode（q_len=1），后 2 条为 Varlen（q_len=3, 1）；Decode 偏置保持 1 行，不膨胀为 3 行
+    mixed_metadata = builder.build(
+        RawAttentionMetadata(
+            slot_mapping=torch.tensor([5, 6, 8, 9, 10, 12]),
+            query_start_loc=torch.tensor([0, 1, 2, 5, 6]),
+            block_tables=torch.tensor([[1, 2], [1, 0], [2, 3], [3, 0]]),
+            context_lens=torch.tensor([6, 3, 5, 2]),
+            max_query_len=3,
+            num_decode_seqs=2,
+        )
+    )
+    assert mixed_metadata.num_decode_seqs == 2
+    assert mixed_metadata.max_prefill_query_len == 3
+    assert (
+        mixed_metadata.decode_attn_bias is not None
+        and mixed_metadata.decode_attn_bias.shape == (2, 1, 1, 8)
+    )
+    assert (
+        mixed_metadata.prefill_attn_bias is not None
+        and mixed_metadata.prefill_attn_bias.shape == (2, 1, 3, 8)
+    )
+    assert (
+        mixed_metadata.prefill_padded_row_indices is not None
+        and mixed_metadata.prefill_padded_row_indices.tolist() == [0, 1, 2, 3]
+    )
+
+
+def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
+    """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立计算严格一致。"""
+    model = build_tiny_model()
+    runner = PagedRunner(model, block_size=4)
+    assert (
+        runner.prepare_step_inputs(
+            [PagedSeqInput([1], 3, [1]), PagedSeqInput([2], 1, [2])]
+        ).raw_attn_metadata.num_decode_seqs
+        == 2
+    )
+    assert (
+        runner.prepare_step_inputs(
+            [PagedSeqInput([1, 2], 0, [1]), PagedSeqInput([3], 2, [2])]
+        ).raw_attn_metadata.num_decode_seqs
+        == 0
+    )
+    assert (
+        runner.prepare_step_inputs(
+            [
+                PagedSeqInput([1], 3, [1]),
+                PagedSeqInput([2, 3, 4], 0, [2]),
+                PagedSeqInput([5], 1, [3]),
+            ]
+        ).raw_attn_metadata.num_decode_seqs
+        == 1
+    )
+
+    generator = torch.Generator().manual_seed(42)
+    num_heads = model.config.num_attention_heads
+    num_kv_heads = model.config.num_key_value_heads
+    head_dim = model.config.head_dim
+    scaling = head_dim**-0.5
+    key_pool = torch.randn((8, 4, num_kv_heads, head_dim), generator=generator)
+    value_pool = torch.randn((8, 4, num_kv_heads, head_dim), generator=generator)
+    key_pool[0].zero_()
+    value_pool[0].zero_()
+
+    seq_inputs = [
+        PagedSeqInput([1], start_pos=5, block_table=[2, 5]),
+        PagedSeqInput([2], start_pos=2, block_table=[1]),
+        PagedSeqInput([3, 4, 5, 6], start_pos=3, block_table=[3, 6]),
+        PagedSeqInput([7], start_pos=4, block_table=[4, 7]),
+        PagedSeqInput([8, 9, 10], start_pos=0, block_table=[7]),
+    ]
+    mixed_inputs = runner.prepare_step_inputs(seq_inputs)
+    assert mixed_inputs.raw_attn_metadata.num_decode_seqs == 2
+    total_tokens = mixed_inputs.input_ids.shape[1]
+    query = torch.randn((total_tokens, num_heads, head_dim), generator=generator)
+
+    mixed_out = EAGER_ATTENTION_BACKEND.forward(
+        query,
+        (key_pool, value_pool),
+        runner.attn_metadata_builder.build(mixed_inputs.raw_attn_metadata),
+        scaling,
+    )
+
+    offset = 0
+    serial_slices = []
+    for seq in seq_inputs:
+        q_len = len(seq.token_ids)
+        single_inputs = runner.prepare_step_inputs([seq])
+        single_out = EAGER_ATTENTION_BACKEND.forward(
+            query[offset : offset + q_len],
+            (key_pool, value_pool),
+            runner.attn_metadata_builder.build(single_inputs.raw_attn_metadata),
+            scaling,
+        )
+        serial_slices.append(single_out)
+        offset += q_len
+
+    expected = torch.cat(serial_slices, dim=1)
+    assert mixed_out.shape == expected.shape and mixed_out.is_contiguous()
+    assert torch.allclose(mixed_out, expected, atol=1e-6)
 
 
 def test_model_forward_and_forward_paged_reject_mismatched_backend():
@@ -146,7 +253,7 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
         model(
             input_ids,
             attn_metadata=dense_meta,
-            attn_backend=PAGED_EAGER_ATTENTION_BACKEND,  # type: ignore[arg-type]
+            attn_backend=EAGER_ATTENTION_BACKEND,  # type: ignore[arg-type]
         )
 
     block_cache = PagedBlockCache(
@@ -161,8 +268,8 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
     runner = PagedRunner(model, 4)
     step_inputs = runner.prepare_step_inputs([PagedSeqInput([1, 2, 3], 0, [1])])
     paged_meta = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
-    # forward_paged 拒绝非 PagedAttentionBackend 及层数不匹配的 kv_pools。
-    with pytest.raises(TypeError, match="PagedAttentionBackend"):
+    # forward_paged 拒绝非 AttentionBackend 及层数不匹配的 kv_pools。
+    with pytest.raises(TypeError, match="AttentionBackend"):
         model.forward_paged(
             step_inputs.input_ids,
             position_ids=step_inputs.position_ids,
@@ -175,7 +282,7 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
             step_inputs.input_ids,
             position_ids=step_inputs.position_ids,
             attn_metadata=paged_meta,
-            attn_backend=PAGED_EAGER_ATTENTION_BACKEND,
+            attn_backend=EAGER_ATTENTION_BACKEND,
             kv_pools=(),
         )
 
@@ -183,12 +290,10 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
 def test_runners_statically_bind_matching_attention_backends():
     model = build_tiny_model()
     paged_runner = PagedRunner(model, 4)
-    assert paged_runner.attn_backend is PAGED_EAGER_ATTENTION_BACKEND
-    assert isinstance(
-        paged_runner.attn_metadata_builder, PagedEagerAttentionMetadataBuilder
-    )
+    assert paged_runner.attn_backend is EAGER_ATTENTION_BACKEND
+    assert isinstance(paged_runner.attn_metadata_builder, EagerAttentionMetadataBuilder)
     assert paged_runner.attn_metadata_builder.block_size == 4
-    assert PagedRunner(model, 4, 0, "eager").attn_backend is PAGED_EAGER_ATTENTION_BACKEND
+    assert PagedRunner(model, 4, 0, "eager").attn_backend is EAGER_ATTENTION_BACKEND
     slot_runner = SlotRunner(model)
     lockstep_runner = LockstepRunner(model)
     assert slot_runner.attn_backend is DENSE_EAGER_ATTENTION_BACKEND
@@ -230,14 +335,14 @@ def test_cli_attention_backend_and_compare_feature():
 
 def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatch):
     """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读 RuntimeError。"""
-    from mini_infra.model.attention import dense_flash, paged_flash
+    from mini_infra.model.attention import dense_flash, flash
 
     monkeypatch.setattr(dense_flash, "triton", None)
-    monkeypatch.setattr(paged_flash, "triton", None)
+    monkeypatch.setattr(flash, "triton", None)
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         get_dense_attn_backend("flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
-        get_paged_attn_backend("flash")
+        get_attn_backend("flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         PagedRunner(build_tiny_model(), 4, 0, "flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
@@ -247,7 +352,7 @@ def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatc
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         dense_flash.flash_attention_forward(tensor, tensor, tensor, valid, 0)
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
-        paged_flash.paged_flash_attention_forward(
+        flash.paged_flash_attention_forward(
             torch.zeros((2, 4, 16)),
             torch.zeros((2, 4, 4, 16)),
             torch.zeros((2, 4, 4, 16)),
@@ -255,6 +360,7 @@ def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatc
             torch.tensor([[1]]),
             torch.tensor([2]),
             2,
+            0,
         )
 
 

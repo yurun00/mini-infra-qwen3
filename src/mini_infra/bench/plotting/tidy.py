@@ -235,6 +235,7 @@ def records_to_wide_df(
         # 迭代调度步数类指标：历史记录缺失时对应列不存在或为 NaN，由 wide_to_tidy_df 的 dropna 过滤
         "num_prefill_steps",
         "num_decode_steps",
+        "num_mixed_steps",
         "max_consecutive_prefill_steps",
         "num_oversize_prefill_steps",
         "num_prefill_chunks",

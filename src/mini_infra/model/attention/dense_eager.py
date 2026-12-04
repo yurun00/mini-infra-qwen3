@@ -1,7 +1,7 @@
 """Dense Eager attention backend：显式物化 Score 与 Probability 矩阵的纯 PyTorch baseline。
 
 数值路径与引入 attention backend 抽象前的 Qwen3Attention._attend 逐算子一致（加性 attn_bias、float32 Softmax），
-保证既有 Baseline 的可运行性与可对比性；同时向 PagedEagerAttentionBackend 暴露无状态纯张量算子
+保证既有 Baseline 的可运行性与可对比性；同时向 EagerAttentionBackend 暴露无状态纯张量算子
 dense_eager_gqa_attention 以复用核心数学公式。
 """
 

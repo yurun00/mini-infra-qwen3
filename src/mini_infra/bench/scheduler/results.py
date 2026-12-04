@@ -293,6 +293,9 @@ class SchedulerCaseResult:
             num_decode_steps=DistributionStats.from_samples(
                 [r.schedule_metrics.num_decode_steps for r in runs]
             ),
+            num_mixed_steps=DistributionStats.from_samples(
+                [r.schedule_metrics.num_mixed_steps for r in runs]
+            ),
             max_consecutive_prefill_steps=DistributionStats.from_samples(
                 [r.schedule_metrics.max_consecutive_prefill_steps for r in runs]
             ),

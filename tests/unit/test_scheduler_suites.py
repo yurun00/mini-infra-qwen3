@@ -384,6 +384,7 @@ def test_compute_comparisons():
             itl_ms_max=dist(15.0),
             num_prefill_steps=dist(1.0),
             num_decode_steps=dist(63.0),
+            num_mixed_steps=dist(0.0),
             max_consecutive_prefill_steps=dist(1.0),
             num_oversize_prefill_steps=dist(0.0),
             num_prefill_chunks=dist(8.0),

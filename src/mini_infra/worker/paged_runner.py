@@ -2,8 +2,8 @@
 
 只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[int] 下发），
 不感知 request_id / 调度状态；新 K/V 在模型层按 slot_mapping 就地写入 physical block pool。
-Runner 只组装 backend 无关的 RawPagedAttentionMetadata，backend 专属 metadata 交由
-attn_backend.get_builder_cls() 给出的 PagedAttentionMetadataBuilder 构建。
+Runner 只组装 backend 无关的 RawAttentionMetadata，backend 专属 metadata 交由
+attn_backend.get_builder_cls() 给出的 AttentionMetadataBuilder 构建。
 """
 
 import time
@@ -14,10 +14,10 @@ import torch
 
 from mini_infra.device import StepTimer, synchronize
 from mini_infra.model.attention import (
+    AttentionBackend,
     AttentionBackendKind,
-    PagedAttentionBackend,
-    RawPagedAttentionMetadata,
-    get_paged_attn_backend,
+    RawAttentionMetadata,
+    get_attn_backend,
 )
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
@@ -47,13 +47,13 @@ class PagedStepInputs(NamedTuple):
 
     input_ids:         [1, num_tokens], long, contiguous
     position_ids:      [1, num_tokens], long, contiguous
-    raw_attn_metadata: RawPagedAttentionMetadata（backend 专属 metadata 由前向时的 builder 构建）
+    raw_attn_metadata: RawAttentionMetadata（backend 专属 metadata 由前向时的 builder 构建）
     logits_indices:    [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
     """
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
-    raw_attn_metadata: RawPagedAttentionMetadata
+    raw_attn_metadata: RawAttentionMetadata
     logits_indices: torch.Tensor
 
 
@@ -72,10 +72,10 @@ class PagedStepOutput(NamedTuple):
     captured_logits: torch.Tensor | None = None
 
 
-class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
+class PagedRunner(BaseModelRunner[AttentionBackend]):
     """Paged KV Cache 场景专职执行器：持有 physical block pool 生命周期，统一驱动任意变长混批前向。
 
-    - attention_backend 在构造时解析为无状态 PagedAttentionBackend 实例，并按 block_size 与模型 dtype
+    - attention_backend 在构造时解析为无状态 AttentionBackend 实例，并按 block_size 与模型 dtype
       实例化配对的 attention metadata builder；
     - physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 在 data plane 分配并私有持有，
       Engine 只下发块数等配置、不接触任何物理张量；
@@ -96,8 +96,8 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         )
         self._block_cache: PagedBlockCache | None = None
 
-    def _resolve_attn_backend(self, kind: AttentionBackendKind) -> PagedAttentionBackend:
-        return get_paged_attn_backend(kind)
+    def _resolve_attn_backend(self, kind: AttentionBackendKind) -> AttentionBackend:
+        return get_attn_backend(kind)
 
     def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
         """按上层下发的物理块数分配并持有 physical block pool，返回不含张量的纯元数据规格。
@@ -129,7 +129,8 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         """Host 侧批量组装单步变长输入并单次 H2D 上卡（不 sync、不计时）。
 
         统一承接 Prefill（q_len > 1）、Chunked Prefill、Decode（q_len == 1）及任意混批：
-        当全部序列均为单 Token 时 max_query_len == 1，下游自动命中 Decode 快路径。
+        统计前导单 Token 序列数 num_decode_seqs，供下游 attention backend 将前半段 Decode 与后半段
+        Varlen Prefill 零拷贝分流至各自快路径。
         """
         block_size = self.block_size
         num_seqs = len(seq_inputs)
@@ -142,11 +143,17 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         logits_indices: list[int] = []
         flat_block_tables: list[int] = []
         max_query_len = 0
+        num_decode_seqs = 0
+        is_leading_decode = True
 
         for token_ids, start_pos, block_table, should_sample in seq_inputs:
             query_len = len(token_ids)
             if query_len > max_query_len:
                 max_query_len = query_len
+            if is_leading_decode and query_len == 1:
+                num_decode_seqs += 1
+            else:
+                is_leading_decode = False
             if query_len == 1:
                 flat_input_ids.append(token_ids[0])
                 flat_positions.append(start_pos)
@@ -184,6 +191,7 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
             num_seqs=num_seqs,
             max_blocks=max_blocks,
             max_query_len=max_query_len,
+            num_decode_seqs=num_decode_seqs,
         )
 
     def _pack_step_inputs(
@@ -199,6 +207,7 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         num_seqs: int,
         max_blocks: int,
         max_query_len: int,
+        num_decode_seqs: int,
     ) -> PagedStepInputs:
         """将全部整数元数据拍平为一维连续 long 张量单次 H2D 上卡，再零拷贝切出 contiguous 视图。"""
         num_tokens = len(flat_input_ids)
@@ -230,12 +239,13 @@ class PagedRunner(BaseModelRunner[PagedAttentionBackend]):
         return PagedStepInputs(
             input_ids=input_ids,
             position_ids=position_ids,
-            raw_attn_metadata=RawPagedAttentionMetadata(
+            raw_attn_metadata=RawAttentionMetadata(
                 slot_mapping=slot_mapping,
                 query_start_loc=query_start_tensor,
                 block_tables=block_tables_tensor,
                 context_lens=context_lens_tensor,
                 max_query_len=max_query_len,
+                num_decode_seqs=num_decode_seqs,
             ),
             logits_indices=logits_indices_tensor,
         )

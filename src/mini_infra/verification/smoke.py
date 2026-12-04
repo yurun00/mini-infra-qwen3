@@ -13,6 +13,7 @@ from mini_infra.core import (
     KVCacheManager,
     PagedCacheConfig,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     SchedulePhase,
     SchedulerConfig,
     TokenBudgetConfig,
@@ -641,6 +642,62 @@ def check_chunked_prefill_scheduling(model):
     print("chunked-prefill 调度：Prompt 分块、硬预算与 prefill-first 输出一致性检查通过")
 
 
+def check_ragged_batch_scheduling(model):
+    """验证 ragged-batch（统一 Token-Budget 混批）：P+D 同一步混批、零 Padding 计费与输出完全一致。"""
+    token_budget = 6
+    sequences = [
+        [3, 5, 7],
+        [11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59],
+        [61, 67, 71, 73, 79],
+        [2, 4],
+    ]
+    requests = make_requests(sequences, [6, 4, 3, 2], [0.0, 0.0, 0.1, 0.1])
+    base_config = EngineConfig(
+        PagedCacheConfig(block_size=4),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=3),
+    )
+    prefill_first = run_scheduler(
+        base_config,
+        model,
+        requests,
+        -1,
+        stop_on_eos=False,
+        should_capture_first_token_logits=True,
+    )
+    ragged = run_scheduler(
+        base_config.with_batching_policy(RaggedBatchConfig(token_budget)),
+        model,
+        requests,
+        -1,
+        stop_on_eos=False,
+        should_capture_first_token_logits=True,
+    )
+
+    assert [s.token_ids for s in ragged.sequences] == [
+        s.token_ids for s in prefill_first.sequences
+    ]
+    assert prefill_first.first_token_logits is not None
+    assert ragged.first_token_logits is not None
+    for ref_logits, cand_logits in zip(
+        prefill_first.first_token_logits, ragged.first_token_logits
+    ):
+        assert torch.allclose(ref_logits, cand_logits, atol=1e-4)
+
+    metrics = ragged.schedule_metrics
+    assert metrics.num_mixed_steps > 0
+    assert metrics.max_prefill_step_tokens <= token_budget
+    assert metrics.num_oversize_prefill_steps == 0
+    assert abs(ragged.batch_info.padding_efficiency - 1.0) < 1e-12
+    assert sorted(i for e in ragged.events for i in e.admitted_request_ids) == list(
+        range(len(requests))
+    )
+
+    print(
+        "ragged-batch 调度：P+D 混批、零 Padding 计费与 prefill-first 输出一致性检查通过"
+    )
+
+
 def check_prefix_caching(model):
     """单组 4 请求复合自检：冷启动、整块 Prompt 保留末块、受限池惰性 LRU 淘汰与根块存活重命中。"""
     prefix = [3, 5, 7, 11, 13, 17, 19, 23]  # 2 个满块：A0=[3,5,7,11], A1=[13,17,19,23]
@@ -727,6 +784,7 @@ def run_smoke_test():
     check_paged_kv_cache(model)
     check_token_budget_scheduling(model)
     check_chunked_prefill_scheduling(model)
+    check_ragged_batch_scheduling(model)
     check_prefix_caching(model)
 
 
@@ -740,6 +798,7 @@ __all__ = [
     "check_output_shape_and_tied_weights",
     "check_paged_kv_cache",
     "check_prefix_caching",
+    "check_ragged_batch_scheduling",
     "check_token_budget_scheduling",
     "run_smoke_test",
 ]

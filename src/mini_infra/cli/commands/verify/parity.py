@@ -33,6 +33,9 @@ from mini_infra.verification.parity.compare_paged_cache_scheduler import (
 from mini_infra.verification.parity.compare_prefix_caching import (
     execute_compare_prefix_caching,
 )
+from mini_infra.verification.parity.compare_ragged_batch import (
+    execute_compare_ragged_batch,
+)
 from mini_infra.verification.parity.compare_schedulers_token_budget import (
     execute_compare_schedulers,
 )
@@ -153,6 +156,15 @@ _COMMANDS: tuple[_ParityCommandSpec, ...] = (
         help="token-budget 与 chunked-prefill 的输出一致性、首 Token Logits 误差与轨迹验证",
         runner=execute_compare_chunked_prefill,
         help_overrides={
+            "logits_atol": "首 Token Logits 最大绝对误差阈值（默认: %(default)s）",
+        },
+    ),
+    _ParityCommandSpec(
+        name="ragged-batch",
+        help="chunked-prefill 与 ragged-batch（P+D 混批）的输出一致性、首 Token Logits 误差与轨迹验证",
+        runner=execute_compare_ragged_batch,
+        help_overrides={
+            "token_budget": "单步最大真实 Token 预算（默认: %(default)s）",
             "logits_atol": "首 Token Logits 最大绝对误差阈值（默认: %(default)s）",
         },
     ),

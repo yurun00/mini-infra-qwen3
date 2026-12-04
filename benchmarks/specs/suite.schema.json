@@ -290,6 +290,28 @@
       "title": "PrefillFirstSpec",
       "type": "object"
     },
+    "RaggedBatchSpec": {
+      "additionalProperties": false,
+      "description": "ragged-batch 单步组批策略：统一 Token-Budget 范式，真实 Token 硬预算混批 Decode 与 Prefill chunk。",
+      "properties": {
+        "kind": {
+          "const": "ragged-batch",
+          "default": "ragged-batch",
+          "title": "Kind",
+          "type": "string"
+        },
+        "token_budget": {
+          "exclusiveMinimum": 0,
+          "title": "Token Budget",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "token_budget"
+      ],
+      "title": "RaggedBatchSpec",
+      "type": "object"
+    },
     "SchedulerEngineSpec": {
       "additionalProperties": false,
       "description": "Scheduler 离散事件调度引擎（支持到达队列、Running 并发容量管理）。",
@@ -329,6 +351,7 @@
             "mapping": {
               "chunked-prefill": "#/$defs/ChunkedPrefillSpec",
               "prefill-first": "#/$defs/PrefillFirstSpec",
+              "ragged-batch": "#/$defs/RaggedBatchSpec",
               "token-budget": "#/$defs/TokenBudgetSpec"
             },
             "propertyName": "kind"
@@ -342,6 +365,9 @@
             },
             {
               "$ref": "#/$defs/ChunkedPrefillSpec"
+            },
+            {
+              "$ref": "#/$defs/RaggedBatchSpec"
             }
           ],
           "title": "Batching Policy"

@@ -1,21 +1,20 @@
-"""Attention backend 公共导出入口（按 Dense / Paged 存储形态分离）。"""
+"""Attention backend 公共导出入口（现代主干 + Dense 历史基线）。"""
 
 from mini_infra.model.attention.backend import (
     ATTENTION_BACKEND_KINDS,
     AttentionBackend,
     AttentionBackendKind,
+    AttentionMetadata,
+    AttentionMetadataBuilder,
+    AttentionMetadataT,
     DenseAttentionBackend,
     DenseAttentionMetadata,
     DenseAttentionMetadataBuilder,
     DenseMetadataT,
-    PagedAttentionBackend,
-    PagedAttentionMetadata,
-    PagedAttentionMetadataBuilder,
     PagedKVPool,
-    PagedMetadataT,
     PastKeyValue,
+    RawAttentionMetadata,
     RawDenseAttentionMetadata,
-    RawPagedAttentionMetadata,
     parse_attention_backend_kind,
 )
 from mini_infra.model.attention.dense_eager import (
@@ -24,23 +23,26 @@ from mini_infra.model.attention.dense_eager import (
     DenseEagerAttentionMetadata,
     DenseEagerAttentionMetadataBuilder,
 )
-from mini_infra.model.attention.paged_eager import (
-    PAGED_EAGER_ATTENTION_BACKEND,
-    PagedEagerAttentionBackend,
-    PagedEagerAttentionMetadata,
-    PagedEagerAttentionMetadataBuilder,
+from mini_infra.model.attention.eager import (
+    EAGER_ATTENTION_BACKEND,
+    EagerAttentionBackend,
+    EagerAttentionMetadata,
+    EagerAttentionMetadataBuilder,
 )
 from mini_infra.model.attention.selector import (
+    get_attn_backend,
     get_dense_attn_backend,
-    get_paged_attn_backend,
 )
 
 __all__ = [
     "ATTENTION_BACKEND_KINDS",
     "DENSE_EAGER_ATTENTION_BACKEND",
-    "PAGED_EAGER_ATTENTION_BACKEND",
+    "EAGER_ATTENTION_BACKEND",
     "AttentionBackend",
     "AttentionBackendKind",
+    "AttentionMetadata",
+    "AttentionMetadataBuilder",
+    "AttentionMetadataT",
     "DenseAttentionBackend",
     "DenseAttentionMetadata",
     "DenseAttentionMetadataBuilder",
@@ -48,18 +50,14 @@ __all__ = [
     "DenseEagerAttentionMetadata",
     "DenseEagerAttentionMetadataBuilder",
     "DenseMetadataT",
-    "PagedAttentionBackend",
-    "PagedAttentionMetadata",
-    "PagedAttentionMetadataBuilder",
-    "PagedEagerAttentionBackend",
-    "PagedEagerAttentionMetadata",
-    "PagedEagerAttentionMetadataBuilder",
+    "EagerAttentionBackend",
+    "EagerAttentionMetadata",
+    "EagerAttentionMetadataBuilder",
     "PagedKVPool",
-    "PagedMetadataT",
     "PastKeyValue",
+    "RawAttentionMetadata",
     "RawDenseAttentionMetadata",
-    "RawPagedAttentionMetadata",
+    "get_attn_backend",
     "get_dense_attn_backend",
-    "get_paged_attn_backend",
     "parse_attention_backend_kind",
 ]

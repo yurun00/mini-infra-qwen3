@@ -19,7 +19,8 @@
 - **Chunked Prefill 迭代级组批调度**：`chunked-prefill` 组批策略把长 Prompt 按 token budget 硬预算切成 chunk 跨步推进（仅 `paged-kv-cache` + `continuous-batching`），历史 K/V 经 block table 从 physical block pool 读回，新增 `num_prefill_chunks` / `max_prefill_step_tokens` / `max_prefill_step_ms` 指标，消除 oversize prefill 对在途 Decode 的整段阻塞。
 - **Prefix Caching（自动前缀缓存）**：`--prefix-caching enabled`（仅 `paged-kv-cache`）把写满的 physical block 按链式 block hash 登记为 cached block，新请求复用最长公共前缀的 K/V 并跳过其 Prefill；引用计数共享、惰性 LRU 淘汰（不额外占用显存），Decode 写满的块同样可被多轮对话命中。
 - **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
-- **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward_paged`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流，层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`PagedFlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
+- **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward_paged`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流，层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`FlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
+- **Ragged Batch（统一 Token-Budget 混批调度）**：`--batching-policy ragged-batch`（仅 `paged-kv-cache` + `continuous-batching`）解除 P/D 相位互斥，单步以真实 Token 总数为硬预算（零 Padding 计费），先保障全部在途 Decode 零停顿推进，再将剩余预算按 FCFS 贪心切分并混批在途与新入场 Prefill chunk（`SchedulePhase.MIXED`），与 `prefix-caching` 和 `flash` attention backend 完全正交组合。
 
 ### 规划中特性 (Roadmap)
 - [x] **Continuous Batching 调度**：支持多请求动态并发与动态组批（DenseSlotCache + `mini-infra bench scheduler`）
@@ -29,6 +30,7 @@
 - [x] **Prefix Caching**：block hash 链匹配公共前缀，cached block 引用计数共享与惰性 LRU 淘汰
 - [x] **FlashAttention 算子融合**：Triton 手写 FlashAttention 前向 Kernel，消除 Score / Probability 物化的显存与访存瓶颈
 - [x] **FlashAttention-Varlen**：针对可变长度输入的 Paged Varlen FlashAttention 与 Split-KV FlashDecoding
+- [x] **Ragged Batch（P+D 统一混批调度）**：统一 Token-Budget 范式，零 Padding 计费与 Decode-first 混批 Prefill chunk
 - [ ] **CUDA Graph**：捕获 Decode 步计算图以消除主机侧 Kernel Launch 墙
 - [ ] **Tensor Parallelism (TP)**：张量并行分布式推理
 
@@ -45,12 +47,12 @@ mini-infra-qwen3/
 │       ├── utils.py                   # 通用基础数学与统计工具（percentile 分位数计算等）
 │       ├── model/                     # 统一模型算子面（Pure Tensor-In, Tensor-Out）
 │       │   ├── attention/             # Dense / Paged 同构 attention backend 与 metadata builder
-│       │   │   ├── backend.py         # DenseAttentionBackend / PagedAttentionBackend 及 builder 抽象
-│       │   │   ├── selector.py        # get_dense_attn_backend / get_paged_attn_backend 选择器
+│       │   │   ├── backend.py         # AttentionBackend（主干）与 DenseAttentionBackend（基线）及 builder 抽象
+│       │   │   ├── selector.py        # get_attn_backend / get_dense_attn_backend 选择器
 │       │   │   ├── dense_eager.py     # DenseEagerAttentionBackend：显式物化 Score 的 Dense baseline
 │       │   │   ├── dense_flash.py     # DenseFlashAttentionBackend：Triton 稠密 FlashAttention 前向 Kernel
-│       │   │   ├── paged_eager.py     # PagedEagerAttentionBackend：向量化按 block table 取块的 Paged 参考实现
-│       │   │   └── paged_flash.py     # PagedFlashAttentionBackend：Triton Paged Varlen & Split-KV Decode Kernel
+│       │   │   ├── eager.py           # EagerAttentionBackend：消费扁平 varlen Query 与 physical block pool 的参考实现
+│       │   │   └── flash.py           # FlashAttentionBackend：Triton Paged Varlen & Split-KV Decode Kernel
 │       │   ├── config.py              # Qwen3Config 模型配置
 │       │   ├── loader.py              # 模型目录解析与 safetensors 权重加载（resolve_model_directory, load_model）
 │       │   └── qwen3.py               # RMSNorm, RotaryEmbedding, Attention, MLP, Qwen3ForCausalLM

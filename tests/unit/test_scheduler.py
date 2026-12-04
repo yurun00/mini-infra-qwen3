@@ -13,6 +13,7 @@ from mini_infra.core import (
     KVCacheManager,
     PrefillChunk,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     Request,
     RequestState,
     RequestStatus,
@@ -244,7 +245,7 @@ def test_scheduler_prefill_first_decisions():
     assert len(scheduler.waiting_queue) == 1
     assert len(scheduler.running_queue) == 2
     assert [s.batch_slot_idx for s in states[:2]] == [0, 1]
-    scheduler.update_from_output(out, [5, 5], clock_ms=0.5)
+    scheduler.commit_step(out, [5, 5], clock_ms=0.5)
 
     # 2. batch slot 用尽但存在运行中请求：生成 DECODE 计划，每个运行中请求计 1 个 Token
     out_decode = scheduler.schedule(clock_ms=1.0)
@@ -274,7 +275,7 @@ def test_scheduler_wave_barrier_blocks_admission_until_running_queue_drains(
     scheduler.add_requests(states[:1])
     first = scheduler.schedule(clock_ms=0.0)
     assert first is not None and first.phase is SchedulePhase.PREFILL
-    scheduler.update_from_output(first, [5], clock_ms=0.5)
+    scheduler.commit_step(first, [5], clock_ms=0.5)
     scheduler.add_requests(states[1:])
 
     # 仍有 free batch slot，但 wave barrier 要求 RunningQueue 排空后才入场下一波
@@ -325,7 +326,7 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
     assert scheduler_3.schedule(clock_ms=0.0) is None
 
 
-def test_scheduler_update_from_output_advances_cache_length_and_frees_paged_blocks():
+def test_scheduler_commit_step_advances_cache_length_and_frees_paged_blocks():
     manager = KVCacheManager(block_size=4, num_blocks=6)
     scheduler = IterationScheduler(
         SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
@@ -343,7 +344,7 @@ def test_scheduler_update_from_output_advances_cache_length_and_frees_paged_bloc
     assert prefill_out is not None and prefill_out.phase is SchedulePhase.PREFILL
     assert states[0].cache_length == 0  # 前向完成前 cache_length 尚未推进
     assert manager.num_used_blocks == 2
-    finished_prefill = scheduler.update_from_output(
+    finished_prefill = scheduler.commit_step(
         prefill_out,
         [10, 11],
         clock_ms=1.0,
@@ -351,17 +352,15 @@ def test_scheduler_update_from_output_advances_cache_length_and_frees_paged_bloc
         stop_on_eos=False,
     )
     assert indices(finished_prefill) == [1]
-    assert (
-        states[0].cache_length == 4
-    )  # update_from_output 将 cache_length 推进至 chunk.end
+    assert states[0].cache_length == 4  # commit_step 将 cache_length 推进至 chunk.end
     assert manager.num_used_blocks == 1  # 请求 1 的物理块已归还
     assert indices(scheduler.running_queue.requests) == [0]
 
-    # Decode 步：请求 0 从 4 Token 跨越块边界分配第 2 块，update_from_output 递增 cache_length 并完成回收
+    # Decode 步：请求 0 从 4 Token 跨越块边界分配第 2 块，commit_step 递增 cache_length 并完成回收
     decode_out = scheduler.schedule(clock_ms=1.0)
     assert decode_out is not None and decode_out.phase is SchedulePhase.DECODE
     assert manager.num_used_blocks == 2
-    finished_decode = scheduler.update_from_output(
+    finished_decode = scheduler.commit_step(
         decode_out, [12], clock_ms=2.0, eos_token_id=None, stop_on_eos=False
     )
     assert indices(finished_decode) == [0]
@@ -381,7 +380,7 @@ def test_scheduler_prefill_first_has_no_decode_protection():
 
     first = scheduler.schedule(clock_ms=0.0)
     assert first is not None and first.phase is SchedulePhase.PREFILL
-    scheduler.update_from_output(first, [5], clock_ms=0.5)
+    scheduler.commit_step(first, [5], clock_ms=0.5)
     scheduler.add_requests(states[1:])
     second = scheduler.schedule(clock_ms=1.0)
     assert second is not None and second.phase is SchedulePhase.PREFILL
@@ -421,7 +420,7 @@ def test_scheduler_token_budget_decisions():
     assert indices(decision.scheduled_requests) == [0]
     assert decision.num_scheduled_tokens == 3
     assert not decision.is_oversize_prefill
-    budgeted.update_from_output(decision, [5], clock_ms=0.5)
+    budgeted.commit_step(decision, [5], clock_ms=0.5)
 
     # 上一步是 PREFILL 且 RunningQueue 非空：decode protection 强制 DECODE
     decision = budgeted.schedule(clock_ms=1.0)
@@ -545,14 +544,11 @@ def chunk_ranges(out: SchedulerOutput) -> list[tuple[int, int, int]]:
 
 
 def step(scheduler: IterationScheduler, clock_ms: float) -> SchedulerOutput:
-    """调度一步并以占位 Token 推进状态（chunked 中间 chunk 不产出 Token）。"""
+    """调度一步并以占位 Token 推进状态（chunked / ragged 中间 chunk 不产出 Token）。"""
     out = scheduler.schedule(clock_ms)
     assert out is not None
-    if out.phase is SchedulePhase.PREFILL:
-        num_tokens = sum(c.is_last for c in out.prefill_chunks)
-    else:
-        num_tokens = len(out.scheduled_requests)
-    scheduler.update_from_output(
+    num_tokens = len(out.decode_requests) + sum(c.is_last for c in out.prefill_chunks)
+    scheduler.commit_step(
         out, [7] * num_tokens, clock_ms, eos_token_id=None, stop_on_eos=False
     )
     return out
@@ -666,7 +662,7 @@ def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefi
     assert (
         states[0].cache_length == 0 and states[0].is_prefilling
     )  # chunk 处理完前 cache_length 不推进
-    assert scheduler.update_from_output(out, [], 1.0) == []
+    assert scheduler.commit_step(out, [], 1.0) == []
     assert states[0].cache_length == 2 and states[0].is_prefilling
     assert states[0].generated == [] and states[0].first_token_ms is None
     assert scheduler.running_queue.prefilling_requests == (states[0],)
@@ -676,7 +672,7 @@ def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefi
     last = scheduler.schedule(2.0)  # [4, 5)
     assert last is not None and last.prefill_chunks[0].is_last
     assert states[0].cache_length == 4 and states[0].is_prefilling
-    scheduler.update_from_output(last, [9], 3.0, eos_token_id=None, stop_on_eos=False)
+    scheduler.commit_step(last, [9], 3.0, eos_token_id=None, stop_on_eos=False)
     assert (
         not states[0].is_prefilling
         and states[0].generated == [9]
@@ -737,3 +733,174 @@ def test_chunked_prefill_chunk_allocation_failure_fails_loudly():
     with pytest.raises(RuntimeError, match="物理块已耗尽"):
         for clock_ms in range(2, 6):
             step(scheduler, float(clock_ms))
+
+
+# ---------------------------------------------------------------------------
+# ragged-batch：统一 Token-Budget 范式（P+D 混批、零 Padding 计费）
+# ---------------------------------------------------------------------------
+
+
+def ragged_scheduler(
+    token_budget: int,
+    capacity: int,
+    manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
+) -> IterationScheduler:
+    return IterationScheduler(
+        SchedulerConfig(
+            max_running_requests=capacity,
+            batching_policy=RaggedBatchConfig(token_budget),
+        ),
+        CONTINUOUS,
+        manager,
+    )
+
+
+def test_ragged_batch_config_validation_and_str():
+    with pytest.raises(ValueError, match="token_budget"):
+        RaggedBatchConfig(0)
+    assert str(RaggedBatchConfig(64)) == "ragged-batch(token_budget=64)"
+
+
+def test_ragged_batch_greedy_fcfs_fill_and_mixed_prefill_decode():
+    """统一 Token-Budget 调度：零 Padding 按真实 Token 贪心填充，并把在途 Decode 与 prefill chunk 放进同一步 MIXED。"""
+    scheduler = ragged_scheduler(token_budget=12, capacity=4)
+    scheduler.add_requests(make_states_with_prompt_lens([10, 10, 3]))
+
+    # 步 1（PREFILL）：贪心 FCFS -> 请求 0 [0,10) 直接写满，剩余 2 Token 给请求 1 [0,2)；请求 2 不提前入场
+    first = step(scheduler, 0.0)
+    assert first.phase is SchedulePhase.PREFILL
+    assert first.decode_requests == ()
+    assert chunk_ranges(first) == [(0, 0, 10), (1, 0, 2)]
+    assert first.num_scheduled_tokens == 12
+    assert first.num_prefill_tokens == 12
+    assert not first.is_oversize_prefill
+    assert len(scheduler.waiting_queue) == 1 and len(scheduler.running_queue) == 2
+
+    # 步 2（MIXED）：先保障请求 0 Decode（1 Token），剩余 11 Token -> 请求 1 [2,10)（8 Token）+ 请求 2 [0,3)（3 Token）
+    second = step(scheduler, 1.0)
+    assert second.phase is SchedulePhase.MIXED
+    assert indices(second.decode_requests) == [0]
+    assert chunk_ranges(second) == [(1, 2, 10), (2, 0, 3)]
+    assert indices(second.scheduled_requests) == [0, 1, 2]
+    assert second.num_scheduled_tokens == 1 + 8 + 3
+    assert second.num_prefill_tokens == 8 + 3
+    assert len(scheduler.waiting_queue) == 0 and len(scheduler.running_queue) == 3
+
+    # 步 3（DECODE）：全部请求均已写满 Prompt，退化为纯 DECODE
+    third = step(scheduler, 2.0)
+    assert third.phase is SchedulePhase.DECODE
+    assert indices(third.decode_requests) == [0, 1, 2]
+    assert third.prefill_chunks == ()
+    assert third.num_scheduled_tokens == 3
+    assert third.num_prefill_tokens == 0
+
+
+def test_ragged_batch_never_stalls_decoding_requests_during_long_prefill():
+    """Decode-first 零停顿：长 Prompt 占满多步时，已进入 Decode 的请求每一步都推进 1 Token，从不阻塞。"""
+    scheduler = ragged_scheduler(token_budget=6, capacity=2)
+    states = [
+        RequestState(Request(0, tuple(range(1, 21)), 3)),  # 20-token 长 Prompt
+        RequestState(Request(1, (101, 102), 5)),  # 2-token 短 Prompt
+    ]
+    scheduler.add_requests([states[1]])
+    first = step(scheduler, 0.0)
+    assert first.phase is SchedulePhase.PREFILL and chunk_ranges(first) == [(1, 0, 2)]
+
+    # 请求 1 已进入 Decode，此时长请求 0 到达：随后 4 步均为 MIXED，每步请求 1 稳定 Decode 1 Token + 请求 0 推进 5 Token
+    scheduler.add_requests([states[0]])
+    for step_idx in range(4):
+        out = step(scheduler, float(step_idx + 1))
+        assert out.phase is SchedulePhase.MIXED
+        assert indices(out.decode_requests) == [1]
+        assert chunk_ranges(out) == [(0, step_idx * 5, (step_idx + 1) * 5)]
+        assert out.num_scheduled_tokens == 6
+    assert (
+        states[1].status is RequestStatus.FINISHED
+    )  # 5 个生成 Token（1 + 4 步）恰好全部完成
+
+
+def test_ragged_batch_liveness_at_minimal_budget_and_exact_prompt_coverage():
+    """极限预算 token_budget == max_running_requests 时保证无活锁，每步严守硬预算且每条 Prompt 恰好覆盖一次。"""
+    prompt_lens = [17, 3, 9, 1, 25, 6, 12]
+    capacity = 4
+    budget = capacity  # 最小合法预算
+    scheduler = ragged_scheduler(token_budget=budget, capacity=capacity)
+    states = make_states_with_prompt_lens(prompt_lens)
+    scheduler.add_requests(states)
+
+    covered: dict[int, list[tuple[int, int]]] = {i: [] for i in range(len(prompt_lens))}
+    saw_mixed = False
+    for clock_ms in range(400):
+        if not scheduler.has_unfinished_requests:
+            break
+        out = step(scheduler, float(clock_ms))
+        assert out.num_scheduled_tokens <= budget
+        assert out.num_scheduled_tokens == len(out.decode_requests) + sum(
+            c.num_tokens for c in out.prefill_chunks
+        )
+        assert not out.is_oversize_prefill
+        assert indices(out.scheduled_requests) == [
+            *indices(out.decode_requests),
+            *(c.state.request.request_idx for c in out.prefill_chunks),
+        ]
+        if out.phase is SchedulePhase.MIXED:
+            saw_mixed = True
+        for chunk in out.prefill_chunks:
+            covered[chunk.state.request.request_idx].append((chunk.start, chunk.end))
+    assert not scheduler.has_unfinished_requests
+    assert saw_mixed
+    for request_idx, ranges in covered.items():
+        assert ranges[0][0] == 0 and ranges[-1][1] == prompt_lens[request_idx]
+        assert all(left[1] == right[0] for left, right in zip(ranges, ranges[1:]))
+
+
+def test_ragged_batch_reserves_decode_boundary_blocks_before_admitting_waiting():
+    """混批接纳必须先扣除同步 Decode 跨块边界所需的物理块，避免新请求抢占同步 Decode 的最后一块。"""
+    # block_size=4, num_blocks=5 (4 个可分配块)：
+    # 请求 0（prompt=4, max_new=3）在首步后 cache_length=4（占 1 块，剩 3 块）；
+    # 第 2 步请求 0 Decode 将从 4->5 跨越块边界（需要 1 新块），剩余仅 2 块，故需要 3 块的请求 1（prompt=12）不可入场。
+    manager = KVCacheManager(block_size=4, num_blocks=5)
+    scheduler = ragged_scheduler(token_budget=8, capacity=2, manager=manager)
+    states = [
+        RequestState(Request(0, (1, 2, 3, 4), 3)),
+        RequestState(Request(1, tuple(range(10, 22)), 2)),
+    ]
+    scheduler.add_requests([states[0]])
+    first = step(scheduler, 0.0)
+    assert first.phase is SchedulePhase.PREFILL and manager.num_used_blocks == 1
+
+    scheduler.add_requests([states[1]])
+    second = step(scheduler, 1.0)
+    # 请求 0 安全跨越块边界分配第 2 块，请求 1 留在 WaitingQueue 等待，不崩溃
+    assert second.phase is SchedulePhase.DECODE
+    assert indices(second.decode_requests) == [0]
+    assert manager.num_used_blocks == 2
+    assert len(scheduler.waiting_queue) == 1
+
+
+def test_ragged_batch_prefix_caching_skips_hit_tokens_and_touches_before_allocating():
+    """ragged-batch 与 prefix caching 正交组合：命中块不扣 token budget，且在 Decode+Prefill 分配新块前先引用防淘汰。"""
+    manager = KVCacheManager(block_size=4, num_blocks=6, is_prefix_caching_enabled=True)
+    scheduler = ragged_scheduler(token_budget=6, capacity=2, manager=manager)
+    shared = (1, 2, 3, 4, 5, 6, 7, 8)  # 2 个满块 = 8 Token
+
+    req0 = RequestState(Request(0, (*shared, 9), 1))
+    scheduler.add_requests([req0])
+    step(scheduler, 0.0)  # chunk [0, 6)
+    step(scheduler, 1.0)  # chunk [6, 9) -> 写满并完成，A0 / A1 登记为 Free/Cached
+    assert not scheduler.running_queue and manager.num_used_blocks == 0
+
+    # 请求 1 入场并进入 Decode；随后请求 2（共享 8 Token 前缀，仅剩 2 Token）到达，与请求 1 混批执行
+    req1 = RequestState(Request(1, (20, 21, 22, 23), 3))
+    req2 = RequestState(Request(2, (*shared, 99, 100), 2))
+    scheduler.add_requests([req1])
+    step(scheduler, 2.0)  # req1 写满进入 Decode
+
+    scheduler.add_requests([req2])
+    mixed = step(scheduler, 3.0)
+    assert mixed.phase is SchedulePhase.MIXED
+    assert indices(mixed.decode_requests) == [1]
+    assert chunk_ranges(mixed) == [(2, 8, 10)]  # 命中 8 Token 跳过，仅计 2 Token
+    assert mixed.num_scheduled_tokens == 1 + 2
+    assert mixed.num_prefill_tokens == 2
+    assert req2.prefix_cache_hit_tokens == 8

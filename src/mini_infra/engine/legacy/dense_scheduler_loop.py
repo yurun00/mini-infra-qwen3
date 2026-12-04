@@ -169,7 +169,7 @@ def run_dense_scheduler(
             step_ms = model_ms + cache_ms
             clock_ms += step_ms
             update_start = time.perf_counter()
-            finished = scheduler.update_from_output(
+            finished = scheduler.commit_step(
                 output, next_tokens, clock_ms, eos_token_id, stop_on_eos
             )
             scheduler_ms = (
@@ -200,6 +200,8 @@ def run_dense_scheduler(
                     cache_realign_moved_bytes=moved_bytes,
                     accessed_kv_cache_tokens=accessed_kv_cache_tokens,
                     is_oversize_prefill=output.is_oversize_prefill,
+                    num_prefill_chunks=len(output.prefill_chunks),
+                    num_prefill_tokens=output.num_prefill_tokens,
                 )
             )
 

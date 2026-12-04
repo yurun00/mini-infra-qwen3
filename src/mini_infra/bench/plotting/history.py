@@ -421,9 +421,15 @@ def plot_profiling_and_optimization(
             step_ids = list(range(1, len(events) + 1))
             step_ms = [float(e.get("step_ms", 0.0)) for e in events]
             active_reqs = [int(e.get("num_active_requests", 0)) for e in events]
+            phase_colors = {
+                "prefill": "#e67e22",
+                "mixed": "#8e44ad",
+                "decode": "#2980b9",
+            }
             step_colors = [
-                "#e67e22" if e.get("phase") == "prefill" else "#2980b9" for e in events
+                phase_colors.get(str(e.get("phase")), "#2980b9") for e in events
             ]
+            has_mixed = any(e.get("phase") == "mixed" for e in events)
             ax_mod.bar(
                 step_ids,
                 step_ms,
@@ -432,7 +438,12 @@ def plot_profiling_and_optimization(
                 width=0.8,
                 label="Step Latency (ms)",
             )
-            ax_mod.set_xlabel("Scheduler Iteration Step (Orange=Prefill, Blue=Decode)")
+            xlabel = (
+                "Scheduler Iteration Step (Orange=Prefill, Purple=Mixed, Blue=Decode)"
+                if has_mixed
+                else "Scheduler Iteration Step (Orange=Prefill, Blue=Decode)"
+            )
+            ax_mod.set_xlabel(xlabel)
             ax_mod.set_ylabel("Step Latency (ms)", color="#2980b9")
             ax_mod.set_title(
                 f"2.3 Iteration Step Latency & Active Slots ({len(events)} steps)"

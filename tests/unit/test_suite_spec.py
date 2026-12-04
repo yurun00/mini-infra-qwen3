@@ -555,6 +555,7 @@ def test_system_spec_scheduler_spec_default_engine_config():
     from mini_infra.core import (
         ChunkedPrefillConfig,
         PrefillFirstConfig,
+        RaggedBatchConfig,
         SchedulerConfig,
         TokenBudgetConfig,
     )
@@ -601,6 +602,25 @@ def test_system_spec_scheduler_spec_default_engine_config():
     assert chunked_sys.default_engine_config.scheduler_config == SchedulerConfig(
         max_running_requests=4,
         batching_policy=ChunkedPrefillConfig(256),
+    )
+
+    ragged_sys = SystemSpec.model_validate(
+        {
+            "engine_mode": "scheduler",
+            "batching_method": "continuous-batching",
+            "caching_spec": "paged-kv-cache",
+            "scheduler_spec": {
+                "max_running_requests": 4,
+                "batching_policy": {
+                    "kind": "ragged-batch",
+                    "token_budget": 256,
+                },
+            },
+        }
+    )
+    assert ragged_sys.default_engine_config.scheduler_config == SchedulerConfig(
+        max_running_requests=4,
+        batching_policy=RaggedBatchConfig(256),
     )
 
 

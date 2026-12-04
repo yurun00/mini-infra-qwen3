@@ -8,8 +8,8 @@
 |---|---|---|
 | ③ Core（CPU） | [`core/block_manager.py`](../../src/mini_infra/core/block_manager.py) | `FreeKVCacheBlockQueue`（free block queue，FIFO 空闲队列，block 0 为 null block）、`BlockPool`（引用计数与 cached block 索引）、`KVCacheManager`（请求级 block table、按需追加 physical block、整体释放引用、prefix caching）。纯 Python，无 `torch`。 |
 | ④ Worker（GPU） | [`worker/paged_block_cache.py`](../../src/mini_infra/worker/paged_block_cache.py) | `PagedBlockCache`（逐层 physical block pool，只认 `physical_block_id` / physical slot，由 `PagedRunner.initialize_kv_cache(num_blocks)` 分配并持有）与 `PagedBlockPoolSpec`（不含张量的纯元数据规格，供 Engine 独立计量显存）。 |
-| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：经 `initialize_kv_cache(num_blocks)` 分配并持有 `PagedBlockCache`、返回纯元数据 `PagedBlockPoolSpec`；单一变长入口 `execute_model(seq_inputs: Sequence[PagedSeqInput])` 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批，经 `prepare_step_inputs` 单次 H2D 打包 `RawPagedAttentionMetadata`，前向前由配对 builder 构建专属 metadata 并直接消费内部 `kv_pools`。 |
-| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward_paged(input_ids, position_ids, attn_metadata, attn_backend, kv_pools, logits_indices)`：Prefill、Chunked Prefill 与 Decode 走同一条 `[1, num_tokens]` 路径，层内按 `slot_mapping` 就地写入 `PagedKVPool`，委托 `PagedAttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head` 直接返回 `logits`。 |
+| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：经 `initialize_kv_cache(num_blocks)` 分配并持有 `PagedBlockCache`、返回纯元数据 `PagedBlockPoolSpec`；单一变长入口 `execute_model(seq_inputs: Sequence[PagedSeqInput])` 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批，经 `prepare_step_inputs` 单次 H2D 打包 `RawAttentionMetadata`，前向前由配对 builder 构建专属 metadata 并直接消费内部 `kv_pools`。 |
+| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward_paged(input_ids, position_ids, attn_metadata, attn_backend, kv_pools, logits_indices)`：Prefill、Chunked Prefill 与 Decode 走同一条 `[1, num_tokens]` 路径，层内按 `slot_mapping` 就地写入 `PagedKVPool`，委托 `AttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head` 直接返回 `logits`。 |
 | ② Engine | [`engine/engine_core.py`](../../src/mini_infra/engine/engine_core.py) | `EngineCore`：现代主干引擎核心，直接组装 `IterationScheduler`（含 `KVCacheManager`）与 `PagedRunner`，下发 `num_blocks` 并仅持有返回的纯元数据 `PagedBlockPoolSpec` 做显存计量，运行期不经 Runner 查询池属性、不接触任何物理 KV 张量。 |
 
 ## 二、张量契约
@@ -74,13 +74,13 @@ flowchart LR
     A["WAITING 请求"] -->|"num_admissible：新块 + 被引用的空闲 cached block 计费"| B["入场 allocate_computed_blocks：touch 命中块 ref_cnt+1"]
     B --> C["allocate_slots：为 [prefix_cache_hit_tokens, end) 追加新块"]
     C --> D["Prefill / Decode 前向 + K/V 落盘"]
-    D -->|"update_from_output：cache_blocks 登记新写满块"| E["cached block"]
+    D -->|"commit_step：cache_blocks 登记新写满块"| E["cached block"]
     E -->|"请求结束 free：逆序 ref_cnt-1，归零入 free block queue 尾部（保留 block hash）"| F["空闲 cached block（可命中、可淘汰）"]
     F -->|"新请求命中：移出 free block queue"| B
     F -->|"从队首被重新分配：淘汰 block hash"| G["普通空闲块"]
 ```
 
-- **先计算后登记**：Prefill 的新 K/V 在前向层内按 `slot_mapping` 就地落盘，满块在本步结束后（`IterationScheduler.update_from_output`）统一登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
+- **先计算后登记**：Prefill 的新 K/V 在前向层内按 `slot_mapping` 就地落盘，满块在本步结束后（`IterationScheduler.commit_step`）统一登记；同一步内多个共享前缀的新请求各自计算，第二个起的重复块不登记、作为私有块随请求释放。
 - **Decode 块也会登记**：Decode 写满一个块时以「Prompt + 已写 K/V 的生成 Token」计算 block hash，多轮对话下一轮 Prompt（= 上一轮 Prompt + 输出 + 新问题）可命中上一轮 Decode 产生的块。
 - **惰性 LRU 淘汰**：cached block 只占用空闲块，不额外扩大 physical block pool（同等显存下与 Baseline 公平对照）；free block queue 次序即 LRU 次序，请求结束时逆序释放使尾块先被淘汰、公共前缀根块存活更久。需要更大的缓存容量时显式调大 `num_blocks`。
 - **原子入场**：同一步新入场请求先全部 `allocate_computed_blocks`（引用命中块）再统一 `allocate_slots`，避免前一请求的新块分配从队首淘汰后一请求已规划命中的空闲 cached block。
