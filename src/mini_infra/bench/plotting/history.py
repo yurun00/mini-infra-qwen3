@@ -13,8 +13,12 @@
 """
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
 
 from mini_infra.bench.paths import (
     LOCKSTEP_RESULT_HISTORY_DIR,
@@ -49,6 +53,107 @@ _SCALE_PALETTE = {"small": "#27ae60", "medium": "#2980b9", "large": "#e74c3c"}
 _SCALE_MARKERS = {"small": "o", "medium": "s", "large": "^"}
 
 
+def _extract_version_and_tag(
+    rec: LockstepBenchmarkRecord | SchedulerBenchmarkRecord,
+) -> tuple[str, str]:
+    """提取演进图横轴简短版本号与对应的特性 Tag 说明。"""
+    version = rec.tag or rec.engine_config or "unknown"
+    dirty_mark = "*" if rec.git.get("dirty") else ""
+    if rec.release_feature:
+        return version, f"{rec.release_feature}{dirty_mark}"
+    if rec.engine_config and rec.engine_config != version:
+        return version, f"{rec.engine_config}{dirty_mark}"
+    return version, f"—{dirty_mark}" if dirty_mark else "—"
+
+
+def _apply_version_xticks(ax: "Axes", version_labels: Sequence[str]) -> None:
+    """统一将子图横轴刻度设为简短版本号，消除长 Tag 重叠。"""
+    ax.set_xlabel("")
+    ax.set_xticks(range(len(version_labels)))
+    ax.set_xticklabels(
+        version_labels,
+        rotation=25,
+        ha="right",
+        rotation_mode="anchor",
+        fontsize=8.5,
+    )
+
+
+def _render_release_tag_panel(
+    ax: "Axes",
+    release_entries: Sequence[tuple[str, str]],
+) -> None:
+    """在网格空白面板中渲染「版本号 -> 特性 Tag」对照表。"""
+    ax.set_axis_off()
+    ax.set_title("Version -> Release Tag", fontsize=10.5)
+    if not release_entries:
+        return
+
+    is_two_column = len(release_entries) > 10
+    if is_two_column:
+        half_count = math.ceil(len(release_entries) / 2)
+        left_entries = release_entries[:half_count]
+        right_entries = release_entries[half_count:]
+        col_labels = ["Version", "Release Tag", "Version", "Release Tag"]
+        col_widths = [0.17, 0.31, 0.17, 0.31]
+        cell_rows: list[list[str]] = []
+        for row_offset in range(half_count):
+            left_ver, left_tag = left_entries[row_offset]
+            if row_offset < len(right_entries):
+                right_ver, right_tag = right_entries[row_offset]
+            else:
+                right_ver, right_tag = "", ""
+            cell_rows.append([left_ver, left_tag, right_ver, right_tag])
+    else:
+        col_labels = ["Version", "Release Tag"]
+        col_widths = [0.30, 0.66]
+        cell_rows = [[ver, tag_desc] for ver, tag_desc in release_entries]
+
+    num_table_rows = len(cell_rows) + 1
+    row_height = min(0.082, 0.84 / num_table_rows)
+    table_height = row_height * num_table_rows
+    y_top = 0.94
+    y_bottom = y_top - table_height
+
+    table = ax.table(
+        cellText=cell_rows,
+        colLabels=col_labels,
+        colLoc="left",
+        cellLoc="left",
+        colWidths=col_widths,
+        bbox=[0.02, y_bottom, 0.96, table_height],
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(8.0 if is_two_column else 9.0)
+
+    for (row_idx, col_idx), cell in table.get_celld().items():
+        cell.set_edgecolor("#d5dbe3")
+        cell.set_linewidth(0.6)
+        if row_idx == 0:
+            cell.set_facecolor("#eaeff5")
+            cell.set_text_props(weight="bold", color="#1f2d3d")
+        else:
+            cell.set_facecolor("#ffffff" if row_idx % 2 == 1 else "#f7f9fc")
+            if col_idx % 2 == 0:
+                cell.set_text_props(weight="bold", color="#2c3e50", family="monospace")
+            else:
+                cell.set_text_props(color="#34495e")
+
+    has_dirty_tree = any(tag_desc.endswith("*") for _, tag_desc in release_entries)
+    if has_dirty_tree:
+        ax.text(
+            0.02,
+            max(0.0, y_bottom - 0.03),
+            "* Measured on dirty git working tree",
+            transform=ax.transAxes,
+            fontsize=8.0,
+            color="#666666",
+            style="italic",
+            va="top",
+            ha="left",
+        )
+
+
 def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) -> None:
     """使用 Seaborn 与边界感知 MetricPlotSpec 绘制跨版本多规模（small/medium/large）演化趋势图。"""
     import matplotlib
@@ -60,12 +165,17 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
     if not records:
         return
 
-    wide_df = records_to_wide_df(records)
+    validated_records = [
+        validate_benchmark_record(r, require_single_case=True) for r in records
+    ]
+    wide_df = records_to_wide_df(validated_records)
     base_df = records_to_wide_df([base])
-    specs = resolve_plot_specs(records)
+    specs = resolve_plot_specs(validated_records)
     tidy_df = wide_to_tidy_df(wide_df, specs)
 
-    release_labels = list(dict.fromkeys(wide_df.sort_values("release_idx")["label"]))
+    release_entries = [_extract_version_and_tag(rec) for rec in validated_records]
+    release_indices = list(range(len(validated_records)))
+    version_labels = [ver for ver, _ in release_entries]
     present_scales = [
         s for s in ("small", "medium", "large") if s in set(wide_df["scale"].unique())
     ]
@@ -73,7 +183,9 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
         present_scales = list(dict.fromkeys(wide_df["scale"]))
     has_multi_scale = len(present_scales) > 1
 
-    total_panels = len(specs) + 2  # +2: Throughput Speedup vs Baseline & Correctness Gate
+    # +2: Throughput Speedup vs Baseline & Correctness Gate; +1: Version -> Release Tag
+    num_metric_panels = len(specs) + 2
+    total_panels = num_metric_panels + 1
     ncols = 3
     nrows = math.ceil(total_panels / ncols)
     fig, axes = plt.subplots(
@@ -91,10 +203,10 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
         if spec.chart_kind == "bar":
             sns.barplot(
                 data=sub,
-                x="label",
+                x="release_idx",
                 y="median",
                 hue="scale" if has_multi_scale else None,
-                order=release_labels,
+                order=release_indices,
                 hue_order=present_scales if has_multi_scale else None,
                 palette=_SCALE_PALETTE if has_multi_scale else None,
                 color=None
@@ -120,7 +232,7 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
                 sub_sc = sub[sub["scale"] == sc].sort_values("release_idx")
                 if sub_sc.empty:
                     continue
-                xs = [release_labels.index(lbl) for lbl in sub_sc["label"]]
+                xs = sub_sc["release_idx"].tolist()
                 ys = sub_sc["median"].tolist()
                 stds = sub_sc["std"].tolist()
                 color = (
@@ -158,16 +270,13 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
                         fontsize=7.5,
                         color=color if has_multi_scale else "black",
                     )
-            ax.set_xticks(range(len(release_labels)))
-            ax.set_xticklabels(release_labels, rotation=15, ha="right")
             ax.margins(x=0.15, y=0.15)
             if has_multi_scale:
                 ax.legend(title="Scale", fontsize=7.5, title_fontsize=8)
 
         ax.set_title(f"{spec_idx + 1}. {spec.title}", fontsize=10.5)
-        ax.set_xlabel("")
         ax.set_ylabel(spec.ylabel)
-        ax.tick_params(axis="x", rotation=15)
+        _apply_version_xticks(ax, version_labels)
         ax.grid(True, linestyle="--", alpha=0.45)
 
     # 附加面板 A：相对同 Scale Baseline 吞吐加速比
@@ -186,10 +295,10 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
     ]
     sns.barplot(
         data=wide_df,
-        x="label",
+        x="release_idx",
         y="speedup_vs_base",
         hue="scale" if has_multi_scale else None,
-        order=release_labels,
+        order=release_indices,
         hue_order=present_scales if has_multi_scale else None,
         palette=_SCALE_PALETTE if has_multi_scale else None,
         color=None if has_multi_scale else "#27ae60",
@@ -212,10 +321,9 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
     ax_spd.set_title(
         f"{len(specs) + 1}. Throughput Speedup vs Baseline (x)", fontsize=10.5
     )
-    ax_spd.set_xlabel("")
     ax_spd.set_ylabel("Speedup Ratio (x)")
     ax_spd.margins(y=0.14)
-    ax_spd.tick_params(axis="x", rotation=15)
+    _apply_version_xticks(ax_spd, version_labels)
     if has_multi_scale:
         ax_spd.legend(title="Scale", fontsize=7.5, title_fontsize=8)
     ax_spd.grid(True, linestyle="--", alpha=0.45)
@@ -231,7 +339,9 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
         "gray" if p is None else ("#2ecc71" if p else "#e74c3c")
         for p in rel_df["correctness_passed"]
     ]
-    bars = ax_corr.bar(range(len(rel_df)), ratios, color=colors, alpha=0.85, width=0.55)
+    bars = ax_corr.bar(
+        rel_df["release_idx"].tolist(), ratios, color=colors, alpha=0.85, width=0.55
+    )
     for i, (bar, p) in enumerate(zip(bars, rel_df["correctness_passed"])):
         text = "n/a" if p is None else f"{ratios[i]:.2f}"
         ax_corr.annotate(
@@ -243,11 +353,13 @@ def plot_evolution_and_scaling(records: list[Any], base: Any, out_path: Path) ->
             fontsize=8,
         )
     ax_corr.set_ylim(0, 1.15)
-    ax_corr.set_xticks(range(len(rel_df)))
-    ax_corr.set_xticklabels(rel_df["label"], rotation=15, ha="right")
+    _apply_version_xticks(ax_corr, version_labels)
     ax_corr.set_ylabel("Token Match Ratio")
     ax_corr.set_title(f"{len(specs) + 2}. Correctness Gate", fontsize=10.5)
     ax_corr.grid(True, linestyle="--", alpha=0.45)
+
+    # 附加面板 C：空白处展示「版本号 -> 特性 Tag」对照表
+    _render_release_tag_panel(flat_axes[num_metric_panels], release_entries)
 
     for extra_ax in flat_axes[total_panels:]:
         extra_ax.set_axis_off()

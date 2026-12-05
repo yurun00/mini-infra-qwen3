@@ -533,3 +533,71 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     ragged_guidance = generate_optimization_guidance(ragged_dict)
     assert "CUDA Graph" in ragged_guidance
     assert "Ragged Batch" in ragged_guidance
+
+
+def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证演进图横轴仅显示简短版本号，并在空白面板渲染版本号与特性 Tag 对照表（含 >10 版本双列回退）。"""
+    import matplotlib.pyplot as plt
+    from matplotlib.table import Table
+
+    from mini_infra.bench.plotting.history import _extract_version_and_tag
+
+    captured_figs = []
+    orig_close = plt.close
+    monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
+
+    try:
+        records_raw = []
+        for release_idx in range(12):
+            ver = "baseline" if release_idx == 0 else f"v0.{release_idx}.0"
+            rec_dict = _make_single_case_scheduler_dict(
+                ver,
+                "paged-kv-cache+continuous-batching",
+                2000.0 - release_idx * 50.0,
+                45.0 - release_idx * 0.5,
+            )
+            rec_dict["release_feature"] = f"feature-{release_idx}"
+            rec_dict["git"]["dirty"] = release_idx == 0
+            records_raw.append(
+                validate_benchmark_record(rec_dict, require_single_case=True)
+            )
+
+        assert _extract_version_and_tag(records_raw[0]) == ("baseline", "feature-0*")
+        assert _extract_version_and_tag(records_raw[1]) == ("v0.1.0", "feature-1")
+
+        out_png = tmp_path / "evo_legend.png"
+        plot_evolution_and_scaling(records_raw, records_raw[0], out_png)
+        assert out_png.exists()
+        assert len(captured_figs) == 1
+
+        fig = captured_figs[0]
+        expected_versions = [
+            "baseline" if release_idx == 0 else f"v0.{release_idx}.0"
+            for release_idx in range(12)
+        ]
+        # 数据子图横轴仅保留版本号，不含特性 Tag 字符串
+        first_data_ax = fig.axes[0]
+        tick_texts = [t.get_text() for t in first_data_ax.get_xticklabels()]
+        assert tick_texts == expected_versions
+
+        # 最后一个有效面板包含 Version -> Release Tag 对照表
+        tables = [
+            child
+            for ax in fig.axes
+            for child in ax.get_children()
+            if isinstance(child, Table)
+        ]
+        assert len(tables) == 1
+        cell_texts = {
+            cell.get_text().get_text() for cell in tables[0].get_celld().values()
+        }
+        assert "baseline" in cell_texts
+        assert "feature-0*" in cell_texts
+        assert "v0.11.0" in cell_texts
+        assert "feature-11" in cell_texts
+    finally:
+        for fig in captured_figs:
+            orig_close(fig)
