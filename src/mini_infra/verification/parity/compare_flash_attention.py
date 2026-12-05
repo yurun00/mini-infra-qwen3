@@ -38,8 +38,10 @@ from mini_infra.model import (
     DEFAULT_MODEL_REVISION,
     Qwen3Config,
     RawAttentionMetadata,
-    RawDenseAttentionMetadata,
     get_attn_backend,
+)
+from mini_infra.model.legacy import (
+    RawDenseAttentionMetadata,
     get_dense_attn_backend,
 )
 from mini_infra.verification.numerics import (

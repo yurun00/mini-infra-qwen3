@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from mini_infra.core import KVCacheManager
-from mini_infra.model import PastKeyValue
+from mini_infra.model.legacy import PastKeyValue
 from mini_infra.verification.smoke import dense_eager_forward
 from mini_infra.worker import (
     PagedBlockCache,
@@ -15,8 +15,7 @@ from mini_infra.worker import (
     PagedRunner,
     PagedSeqInput,
 )
-from mini_infra.worker.base_runner import _left_pad_sequences
-from mini_infra.worker.legacy import SlotRunner
+from mini_infra.worker.legacy import SlotRunner, left_pad_sequences
 
 CPU = torch.device("cpu")
 BLOCK_SIZE = 4
@@ -34,7 +33,7 @@ def make_paged_runner(model, num_blocks=16, block_size=BLOCK_SIZE) -> PagedRunne
 
 
 def prefill_dense_reference(model, prompts: list[list[int]]) -> list[PastKeyValue]:
-    input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
+    input_ids, attention_mask, position_ids, _ = left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
         _, present = dense_eager_forward(
             model,
@@ -150,7 +149,7 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
             for request_idx, prompt in enumerate(prompts)
         ]
         step_inputs = runner.prepare_step_inputs(seq_inputs)
-        assert tuple(step_inputs.input_ids.shape) == (1, 9)
+        assert tuple(step_inputs.input_ids.shape) == (9,)
         assert step_inputs.input_ids.is_contiguous()
         assert step_inputs.raw_attn_metadata.slot_mapping.is_contiguous()
         assert step_inputs.logits_indices.tolist() == [5, 8]
@@ -182,8 +181,8 @@ def test_prepare_step_inputs_builds_contiguous_flat_decode_metadata(model):
         ]
     )
 
-    assert decode_inputs.input_ids.tolist() == [[11, 22]]
-    assert decode_inputs.position_ids.tolist() == [[5, 2]]
+    assert decode_inputs.input_ids.tolist() == [11, 22]
+    assert decode_inputs.position_ids.tolist() == [5, 2]
     assert decode_inputs.logits_indices.tolist() == [0, 1]
     metadata = decode_inputs.raw_attn_metadata
     assert metadata.max_query_len == 1
@@ -356,7 +355,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
 
     for request_idx, prompt in enumerate(prompts):
         reference = prefill_dense_reference(model, [prompt])
-        input_ids, attention_mask, position_ids, _ = _left_pad_sequences([prompt], 0, CPU)
+        input_ids, attention_mask, position_ids, _ = left_pad_sequences([prompt], 0, CPU)
         with torch.inference_mode():
             logits, _ = dense_eager_forward(
                 model,

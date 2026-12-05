@@ -235,7 +235,7 @@ def run_lockstep(
     op_breakdown = None
     if profile:
         with profile_scope(
-            model, device=device, tensorboard_options=tensorboard_options
+            runner.model, device=device, tensorboard_options=tensorboard_options
         ) as prof_collector:
             _execute_loop()
         op_breakdown = prof_collector.get_latency_breakdown(top=top_kernels)

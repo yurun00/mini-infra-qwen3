@@ -12,6 +12,7 @@ from mini_infra.profiling.types import OpLatencyBreakdown, TensorBoardOptions
 # module 级 scope：类名 -> 类别。最外层的 scope 吸收子模块（如 attention 内的 q/k norm 与投影）。
 MODULE_SCOPES: dict[str, str] = {
     "Qwen3Attention": "attention_block",
+    "DenseQwen3Attention": "attention_block",
     "Qwen3MLP": "mlp_block",
     "RMSNorm": "norm",
     "RotaryEmbedding": "rope",

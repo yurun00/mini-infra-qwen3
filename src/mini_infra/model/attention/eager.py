@@ -8,6 +8,7 @@ Decode 序列与后缀变长 Prefill 序列分流计算，避免混批下为 Dec
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from mini_infra.model.attention.backend import (
     AttentionBackend,
@@ -16,7 +17,56 @@ from mini_infra.model.attention.backend import (
     PagedKVPool,
     RawAttentionMetadata,
 )
-from mini_infra.model.attention.dense_eager import dense_eager_gqa_attention
+
+
+def _repeat_key_value(hidden_states: torch.Tensor, repeat_count: int) -> torch.Tensor:
+    """把较少的 KV 头按 GQA 分组复制到与 Query 头数相同。
+
+    hidden_states: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, contiguous / non-contiguous
+    Returns:       [batch_size, num_heads, kv_len, head_dim],    model_dtype,
+                   repeat_count == 1 时保持原视图，否则 contiguous
+    """
+    if repeat_count == 1:
+        return hidden_states
+    return hidden_states.repeat_interleave(repeat_count, dim=1)
+
+
+def eager_gqa_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_bias: torch.Tensor,
+    scaling: float,
+) -> torch.Tensor:
+    """显式执行 GQA QK^T -> 加性 attn_bias -> float32 Softmax -> PV 的无状态纯张量计算。
+
+    query:       [batch_size, num_heads, query_len, head_dim], model_dtype, 末维连续
+    key / value: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, 末维连续（contiguous / non-contiguous）
+    attn_bias:   [batch_size, 1, query_len, kv_len],           model_dtype, contiguous
+    Returns:     [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
+    """
+    batch_size, num_heads, query_len, _ = query.shape
+
+    # 只在真正计算 Attention 前按 GQA 组展开为 [batch_size, num_heads, kv_len, head_dim]，避免 Cache 存冗余副本。
+    num_key_value_groups = num_heads // key.shape[1]
+    attention_key = _repeat_key_value(key, num_key_value_groups)
+    attention_value = _repeat_key_value(value, num_key_value_groups)
+
+    # transpose(2, 3): [batch_size, num_heads, head_dim, kv_len]（non-contiguous 视图，直接由 matmul 消费）
+    # -> attention_scores: [batch_size, num_heads, query_len, kv_len], model_dtype, contiguous
+    attention_scores = torch.matmul(query, attention_key.transpose(2, 3)) * scaling
+    attention_scores = attention_scores + attn_bias
+
+    # Softmax 显式升维 float32 归一化后再转回 model_dtype，防止低精度指数溢出。
+    attention_probs = F.softmax(attention_scores, dim=-1, dtype=torch.float32)
+    attention_probs = attention_probs.to(query.dtype)
+    # matmul -> [batch_size, num_heads, query_len, head_dim], model_dtype, contiguous
+    attention_output = torch.matmul(attention_probs, attention_value)
+
+    # transpose(1, 2): [batch_size, query_len, num_heads, head_dim]（non-contiguous）
+    # -> contiguous() -> view: [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
+    attention_output = attention_output.transpose(1, 2).contiguous()
+    return attention_output.view(batch_size, query_len, -1)
 
 
 @dataclass(frozen=True)
@@ -140,7 +190,7 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         kv_pool:       (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
                        model_dtype, contiguous（本步新 K/V 已就地写入）
         attn_metadata: EagerAttentionMetadata（builder 预计算的分流 attn_bias 与变长行映射）
-        Returns:       [1, num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns:       [num_tokens, num_heads * head_dim], model_dtype, contiguous
         """
         num_tokens, num_heads, head_dim = query.shape
         out_dim = num_heads * head_dim
@@ -169,7 +219,7 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         if num_decode_seqs > 0:
             assert attn_metadata.decode_attn_bias is not None
             # query[:num_decode_seqs].unsqueeze(2): [num_decode_seqs, num_heads, 1, head_dim], contiguous
-            decode_out = dense_eager_gqa_attention(
+            decode_out = eager_gqa_attention(
                 query[:num_decode_seqs].unsqueeze(2),
                 history_key[:num_decode_seqs],
                 history_value[:num_decode_seqs],
@@ -177,7 +227,7 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
                 scaling,
             )
             if num_prefill_seqs == 0:
-                return decode_out.view(1, num_tokens, out_dim)
+                return decode_out.view(num_tokens, out_dim)
 
         assert attn_metadata.prefill_attn_bias is not None
         assert attn_metadata.prefill_padded_row_indices is not None
@@ -192,7 +242,7 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         query_4d = padded_query.view(
             num_prefill_seqs, max_prefill_q, num_heads, head_dim
         ).transpose(1, 2)
-        padded_out = dense_eager_gqa_attention(
+        padded_out = eager_gqa_attention(
             query_4d,
             history_key[num_decode_seqs:],
             history_value[num_decode_seqs:],
@@ -204,11 +254,9 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
             num_prefill_seqs * max_prefill_q, out_dim
         ).index_select(0, attn_metadata.prefill_padded_row_indices)
         if decode_out is None:
-            return prefill_out.unsqueeze(0)
-        # cat(dim=0) -> unsqueeze(0): [1, num_tokens, out_dim], model_dtype, contiguous
-        return torch.cat(
-            (decode_out.view(num_decode_seqs, out_dim), prefill_out), dim=0
-        ).unsqueeze(0)
+            return prefill_out
+        # cat(dim=0): [num_tokens, out_dim], model_dtype, contiguous
+        return torch.cat((decode_out.view(num_decode_seqs, out_dim), prefill_out), dim=0)
 
 
 # 无状态单例：get_attn_backend("eager") 的返回值。
@@ -219,4 +267,5 @@ __all__ = [
     "EagerAttentionBackend",
     "EagerAttentionMetadata",
     "EagerAttentionMetadataBuilder",
+    "eager_gqa_attention",
 ]

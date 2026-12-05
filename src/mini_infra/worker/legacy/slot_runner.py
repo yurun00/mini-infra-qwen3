@@ -9,18 +9,17 @@ from typing import NamedTuple
 import torch
 
 from mini_infra.device import StepTimer
-from mini_infra.model import (
-    AttentionBackendKind,
+from mini_infra.model import AttentionBackendKind
+from mini_infra.model.legacy import (
     DenseAttentionBackend,
     PastKeyValue,
     RawDenseAttentionMetadata,
+    ensure_dense_model,
     get_dense_attn_backend,
 )
-from mini_infra.worker.base_runner import (
-    BaseModelRunner,
-    _left_pad_sequences,
-)
+from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.legacy.dense_slot_cache import DenseSlotCache
+from mini_infra.worker.legacy.padding import left_pad_sequences
 from mini_infra.worker.sampler import greedy_sample
 
 
@@ -97,10 +96,8 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
     ):
-        super().__init__(model, pad_token_id, attention_backend)
-        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
-            next(model.parameters()).dtype
-        )
+        super().__init__(ensure_dense_model(model), pad_token_id, attention_backend)
+        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(self.dtype)
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> DenseAttentionBackend:
         return get_dense_attn_backend(kind)
@@ -116,7 +113,7 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
         present_key_values: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype, contiguous
         last_logits:        [B, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
         """
-        input_ids, attention_mask, position_ids, _ = _left_pad_sequences(
+        input_ids, attention_mask, position_ids, _ = left_pad_sequences(
             prompt_sequences, self.pad_token_id, self.device
         )
         with StepTimer(self.device) as timer:

@@ -17,19 +17,22 @@ from mini_infra.core import DenseCacheConfig
 from mini_infra.engine import BatchingMethod, EngineConfig
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
-    DENSE_EAGER_ATTENTION_BACKEND,
     EAGER_ATTENTION_BACKEND,
     get_attn_backend,
-    get_dense_attn_backend,
     parse_attention_backend_kind,
 )
 from mini_infra.model.attention import (
-    DenseEagerAttentionMetadata,
-    DenseEagerAttentionMetadataBuilder,
     EagerAttentionMetadata,
     EagerAttentionMetadataBuilder,
     RawAttentionMetadata,
+)
+from mini_infra.model.legacy import (
+    DENSE_EAGER_ATTENTION_BACKEND,
+    DenseEagerAttentionMetadata,
+    DenseEagerAttentionMetadataBuilder,
     RawDenseAttentionMetadata,
+    ensure_dense_model,
+    get_dense_attn_backend,
 )
 from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import PagedBlockCache, PagedRunner, PagedSeqInput
@@ -212,7 +215,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     ]
     mixed_inputs = runner.prepare_step_inputs(seq_inputs)
     assert mixed_inputs.raw_attn_metadata.num_decode_seqs == 2
-    total_tokens = mixed_inputs.input_ids.shape[1]
+    total_tokens = mixed_inputs.input_ids.shape[0]
     query = torch.randn((total_tokens, num_heads, head_dim), generator=generator)
 
     mixed_out = EAGER_ATTENTION_BACKEND.forward(
@@ -236,13 +239,14 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
         serial_slices.append(single_out)
         offset += q_len
 
-    expected = torch.cat(serial_slices, dim=1)
+    expected = torch.cat(serial_slices, dim=0)
     assert mixed_out.shape == expected.shape and mixed_out.is_contiguous()
     assert torch.allclose(mixed_out, expected, atol=1e-6)
 
 
-def test_model_forward_and_forward_paged_reject_mismatched_backend():
+def test_model_and_dense_wrapper_reject_mismatched_backend():
     model = build_tiny_model()
+    dense_model = ensure_dense_model(model)
     input_ids = torch.tensor([[1, 2, 3, 4]])
     dense_meta = DenseEagerAttentionMetadataBuilder(dtype=torch.float32).build(
         RawDenseAttentionMetadata(
@@ -250,7 +254,7 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
         )
     )
     with pytest.raises(TypeError, match="DenseAttentionBackend"):
-        model(
+        dense_model(
             input_ids,
             attn_metadata=dense_meta,
             attn_backend=EAGER_ATTENTION_BACKEND,  # type: ignore[arg-type]
@@ -268,17 +272,25 @@ def test_model_forward_and_forward_paged_reject_mismatched_backend():
     runner = PagedRunner(model, 4)
     step_inputs = runner.prepare_step_inputs([PagedSeqInput([1, 2, 3], 0, [1])])
     paged_meta = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
-    # forward_paged 拒绝非 AttentionBackend 及层数不匹配的 kv_pools。
+    # 主干 forward 拒绝非 AttentionBackend、非一维 input_ids 及层数不匹配的 kv_pools。
     with pytest.raises(TypeError, match="AttentionBackend"):
-        model.forward_paged(
+        model(
             step_inputs.input_ids,
             position_ids=step_inputs.position_ids,
             attn_metadata=paged_meta,
             attn_backend=DENSE_EAGER_ATTENTION_BACKEND,  # type: ignore[arg-type]
             kv_pools=block_cache.kv_pools,
         )
+    with pytest.raises(ValueError, match="input_ids"):
+        model(
+            step_inputs.input_ids.unsqueeze(0),
+            position_ids=step_inputs.position_ids,
+            attn_metadata=paged_meta,
+            attn_backend=EAGER_ATTENTION_BACKEND,
+            kv_pools=block_cache.kv_pools,
+        )
     with pytest.raises(ValueError, match="kv_pools"):
-        model.forward_paged(
+        model(
             step_inputs.input_ids,
             position_ids=step_inputs.position_ids,
             attn_metadata=paged_meta,
@@ -335,7 +347,8 @@ def test_cli_attention_backend_and_compare_feature():
 
 def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatch):
     """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读 RuntimeError。"""
-    from mini_infra.model.attention import dense_flash, flash
+    from mini_infra.model.attention import flash
+    from mini_infra.model.legacy.attention import dense_flash
 
     monkeypatch.setattr(dense_flash, "triton", None)
     monkeypatch.setattr(flash, "triton", None)

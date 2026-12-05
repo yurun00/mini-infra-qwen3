@@ -9,14 +9,16 @@ from typing import NamedTuple
 
 import torch
 
-from mini_infra.model import (
-    AttentionBackendKind,
+from mini_infra.model import AttentionBackendKind
+from mini_infra.model.legacy import (
     DenseAttentionBackend,
     PastKeyValue,
     RawDenseAttentionMetadata,
+    ensure_dense_model,
     get_dense_attn_backend,
 )
-from mini_infra.worker.base_runner import BaseModelRunner, _left_pad_sequences
+from mini_infra.worker.base_runner import BaseModelRunner
+from mini_infra.worker.legacy.padding import left_pad_sequences
 from mini_infra.worker.sampler import greedy_sample
 
 
@@ -61,7 +63,7 @@ def _prepare_prefill_inputs(
         )
         return input_ids_tensor, attention_mask, position_ids, prompt_lengths
 
-    return _left_pad_sequences(token_sequences, pad_token_id, device)
+    return left_pad_sequences(token_sequences, pad_token_id, device)
 
 
 @dataclass
@@ -128,10 +130,8 @@ class LockstepRunner(BaseModelRunner[DenseAttentionBackend]):
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
     ):
-        super().__init__(model, pad_token_id, attention_backend)
-        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
-            next(model.parameters()).dtype
-        )
+        super().__init__(ensure_dense_model(model), pad_token_id, attention_backend)
+        self.attn_metadata_builder = self.attn_backend.get_builder_cls()(self.dtype)
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> DenseAttentionBackend:
         return get_dense_attn_backend(kind)

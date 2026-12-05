@@ -45,10 +45,10 @@ class PagedSeqInput(NamedTuple):
 class PagedStepInputs(NamedTuple):
     """单步 Paged 前向已单次 H2D 上卡的打包输入（全部切片均为 contiguous 视图）。
 
-    input_ids:         [1, num_tokens], long, contiguous
-    position_ids:      [1, num_tokens], long, contiguous
+    input_ids:         [num_tokens],   long, contiguous
+    position_ids:      [num_tokens],   long, contiguous
     raw_attn_metadata: RawAttentionMetadata（backend 专属 metadata 由前向时的 builder 构建）
-    logits_indices:    [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
+    logits_indices:    [num_sampled],  long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
     """
 
     input_ids: torch.Tensor
@@ -226,10 +226,8 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             device=self.device,
         )
         offset = 0
-        input_ids = packed[offset : (offset := offset + num_tokens)].view(1, num_tokens)
-        position_ids = packed[offset : (offset := offset + num_tokens)].view(
-            1, num_tokens
-        )
+        input_ids = packed[offset : (offset := offset + num_tokens)]
+        position_ids = packed[offset : (offset := offset + num_tokens)]
         slot_mapping = packed[offset : (offset := offset + num_tokens)]
         query_start_tensor = packed[offset : (offset := offset + num_seqs + 1)]
         context_lens_tensor = packed[offset : (offset := offset + num_seqs)]
@@ -255,7 +253,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
 
         Returns: [num_sampled, vocab_size], model_dtype, contiguous（按 logits_indices 次序）
         """
-        return self.model.forward_paged(  # type: ignore[operator]
+        return self.model(
             inputs.input_ids,
             position_ids=inputs.position_ids,
             attn_metadata=self.attn_metadata_builder.build(inputs.raw_attn_metadata),

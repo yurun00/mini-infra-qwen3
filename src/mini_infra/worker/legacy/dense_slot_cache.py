@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 import torch
 
-from mini_infra.model import PastKeyValue
+from mini_infra.model.legacy import PastKeyValue
 
 
 class DenseSlotCache:

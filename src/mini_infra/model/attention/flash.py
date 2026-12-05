@@ -676,7 +676,7 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
     ) -> torch.Tensor:
         """query: [num_tokens, num_heads, head_dim]；kv_pool: (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]。
 
-        Returns: [1, num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns: [num_tokens, num_heads * head_dim], model_dtype, contiguous
         """
         num_tokens = query.shape[0]
         key_pool, value_pool = kv_pool
@@ -691,8 +691,8 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
             attn_metadata.num_decode_seqs,
             softmax_scale=scaling,
         )
-        # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为 [1, num_tokens, num_heads * head_dim]，零拷贝。
-        return output.view(1, num_tokens, -1)
+        # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为 [num_tokens, num_heads * head_dim]，零拷贝。
+        return output.view(num_tokens, -1)
 
 
 __all__ = [

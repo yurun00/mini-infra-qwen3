@@ -26,15 +26,15 @@ from mini_infra.engine import (
     run_scheduler,
 )
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.model import (
+from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+from mini_infra.model.legacy import (
     DENSE_EAGER_ATTENTION_BACKEND,
     PastKeyValue,
-    Qwen3Config,
-    Qwen3ForCausalLM,
     RawDenseAttentionMetadata,
+    ensure_dense_model,
 )
 from mini_infra.worker import PagedRunner, PagedSeqInput
-from mini_infra.worker.base_runner import _left_pad_sequences
+from mini_infra.worker.legacy import left_pad_sequences
 
 
 def build_tiny_model():
@@ -72,13 +72,14 @@ def dense_eager_forward(
         attention_mask = torch.ones(
             (batch_size, past_len + query_len), dtype=torch.bool, device=input_ids.device
         )
+    dense_model = ensure_dense_model(model)
     builder = DENSE_EAGER_ATTENTION_BACKEND.get_builder_cls()(
-        next(model.parameters()).dtype
+        next(dense_model.parameters()).dtype
     )
     attn_metadata = builder.build(
         RawDenseAttentionMetadata(attention_mask=attention_mask, past_len=past_len)
     )
-    return model(
+    return dense_model(
         input_ids,
         position_ids=position_ids,
         attn_metadata=attn_metadata,
@@ -156,7 +157,7 @@ def check_fixed_batching(model):
     request_b = [11, 13]
     request_c = [17, 19]
 
-    input_ids, attention_mask, position_ids, prompt_lengths = _left_pad_sequences(
+    input_ids, attention_mask, position_ids, prompt_lengths = left_pad_sequences(
         [request_a, request_b], 0, device
     )
     assert input_ids.tolist() == [[3, 5, 7, 9], [0, 0, 11, 13]]
@@ -256,7 +257,7 @@ def check_fixed_batching(model):
                     past_len=0,
                 )
             )
-            model(
+            ensure_dense_model(model)(
                 prefill_ids[:, -1:],
                 attn_metadata=wrong_meta,
                 attn_backend=DENSE_EAGER_ATTENTION_BACKEND,
@@ -438,8 +439,8 @@ def check_paged_kv_cache(model):
     assert len(manager.block_table(0)) == 2
     decode_seq = [PagedSeqInput((7,), 6, manager.block_table(0))]
     decode_inputs = runner.prepare_step_inputs(decode_seq)
-    assert decode_inputs.input_ids.tolist() == [[7]]
-    assert decode_inputs.position_ids.tolist() == [[6]]
+    assert decode_inputs.input_ids.tolist() == [7]
+    assert decode_inputs.position_ids.tolist() == [6]
     assert decode_inputs.raw_attn_metadata.slot_mapping.tolist() == [
         old_block_ids[1] * block_size + 2
     ]

@@ -1,4 +1,4 @@
-"""Dense Flash attention backend：Triton 手写稠密 FlashAttention 前向 Kernel（inference-only）。
+"""历史对照：Dense Flash attention backend（Triton 手写稠密 FlashAttention 前向 Kernel，inference-only）。
 
 每个 program 负责一个 (batch, query head, BLOCK_M 个 Query 行) Tile，按 BLOCK_N 分块流式读取 K/V，
 以 Online Softmax 维护每行的最大值 m、归一化和 l 与输出累加 acc（全部 float32）：
@@ -11,17 +11,7 @@
     O     = acc / l
 
 完整 Score / Probability 矩阵从不写入 GPU 全局显存：计算量仍为二次方，降低的是中间显存规模与全局显存读写量。
-
-相对 eager baseline 的结构性差异：
-- 原生 GQA：Query head h 直接读取 KV head h // num_kv_groups，不做 repeat_interleave 显存展开；
-- 任意 stride：K/V 只要求末维连续，transpose 视图可直接消费，零 contiguous() 拷贝；
-- 因果 Tile 跳过：Query Tile 只遍历 k <= past_len + 本 Tile 末行 的 Key 分块（Full Prefill 约省一半计算）；
-- 输出按 [batch, query_len, num_heads, head_dim] 布局直接写出，o_proj 前无需 transpose + contiguous 拷贝。
-
-实现边界：CUDA；bfloat16 / float16 / float32（float32 走 IEEE 精度 tl.dot，供 float32 Parity）；head_dim 为不小于 16
-的 2 的幂；forward-only；任意 batch / head / GQA 分组；Full Prefill、Q < K 的 Chunked Prefill 与 Decode；
-因果 Mask、尾 Tile Mask 与逐序列 padding Mask（attention_mask）。
-不含 backward、dropout 与任意稠密 Mask（直接寻址 physical block pool 的扁平变长 Kernel 见 flash.py）。
+直接寻址 physical block pool 的现代主干扁平变长 Kernel 见 mini_infra.model.attention.flash。
 """
 
 import math
@@ -36,7 +26,7 @@ except ImportError:  # CPU-only 环境不要求安装 Triton。
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
 
-from mini_infra.model.attention.backend import (
+from mini_infra.model.legacy.attention.backend import (
     DenseAttentionBackend,
     DenseAttentionMetadata,
     DenseAttentionMetadataBuilder,

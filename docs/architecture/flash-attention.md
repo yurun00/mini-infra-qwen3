@@ -13,20 +13,17 @@ FlashAttention backend 只改变一个核心变量：**Attention 核心是否物
 flowchart TD
     CFG["EngineConfig.attention_backend (eager / flash)"] --> RUN["④ Runner: PagedRunner -> get_attn_backend / SlotRunner & LockstepRunner -> get_dense_attn_backend"]
     RUN -->|"主干: builder.build(RawAttentionMetadata)"| BUILD_P["backend 专属 AttentionMetadata"]
-    RUN -->|"Dense: builder.build(RawDenseAttentionMetadata)"| BUILD_D["backend 专属 DenseAttentionMetadata"]
-    BUILD_P -->|"model.forward_paged(..., attn_metadata=..., attn_backend=..., kv_pools=...)"| MODEL_P["⑤ Qwen3Model.forward_paged"]
-    BUILD_D -->|"model(..., attn_metadata=..., attn_backend=..., past_key_values=...)"| MODEL_D["⑤ Qwen3Model.forward"]
-    MODEL_P -->|"一次性绑定"| PLAN["_PagedStepPlan / _DenseStepPlan（透传专属 metadata）"]
-    MODEL_D -->|"一次性绑定"| PLAN
-    PLAN -->|"逐层 forward"| ATT["Qwen3Attention -> AttentionBackend.forward / DenseAttentionBackend.forward"]
+    RUN -->|"Dense legacy: builder.build(RawDenseAttentionMetadata)"| BUILD_D["backend 专属 DenseAttentionMetadata"]
+    BUILD_P -->|"model(..., attn_metadata=..., attn_backend=..., kv_pools=...)"| MODEL_P["⑤ Qwen3Model.forward -> Qwen3Attention -> AttentionBackend.forward"]
+    BUILD_D -->|"dense_model(..., attn_metadata=..., attn_backend=..., past_key_values=...)"| MODEL_D["⑤ model/legacy DenseQwen3Model.forward -> DenseAttentionBackend.forward"]
 ```
 
 | 层 | 模块 | 职责 |
 |---|---|---|
-| ⑤ Model | [`model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) | 同构的主干 `AttentionBackend` 与基线 `DenseAttentionBackend`（均仅 `get_builder_cls` / `forward`）、对应 `*MetadataBuilder`、`Raw*AttentionMetadata` 与 `*AttentionMetadata` 基类、`AttentionBackendKind` |
-| ⑤ Model | [`model/attention/eager.py`](../../src/mini_infra/model/attention/eager.py) / [`dense_eager.py`](../../src/mini_infra/model/attention/dense_eager.py) | `EagerAttentionBackend`（扁平 varlen + physical block pool）与 `DenseEagerAttentionBackend`：纯 PyTorch 精确参考实现，共用无状态 `dense_eager_gqa_attention`；配对 builder 在前向前一次性预计算加性 `attn_bias`（与变长行映射） |
-| ⑤ Model | [`model/attention/flash.py`](../../src/mini_infra/model/attention/flash.py) / [`dense_flash.py`](../../src/mini_infra/model/attention/dense_flash.py) | Triton Kernel `paged_flash_attention_forward`（`FlashAttentionBackend` + `FlashAttentionMetadataBuilder`）与 `flash_attention_forward`（`DenseFlashAttentionBackend` + `DenseFlashAttentionMetadataBuilder`，仅在选择 flash 时延迟导入 Triton） |
-| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward`（Dense 入口，绑定 `_DenseStepPlan`）与 `forward_paged`（Paged 入口，绑定 `_PagedStepPlan`），内部共享 Decoder Layer 栈并逐层委托对应 backend |
+| ⑤ Model | [`model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) / [`model/legacy/attention/backend.py`](../../src/mini_infra/model/legacy/attention/backend.py) | 同构的主干 `AttentionBackend` 与基线 `DenseAttentionBackend`（均仅 `get_builder_cls` / `forward`）、对应 `*MetadataBuilder`、`Raw*AttentionMetadata` 与 `*AttentionMetadata` 基类、`AttentionBackendKind` |
+| ⑤ Model | [`model/attention/eager.py`](../../src/mini_infra/model/attention/eager.py) / [`model/legacy/attention/dense_eager.py`](../../src/mini_infra/model/legacy/attention/dense_eager.py) | `EagerAttentionBackend`（扁平 varlen + physical block pool）与 `DenseEagerAttentionBackend`：纯 PyTorch 精确参考实现，共用无状态 `eager_gqa_attention`；配对 builder 在前向前一次性预计算加性 `attn_bias`（与变长行映射） |
+| ⑤ Model | [`model/attention/flash.py`](../../src/mini_infra/model/attention/flash.py) / [`model/legacy/attention/dense_flash.py`](../../src/mini_infra/model/legacy/attention/dense_flash.py) | Triton Kernel `paged_flash_attention_forward`（`FlashAttentionBackend` + `FlashAttentionMetadataBuilder`）与 `flash_attention_forward`（`DenseFlashAttentionBackend` + `DenseFlashAttentionMetadataBuilder`，仅在选择 flash 时延迟导入 Triton） |
+| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) / [`model/legacy/dense_qwen3.py`](../../src/mini_infra/model/legacy/dense_qwen3.py) | 主干 `Qwen3ForCausalLM.forward`（纯扁平 `[num_tokens]`，层内就地写池）与历史对照 `DenseQwen3ForCausalLM.forward`（零拷贝共享主干权重，服务 Dense / Lockstep 基线），通用算子由 [`model/layers.py`](../../src/mini_infra/model/layers.py) 提供 |
 | ④ Worker | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) / [`worker/legacy/`](../../src/mini_infra/worker/legacy/) | 各专职 Runner（`PagedRunner`、`SlotRunner`、`LockstepRunner`）在构造期绑定对应 `AttentionBackend` 并实例化配对 builder，每步在计时区内先 `build` 专属 metadata 再前向 |
 | ② Engine | [`engine/config.py`](../../src/mini_infra/engine/config.py) | `EngineConfig.attention_backend`，与 KV Cache / batching / scheduler 维度正交；非默认时 `str(config)` 追加 `+flash-attention` |
 
@@ -36,8 +33,8 @@ flowchart TD
 
 Dense 与 Paged 因张量契约与更新语义不同，拆分为两条独立入口，且均采用同构的「`Raw*Metadata` → `*MetadataBuilder.build()` → backend 专属 `*Metadata`」模式（步级 metadata 与 KV 数据彻底分离）：
 
-- **Dense（`forward`）**：`LockstepRunner` / `SlotRunner` 组装 `RawDenseAttentionMetadata(attention_mask, past_len)`，在模型外经配对 builder 构建 `DenseEagerAttentionMetadata`（预计算 `attn_bias`）或 `DenseFlashAttentionMetadata`（透传掩码与 `past_len`），连同配对 `attn_backend` 与只读历史 `past_key_values: Sequence[PastKeyValue]`（`[B, H_kv, past_len, D]`）传入 `forward` 返回 `(logits, present_key_values)`。
-- **现代主干（`forward_paged`）**：`PagedRunner` 单次 H2D 组装 `RawAttentionMetadata`，由配对 builder 构建 `EagerAttentionMetadata` 或 `FlashAttentionMetadata`，连同配对 `attn_backend` 与常驻物理块池 `kv_pools: Sequence[PagedKVPool]`（`[num_blocks, block_size, H_kv, D]`）传入 `forward_paged`；模型入口只读基类字段 `slot_mapping` 就地写池并直接返回 `logits`。新增 backend 只需新增「backend + metadata + builder」，Runner 与模型不动。
+- **Dense 基线（`DenseQwen3ForCausalLM.forward`）**：`LockstepRunner` / `SlotRunner` 组装 `RawDenseAttentionMetadata(attention_mask, past_len)`，在模型外经配对 builder 构建 `DenseEagerAttentionMetadata`（预计算 `attn_bias`）或 `DenseFlashAttentionMetadata`（透传掩码与 `past_len`），连同配对 `attn_backend` 与只读历史 `past_key_values: Sequence[PastKeyValue]`（`[B, H_kv, past_len, D]`）传入零拷贝权重包装器 `DenseQwen3ForCausalLM.forward` 返回 `(logits, present_key_values)`。
+- **现代主干（`Qwen3ForCausalLM.forward`）**：`PagedRunner` 单次 H2D 组装 `RawAttentionMetadata`，由配对 builder 构建 `EagerAttentionMetadata` 或 `FlashAttentionMetadata`，连同配对 `attn_backend` 与常驻物理块池 `kv_pools: Sequence[PagedKVPool]`（`[num_blocks, block_size, H_kv, D]`）传入 `Qwen3ForCausalLM.forward`；模型只读基类字段 `slot_mapping` 就地写池并直接返回 `logits`。新增 backend 只需新增「backend + metadata + builder」，Runner 与模型不动。
 
 ```text
 RawDenseAttentionMetadata:
