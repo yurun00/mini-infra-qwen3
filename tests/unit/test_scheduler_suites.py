@@ -61,10 +61,11 @@ def test_scheduler_suites_registry():
             "eager-vs-flash-chunked-prefill",
             "paged-eager-vs-paged-flash-varlen",
             "dense-flash-vs-paged-flash-varlen",
+            "chunked-prefill-vs-ragged-batch",
         ]
     )
     suites = get_all_benchmark_suites("scheduler")
-    assert len(suites) == 15
+    assert len(suites) == 16
     for suite in suites:
         assert isinstance(suite, BenchmarkSuite)
         assert isinstance(suite.cases, tuple)
@@ -1034,3 +1035,52 @@ def test_varlen_attention_builtin_suites():
             interleave=suite.interleave,
         )
         assert len(plan) == 3 * (2 + 6)
+
+
+def test_ragged_batch_builtin_suite():
+    """验证 chunked-prefill-vs-ragged-batch 套件展开、单变量对照配置与交替排期。"""
+    from mini_infra.bench.scheduler.plan import build_scheduler_run_plan
+
+    suite = get_benchmark_suite("scheduler", "chunked-prefill-vs-ragged-batch")
+    assert suite.interleave == (CaseDimension.BATCHING_POLICY,)
+    assert (suite.warmup, suite.repeats) == (1, 3)
+
+    expected_wids = ["pd_co_scheduling", "mixed_length_burst"]
+    assert [
+        (
+            c.key.workload_id,
+            c.key.caching_method,
+            c.key.attention_backend,
+            c.key.batching_policy,
+            c.key.token_budget,
+        )
+        for c in suite.cases
+    ] == [
+        (wid, "paged-kv-cache", "flash", policy, 256)
+        for wid in expected_wids
+        for policy in ("chunked-prefill", "ragged-batch")
+    ]
+
+    pd_profile, burst_profile = suite.cases[0].profile, suite.cases[2].profile
+    assert pd_profile.prompt_lens == (*([256] * 4), *([2048] * 4))
+    assert pd_profile.arrival_ms == (*([0.0] * 4), 100.0, 100.0, 220.0, 220.0)
+    assert burst_profile.prompt_lens == (*([64] * 5), 2048, *([64] * 5), 1536)
+    assert burst_profile.arrival_ms == (*([0.0] * 6), *([150.0] * 6))
+
+    assert suite.comparison is not None
+    assert suite.comparison.baseline == {CaseDimension.BATCHING_POLICY: "chunked-prefill"}
+    assert [m.name for m in suite.comparison.metrics] == [
+        "model-time",
+        "makespan",
+        "ITL-p95",
+        "ITL-max",
+        "TTFT-p95",
+        "throughput",
+    ]
+    plan = build_scheduler_run_plan(
+        suite.cases,
+        warmup=suite.warmup,
+        repeats=suite.repeats,
+        interleave=suite.interleave,
+    )
+    assert len(plan) == 2 * (2 + 6)

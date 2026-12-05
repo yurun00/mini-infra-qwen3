@@ -238,6 +238,9 @@ mini-infra bench scheduler case \
 14. **`paged-eager-vs-paged-flash-varlen`**（`interleave=(attention_backend,)`）：共用 `_bases/varlen_attention.yaml` 的三类高区分度场景（`varlen_prefill_skew` / `long_context_decode` / `mixed_continuous_serving`），在相同 Paged KV Cache（`block_size=16`）下交替对比 `paged+eager` 与 `paged+flash`（Varlen Prefill + GQA 头折叠 + Split-KV FlashDecoding）的模型耗时、makespan、Prefill/ITL 延迟、吞吐与峰值显存。
 15. **`dense-flash-vs-paged-flash-varlen`**（`interleave=(caching_method, block_size)`）：共用 `_bases/varlen_attention.yaml` 同一三类负载，在相同 `flash` attention backend 下交替对比 `dense+flash` 与 `paged+flash`，量化 Varlen 无 Padding Prefill、按活跃请求真实 `context_lens` 执行 Split-KV Decode、零 `DenseSlotCache` 重排拷贝与显存池削减收益。
 
+**Ragged Batch（P+D 统一混批）受控对比套件（交替维度 `interleave=(batching_policy,)`）**：
+16. **`chunked-prefill-vs-ragged-batch`**：在相同 `paged-kv-cache(block_size=16)`、`flash` attention backend、`continuous-batching`、`max_running_requests=8` 与硬预算 `token_budget=256` 下，通过 `pd_co_scheduling`（4 条 256-token 持续 Decode + 错峰插入 4 条 2048-token 长 Prompt）与 `mixed_length_burst`（两波 5×64 短 Prompt + 1×2048/1536 超长 Prompt 突发到达）两类场景，奇偶交替对比 P/D 相位互斥的 `chunked-prefill` 与统一混批的 `ragged-batch` 在 `e2e_model_ms`、`makespan_ms`、`itl_ms_{p95,max}`、`ttft_ms_p95` 与吞吐上的收益。
+
 > [!NOTE]
 > 与 lockstep 一致：套件的 `warmup` / `repeats` 取自 YAML 的 `execution`，命令行 `--warmup` / `--repeats` 仅在显式传入时覆盖。
 

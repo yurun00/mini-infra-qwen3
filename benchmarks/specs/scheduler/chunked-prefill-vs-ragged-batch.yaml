@@ -1,0 +1,58 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: chunked-prefill-vs-ragged-batch
+description: >-
+  相同 Paged KV Cache（block_size=16）、FlashAttention 后端、连续批处理与硬预算（token_budget=256）下，
+  奇偶交替对比 P/D 相位互斥的 chunked-prefill 与 vLLM V1 统一混批的 ragged-batch，
+  在两类代表性负载下量化 P+D 同一步混批（消除 Decode 停顿与重复权重加载）及零 Padding 贪心 FCFS 填充的端到端收益。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [batching_policy]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 8
+    batching_policy: {kind: chunked-prefill, token_budget: 256}
+  attention_backend: flash
+sweep:
+  system:
+    scheduler_spec:
+      - {batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {batching_policy: {kind: ragged-batch, token_budget: 256}}
+  workload:
+    # 1) P+D 持续混批：4 条 256-token 请求在 t=0 启动并进入稳定 Decode，t=100/220 ms 各插入 2 条 2048-token 长 Prompt；
+    #    chunked-prefill 须在独立 PREFILL 与 4-token DECODE 间反复交替，ragged-batch 将在途 Decode 搭便车合并进 MIXED 步。
+    - scenario: pd_co_scheduling
+      groups:
+        - {name: steady_decode, count: 4, prompt_len: 256, output_len: 64, arrival_ms: 0}
+        - {name: late_long_wave1, count: 2, prompt_len: 2048, output_len: 16, arrival_ms: 100}
+        - {name: late_long_wave2, count: 2, prompt_len: 2048, output_len: 16, arrival_ms: 220}
+    # 2) 长短混杂突发：两波同时到达 5×64 短 Prompt 与 1×2048/1536 超长 Prompt；
+    #    chunked-prefill 受 budget // n 均分与 padded 计费拖慢短请求并触发相位交替，ragged-batch 贪心让短请求即时出首字并与长 Prompt 混批。
+    - scenario: mixed_length_burst
+      groups:
+        - {name: wave1_short, count: 5, prompt_len: 64, output_len: 32, arrival_ms: 0}
+        - {name: wave1_long, count: 1, prompt_len: 2048, output_len: 32, arrival_ms: 0}
+        - {name: wave2_short, count: 5, prompt_len: 64, output_len: 24, arrival_ms: 150}
+        - {name: wave2_long, count: 1, prompt_len: 1536, output_len: 24, arrival_ms: 150}
+workload:
+  vars:
+    scenario: pd_co_scheduling
+    groups:
+      - {name: steady_decode, count: 4, prompt_len: 256, output_len: 64, arrival_ms: 0}
+      - {name: late_long_wave1, count: 2, prompt_len: 2048, output_len: 16, arrival_ms: 100}
+      - {name: late_long_wave2, count: 2, prompt_len: 2048, output_len: 16, arrival_ms: 220}
+  id: "${scenario}"
+  groups: "${groups}"
+comparison:
+  group_by: [workload_id]
+  baseline: {batching_policy: chunked-prefill}
+  metrics:
+    - {path: metrics.e2e_model_ms, kind: speedup, name: model-time}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: schedule_metrics.itl_ms_p95, kind: reduction, name: ITL-p95}
+    - {path: schedule_metrics.itl_ms_max, kind: reduction, name: ITL-max}
+    - {path: schedule_metrics.ttft_ms_p95, kind: speedup, name: TTFT-p95}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
