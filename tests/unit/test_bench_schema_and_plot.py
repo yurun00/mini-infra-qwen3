@@ -522,3 +522,14 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     varlen_dict["release_feature"] = "varlen attention"
     varlen_guidance = generate_optimization_guidance(varlen_dict)
     assert "CUDA Graph" in varlen_guidance
+
+    ragged_dict = _make_single_case_scheduler_dict(
+        "v0.11.0",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+ragged-batch(token_budget=512)+flash-attention",
+        1500.0,
+        35.0,
+    )
+    ragged_dict["release_feature"] = "ragged batch"
+    ragged_guidance = generate_optimization_guidance(ragged_dict)
+    assert "CUDA Graph" in ragged_guidance
+    assert "Ragged Batch" in ragged_guidance

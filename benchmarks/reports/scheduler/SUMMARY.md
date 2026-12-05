@@ -28,6 +28,9 @@
 | v0.10.0 (varlen attention)* | `small` | 9bae939 | 16 | 16..63(μ=35) | 9..31(μ=17) | 1511.19 (1.59x) | 76.66 (11.90x) | 80.72 | 181.3 (1.59x) | 1257 | 82.2 | 105.0 | 100.0% | ✅ |
 | v0.10.0 (varlen attention)* | `medium` | 9bae939 | 32 | 64..247(μ=138) | 33..93(μ=58) | 7552.20 (1.56x) | 196.16 (12.16x) | 77.97 | 246.4 (1.56x) | 1612 | 350.0 | 449.8 | 99.4% | ✅ |
 | v0.10.0 (varlen attention)* | `large` | 9bae939 | 64 | 261..1003(μ=554) | 65..189(μ=116) | 25507.83 (2.22x) | 5045.92 (2.83x) | 79.01 | 292.0 (2.22x) | 2953 | 1261.8 | 1744.8 | 96.8% | ✅ |
+| v0.11.0 (ragged batch)* | `small` | 7c8f407 | 16 | 16..63(μ=35) | 9..31(μ=17) | 1259.11 (1.91x) | 59.47 (15.34x) | 42.76 | 217.6 (1.91x) | 1256 | 75.2 | 105.0 | 100.0% | ✅ |
+| v0.11.0 (ragged batch)* | `medium` | 7c8f407 | 32 | 64..247(μ=138) | 33..93(μ=58) | 7070.24 (1.67x) | 88.91 (26.84x) | 43.67 | 263.2 (1.67x) | 1612 | 343.0 | 449.8 | 99.9% | ✅ |
+| v0.11.0 (ragged batch)* | `large` | 7c8f407 | 64 | 261..1003(μ=554) | 65..189(μ=116) | 22176.82 (2.55x) | 3647.14 (3.91x) | 42.95 | 335.9 (2.55x) | 2953 | 1261.8 | 1744.8 | 99.4% | ✅ |
 
 ## 一、跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)
 
@@ -37,20 +40,19 @@
 
 ![Profiling](./profiling_and_optimization.png)
 
-基于当前调度器版本 `v0.10.0 (varlen attention)*`（`requests=32, max_running=16`）下的基准测量与轨迹剖析，诊断如下：
+基于当前调度器版本 `v0.11.0 (ragged batch)*`（`requests=32, max_running=16`）下的基准测量与轨迹剖析，诊断如下：
 
 ### 1. batch slot 与并发容量利用率诊断（调度效率）
-- 🔹 **执行 batch slot 有效率（Slot Utilization）为 99.4%**，**并发容量利用率（Running Capacity Utilization）为 71.0%**，**Prompt Padding 有效率为 89.2%**。
+- 🔹 **执行 batch slot 有效率（Slot Utilization）为 99.9%**，**并发容量利用率（Running Capacity Utilization）为 67.9%**，**Prompt Padding 有效率为 100.0%**。
 
 ### 2. 请求排队与尾延迟诊断（P50 vs P95）
-- 🔹 **排队延迟**：P50 = `69.6 ms`，P95 = `1544.4 ms`；**Prefill 延迟**：P50 = `39.1 ms`，P95 = `196.2 ms`；**TTFT**：P50 = `196.2 ms`，P95 = `1583.1 ms`。
-- 🔹 **Decode 步间延迟（ITL）**：P50 = `38.78 ms`，P95 = `77.97 ms`，Max = `95.87 ms`。
-- 🔹 **迭代调度步数**：Prefill `24` 步 / Decode `168` 步，最长连续 Prefill `1` 步，oversize prefill `0` 次。
-- 🔹 **Prefill 步规模**：共 `43` 个 Prompt chunk，单步最大 padded token `512`，最长 Prefill 步 `52.27 ms`（在途 Decode 的阻塞上界）。
-- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**：建议引入 **更小的 token_budget** 以缩短单步 Prefill，或演进到 **chunk 与 Decode 同一次前向混批**（需 varlen Attention）。
+- 🔹 **排队延迟**：P50 = `43.8 ms`，P95 = `1065.4 ms`；**Prefill 延迟**：P50 = `43.2 ms`，P95 = `88.3 ms`；**TTFT**：P50 = `88.9 ms`，P95 = `1109.5 ms`。
+- 🔹 **Decode 步间延迟（ITL）**：P50 = `40.45 ms`，P95 = `43.67 ms`，Max = `54.33 ms`。
+- 🔹 **迭代调度步数**：Prefill `1` 步 / Decode `148` 步 / Mixed `23` 步，最长连续 Prefill `1` 步，oversize prefill `0` 次。
+- 🔹 **Prefill 步规模**：共 `34` 个 Prompt chunk，单步最大 padded token `512`，最长 Prefill 步 `48.46 ms`（在途 Decode 的阻塞上界）。
 
 ### 3. 显存足迹与 KV Cache 管理诊断
-- 🔹 **峰值活跃 KV Cache 为 350.0 MiB**，动态显存峰值增量为 **466.8 MiB**，Allocator 预留碎片为 **116.2 MiB**，Cache 搬移开销占比为 **0.42%**。
-- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 步以消除主机侧 Kernel Launch 墙）**、**P+D 混批（Unified Token-Budget 调度）** 与 **Split-KV Scratchpad 复用**，进一步压缩小模型 Decode 步底噪并释放 Paged Varlen 引擎的端到端吞吐上限。
+- 🔹 **峰值活跃 KV Cache 为 343.0 MiB**，动态显存峰值增量为 **466.8 MiB**，Allocator 预留碎片为 **116.2 MiB**，Cache 搬移开销占比为 **0.43%**。
+- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 与分桶 MIXED 步以消除主机侧 Kernel Launch 墙）**、**Split-KV Scratchpad 复用** 与 **Preemption / Watermark 容量治理**，将单步发射底噪压低后进一步释放 Ragged Batch 的端到端吞吐与流式延迟上限。
 
 

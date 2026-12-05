@@ -254,13 +254,22 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
         release_feature_lower = str(
             getattr(validated_target, "release_feature", "") or ""
         ).lower()
+        has_ragged_batch = (
+            "ragged-batch" in engine_cfg_lower or "ragged" in release_feature_lower
+        )
         has_varlen_attention = "varlen" in release_feature_lower
         has_flash_attention = "flash-attention" in engine_cfg_lower
         has_prefix_caching = "prefix_caching" in engine_cfg_lower or bool(
             (w.get("paged_cache_config") or {}).get("prefix_caching")
         )
         is_paged = "paged" in engine_cfg_lower or "paged" in release_feature_lower
-        if has_varlen_attention:
+        if has_ragged_batch:
+            lines.append(
+                "- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 与分桶 MIXED 步以消除主机侧 Kernel Launch 墙）**、"
+                "**Split-KV Scratchpad 复用** 与 **Preemption / Watermark 容量治理**，"
+                "将单步发射底噪压低后进一步释放 Ragged Batch 的端到端吞吐与流式延迟上限。"
+            )
+        elif has_varlen_attention:
             lines.append(
                 "- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 步以消除主机侧 Kernel Launch 墙）**、"
                 "**P+D 混批（Unified Token-Budget 调度）** 与 **Split-KV Scratchpad 复用**，"
