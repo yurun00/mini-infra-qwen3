@@ -1,331 +1,422 @@
-"""跨版本历史演进 Markdown 汇总表与自动化瓶颈诊断报告生成（纯文本报表，零 Matplotlib 依赖）。"""
+"""跨版本历史演进 Markdown 汇总表与瓶颈诊断报告生成（纯文本报表，零 Matplotlib 依赖）。"""
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import pandas as pd
 
 from mini_infra.bench.plotting.tidy import (
-    extract_primary_case_dict,
+    RecordInput,
+    extract_primary_case,
     records_to_wide_df,
     resolve_record_label,
 )
 from mini_infra.bench.result import (
     LockstepBenchmarkRecord,
+    LockstepCaseRecord,
     SchedulerBenchmarkRecord,
+    SchedulerCaseRecord,
     validate_benchmark_record,
 )
 
-RecordInput = LockstepBenchmarkRecord | SchedulerBenchmarkRecord | dict[str, Any]
+
+@dataclass(frozen=True)
+class _TableColumnSpec:
+    """Markdown 汇总表列规格声明。"""
+
+    header: str
+    align: str
+    render: Callable[[pd.Series, pd.Series], str]
 
 
 def markdown_table(records: Sequence[RecordInput], base: RecordInput) -> str:
-    """基于 Pandas 宽表与边界感知规则生成跨版本多规模演进 Markdown 汇总表。"""
+    """基于对齐宽表与声明式列规格生成跨版本多规模演进 Markdown 汇总表。"""
     wide_df = records_to_wide_df(records)
     base_df = records_to_wide_df([base])
-    default_b_row = base_df.iloc[0]
+    default_base_row = base_df.iloc[0]
     base_by_scale = {str(r["scale"]): r for _, r in base_df.iterrows()}
 
     engines = set(wide_df["engine"].unique())
-    is_pure_lockstep = engines == {"lockstep"}
-    is_pure_scheduler = engines == {"scheduler"}
+    columns = _resolve_table_columns(engines)
 
     lines = [
-        f"基准版本：`{default_b_row['label']}` (`{default_b_row['commit']}`)，GPU：{default_b_row['gpu']}，"
+        f"基准版本：`{default_base_row['label']}` (`{default_base_row['commit']}`)，"
+        f"GPU：{default_base_row['gpu']}，"
         "数值为 median，括号内为相对同 Scale 基准的变化比（>1 表示更快/更高）。",
         "",
+        "| " + " | ".join(col.header for col in columns) + " |",
+        "| " + " | ".join(col.align for col in columns) + " |",
     ]
 
-    if is_pure_lockstep:
-        lines.extend(
-            [
-                "| 版本 | Scale | commit | total_requests | prompt | max_new_tokens | TTFT (ms) "
-                "| TPOT (ms) | 吞吐 (tok/s) | 峰值显存 (MiB) | 活跃 KV (MiB) | batch slot 利用率 | 正确性 |",
-                "| :--- | :-: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |",
-            ]
-        )
-    elif is_pure_scheduler:
-        lines.extend(
-            [
-                "| 版本 | Scale | commit | total_requests | prompt | max_new_tokens | Makespan (ms) "
-                "| TTFT P50 (ms) | ITL P95 (ms) | 吞吐 (tok/s) | 峰值显存 (MiB) | 活跃 KV (MiB) "
-                "| KV physical block pool (MiB) | batch slot 利用率 | 正确性 |",
-                "| :--- | :-: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |",
-            ]
-        )
-    else:
-        lines.extend(
-            [
-                "| 版本 | Engine | Scale | commit | total_requests | prompt | max_new_tokens | TTFT (ms) "
-                "| TPOT / ITL P50 (ms) | E2E (ms) | 吞吐 (tok/s) | 峰值显存 (MiB) | 活跃 KV (MiB) "
-                "| batch slot 利用率 | 正确性 |",
-                "| :--- | :-: | :-: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |",
-            ]
-        )
-
     for _, row in wide_df.iterrows():
-        sc = str(row.get("scale") or "medium")
-        b_row = base_by_scale.get(sc, default_b_row)
-        b_ttft = float(b_row.get("ttft_ms.median", 0.0))
-        b_thr = float(b_row.get("throughput_tok_s.median", 0.0))
-        b_e2e = float(b_row.get("e2e_wall_ms.median", 0.0))
-        b_tpot = (
-            float(b_row.get("tpot_ms.median", 0.0)) if "tpot_ms.median" in b_row else 0.0
-        )
-        b_mksp = (
-            float(b_row.get("makespan_ms.median", 0.0))
-            if "makespan_ms.median" in b_row
-            else 0.0
-        )
-
-        flag = {True: "✅", False: "❌", None: "—"}.get(row["correctness_passed"], "—")
-        ttft = float(row.get("ttft_ms.median", 0.0))
-        thr = float(row.get("throughput_tok_s.median", 0.0))
-        mem = float(row.get("peak_allocated_mb.median", 0.0))
-        live_kv = float(row.get("peak_live_kv_cache_mb.median", 0.0))
-        pool = float(row.get("memory.kv_cache.peak_kv_cache_pool_mb", 0.0) or 0.0)
-        pool_str = f"{pool:.1f}" if pool > 0 else "—"
-        slot = float(row.get("slot_utilization.median", 1.0)) * 100.0
-
-        s_ttft = f" ({b_ttft / ttft:.2f}x)" if b_ttft > 0 and ttft > 0 else ""
-        s_thr = f" ({thr / b_thr:.2f}x)" if b_thr > 0 else ""
-
-        if is_pure_lockstep:
-            tpot = float(row.get("tpot_ms.median", 0.0))
-            s_tpot = f" ({b_tpot / tpot:.2f}x)" if b_tpot > 0 and tpot > 0 else ""
-            lines.append(
-                f"| {row['label']} | `{sc}` | {row['commit']} | {row['num_total_requests']} | "
-                f"{row['prompt_len_str']} | {row['max_new_tokens_str']} | {ttft:.2f}{s_ttft} | {tpot:.2f}{s_tpot} | "
-                f"{thr:.1f}{s_thr} | {mem:.0f} | {live_kv:.1f} | {slot:.1f}% | {flag} |"
-            )
-        elif is_pure_scheduler:
-            mksp = float(row.get("makespan_ms.median", 0.0))
-            itl_p95 = float(row.get("itl_ms_p95.median", 0.0))
-            s_mksp = f" ({b_mksp / mksp:.2f}x)" if b_mksp > 0 and mksp > 0 else ""
-            lines.append(
-                f"| {row['label']} | `{sc}` | {row['commit']} | {row['num_total_requests']} | "
-                f"{row['prompt_len_str']} | {row['max_new_tokens_str']} | {mksp:.2f}{s_mksp} | {ttft:.2f}{s_ttft} | "
-                f"{itl_p95:.2f} | {thr:.1f}{s_thr} | {mem:.0f} | {live_kv:.1f} | {pool_str} | {slot:.1f}% | {flag} |"
-            )
-        else:
-            tpot = float(row.get("tpot_ms.median", 0.0))
-            s_tpot = f" ({b_tpot / tpot:.2f}x)" if b_tpot > 0 and tpot > 0 else ""
-            e2e = float(row.get("e2e_wall_ms.median", 0.0))
-            s_e2e = f" ({b_e2e / e2e:.2f}x)" if b_e2e > 0 and e2e > 0 else ""
-            lines.append(
-                f"| {row['label']} | `{row['engine']}` | `{sc}` | {row['commit']} | {row['num_total_requests']} | "
-                f"{row['prompt_len_str']} | {row['max_new_tokens_str']} | {ttft:.2f}{s_ttft} | "
-                f"{tpot:.2f}{s_tpot} | {e2e:.2f}{s_e2e} | {thr:.1f}{s_thr} | {mem:.0f} | {live_kv:.1f} | "
-                f"{slot:.1f}% | {flag} |"
-            )
+        scale_name = str(row.get("scale") or "medium")
+        base_row = base_by_scale.get(scale_name, default_base_row)
+        cells = " | ".join(col.render(row, base_row) for col in columns)
+        lines.append(f"| {cells} |")
 
     return "\n".join(lines)
 
 
 def generate_optimization_guidance(target_rec: RecordInput) -> str:
-    """根据当前版本的代表性 Case profiling 数据，自动提炼诊断结论与下一步优化建议（支持 Lockstep 与 Scheduler）。"""
+    """根据当前版本代表性 Case 的测量数据提炼瓶颈诊断与下一步演进建议。"""
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
-    w = extract_primary_case_dict(validated_target)
-
-    lines = [
+    header_lines = [
         "## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)",
         "",
         "![Profiling](./profiling_and_optimization.png)",
         "",
     ]
-
     if isinstance(validated_target, SchedulerBenchmarkRecord):
-        sched = w.get("schedule") or {}
-        pack = w.get("packing") or {}
-        mem = w.get("memory") or {}
-        slot_u = float((pack.get("slot_utilization") or {}).get("median", 0.0))
-        cap_u = float((pack.get("running_capacity_utilization") or {}).get("median", 0.0))
-        pad_e = float((pack.get("padding_efficiency") or {}).get("median", 0.0))
-        q_p50 = float((sched.get("queue_ms_p50") or {}).get("median", 0.0))
-        q_p95 = float((sched.get("queue_ms_p95") or {}).get("median", 0.0))
-        ttft_p50 = float((sched.get("ttft_ms_p50") or {}).get("median", 0.0))
-        ttft_p95 = float((sched.get("ttft_ms_p95") or {}).get("median", 0.0))
-        itl_p50 = float((sched.get("itl_ms_p50") or {}).get("median", 0.0))
-        itl_p95 = float((sched.get("itl_ms_p95") or {}).get("median", 0.0))
-        itl_max = float((sched.get("itl_ms_max") or {}).get("median", 0.0))
-        cache_frac = float(
-            (sched.get("cache_management_fraction") or {}).get("median", 0.0)
-        )
-        kv_mb = float((mem.get("kv_cache") or {}).get("peak_live_kv_cache_mb") or 0.0)
-        dyn_mb = float(mem.get("dynamic_peak_mb") or 0.0)
-        frag_mb = float(mem.get("fragmentation_mb") or 0.0)
+        sched_case = extract_primary_case(validated_target)
+        body_lines = _format_scheduler_guidance(validated_target, sched_case)
+    else:
+        lockstep_case = extract_primary_case(validated_target)
+        body_lines = _format_lockstep_guidance(validated_target, lockstep_case)
+    return "\n".join([*header_lines, *body_lines])
 
-        lines.append(
-            f"基于当前调度器版本 `{resolve_record_label(validated_target)}`（`requests={w['num_total_requests']}, "
-            f"max_running={sched.get('max_running_requests', 4)}`）下的基准测量与轨迹剖析，诊断如下：\n"
-        )
-        lines.append("### 1. batch slot 与并发容量利用率诊断（调度效率）")
-        lines.append(
-            f"- 🔹 **执行 batch slot 有效率（Slot Utilization）为 {slot_u * 100:.1f}%**，"
-            f"**并发容量利用率（Running Capacity Utilization）为 {cap_u * 100:.1f}%**，"
-            f"**Prompt Padding 有效率为 {pad_e * 100:.1f}%**。"
-        )
-        if pad_e < 0.75:
-            lines.append(
-                "- 🟡 **变长 Prompt 左填充浪费明显**：建议后续演进引入 "
-                "**FlashAttention-Varlen / Ragged Prefill** 消除无效 Padding 计算。"
-            )
-        lines.append("")
 
-        pf_p50_raw = sched.get("prefill_ms_p50")
-        pf_p95_raw = sched.get("prefill_ms_p95")
-        pf_text = (
-            f"**Prefill 延迟**：P50 = `{float(pf_p50_raw.get('median', 0.0)):.1f} ms`，"
-            f"P95 = `{float((pf_p95_raw or {}).get('median', 0.0)):.1f} ms`；"
-            if pf_p50_raw is not None
-            else ""
-        )
-        lines.append("### 2. 请求排队与尾延迟诊断（P50 vs P95）")
-        lines.append(
-            f"- 🔹 **排队延迟**：P50 = `{q_p50:.1f} ms`，P95 = `{q_p95:.1f} ms`；"
-            f"{pf_text}**TTFT**：P50 = `{ttft_p50:.1f} ms`，P95 = `{ttft_p95:.1f} ms`。"
-        )
-        lines.append(
-            f"- 🔹 **Decode 步间延迟（ITL）**：P50 = `{itl_p50:.2f} ms`，"
-            f"P95 = `{itl_p95:.2f} ms`，Max = `{itl_max:.2f} ms`。"
-        )
-        # 迭代调度步数类指标：早于 token-budget 的历史记录无此字段，缺失时跳过
-        pf_streak = sched.get("max_consecutive_prefill_steps")
-        if pf_streak is not None:
-            num_prefill = float((sched.get("num_prefill_steps") or {}).get("median", 0.0))
-            num_decode = float((sched.get("num_decode_steps") or {}).get("median", 0.0))
-            num_mixed_raw = sched.get("num_mixed_steps")
-            num_mixed = (
-                float(num_mixed_raw.get("median", 0.0))
-                if num_mixed_raw is not None
-                else 0.0
-            )
-            mixed_text = f" / Mixed `{num_mixed:.0f}` 步" if num_mixed > 0 else ""
-            num_oversize = float(
-                (sched.get("num_oversize_prefill_steps") or {}).get("median", 0.0)
-            )
-            lines.append(
-                f"- 🔹 **迭代调度步数**：Prefill `{num_prefill:.0f}` 步 / Decode `{num_decode:.0f}` 步{mixed_text}，"
-                f"最长连续 Prefill `{float(pf_streak.get('median', 0.0)):.0f}` 步，"
-                f"oversize prefill `{num_oversize:.0f}` 次。"
-            )
-        # Prefill 步规模类指标：早于 chunked-prefill 的历史记录无此字段，缺失时跳过
-        max_pf_tokens = sched.get("max_prefill_step_tokens")
-        max_pf_ms = sched.get("max_prefill_step_ms")
-        if max_pf_tokens is not None and max_pf_ms is not None:
-            num_chunks = float((sched.get("num_prefill_chunks") or {}).get("median", 0.0))
-            lines.append(
-                f"- 🔹 **Prefill 步规模**：共 `{num_chunks:.0f}` 个 Prompt chunk，"
-                f"单步最大 padded token `{float(max_pf_tokens.get('median', 0.0)):.0f}`，"
-                f"最长 Prefill 步 `{float(max_pf_ms.get('median', 0.0)):.2f} ms`（在途 Decode 的阻塞上界）。"
-            )
-        if itl_max > itl_p50 * 1.4:
-            engine_config = str(w.get("engine_config", ""))
-            if "ragged-batch" in engine_config:
-                next_step = (
-                    "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，并结合 **CUDA Graph** "
-                    "压低纯 Decode 步发射底噪。"
-                )
-            elif "chunked-prefill" in engine_config:
-                next_step = (
-                    "**Ragged Batch 统一混批策略**（`--batching-policy ragged-batch`，解除 P/D 相位互斥，"
-                    "在单步内与在途 Decode 混批执行），或调小 `token_budget`。"
-                )
-            elif "token-budget" in engine_config:
-                next_step = (
-                    "**Chunked Prefill 组批策略**（`--batching-policy chunked-prefill`，需 paged-kv-cache），"
-                    "将长 Prompt 切成 chunk 与 Decode 交织执行（软预算下 oversize prefill 仍会整段阻塞）。"
-                )
-            else:
-                next_step = (
-                    "**token-budget 组批策略**（`--batching-policy token-budget`）限制单次 Prefill 规模并启用 "
-                    "decode protection，再演进到 **Chunked Prefill**（`--batching-policy chunked-prefill`）。"
-                )
-            lines.append(
-                "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："
-                f"建议引入 {next_step}"
-            )
-        lines.append("")
+# ============================================================================
+# Markdown 汇总表声明式列定义
+# ============================================================================
 
-        lines.append("### 3. 显存足迹与 KV Cache 管理诊断")
-        lines.append(
-            f"- 🔹 **峰值活跃 KV Cache 为 {kv_mb:.1f} MiB**，动态显存峰值增量为 **{dyn_mb:.1f} MiB**，"
-            f"Allocator 预留碎片为 **{frag_mb:.1f} MiB**，Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**。"
-        )
-        engine_cfg_lower = str(w.get("engine_config", "")).lower()
-        release_feature_lower = str(
-            getattr(validated_target, "release_feature", "") or ""
-        ).lower()
-        has_ragged_batch = (
-            "ragged-batch" in engine_cfg_lower or "ragged" in release_feature_lower
-        )
-        has_varlen_attention = "varlen" in release_feature_lower
-        has_flash_attention = "flash-attention" in engine_cfg_lower
-        has_prefix_caching = "prefix_caching" in engine_cfg_lower or bool(
-            (w.get("paged_cache_config") or {}).get("prefix_caching")
-        )
-        is_paged = "paged" in engine_cfg_lower or "paged" in release_feature_lower
-        if has_ragged_batch:
-            lines.append(
-                "- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 与分桶 MIXED 步以消除主机侧 Kernel Launch 墙）**、"
-                "**Split-KV Scratchpad 复用** 与 **Preemption / Watermark 容量治理**，"
-                "将单步发射底噪压低后进一步释放 Ragged Batch 的端到端吞吐与流式延迟上限。"
-            )
-        elif has_varlen_attention:
-            lines.append(
-                "- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Decode 步以消除主机侧 Kernel Launch 墙）**、"
-                "**P+D 混批（Unified Token-Budget 调度）** 与 **Split-KV Scratchpad 复用**，"
-                "进一步压缩小模型 Decode 步底噪并释放 Paged Varlen 引擎的端到端吞吐上限。"
-            )
-        elif has_flash_attention:
-            lines.append(
-                "- 👉 **下一步核心演进方向**：引入 **FlashAttention-Varlen（变长无 Padding 前向与 P/D 混批）** 与 "
-                "**融合 Paged / Split-KV Attention Kernel**，"
-                "按 block table 直接寻址 physical block pool，消除变长 Padding 计算与 Paged Decode 跨层 gather 拷贝开销。"
-            )
-        elif has_prefix_caching:
-            lines.append(
-                "- 👉 **下一步核心演进方向**：引入 **FlashAttention / SDPA 算子融合** 与 "
-                "**融合 Paged Attention Kernel**，"
-                "消除 Prefill 阶段的二次方 Attention 显存占用与跨层 gather 拷贝开销。"
-            )
-        elif is_paged:
-            lines.append(
-                "- 👉 **下一步核心演进方向**：引入 **Prefix Cache（前缀缓存与物理块复用）** 与 "
-                "**融合 Paged Attention Kernel**，"
-                "按物理 Block 按需复用长 Prompt 并消除 Prefill 阶段的高峰值激活与跨层 gather 拷贝开销。"
-            )
-        else:
-            lines.append(
-                "- 👉 **下一步核心演进方向**：引入 **Paged KV Cache（分页键值缓存）** 与 **Prefix Cache**，"
-                "按固定大小物理 Block 按需分配与复用，彻底消除按最长序列预分配的显存碎片与稠密 batch slot 搬移。"
-            )
-        lines.append("")
-        return "\n".join(lines)
 
-    ob = w.get("op_latency_breakdown")
-    if not (isinstance(ob, dict) and ob.get("time_share_by_module")):
-        lines.append(
-            f"> 提示：当前版本 `{resolve_record_label(validated_target)}` 中未包含详细的算子剖析采样数据。"
-            "使用 `mini-infra bench lockstep case --profiling-mode dedicated-pass` 重跑可获取完整算子诊断。"
+def _col_float(row: pd.Series, col_name: str, default: float = 0.0) -> float:
+    val = row.get(col_name)
+    if val is None or pd.isna(val):
+        return default
+    return float(val)
+
+
+def _format_latency_cell(col_name: str) -> Callable[[pd.Series, pd.Series], str]:
+    def _render(row: pd.Series, base_row: pd.Series) -> str:
+        curr_val = _col_float(row, col_name)
+        base_val = _col_float(base_row, col_name)
+        suffix = f" ({base_val / curr_val:.2f}x)" if base_val > 0 and curr_val > 0 else ""
+        return f"{curr_val:.2f}{suffix}"
+
+    return _render
+
+
+def _render_throughput_cell(row: pd.Series, base_row: pd.Series) -> str:
+    thr = _col_float(row, "throughput_tok_s.median")
+    base_thr = _col_float(base_row, "throughput_tok_s.median")
+    suffix = f" ({thr / base_thr:.2f}x)" if base_thr > 0 else ""
+    return f"{thr:.1f}{suffix}"
+
+
+def _render_pool_mb_cell(row: pd.Series, _base_row: pd.Series) -> str:
+    pool_mb = _col_float(row, "memory.kv_cache.peak_kv_cache_pool_mb")
+    return f"{pool_mb:.1f}" if pool_mb > 0 else "—"
+
+
+def _render_correctness_cell(row: pd.Series, _base_row: pd.Series) -> str:
+    passed = row.get("correctness_passed")
+    if passed is None or pd.isna(passed):
+        return "—"
+    return "✅" if bool(passed) else "❌"
+
+
+def _resolve_table_columns(engines: set[str]) -> list[_TableColumnSpec]:
+    is_pure_lockstep = engines == {"lockstep"}
+    is_pure_scheduler = engines == {"scheduler"}
+
+    prefix_cols: list[_TableColumnSpec] = [
+        _TableColumnSpec("版本", ":---", lambda r, _b: str(r["label"])),
+    ]
+    if not (is_pure_lockstep or is_pure_scheduler):
+        prefix_cols.append(
+            _TableColumnSpec("Engine", ":-:", lambda r, _b: f"`{r['engine']}`")
         )
-        return "\n".join(lines)
-
-    by_mod = ob.get("time_share_by_module", {})
-    by_cat = ob.get("time_share_by_kernel_category", {})
-    eff = w.get("efficiency") or {}
-    mem = w.get("memory") or {}
-    busy = (w.get("gpu_time_ratio") or {}).get("median", 1.0)
-
-    prompt_desc = f"prompt={w['prompt_len']}"
-    lines.append(
-        f"基于当前版本 `{resolve_record_label(validated_target)}`（`{prompt_desc}`）下的"
-        "基准测量与 profiling 结果，诊断如下：\n"
+    prefix_cols.extend(
+        [
+            _TableColumnSpec(
+                "Scale", ":-:", lambda r, _b: f"`{r.get('scale') or 'medium'}`"
+            ),
+            _TableColumnSpec("commit", ":---", lambda r, _b: str(r["commit"])),
+            _TableColumnSpec(
+                "total_requests", ":-:", lambda r, _b: str(r["num_total_requests"])
+            ),
+            _TableColumnSpec("prompt", ":-:", lambda r, _b: str(r["prompt_len_str"])),
+            _TableColumnSpec(
+                "max_new_tokens", ":-:", lambda r, _b: str(r["max_new_tokens_str"])
+            ),
+        ]
     )
 
-    attn_share = by_mod.get("attention_block", 0.0)
-    norm_share = by_mod.get("norm", 0.0)
-    mlp_share = by_mod.get("mlp_block", 0.0)
+    if is_pure_lockstep:
+        latency_cols = [
+            _TableColumnSpec("TTFT (ms)", ":-:", _format_latency_cell("ttft_ms.median")),
+            _TableColumnSpec("TPOT (ms)", ":-:", _format_latency_cell("tpot_ms.median")),
+        ]
+    elif is_pure_scheduler:
+        latency_cols = [
+            _TableColumnSpec(
+                "Makespan (ms)", ":-:", _format_latency_cell("makespan_ms.median")
+            ),
+            _TableColumnSpec(
+                "TTFT P50 (ms)", ":-:", _format_latency_cell("ttft_ms.median")
+            ),
+            _TableColumnSpec(
+                "ITL P95 (ms)",
+                ":-:",
+                lambda r, _b: f"{_col_float(r, 'itl_ms_p95.median'):.2f}",
+            ),
+        ]
+    else:
+        latency_cols = [
+            _TableColumnSpec("TTFT (ms)", ":-:", _format_latency_cell("ttft_ms.median")),
+            _TableColumnSpec(
+                "TPOT / ITL P50 (ms)", ":-:", _format_latency_cell("tpot_ms.median")
+            ),
+            _TableColumnSpec(
+                "E2E (ms)", ":-:", _format_latency_cell("e2e_wall_ms.median")
+            ),
+        ]
 
-    lines.append("### 1. 架构模块瓶颈诊断（改哪里？）")
+    tail_cols: list[_TableColumnSpec] = [
+        _TableColumnSpec("吞吐 (tok/s)", ":-:", _render_throughput_cell),
+        _TableColumnSpec(
+            "峰值显存 (MiB)",
+            ":-:",
+            lambda r, _b: f"{_col_float(r, 'peak_allocated_mb.median'):.0f}",
+        ),
+        _TableColumnSpec(
+            "活跃 KV (MiB)",
+            ":-:",
+            lambda r, _b: f"{_col_float(r, 'peak_live_kv_cache_mb.median'):.1f}",
+        ),
+    ]
+    if is_pure_scheduler:
+        tail_cols.append(
+            _TableColumnSpec("KV physical block pool (MiB)", ":-:", _render_pool_mb_cell)
+        )
+    tail_cols.extend(
+        [
+            _TableColumnSpec(
+                "batch slot 利用率",
+                ":-:",
+                lambda r, _b: (
+                    f"{_col_float(r, 'slot_utilization.median', 1.0) * 100.0:.1f}%"
+                ),
+            ),
+            _TableColumnSpec("正确性", ":-:", _render_correctness_cell),
+        ]
+    )
+
+    return [*prefix_cols, *latency_cols, *tail_cols]
+
+
+# ============================================================================
+# Scheduler 与 Lockstep 瓶颈诊断与下一步建议组装
+# ============================================================================
+
+
+def _format_scheduler_guidance(
+    target_rec: SchedulerBenchmarkRecord,
+    sched_case: SchedulerCaseRecord,
+) -> list[str]:
+    sched = sched_case.schedule
+    pack = sched_case.packing
+    mem = sched_case.memory
+
+    slot_u = pack.slot_utilization.median if pack else 0.0
+    cap_u = (
+        pack.running_capacity_utilization.median
+        if pack and pack.running_capacity_utilization
+        else 0.0
+    )
+    pad_e = pack.padding_efficiency.median if pack else 0.0
+    itl_p50 = sched.itl_ms_p50.median
+    itl_p95 = sched.itl_ms_p95.median
+    itl_max = sched.itl_ms_max.median
+    cache_frac = sched.cache_management_fraction.median
+    kv_mb = mem.kv_cache.peak_live_kv_cache_mb
+
+    lines = [
+        f"基于当前调度器版本 `{resolve_record_label(target_rec)}`"
+        f"（`requests={sched_case.num_total_requests}, "
+        f"max_running={sched.max_running_requests}`）下的基准测量与轨迹剖析，诊断如下：\n",
+        "### 1. batch slot 与并发容量利用率诊断（调度效率）",
+        f"- 🔹 **执行 batch slot 有效率（Slot Utilization）为 {slot_u * 100:.1f}%**，"
+        f"**并发容量利用率（Running Capacity Utilization）为 {cap_u * 100:.1f}%**，"
+        f"**Prompt Padding 有效率为 {pad_e * 100:.1f}%**。",
+    ]
+    if pad_e < 0.75:
+        lines.append(
+            "- 🟡 **变长 Prompt 左填充浪费明显**：建议后续演进引入 "
+            "**FlashAttention-Varlen / Ragged Prefill** 消除无效 Padding 计算。"
+        )
+    lines.append("")
+
+    pf_p95 = sched.prefill_ms_p95.median if sched.prefill_ms_p95 is not None else 0.0
+    pf_text = (
+        f"**Prefill 延迟**：P50 = `{sched.prefill_ms_p50.median:.1f} ms`，"
+        f"P95 = `{pf_p95:.1f} ms`；"
+        if sched.prefill_ms_p50 is not None
+        else ""
+    )
+    lines.extend(
+        [
+            "### 2. 请求排队与尾延迟诊断（P50 vs P95）",
+            f"- 🔹 **排队延迟**：P50 = `{sched.queue_ms_p50.median:.1f} ms`，"
+            f"P95 = `{sched.queue_ms_p95.median:.1f} ms`；"
+            f"{pf_text}**TTFT**：P50 = `{sched.ttft_ms_p50.median:.1f} ms`，"
+            f"P95 = `{sched.ttft_ms_p95.median:.1f} ms`。",
+            f"- 🔹 **Decode 步间延迟（ITL）**：P50 = `{itl_p50:.2f} ms`，"
+            f"P95 = `{itl_p95:.2f} ms`，Max = `{itl_max:.2f} ms`。",
+        ]
+    )
+
+    if sched.max_consecutive_prefill_steps is not None:
+        num_prefill = sched.num_prefill_steps.median if sched.num_prefill_steps else 0.0
+        num_decode = sched.num_decode_steps.median if sched.num_decode_steps else 0.0
+        num_mixed = sched.num_mixed_steps.median if sched.num_mixed_steps else 0.0
+        mixed_text = f" / Mixed `{num_mixed:.0f}` 步" if num_mixed > 0 else ""
+        num_oversize = (
+            sched.num_oversize_prefill_steps.median
+            if sched.num_oversize_prefill_steps
+            else 0.0
+        )
+        lines.append(
+            f"- 🔹 **迭代调度步数**：Prefill `{num_prefill:.0f}` 步 / "
+            f"Decode `{num_decode:.0f}` 步{mixed_text}，"
+            f"最长连续 Prefill `{sched.max_consecutive_prefill_steps.median:.0f}` 步，"
+            f"oversize prefill `{num_oversize:.0f}` 次。"
+        )
+
+    if (
+        sched.max_prefill_step_tokens is not None
+        and sched.max_prefill_step_ms is not None
+    ):
+        num_chunks = sched.num_prefill_chunks.median if sched.num_prefill_chunks else 0.0
+        lines.append(
+            f"- 🔹 **Prefill 步规模**：共 `{num_chunks:.0f}` 个 Prompt chunk，"
+            f"单步最大 padded token `{sched.max_prefill_step_tokens.median:.0f}`，"
+            f"最长 Prefill 步 `{sched.max_prefill_step_ms.median:.2f} ms`（在途 Decode 的阻塞上界）。"
+        )
+
+    if itl_max > itl_p50 * 1.4:
+        lines.append(
+            "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："
+            f"建议引入 {_resolve_itl_spike_advice(sched_case.engine_config)}"
+        )
+    lines.append("")
+
+    lines.extend(
+        [
+            "### 3. 显存足迹与 KV Cache 管理诊断",
+            f"- 🔹 **峰值活跃 KV Cache 为 {kv_mb:.1f} MiB**，"
+            f"动态显存峰值增量为 **{mem.dynamic_peak_mb:.1f} MiB**，"
+            f"Allocator 预留碎片为 **{mem.fragmentation_mb:.1f} MiB**，"
+            f"Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**。",
+            f"- 👉 **下一步核心演进方向**：{_resolve_scheduler_roadmap(target_rec, sched_case)}",
+            "",
+        ]
+    )
+    return lines
+
+
+def _resolve_itl_spike_advice(engine_config: str) -> str:
+    if "ragged-batch" in engine_config:
+        return (
+            "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，并结合 **CUDA Graph** "
+            "压低纯 Decode 步发射底噪。"
+        )
+    if "chunked-prefill" in engine_config:
+        return (
+            "**Ragged Batch 统一混批策略**（`--batching-policy ragged-batch`，解除 P/D 相位互斥，"
+            "在单步内与在途 Decode 混批执行），或调小 `token_budget`。"
+        )
+    if "token-budget" in engine_config:
+        return (
+            "**Chunked Prefill 组批策略**（`--batching-policy chunked-prefill`，需 paged-kv-cache），"
+            "将长 Prompt 切成 chunk 与 Decode 交织执行（软预算下 oversize prefill 仍会整段阻塞）。"
+        )
+    return (
+        "**token-budget 组批策略**（`--batching-policy token-budget`）限制单次 Prefill 规模并启用 "
+        "decode protection，再演进到 **Chunked Prefill**（`--batching-policy chunked-prefill`）。"
+    )
+
+
+def _resolve_scheduler_roadmap(
+    target_rec: SchedulerBenchmarkRecord,
+    sched_case: SchedulerCaseRecord,
+) -> str:
+    engine_cfg_lower = sched_case.engine_config.lower()
+    feature_lower = (target_rec.release_feature or "").lower()
+
+    has_ragged_batch = "ragged-batch" in engine_cfg_lower or "ragged" in feature_lower
+    has_varlen_attention = "varlen" in feature_lower
+    has_flash_attention = "flash-attention" in engine_cfg_lower
+    has_prefix_caching = "prefix_caching" in engine_cfg_lower or bool(
+        sched_case.paged_cache_config and sched_case.paged_cache_config.prefix_caching
+    )
+    is_paged = "paged" in engine_cfg_lower or "paged" in feature_lower
+
+    if has_ragged_batch:
+        return (
+            "引入 **CUDA Graph（捕获 Decode 与分桶 MIXED 步以消除主机侧 Kernel Launch 墙）**、"
+            "**Split-KV Scratchpad 复用** 与 **Preemption / Watermark 容量治理**，"
+            "将单步发射底噪压低后进一步释放 Ragged Batch 的端到端吞吐与流式延迟上限。"
+        )
+    if has_varlen_attention:
+        return (
+            "引入 **CUDA Graph（捕获 Decode 步以消除主机侧 Kernel Launch 墙）**、"
+            "**P+D 混批（Unified Token-Budget 调度）** 与 **Split-KV Scratchpad 复用**，"
+            "进一步压缩小模型 Decode 步底噪并释放 Paged Varlen 引擎的端到端吞吐上限。"
+        )
+    if has_flash_attention:
+        return (
+            "引入 **FlashAttention-Varlen（变长无 Padding 前向与 P/D 混批）** 与 "
+            "**融合 Paged / Split-KV Attention Kernel**，"
+            "按 block table 直接寻址 physical block pool，消除变长 Padding 计算与 Paged Decode 跨层 gather 拷贝开销。"
+        )
+    if has_prefix_caching:
+        return (
+            "引入 **FlashAttention / SDPA 算子融合** 与 **融合 Paged Attention Kernel**，"
+            "消除 Prefill 阶段的二次方 Attention 显存占用与跨层 gather 拷贝开销。"
+        )
+    if is_paged:
+        return (
+            "引入 **Prefix Cache（前缀缓存与物理块复用）** 与 **融合 Paged Attention Kernel**，"
+            "按物理 Block 按需复用长 Prompt 并消除 Prefill 阶段的高峰值激活与跨层 gather 拷贝开销。"
+        )
+    return (
+        "引入 **Paged KV Cache（分页键值缓存）** 与 **Prefix Cache**，"
+        "按固定大小物理 Block 按需分配与复用，彻底消除按最长序列预分配的显存碎片与稠密 batch slot 搬移。"
+    )
+
+
+def _format_lockstep_guidance(
+    target_rec: LockstepBenchmarkRecord,
+    lockstep_case: LockstepCaseRecord,
+) -> list[str]:
+    breakdown = lockstep_case.op_latency_breakdown
+    if not (isinstance(breakdown, dict) and breakdown.get("time_share_by_module")):
+        return [
+            f"> 提示：当前版本 `{resolve_record_label(target_rec)}` 中未包含详细的算子剖析采样数据。"
+            "使用 `mini-infra bench lockstep case --profiling-mode dedicated-pass` 重跑可获取完整算子诊断。"
+        ]
+
+    by_mod = breakdown.get("time_share_by_module", {})
+    by_cat = breakdown.get("time_share_by_kernel_category", {})
+    eff = lockstep_case.efficiency
+    mem = lockstep_case.memory
+    busy = (
+        lockstep_case.gpu_time_ratio.median
+        if lockstep_case.gpu_time_ratio is not None
+        else 1.0
+    )
+
+    lines = [
+        f"基于当前版本 `{resolve_record_label(target_rec)}`"
+        f"（`prompt={lockstep_case.prompt_len}`）下的基准测量与 profiling 结果，诊断如下：\n",
+        "### 1. 架构模块瓶颈诊断（改哪里？）",
+    ]
+
+    attn_share = float(by_mod.get("attention_block", 0.0))
+    norm_share = float(by_mod.get("norm", 0.0))
+    mlp_share = float(by_mod.get("mlp_block", 0.0))
     if attn_share >= 0.25:
         lines.append(
             f"- 🔴 **Attention 模块耗时占比最高（{attn_share * 100:.1f}%）**：\n"
@@ -342,22 +433,28 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
     if not (attn_share >= 0.25 or norm_share > 0.08 or mlp_share > 0.15):
         top_mod = max(by_mod.items(), key=lambda kv: kv[1])[0] if by_mod else "unknown"
         lines.append(
-            f"- 🔹 当前耗时最高的架构模块为 `{top_mod}`（占比 {by_mod.get(top_mod, 0) * 100:.1f}%）。"
+            f"- 🔹 当前耗时最高的架构模块为 `{top_mod}`"
+            f"（占比 {float(by_mod.get(top_mod, 0.0)) * 100:.1f}%）。"
         )
     lines.append("")
 
-    gemm_share = by_cat.get("gemm", 0.0)
-    elem_mem_share = by_cat.get("elementwise", 0.0) + by_cat.get("memory", 0.0)
-    lines.append("### 2. 算子类型与访存诊断（怎么改？）")
-    lines.append(
-        f"- 🔹 **GEMM 矩阵乘占 {gemm_share * 100:.1f}%**，**Elementwise + Memory 搬运占 {elem_mem_share * 100:.1f}%**。"
+    gemm_share = float(by_cat.get("gemm", 0.0))
+    elem_mem_share = float(by_cat.get("elementwise", 0.0)) + float(
+        by_cat.get("memory", 0.0)
     )
-    lines.append("")
-
-    mbu = eff.get("decode_mbu")
-    lines.append("### 3. 硬件物理天花板差距")
-    if mbu is not None:
-        lines.append(f"- 🔹 **Decode MBU（显存带宽利用率）为 {mbu * 100:.1f}%**。")
+    lines.extend(
+        [
+            "### 2. 算子类型与访存诊断（怎么改？）",
+            f"- 🔹 **GEMM 矩阵乘占 {gemm_share * 100:.1f}%**，"
+            f"**Elementwise + Memory 搬运占 {elem_mem_share * 100:.1f}%**。",
+            "",
+            "### 3. 硬件物理天花板差距",
+        ]
+    )
+    if eff is not None and eff.decode_mbu is not None:
+        lines.append(
+            f"- 🔹 **Decode MBU（显存带宽利用率）为 {eff.decode_mbu * 100:.1f}%**。"
+        )
     if busy < 0.90:
         lines.append(
             f"- 🔹 **GPU 忙碌比例为 {busy * 100:.1f}%**：建议引入 CUDA Graph 消除 CPU 发射开销。"
@@ -366,32 +463,35 @@ def generate_optimization_guidance(target_rec: RecordInput) -> str:
         lines.append(
             f"- 🔹 **GPU 忙碌比例达到 {busy * 100:.1f}%**：瓶颈主要在 GPU 端计算与访存。"
         )
-    lines.append("")
-
-    frag = mem.get("fragmentation_mb", 0.0)
-    dyn = mem.get("dynamic_peak_mb", 0.0)
-    lines.append("### 4. 显存足迹与碎片诊断")
-    lines.append(
-        f"- 🔹 纯动态增量为 **{dyn:.1f} MiB**，Allocator 碎片与预留为 **{frag:.1f} MiB**。"
+    lines.extend(
+        [
+            "",
+            "### 4. 显存足迹与碎片诊断",
+            f"- 🔹 纯动态增量为 **{mem.dynamic_peak_mb:.1f} MiB**，"
+            f"Allocator 碎片与预留为 **{mem.fragmentation_mb:.1f} MiB**。",
+            "",
+        ]
     )
-    lines.append("")
 
-    top_kernels = ob.get("top_kernels", [])
+    top_kernels = breakdown.get("top_kernels", [])
     if top_kernels:
-        lines.append("### 5. 当前 Top 8 热点 Kernel 明细")
-        lines.append(
-            "| 序号 | Kernel 名称 | 类别 | CUDA 耗时 (ms) | 耗时占比 | 调用次数 |"
+        lines.extend(
+            [
+                "### 5. 当前 Top 8 热点 Kernel 明细",
+                "| 序号 | Kernel 名称 | 类别 | CUDA 耗时 (ms) | 耗时占比 | 调用次数 |",
+                "| :-: | :--- | :-: | :-: | :-: | :-: |",
+            ]
         )
-        lines.append("| :-: | :--- | :-: | :-: | :-: | :-: |")
-        for rank, k in enumerate(top_kernels[:8], 1):
-            k_name = k["name"][:40]
+        for rank_number, kernel in enumerate(top_kernels[:8], 1):
+            k_name = str(kernel["name"])[:40]
             lines.append(
-                f"| {rank} | `{k_name}` | {k['category']} | {k['cuda_ms']:.2f} | "
-                f"{k['share'] * 100:.1f}% | {k['calls']} |"
+                f"| {rank_number} | `{k_name}` | {kernel['category']} | "
+                f"{float(kernel['cuda_ms']):.2f} | {float(kernel['share']) * 100:.1f}% | "
+                f"{kernel['calls']} |"
             )
         lines.append("")
 
-    return "\n".join(lines)
+    return lines
 
 
 __all__ = [

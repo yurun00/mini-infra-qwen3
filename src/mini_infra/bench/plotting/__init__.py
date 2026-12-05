@@ -1,4 +1,4 @@
-"""Benchmark 可视化与图表分析模块。"""
+"""Benchmark 可视化与图表分析模块对外门面。"""
 
 from mini_infra.bench.plotting.compare import (
     generate_comparison_table,
@@ -14,11 +14,14 @@ from mini_infra.bench.plotting.report import (
     markdown_table,
 )
 from mini_infra.bench.plotting.tidy import (
-    LOCKSTEP_ONLY_PLOT_SPECS,
     SCHEDULER_ONLY_PLOT_SPECS,
     SHARED_PLOT_SPECS,
+    BenchmarkRecord,
+    CaseRecord,
     MetricPlotSpec,
-    extract_primary_case_dict,
+    RecordInput,
+    extract_primary_case,
+    extract_version_and_tag,
     records_to_wide_df,
     resolve_plot_specs,
     resolve_record_label,
@@ -26,11 +29,14 @@ from mini_infra.bench.plotting.tidy import (
 )
 
 __all__ = [
-    "LOCKSTEP_ONLY_PLOT_SPECS",
+    "BenchmarkRecord",
+    "CaseRecord",
     "MetricPlotSpec",
+    "RecordInput",
     "SCHEDULER_ONLY_PLOT_SPECS",
     "SHARED_PLOT_SPECS",
-    "extract_primary_case_dict",
+    "extract_primary_case",
+    "extract_version_and_tag",
     "generate_comparison_table",
     "generate_optimization_guidance",
     "load_results",

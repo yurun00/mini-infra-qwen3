@@ -19,9 +19,10 @@ from mini_infra.bench.plotting.report import (
     markdown_table,
 )
 from mini_infra.bench.plotting.tidy import (
-    LOCKSTEP_ONLY_PLOT_SPECS,
     SCHEDULER_ONLY_PLOT_SPECS,
     SHARED_PLOT_SPECS,
+    extract_primary_case,
+    extract_version_and_tag,
     records_to_wide_df,
     resolve_plot_specs,
     resolve_record_label,
@@ -29,7 +30,9 @@ from mini_infra.bench.plotting.tidy import (
 )
 from mini_infra.bench.result import (
     LockstepBenchmarkRecord,
+    LockstepCaseRecord,
     SchedulerBenchmarkRecord,
+    SchedulerCaseRecord,
     load_benchmark_record,
     validate_benchmark_record,
 )
@@ -207,11 +210,12 @@ def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
     )
     assert isinstance(sched_rec_1, SchedulerBenchmarkRecord)
 
-    # 1. 纯 Lockstep：包含 SHARED + LOCKSTEP_ONLY (含 tpot_ms)，默认均为 line
+    # 1. 纯 Lockstep：包含 SHARED_PLOT_SPECS（含 tpot_ms），且 extract_primary_case 返回强类型记录
     lockstep_specs = resolve_plot_specs([lockstep_rec])
-    assert lockstep_specs == [*SHARED_PLOT_SPECS, *LOCKSTEP_ONLY_PLOT_SPECS]
+    assert lockstep_specs == list(SHARED_PLOT_SPECS)
     assert any(s.metric_key == "tpot_ms" for s in lockstep_specs)
-    assert all(s.chart_kind == "line" for s in lockstep_specs)
+    assert isinstance(extract_primary_case(lockstep_rec), LockstepCaseRecord)
+    assert isinstance(extract_primary_case(sched_rec_1), SchedulerCaseRecord)
 
     # 2. 纯 Scheduler：包含 SHARED + SCHEDULER_ONLY (含对齐后的 tpot_ms，以及 itl_ms_p95 / makespan_ms 等)
     sched_specs = resolve_plot_specs([sched_rec_1, sched_rec_2])
@@ -543,8 +547,6 @@ def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
     import matplotlib.pyplot as plt
     from matplotlib.table import Table
 
-    from mini_infra.bench.plotting.history import _extract_version_and_tag
-
     captured_figs = []
     orig_close = plt.close
     monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
@@ -565,8 +567,8 @@ def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
                 validate_benchmark_record(rec_dict, require_single_case=True)
             )
 
-        assert _extract_version_and_tag(records_raw[0]) == ("baseline", "feature-0*")
-        assert _extract_version_and_tag(records_raw[1]) == ("v0.1.0", "feature-1")
+        assert extract_version_and_tag(records_raw[0]) == ("baseline", "feature-0*")
+        assert extract_version_and_tag(records_raw[1]) == ("v0.1.0", "feature-1")
 
         out_png = tmp_path / "evo_legend.png"
         plot_evolution_and_scaling(records_raw, records_raw[0], out_png)

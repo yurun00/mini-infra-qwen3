@@ -1,27 +1,83 @@
-"""Benchmark 结果 Pandas 宽表与 Tidy Data 转换及跨边界声明式绘图配置（tidy.py）。"""
+"""Benchmark 结果规约层：单次边界校验、主 Case 提取、指标规格与 Pandas 宽/长表转换。"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, overload
 
 import pandas as pd
 
 from mini_infra.bench.format import format_lengths
 from mini_infra.bench.result import (
     LockstepBenchmarkRecord,
+    LockstepCaseRecord,
     SchedulerBenchmarkRecord,
+    SchedulerCaseRecord,
     validate_benchmark_record,
+)
+
+BenchmarkRecord = LockstepBenchmarkRecord | SchedulerBenchmarkRecord
+CaseRecord = LockstepCaseRecord | SchedulerCaseRecord
+RecordInput = BenchmarkRecord | dict[str, Any]
+
+_STAT_SUFFIXES: tuple[str, ...] = (
+    "median",
+    "mean",
+    "std",
+    "min",
+    "p90",
+    "p95",
+    "p99",
+    "max",
+)
+
+_CROSS_BOUNDARY_ALIGNMENTS: tuple[tuple[str, str, str], ...] = (
+    ("ttft_ms", "lockstep.ttft_ms", "schedule.ttft_ms_p50"),
+    ("tpot_ms", "lockstep.tpot_ms", "schedule.itl_ms_p50"),
+)
+
+_SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
+    "makespan_ms",
+    "busy_ms",
+    "cache_management_ms",
+    "cache_management_fraction",
+    "scheduler_ms",
+    "queue_ms_p50",
+    "queue_ms_p95",
+    "prefill_ms_p50",
+    "prefill_ms_p95",
+    "ttft_ms_p50",
+    "ttft_ms_p95",
+    "end_to_end_ms_p50",
+    "end_to_end_ms_p95",
+    "itl_ms_p50",
+    "itl_ms_p95",
+    "itl_ms_max",
+    # 迭代调度步数与分块指标：旧记录缺失时列为 NaN，由 wide_to_tidy_df 自动过滤
+    "num_prefill_steps",
+    "num_decode_steps",
+    "num_mixed_steps",
+    "max_consecutive_prefill_steps",
+    "num_oversize_prefill_steps",
+    "num_prefill_chunks",
+    "max_prefill_step_tokens",
+    "max_prefill_step_ms",
+    "num_computed_prompt_tokens",
+)
+
+_PACKING_PROMOTED_KEYS: tuple[str, ...] = (
+    "padding_efficiency",
+    "slot_utilization",
+    "running_capacity_utilization",
 )
 
 
 @dataclass(frozen=True)
 class MetricPlotSpec:
-    """单个绘图子图的声明式指标规格。"""
+    """单个演化/对比子图的声明式指标规格。"""
 
     metric_key: str  # 宽表中的统一指标前缀，如 "ttft_ms", "tpot_ms", "itl_ms_p95"
-    title: str  # 子图标题
-    ylabel: str  # Y 轴标签
-    chart_kind: Literal["line", "bar"] = "line"  # 默认使用折线图
+    title: str
+    ylabel: str
     scale: float = 1.0  # 数值缩放系数（如利用率 * 100 转为百分比）
 
 
@@ -54,10 +110,7 @@ SHARED_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
     ),
 )
 
-# 2. Lockstep 专属指标（仅当待比较记录全部为 lockstep 时显示）
-LOCKSTEP_ONLY_PLOT_SPECS: tuple[MetricPlotSpec, ...] = ()
-
-# 3. Scheduler 专属指标（仅当待比较记录全部为 scheduler 时显示）
+# 2. Scheduler 专属指标（仅当待比较记录全部为 scheduler 时显示）
 SCHEDULER_ONLY_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
     MetricPlotSpec("makespan_ms", "Schedule Makespan (ms)", "Makespan (ms)"),
     MetricPlotSpec("queue_ms_p95", "Queue Latency P95 (ms)", "Queue P95 (ms)"),
@@ -79,249 +132,107 @@ SCHEDULER_ONLY_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
 )
 
 
-def resolve_record_label(
-    rec: LockstepBenchmarkRecord | SchedulerBenchmarkRecord | dict[str, Any],
-    custom: str | None = None,
-) -> str:
-    """提取对齐显示的模式/版本标签。"""
+def resolve_record_label(rec: RecordInput, custom: str | None = None) -> str:
+    """提取完整展示标签（如 `v0.4.0 (continuous batching)*`）。"""
     if custom:
         return custom
     validated = validate_benchmark_record(rec)
     tag = validated.tag or ""
     feat = validated.release_feature
     engine_config = validated.engine_config or ""
-    dirty = "*" if validated.git.get("dirty") else ""
+    dirty_mark = "*" if validated.git.get("dirty") else ""
     if feat:
-        return f"{tag} ({feat}){dirty}"
+        return f"{tag} ({feat}){dirty_mark}"
     if engine_config and tag and engine_config != tag:
-        return f"{engine_config} ({tag}){dirty}"
-    return f"{engine_config or tag or 'unknown'}{dirty}"
+        return f"{engine_config} ({tag}){dirty_mark}"
+    return f"{engine_config or tag or 'unknown'}{dirty_mark}"
 
 
-def resolve_plot_specs(
-    records: Sequence[
-        LockstepBenchmarkRecord | SchedulerBenchmarkRecord | dict[str, Any]
-    ],
-) -> list[MetricPlotSpec]:
-    """根据待比较记录的 engine 集合，动态解析应绘制的指标面板：
+def extract_version_and_tag(rec: BenchmarkRecord) -> tuple[str, str]:
+    """拆分简短版本号与对应的特性 Tag 说明（供演化图横轴与图例面板使用）。"""
+    version = rec.tag or rec.engine_config or "unknown"
+    dirty_mark = "*" if rec.git.get("dirty") else ""
+    if rec.release_feature:
+        return version, f"{rec.release_feature}{dirty_mark}"
+    if rec.engine_config and rec.engine_config != version:
+        return version, f"{rec.engine_config}{dirty_mark}"
+    return version, f"—{dirty_mark}" if dirty_mark else "—"
 
-    - 全为 lockstep：SHARED_PLOT_SPECS + LOCKSTEP_ONLY_PLOT_SPECS（含 tpot_ms）
-    - 全为 scheduler：SHARED_PLOT_SPECS + SCHEDULER_ONLY_PLOT_SPECS（含 makespan/queue/itl 等）
-    - 跨越 lockstep <-> scheduler 边界：仅返回 SHARED_PLOT_SPECS（自动隐藏不可跨边界的专属子图）
+
+@overload
+def extract_primary_case(rec: SchedulerBenchmarkRecord) -> SchedulerCaseRecord: ...
+
+
+@overload
+def extract_primary_case(rec: LockstepBenchmarkRecord) -> LockstepCaseRecord: ...
+
+
+def extract_primary_case(rec: BenchmarkRecord) -> CaseRecord:
+    """选取代表性单点剖析 Case：优先含算子剖析数据的 Case，其次优先 medium 规模。"""
+    if isinstance(rec, LockstepBenchmarkRecord):
+        for case_obj in rec.cases:
+            if case_obj.op_latency_breakdown is not None:
+                return case_obj
+    for case_obj in rec.cases:
+        if case_obj.scale == "medium":
+            return case_obj
+    return rec.cases[len(rec.cases) // 2]
+
+
+def resolve_plot_specs(records: Sequence[RecordInput]) -> list[MetricPlotSpec]:
+    """根据记录集合的 engine 类型解析应绘制的指标面板：
+
+    - 全为 scheduler：SHARED_PLOT_SPECS + SCHEDULER_ONLY_PLOT_SPECS
+    - 全为 lockstep 或跨 lockstep <-> scheduler 边界：SHARED_PLOT_SPECS
     """
     validated = [validate_benchmark_record(r, require_single_case=True) for r in records]
     engines = {r.engine for r in validated}
-    if engines == {"lockstep"}:
-        return [*SHARED_PLOT_SPECS, *LOCKSTEP_ONLY_PLOT_SPECS]
     if engines == {"scheduler"}:
         return [*SHARED_PLOT_SPECS, *SCHEDULER_ONLY_PLOT_SPECS]
     return list(SHARED_PLOT_SPECS)
 
 
 def records_to_wide_df(
-    records: Sequence[
-        LockstepBenchmarkRecord | SchedulerBenchmarkRecord | dict[str, Any]
-    ],
+    records: Sequence[RecordInput],
     labels: Sequence[str | None] | None = None,
 ) -> pd.DataFrame:
-    """将多个单 Case BenchmarkRecord 通过 pd.json_normalize 转换为对齐的 Pandas 宽表。
-
-    强制校验每个输入记录只包含 1 个 case (require_single_case=True)。
-    自动将 Lockstep 的 ttft_ms 与 Scheduler 的 schedule.ttft_ms_p50 对齐至统一的 ttft_ms.* 列。
-    """
+    """将多个单 Case BenchmarkRecord 转换为跨引擎对齐的 Pandas 宽表。"""
     validated = [validate_benchmark_record(r, require_single_case=True) for r in records]
     if not validated:
         return pd.DataFrame()
 
     resolved_labels = [
-        resolve_record_label(rec, labels[i] if labels and i < len(labels) else None)
-        for i, rec in enumerate(validated)
+        resolve_record_label(
+            rec, labels[rec_idx] if labels and rec_idx < len(labels) else None
+        )
+        for rec_idx, rec in enumerate(validated)
     ]
 
-    case_dicts: list[dict[str, Any]] = []
+    case_rows: list[dict[str, Any]] = []
     order_idx = 0
-    for release_idx, (rec, lbl) in enumerate(zip(validated, resolved_labels)):
+    for release_idx, (rec, label) in enumerate(zip(validated, resolved_labels)):
         for case_obj in rec.cases:
-            c_dict = case_obj.to_dict()
-            # "order_idx" / "release_idx" 是绘图端冻结的列名契约（规则 §七），改名需同步 history.py 读取点。
-            c_dict["order_idx"] = order_idx
-            c_dict["release_idx"] = release_idx
-            order_idx += 1
-            c_dict["label"] = lbl
-            c_dict["tag"] = rec.tag
-            c_dict["scale"] = c_dict.get("scale") or "medium"
-            c_dict["seed"] = c_dict.get("seed")
-            c_dict["engine"] = rec.engine
-            c_dict["commit"] = rec.git.get("commit", "n/a")
-            c_dict["gpu"] = rec.env.get("gpu", "Unknown GPU")
-            c_dict["prompt_len_str"] = format_lengths(c_dict["prompt_len"])
-            c_dict["max_new_tokens_str"] = format_lengths(c_dict["max_new_tokens"])
-            c_dict["workload_desc"] = (
-                f"scale={c_dict['scale']}, reqs={c_dict['num_total_requests']}, "
-                f"prompt={c_dict['prompt_len_str']}, out={c_dict['max_new_tokens_str']}"
+            case_rows.append(
+                _build_case_row_dict(
+                    rec,
+                    case_obj,
+                    order_idx=order_idx,
+                    release_idx=release_idx,
+                    label=label,
+                )
             )
-            corr = rec.correctness
-            if isinstance(corr, dict) and "passed" in corr:
-                c_dict["correctness_passed"] = corr.get("passed")
-                c_dict["correctness_match_ratio"] = corr.get("match_ratio")
-            elif isinstance(corr, dict):
-                sub_passes = [
-                    v.get("passed") for v in corr.values() if isinstance(v, dict)
-                ]
-                sub_ratios = [
-                    v.get("match_ratio")
-                    for v in corr.values()
-                    if isinstance(v, dict) and v.get("match_ratio") is not None
-                ]
-                c_dict["correctness_passed"] = all(sub_passes) if sub_passes else None
-                c_dict["correctness_match_ratio"] = (
-                    min(sub_ratios) if sub_ratios else None
-                )
-            else:
-                c_dict["correctness_passed"] = None
-                c_dict["correctness_match_ratio"] = None
-            case_dicts.append(c_dict)
+            order_idx += 1
 
-    wide_df = pd.json_normalize(case_dicts)
-    extra_cols: dict[str, Any] = {}
-
-    # 1. 跨边界对齐：
-    #    - Lockstep 的 lockstep.ttft_ms <-> Scheduler 的 schedule.ttft_ms_p50 -> ttft_ms.*
-    #    - Lockstep 的 lockstep.tpot_ms <-> Scheduler 的 schedule.itl_ms_p50  -> tpot_ms.*
-    for target_prefix, lock_prefix, sched_prefix in (
-        ("ttft_ms", "lockstep.ttft_ms", "schedule.ttft_ms_p50"),
-        ("tpot_ms", "lockstep.tpot_ms", "schedule.itl_ms_p50"),
-    ):
-        for stat in (
-            "median",
-            "mean",
-            "std",
-            "min",
-            "p90",
-            "p95",
-            "p99",
-            "max",
-        ):
-            target_col = f"{target_prefix}.{stat}"
-            lock_col = f"{lock_prefix}.{stat}"
-            sched_col = f"{sched_prefix}.{stat}"
-            if lock_col in wide_df.columns and sched_col in wide_df.columns:
-                extra_cols[target_col] = wide_df[lock_col].combine_first(
-                    wide_df[sched_col]
-                )
-            elif lock_col in wide_df.columns:
-                extra_cols[target_col] = wide_df[lock_col]
-            elif sched_col in wide_df.columns:
-                extra_cols[target_col] = wide_df[sched_col]
-
-    # 2. 将 Scheduler 专属 schedule.<metric>.* 提升至顶层 <metric>.* 供 MetricPlotSpec 统一索引
-    sched_exclusive_keys = (
-        "makespan_ms",
-        "busy_ms",
-        "cache_management_ms",
-        "cache_management_fraction",
-        "scheduler_ms",
-        "queue_ms_p50",
-        "queue_ms_p95",
-        "prefill_ms_p50",
-        "prefill_ms_p95",
-        "ttft_ms_p50",
-        "ttft_ms_p95",
-        "end_to_end_ms_p50",
-        "end_to_end_ms_p95",
-        "itl_ms_p50",
-        "itl_ms_p95",
-        "itl_ms_max",
-        # 迭代调度步数类指标：历史记录缺失时对应列不存在或为 NaN，由 wide_to_tidy_df 的 dropna 过滤
-        "num_prefill_steps",
-        "num_decode_steps",
-        "num_mixed_steps",
-        "max_consecutive_prefill_steps",
-        "num_oversize_prefill_steps",
-        "num_prefill_chunks",
-        "max_prefill_step_tokens",
-        "max_prefill_step_ms",
-        "num_computed_prompt_tokens",
-    )
-    for key in sched_exclusive_keys:
-        for stat in (
-            "median",
-            "mean",
-            "std",
-            "min",
-            "p90",
-            "p95",
-            "p99",
-            "max",
-        ):
-            src = f"schedule.{key}.{stat}"
-            dst = f"{key}.{stat}"
-            if src in wide_df.columns:
-                extra_cols[dst] = wide_df[src]
-
-    # 3. 将 packing.<metric>.* 提升至顶层 <metric>.* 供 MetricPlotSpec 统一索引
-    for key in (
-        "padding_efficiency",
-        "slot_utilization",
-        "running_capacity_utilization",
-    ):
-        for stat in (
-            "median",
-            "mean",
-            "std",
-            "min",
-            "p90",
-            "p95",
-            "p99",
-            "max",
-        ):
-            src = f"packing.{key}.{stat}"
-            dst = f"{key}.{stat}"
-            if src in wide_df.columns:
-                extra_cols[dst] = wide_df[src]
-
-    # 4. 统一标量/分布混合指标：peak_allocated_mb、peak_live_kv_cache_mb
-    # 与无 packing 单请求记录的 slot_utilization 默认回退
-    if "memory.peak_allocated_mb" in wide_df.columns:
-        extra_cols["peak_allocated_mb.median"] = wide_df["memory.peak_allocated_mb"]
-        extra_cols["peak_allocated_mb.std"] = 0.0
-
-    if "memory.kv_cache.peak_live_kv_cache_mb" in wide_df.columns:
-        extra_cols["peak_live_kv_cache_mb.median"] = wide_df[
-            "memory.kv_cache.peak_live_kv_cache_mb"
-        ]
-        extra_cols["peak_live_kv_cache_mb.std"] = 0.0
-
-    if "slot_utilization.median" in extra_cols:
-        extra_cols["slot_utilization.median"] = extra_cols[
-            "slot_utilization.median"
-        ].fillna(1.0)
-    else:
-        extra_cols["slot_utilization.median"] = pd.Series(
-            1.0, index=wide_df.index, dtype=float
-        )
-    if "slot_utilization.std" in extra_cols:
-        extra_cols["slot_utilization.std"] = extra_cols["slot_utilization.std"].fillna(
-            0.0
-        )
-    else:
-        extra_cols["slot_utilization.std"] = pd.Series(
-            0.0, index=wide_df.index, dtype=float
-        )
-
-    if extra_cols:
-        wide_df = pd.concat(
-            [wide_df, pd.DataFrame(extra_cols, index=wide_df.index)], axis=1
-        )
-
-    return wide_df
+    wide_df = pd.json_normalize(case_rows)
+    promoted_cols = _promote_metric_columns(wide_df)
+    return pd.concat([wide_df, pd.DataFrame(promoted_cols, index=wide_df.index)], axis=1)
 
 
 def wide_to_tidy_df(
     wide_df: pd.DataFrame,
     specs: Sequence[MetricPlotSpec],
 ) -> pd.DataFrame:
-    """利用 DataFrame.melt 将宽表按指定的 MetricPlotSpec 列表转换为 Seaborn 消费的 Tidy 长表。"""
+    """将宽表按指定的 MetricPlotSpec 列表转换为 Tidy 长表。"""
     if wide_df.empty or not specs:
         return pd.DataFrame()
 
@@ -373,30 +284,126 @@ def wide_to_tidy_df(
     tidy["std"] = tidy["std"] * tidy["unit_scale"]
     tidy["title"] = tidy["metric_key"].map(lambda k: spec_by_key[k].title)
     tidy["ylabel"] = tidy["metric_key"].map(lambda k: spec_by_key[k].ylabel)
-    tidy["chart_kind"] = tidy["metric_key"].map(lambda k: spec_by_key[k].chart_kind)
 
     return tidy.dropna(subset=["median"]).reset_index(drop=True)
 
 
-def extract_primary_case_dict(
-    rec: LockstepBenchmarkRecord | SchedulerBenchmarkRecord,
+# ============================================================================
+# 内部辅助函数：单行元数据扁平化与跨引擎指标列提升
+# ============================================================================
+
+
+def _extract_correctness_summary(
+    corr: dict[str, Any],
+) -> tuple[bool | None, float | None]:
+    if "passed" in corr:
+        return corr.get("passed"), corr.get("match_ratio")
+    sub_passes = [v.get("passed") for v in corr.values() if isinstance(v, dict)]
+    sub_ratios = [
+        v.get("match_ratio")
+        for v in corr.values()
+        if isinstance(v, dict) and v.get("match_ratio") is not None
+    ]
+    is_passed = all(sub_passes) if sub_passes else None
+    min_ratio = min(sub_ratios) if sub_ratios else None
+    return is_passed, min_ratio
+
+
+def _build_case_row_dict(
+    rec: BenchmarkRecord,
+    case_obj: CaseRecord,
+    *,
+    order_idx: int,
+    release_idx: int,
+    label: str,
 ) -> dict[str, Any]:
-    """优先选取包含 op_latency_breakdown 的 case（如 small），否则优先选取 medium 规模作为代表性单点剖析对象。"""
-    for c in rec.cases:
-        if getattr(c, "op_latency_breakdown", None) is not None:
-            return c.to_dict()
-    for c in rec.cases:
-        if c.scale == "medium":
-            return c.to_dict()
-    return rec.cases[len(rec.cases) // 2].to_dict()
+    row = case_obj.model_dump(
+        exclude={"repeat_samples", "sample_event_trace"},
+        exclude_none=True,
+    )
+    # "order_idx" / "release_idx" 是绘图端冻结的列名契约（规则 §七），下游模块直接读取。
+    row["order_idx"] = order_idx
+    row["release_idx"] = release_idx
+    row["label"] = label
+    row["tag"] = rec.tag
+    row["scale"] = case_obj.scale or "medium"
+    row["seed"] = case_obj.seed
+    row["engine"] = rec.engine
+    row["commit"] = rec.git.get("commit", "n/a")
+    row["gpu"] = rec.env.get("gpu", "Unknown GPU")
+    row["prompt_len_str"] = format_lengths(case_obj.prompt_len)
+    row["max_new_tokens_str"] = format_lengths(case_obj.max_new_tokens)
+    row["workload_desc"] = (
+        f"scale={row['scale']}, reqs={case_obj.num_total_requests}, "
+        f"prompt={row['prompt_len_str']}, out={row['max_new_tokens_str']}"
+    )
+    corr_passed, corr_ratio = _extract_correctness_summary(rec.correctness)
+    row["correctness_passed"] = corr_passed
+    row["correctness_match_ratio"] = corr_ratio
+    return row
+
+
+def _promote_metric_columns(wide_df: pd.DataFrame) -> dict[str, Any]:
+    extra_cols: dict[str, Any] = {}
+
+    # 1. 跨边界共享指标对齐（Lockstep <-> Scheduler）
+    for target_prefix, lock_prefix, sched_prefix in _CROSS_BOUNDARY_ALIGNMENTS:
+        for stat in _STAT_SUFFIXES:
+            target_col = f"{target_prefix}.{stat}"
+            lock_col = f"{lock_prefix}.{stat}"
+            sched_col = f"{sched_prefix}.{stat}"
+            has_lock = lock_col in wide_df.columns
+            has_sched = sched_col in wide_df.columns
+            if has_lock and has_sched:
+                extra_cols[target_col] = wide_df[lock_col].combine_first(
+                    wide_df[sched_col]
+                )
+            elif has_lock:
+                extra_cols[target_col] = wide_df[lock_col]
+            elif has_sched:
+                extra_cols[target_col] = wide_df[sched_col]
+
+    # 2. 将嵌套的 schedule.* 与 packing.* 提升至顶层供 MetricPlotSpec 统一索引
+    for section, keys in (
+        ("schedule", _SCHEDULER_PROMOTED_KEYS),
+        ("packing", _PACKING_PROMOTED_KEYS),
+    ):
+        for key in keys:
+            for stat in _STAT_SUFFIXES:
+                src_col = f"{section}.{key}.{stat}"
+                if src_col in wide_df.columns:
+                    extra_cols[f"{key}.{stat}"] = wide_df[src_col]
+
+    # 3. 标量显存指标转分布列 & 单请求无 packing 时的 slot_utilization 默认回退
+    for dst_prefix, src_col in (
+        ("peak_allocated_mb", "memory.peak_allocated_mb"),
+        ("peak_live_kv_cache_mb", "memory.kv_cache.peak_live_kv_cache_mb"),
+    ):
+        if src_col in wide_df.columns:
+            extra_cols[f"{dst_prefix}.median"] = wide_df[src_col]
+            extra_cols[f"{dst_prefix}.std"] = 0.0
+
+    for stat, default_val in (("median", 1.0), ("std", 0.0)):
+        col_name = f"slot_utilization.{stat}"
+        if col_name in extra_cols:
+            extra_cols[col_name] = extra_cols[col_name].fillna(default_val)
+        else:
+            extra_cols[col_name] = pd.Series(
+                default_val, index=wide_df.index, dtype=float
+            )
+
+    return extra_cols
 
 
 __all__ = [
-    "LOCKSTEP_ONLY_PLOT_SPECS",
+    "BenchmarkRecord",
+    "CaseRecord",
     "MetricPlotSpec",
+    "RecordInput",
     "SCHEDULER_ONLY_PLOT_SPECS",
     "SHARED_PLOT_SPECS",
-    "extract_primary_case_dict",
+    "extract_primary_case",
+    "extract_version_and_tag",
     "records_to_wide_df",
     "resolve_plot_specs",
     "resolve_record_label",
