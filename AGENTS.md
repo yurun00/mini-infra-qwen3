@@ -69,7 +69,8 @@
 
 | 规范名 | 代码锚点 | 定义 |
 |---|---|---|
-| batch slot | `RequestState.batch_slot_idx`、`RunningQueue.free_batch_slots`、`DenseSlotCache` 首维、`LockstepState` | Dense / Lockstep 路径的请求级常驻并发位：并发容量空间里的一个常驻 batch 行，一个活跃请求独占一个 |
+| batch slot | `RequestState.batch_slot_idx`、`RunningQueue.free_batch_slots`、`InputBatch` 槽位维、`DenseSlotCache` 首维、`LockstepState` | 请求级常驻并发位：并发容量空间 `[0, max_running_requests)` 里的一个常驻槽位，一个活跃请求自入场至退场独占一个 |
+| input batch | `InputBatch`（`worker/input_batch.py`）、`PagedRunner.input_batch` | Paged 路径在 `PagedRunner` 内持久化的有状态输入批次容器：持有按 `batch_slot_idx` 索引的常驻 block table 状态，以及预分配的 CPU pinned memory + 固定基址 GPU 静态 buffer，仅消费 `SchedulerOutput` 增量 diff 原地更新并异步 H2D，为 CUDA Graph 提供恒定显存地址 |
 | slot（physical slot） | `RawAttentionMetadata.slot_mapping` / `AttentionMetadata.slot_mapping`、`physical_block_id * block_size + offset` | Paged 路径的 token 级物理存储位：展平 physical block pool 的行号，本步新 token K/V 的写入地址 |
 | physical block pool | `PagedBlockCache`、`PagedKVPool` | 逐层 `(key_pool, value_pool)` 物理块张量池，布局 `[num_blocks, block_size, H_kv, D]` |
 | free block queue | `FreeKVCacheBlockQueue` | 物理块 ID 的 FIFO 空闲队列；只存整数 ID，不持有显存张量 |
@@ -77,12 +78,12 @@
 | physical block / logical block / null block | `physical_block_id` / 逻辑块号 / `NULL_BLOCK_ID = 0` | 物理块 = 池内实际显存块；逻辑块 = 某请求的第 k 个块；null block = 永不分配、仅用于补齐寻址 |
 | row | `row_idx`（如 `PagedRunner` Prefill 散写行） | 单步前向临时 batch 张量的行号；与 batch slot（常驻并发位）不可混用 |
 | attention metadata | `Qwen3Model.forward` / `DenseQwen3Model.forward` 的 `attn_metadata` / `AttentionMetadata`（`EagerAttentionMetadata` / `FlashAttentionMetadata`） / `DenseAttentionMetadata`（`DenseEagerAttentionMetadata` / `DenseFlashAttentionMetadata`） | 模型前向入口的纯步级 backend 专属注意力元数据（不含 KV 张量数据），均在模型外由配对 builder 构建：现代主干由 `Qwen3Model.forward(attn_metadata=..., attn_backend=..., kv_pools=...)` 承接（定义于 `model/attention/`），模型入口只读 `slot_mapping` 就地写池，其余字段均由配对 backend 的 `forward` 消费；Dense 历史基线由 `model/legacy` 的 `DenseQwen3Model.forward(attn_metadata=..., attn_backend=..., past_key_values=...)` 承接 |
-| raw attention metadata | `RawAttentionMetadata` / `RawDenseAttentionMetadata`、`PagedStepInputs.raw_attn_metadata` | Runner 组装的 backend 无关寻址/掩码原料（现代主干含 `slot_mapping` / `query_start_loc` / `block_tables` / `context_lens` / `max_query_len` / `num_decode_seqs`；Dense 基线含 `attention_mask` / `past_len`），是 attention metadata builder 的唯一输入 |
+| raw attention metadata | `RawAttentionMetadata` / `RawDenseAttentionMetadata`、`ModelInputs.raw_attn_metadata` | Runner 组装的 backend 无关寻址/掩码原料（现代主干含 `slot_mapping` / `query_start_loc` / `block_tables` / `context_lens` / `max_query_len` / `num_decode_seqs`；Dense 基线含 `attention_mask` / `past_len`），是 attention metadata builder 的唯一输入 |
 | attention metadata builder | `AttentionMetadataBuilder` / `DenseAttentionMetadataBuilder` / `get_builder_cls()` / Runner `attn_metadata_builder` | 各专职 Runner（`PagedRunner`、`SlotRunner`、`LockstepRunner`）构造时实例化配对 builder，每步在计时区内 `build(raw_attn_metadata)` 产出 backend 专属 `AttentionMetadata` / `DenseAttentionMetadata` |
 | sampler | `worker/sampler.py` 的 `greedy_sample` | data plane 设备端贪心采样算子：只吃 logits 张量、吐 token 张量，不感知请求状态与计时 |
 | history mask | `DenseSlotCache.history_mask` | 标记各 batch slot 内历史 token 有效位置（右对齐）的布尔掩码 |
 | scheduler | `ArrivalQueue` / `WaitingQueue` / `RunningQueue` / `IterationScheduler` / `run_scheduler` | 调度器概念词统一小写；`Lockstep` 因对应 `LockstepState` / `LockstepRunner` 类保留大写 |
-| scheduler output | `SchedulerOutput` | 单步迭代调度的决策产出：承载本步阶段（`phase`）、被选中请求快照（`scheduled_requests`）、本步计费 Token 数（`num_scheduled_tokens`）、prefill chunk 列表（`prefill_chunks`）与 oversize prefill 标记（`is_oversize_prefill`） |
+| scheduler output | `SchedulerOutput` | 单步迭代调度的决策产出：承载本步阶段（`phase`）、被选中请求快照（`scheduled_requests`）、本步计费 Token 数（`num_scheduled_tokens`）、prefill chunk 列表（`prefill_chunks`）、oversize prefill 标记（`is_oversize_prefill`）及面向持久化 `InputBatch` 的稀疏块表增量（`new_blocks_by_slot` / `retired_batch_slots`） |
 | batching policy | `BatchingPolicy` / `BatchingPolicyKind`（`prefill-first` / `token-budget` / `chunked-prefill` / `ragged-batch`） | `SchedulerConfig.batching_policy` 单步组批策略 |
 | token budget | `TokenBudgetConfig.token_budget` / `ChunkedPrefillConfig.token_budget` / `RaggedBatchConfig.token_budget` | 单步允许的 Token 上限，须不小于 `max_running_requests`；`token-budget` 为 padded 软预算（oversize prefill），`chunked-prefill` 为 padded 硬预算，`ragged-batch` 为零 Padding 真实 Token 硬预算（先保障在途 Decode，剩余预算贪心混批 prefill chunk） |
 | ragged batch | `RaggedBatchConfig` / `SchedulePhase.MIXED` / `IterationScheduler._decide_ragged` | 统一 Token-Budget 混批范式：解除 P/D 相位互斥，将全部在途 Decode（1 Token/请求）与 FCFS 贪心切分的 prefill chunk 拼入同一紧凑 `[num_tokens]` 前向步执行 |

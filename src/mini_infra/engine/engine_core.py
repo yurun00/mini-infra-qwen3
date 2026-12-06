@@ -16,9 +16,11 @@ import torch
 
 from mini_infra.core import (
     BatchingMethod,
+    ChunkedPrefillConfig,
     IterationScheduler,
     KVCacheManager,
     PagedCacheConfig,
+    RaggedBatchConfig,
     Request,
     SchedulePhase,
     SchedulerConfig,
@@ -39,7 +41,7 @@ from mini_infra.engine.metrics import (
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.profiling import MemorySnapshotTracker
-from mini_infra.worker import PagedRunner, PagedSeqInput
+from mini_infra.worker import PagedRunner, SeqInput
 
 __all__ = ["EngineCore"]
 
@@ -100,6 +102,20 @@ class EngineCore:
             pad_token_id,
             attention_backend,
         )
+        # TODO(online-serving): 在线 Serving 下 num_blocks 按整卡剩余显存切分时会远大于单序列上限，
+        # 届时引入 max_model_len 并将 max_blocks_per_req 收紧为 min(num_blocks - 1, ceil(max_model_len / block_size))。
+        max_blocks_per_req = num_blocks - 1
+        policy = scheduler_config.batching_policy
+        max_step_tokens = (
+            policy.token_budget
+            if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
+            else None
+        )
+        self.runner.initialize_input_batch(
+            max_blocks_per_req,
+            max_num_reqs=max_running_requests,
+            max_num_tokens=max_step_tokens,
+        )
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
@@ -110,35 +126,34 @@ class EngineCore:
         *,
         should_capture_first_token_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput，组装统一变长 PagedSeqInput 并经 PagedRunner.execute_model 执行。
+        """消费单步 SchedulerOutput 的增量 diff（退场槽位 + 新增块），经 PagedRunner 有状态 InputBatch 执行。
 
         支持纯 PREFILL、纯 DECODE 与 ragged-batch 的 P+D 混批（MIXED）：Decode 请求排列在前、
         Prefill chunk 排列在后，与 SchedulerOutput.scheduled_requests 及 commit_step 次序严格一致。
         """
         decode_requests = output.decode_requests
         prefill_chunks = output.prefill_chunks
-        seq_inputs = [
-            *(
-                PagedSeqInput(
+        seq_inputs: list[SeqInput] = []
+        for s in decode_requests:
+            assert s.batch_slot_idx is not None
+            seq_inputs.append(
+                SeqInput(
+                    batch_slot_idx=s.batch_slot_idx,
                     token_ids=(s.generated[-1],),
                     start_pos=s.cache_length,
-                    block_table=self.kv_cache_manager.block_table(s.request.request_idx),
                     should_sample=True,
                 )
-                for s in decode_requests
-            ),
-            *(
-                PagedSeqInput(
+            )
+        for c in prefill_chunks:
+            assert c.state.batch_slot_idx is not None
+            seq_inputs.append(
+                SeqInput(
+                    batch_slot_idx=c.state.batch_slot_idx,
                     token_ids=c.state.request.token_ids[c.start : c.end],
                     start_pos=c.start,
-                    block_table=self.kv_cache_manager.block_table(
-                        c.state.request.request_idx
-                    ),
                     should_sample=c.is_last,
                 )
-                for c in prefill_chunks
-            ),
-        ]
+            )
         accessed_kv_cache_tokens = sum(s.cache_length + 1 for s in decode_requests) + sum(
             c.start for c in prefill_chunks
         )
@@ -147,6 +162,8 @@ class EngineCore:
 
         step_out = self.runner.execute_model(
             seq_inputs,
+            new_blocks_by_slot=output.new_blocks_by_slot,
+            retired_batch_slots=output.retired_batch_slots,
             should_capture_logits=should_capture,
         )
         if output.phase is SchedulePhase.DECODE:
@@ -209,6 +226,7 @@ class EngineCore:
         states, arrival_queue, clock_ms = prepare_schedule(
             requests, self.max_running_requests
         )
+        self.runner.clear_batch()
         events: list[ScheduleEvent] = []
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
             {} if should_capture_first_token_logits else None
@@ -264,6 +282,9 @@ class EngineCore:
             )
             pending_scheduler_ms = 0.0
             if not self.scheduler.running_queue:
+                retired_slots = self.scheduler.flush_retired_slots()
+                if retired_slots:
+                    self.runner.retire_slots(retired_slots)
                 self._assert_idle_blocks_released()
 
             events.append(

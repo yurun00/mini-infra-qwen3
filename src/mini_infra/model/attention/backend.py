@@ -40,8 +40,8 @@ class RawAttentionMetadata(NamedTuple):
                                              physical slot = physical_block_id * block_size + offset
     query_start_loc: [num_seqs + 1],         long, contiguous；各请求在 num_tokens 中的前缀和
                                              [0, q_0, q_0 + q_1, ..., num_tokens]
-    block_tables:    [num_seqs, max_blocks], long, contiguous；各请求 logical block -> physical block 映射
-                                             （右侧以 null block 0 补齐）
+    block_tables:    [num_seqs, max_blocks], long, 末维连续（stride(-1) == 1，静态 2D buffer 切片视图）；
+                                             各请求 logical block -> physical block 映射（右侧以 null block 0 补齐）
     context_lens:    [num_seqs],             long, contiguous；各请求含本步新 Token 在内的有效上下文长度
     max_query_len:   int；当前步单请求最大 Query 长度 max(q_i)（纯 Decode 恒为 1，零 Host-Device 同步）
     num_decode_seqs: int；前导单 Token（q_i == 1）序列数（0 <= num_decode_seqs <= num_seqs；纯 Decode 为

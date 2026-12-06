@@ -5,9 +5,11 @@ from collections.abc import Sequence
 import pytest
 
 from mini_infra.core import (
+    EMPTY_COMPUTED_BLOCKS,
     NULL_BLOCK_ID,
     BaseKVCacheManager,
     BatchingMethod,
+    ComputedBlocks,
     FreeKVCacheBlockQueue,
     IterationScheduler,
     KVCacheManager,
@@ -56,26 +58,26 @@ def test_free_kv_cache_block_queue_requires_at_least_one_allocatable_block():
 def test_allocate_slots_appends_blocks_only_when_crossing_a_block_boundary():
     manager = KVCacheManager(block_size=4, num_blocks=8)
 
-    assert manager.allocate_slots(7, 5)  # prompt 5 -> 2 块
+    assert manager.allocate_slots(7, 5) == (1, 2)  # prompt 5 -> 2 块
     assert manager.block_table(7) == [1, 2]
-    for _ in range(3):  # 位置 5、6、7 仍在第 2 块内
-        assert manager.allocate_slots(7, 1)
+    for _ in range(3):  # 位置 5、6、7 仍在第 2 块内，无新增物理块（返回 ()）
+        assert manager.allocate_slots(7, 1) == ()
     assert manager.block_table(7) == [1, 2]
-    assert manager.allocate_slots(7, 1)  # 第 9 个 Token 跨界 -> 第 3 块
+    assert manager.allocate_slots(7, 1) == (3,)  # 第 9 个 Token 跨界 -> 返回增量第 3 块
     assert manager.block_table(7) == [1, 2, 3]
     assert manager.num_used_blocks == 3
 
 
 def test_allocate_slots_failure_is_atomic():
     manager = KVCacheManager(block_size=2, num_blocks=4)  # 3 个可分配块
-    assert manager.allocate_slots(0, 4)  # 占 2 块，剩 1 块
-    assert not manager.allocate_slots(1, 4)  # 需要 2 块：失败且不残留任何状态
+    assert manager.allocate_slots(0, 4) == (1, 2)  # 占 2 块，剩 1 块
+    assert manager.allocate_slots(1, 4) is None  # 需要 2 块：失败返回 None 且不残留状态
     assert manager.num_used_blocks == 2
     with pytest.raises(KeyError):
         manager.block_table(1)
-    assert not manager.allocate_slots(0, 3)  # 增长到 7 Token 需 4 块 > 总量
+    assert manager.allocate_slots(0, 3) is None  # 增长到 7 Token 需 4 块 > 总量
     assert manager.block_table(0) == [1, 2]
-    assert manager.allocate_slots(1, 2)  # 剩下的 1 块仍可用
+    assert manager.allocate_slots(1, 2) == (3,)  # 剩下的 1 块仍可用
 
 
 def test_free_returns_blocks_and_allows_reuse():
@@ -88,7 +90,7 @@ def test_free_returns_blocks_and_allows_reuse():
     assert manager.num_used_blocks == 1
     with pytest.raises(KeyError):
         manager.block_table(0)
-    assert manager.allocate_slots(2, 4)
+    assert manager.allocate_slots(2, 4) is not None
     assert sorted(manager.block_table(1) + manager.block_table(2)) == [1, 2, 3]
 
 
@@ -145,7 +147,7 @@ def test_block_manager_tracks_cold_allocation_reuse_release_and_peak():
     assert manager.stats.peak_used_blocks == 0
 
     # 首次分配 2 块 (1, 2)
-    assert manager.allocate_slots(0, 8)
+    assert manager.allocate_slots(0, 8) == (1, 2)
     assert manager.stats.block_cold_allocation_count == 2
     assert manager.stats.block_reuse_count == 0
     assert manager.stats.peak_used_blocks == 2
@@ -156,7 +158,7 @@ def test_block_manager_tracks_cold_allocation_reuse_release_and_peak():
     assert manager.num_used_blocks == 0
 
     # 再次分配 3 块（FIFO 先取冷块 3, 4，再复用热块；free 逆序释放，故先复用块 2）
-    assert manager.allocate_slots(1, 12)
+    assert manager.allocate_slots(1, 12) == (3, 4, 2)
     assert manager.block_table(1) == [3, 4, 2]
     assert manager.stats.block_cold_allocation_count == 4
     assert manager.stats.block_reuse_count == 1
@@ -174,8 +176,10 @@ def test_null_kv_cache_manager_contract():
     ]
     assert null_mgr.num_admissible(requests, in_flight) == 2
     assert null_mgr.num_computed_tokens(requests[0]) == 0
-    assert null_mgr.allocate_computed_blocks(requests[0]) == 0
-    assert null_mgr.allocate_slots(0, 1000) is True
+    assert null_mgr.allocate_computed_blocks(requests[0]) == EMPTY_COMPUTED_BLOCKS
+    assert null_mgr.allocate_computed_blocks(requests[0]) == ComputedBlocks((), 0)
+    assert null_mgr.allocate_slots(0, 1000) == ()
+    assert not hasattr(null_mgr, "block_table")
     assert null_mgr.cache_blocks(RequestState(requests[0], cache_length=100)) is None
     assert null_mgr.free(0) is None
     assert (

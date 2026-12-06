@@ -11,6 +11,7 @@ import pytest
 from mini_infra.core import (
     BlockHash,
     ChunkedPrefillConfig,
+    ComputedBlocks,
     DenseCacheConfig,
     KVCacheManager,
     PagedCacheConfig,
@@ -35,8 +36,13 @@ from mini_infra.entrypoints import GenerationOptions, generate
 
 def _prefill(manager: KVCacheManager, request: Request) -> list[int]:
     """模拟一次入场 + 整段 Prompt Prefill + K/V 落盘后登记 cached block，返回 block table。"""
-    hit_tokens = manager.allocate_computed_blocks(request)
-    assert manager.allocate_slots(request.request_idx, request.prompt_len - hit_tokens)
+    computed = manager.allocate_computed_blocks(request)
+    assert (
+        manager.allocate_slots(
+            request.request_idx, request.prompt_len - computed.num_tokens
+        )
+        is not None
+    )
     manager.cache_blocks(RequestState(request, cache_length=request.prompt_len))
     return manager.block_table(request.request_idx)
 
@@ -78,14 +84,14 @@ def test_computed_blocks_are_shared_by_reference_count_and_survive_owner_release
     _prefill(manager, Request(0, tuple(range(1, 11)), 4))
     sharer = Request(1, (*range(1, 9), 50, 51, 52), 4)
 
-    assert manager.allocate_computed_blocks(sharer) == 8
+    assert manager.allocate_computed_blocks(sharer) == ComputedBlocks((1, 2), 8)
     assert manager.block_table(1) == [1, 2]
     assert [manager.block_pool.blocks[b].ref_cnt for b in (1, 2, 3)] == [
         2,
         2,
         1,
     ]
-    assert manager.allocate_slots(1, 3)
+    assert manager.allocate_slots(1, 3) == (4,)
     assert manager.block_table(1) == [1, 2, 4]
     assert manager.num_used_blocks == 4
     assert (
@@ -112,9 +118,12 @@ def test_lazy_eviction_reuses_lru_free_blocks_and_evicts_tail_blocks_first():
     assert _prefill(manager, Request(0, (1, 2, 3, 4, 5), 1)) == [1, 2, 3]
     manager.free(0)  # 逆序释放：free block queue 次序为 3, 2, 1
 
-    assert manager.allocate_computed_blocks(Request(1, (7, 8, 9), 1)) == 0
-    assert manager.allocate_slots(
-        1, 3
+    assert manager.allocate_computed_blocks(Request(1, (7, 8, 9), 1)) == ComputedBlocks(
+        (), 0
+    )
+    assert manager.allocate_slots(1, 3) == (
+        3,
+        2,
     )  # 取队首 3（无 block hash）与 2（淘汰其 block hash）
     assert manager.block_table(1) == [3, 2]
     assert manager.stats.prefix_cache_block_eviction_count == 1
@@ -418,7 +427,7 @@ def test_engine_core_rejects_unreleased_blocks_when_idle(model):
         scheduler_config=SchedulerConfig(max_running_requests=1),
     )
     assert engine.scheduler.kv_cache_manager is engine.kv_cache_manager
-    assert engine.kv_cache_manager.allocate_slots(0, 5)
+    assert engine.kv_cache_manager.allocate_slots(0, 5) == (1, 2)
     # RunningQueue 排空时若仍有未释放块则触发守恒断言
     with pytest.raises(AssertionError, match="num_used_blocks="):
         engine._assert_idle_blocks_released()

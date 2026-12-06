@@ -59,7 +59,8 @@ mini-infra-qwen3/
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend）
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
-│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（统一变长入口 execute_model 与物理池生命周期管理）
+│       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲与增量块表同步
+│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（持有 InputBatch 与物理池，消费增量 diff 执行）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）
 │       ├── inputs/                    # 输入协议共享层（PromptInput：纯 Python，无 torch，不含 tokenize）

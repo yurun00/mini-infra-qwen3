@@ -33,7 +33,7 @@ from mini_infra.model.legacy import (
     RawDenseAttentionMetadata,
     ensure_dense_model,
 )
-from mini_infra.worker import PagedRunner, PagedSeqInput
+from mini_infra.worker import PagedRunner, SeqInput
 from mini_infra.worker.legacy import left_pad_sequences
 
 
@@ -404,6 +404,7 @@ def check_paged_kv_cache(model):
     # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
     manager = KVCacheManager(block_size=block_size, num_blocks=4)
     runner = PagedRunner(model, block_size)
+    runner.initialize_input_batch(max_blocks_per_req=3)
     runner.initialize_kv_cache(num_blocks=4)
 
     # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical block）
@@ -412,11 +413,14 @@ def check_paged_kv_cache(model):
         model, torch.tensor([prompt_0], dtype=torch.long, device=device)
     )
 
-    assert manager.allocate_slots(0, len(prompt_0))
-    old_block_ids = list(manager.block_table(0))
+    old_block_ids = manager.allocate_slots(0, len(prompt_0))
+    assert old_block_ids is not None
     assert len(old_block_ids) == 2
     assert manager.num_used_blocks * block_size == 8
-    runner.execute_model([PagedSeqInput(prompt_0, 0, old_block_ids)])
+    runner.execute_model(
+        [SeqInput(0, prompt_0, 0)],
+        new_blocks_by_slot=[(0, old_block_ids)],
+    )
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
         # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
@@ -434,11 +438,11 @@ def check_paged_kv_cache(model):
         torch.testing.assert_close(gathered_k, exp_key, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(gathered_v, exp_val, atol=1e-5, rtol=1e-5)
 
-    # 2. Decode 单步追加寻址与就地写池（位置 6 -> 写入第 2 个 physical block 的 offset 2）
-    assert manager.allocate_slots(0, 1)
+    # 2. Decode 单步追加寻址与就地写池（位置 6 -> 写入第 2 个 physical block 的 offset 2，未跨块返回 ()）
+    assert manager.allocate_slots(0, 1) == ()
     assert len(manager.block_table(0)) == 2
-    decode_seq = [PagedSeqInput((7,), 6, manager.block_table(0))]
-    decode_inputs = runner.prepare_step_inputs(decode_seq)
+    decode_seq = [SeqInput(0, (7,), 6)]
+    decode_inputs = runner.input_batch.prepare_step(decode_seq)
     assert decode_inputs.input_ids.tolist() == [7]
     assert decode_inputs.position_ids.tolist() == [6]
     assert decode_inputs.raw_attn_metadata.slot_mapping.tolist() == [
@@ -453,17 +457,21 @@ def check_paged_kv_cache(model):
     assert manager.stats.block_release_count == 2
     # 逆序释放（尾块先入队）后 free block queue 为 [3, 2, 1]；
     # 先分配 1 个块给占位请求 99 消费冷块 3，再为请求 1 分配 2 个 token，复用请求 0 的尾块
-    assert manager.allocate_slots(99, 2)
+    assert manager.allocate_slots(99, 2) == (3,)
     assert manager.block_table(99) == [3]
-    assert manager.allocate_slots(1, 2)
-    assert manager.block_table(1)[0] == old_block_ids[-1]
+    reused_blocks = manager.allocate_slots(1, 2)
+    assert reused_blocks == (old_block_ids[-1],)
     assert manager.stats.block_reuse_count == 1
 
     short_prompt = [17, 19]
     _, short_layers = dense_eager_forward(
         model, torch.tensor([short_prompt], dtype=torch.long, device=device)
     )
-    runner.execute_model([PagedSeqInput(short_prompt, 0, manager.block_table(1))])
+    runner.execute_model(
+        [SeqInput(0, short_prompt, 0)],
+        new_blocks_by_slot=[(0, reused_blocks)],
+        retired_batch_slots=[0],
+    )
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
         # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
         key_pool, val_pool = runner._require_block_cache().kv_pools[layer_idx]

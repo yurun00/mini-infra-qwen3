@@ -22,7 +22,7 @@
 import heapq
 from collections import deque
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from mini_infra.core.block_manager import BaseKVCacheManager
@@ -282,6 +282,9 @@ class SchedulerOutput:
     - DECODE 步：Decode 请求数。
     prefill_chunks：含 Prefill 时的 chunk 列表（PREFILL / MIXED 非空，DECODE 为空）。
     is_oversize_prefill：token-budget 下队头请求单独已超预算、被单独放行的 PREFILL（oversize prefill）。
+    new_blocks_by_slot：本步增量获取了物理块的 (batch_slot_idx, appended_block_ids) 稀疏列表
+      （新入场请求含 computed + allocated 初始块；在途请求仅在跨越物理块边界时含新增块；未新增块的请求不出现）。
+    retired_batch_slots：自上一次 schedule() 以来已完成退场的 batch_slot_idx 列表（Runner 须在应用新入场块前先行清理）。
     """
 
     phase: SchedulePhase
@@ -289,6 +292,8 @@ class SchedulerOutput:
     num_scheduled_tokens: int
     is_oversize_prefill: bool = False
     prefill_chunks: tuple[PrefillChunk, ...] = ()
+    new_blocks_by_slot: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    retired_batch_slots: tuple[int, ...] = ()
 
     @property
     def decode_requests(self) -> tuple[RequestState, ...]:
@@ -350,6 +355,7 @@ class IterationScheduler:
         # 逻辑块管理器（Paged 注入 KVCacheManager，Dense 基线注入 NullKVCacheManager）
         self.kv_cache_manager = kv_cache_manager
         self._last_phase: SchedulePhase | None = None
+        self._pending_retired_slots: list[int] = []
 
     @property
     def has_unfinished_requests(self) -> bool:
@@ -360,11 +366,21 @@ class IterationScheduler:
         """将已到达请求推入等待队列。"""
         self.waiting_queue.extend(states)
 
+    def flush_retired_slots(self) -> tuple[int, ...]:
+        """取出并清空暂存的已退场 batch_slot_idx 列表（供引擎在队列排空时同步清理 InputBatch）。"""
+        if not self._pending_retired_slots:
+            return ()
+        retired = tuple(self._pending_retired_slots)
+        self._pending_retired_slots.clear()
+        return retired
+
     def schedule(self, clock_ms: float) -> SchedulerOutput | None:
-        """生成本步调度计划并原子执行队列转移、batch slot 分配与逻辑块分配；空闲时返回 None。"""
+        """生成本步调度计划并原子执行队列转移、batch slot 分配与逻辑块增量分配；空闲时返回 None。"""
         output = self._decide()
         if output is None:
             return None
+        retired_batch_slots = self.flush_retired_slots()
+        computed_blocks_by_slot: dict[int, tuple[int, ...]] = {}
         if output.prefill_chunks:
             num_new = sum(
                 1
@@ -377,20 +393,39 @@ class IterationScheduler:
             # 先为全部新入场请求引用 prefix cache 命中块，再统一追加新块（含同步 Decode 与 Prefill chunk）：
             # 新块分配可能从 free block queue 队首淘汰空闲 cached block，先引用可保证已规划的命中不被淘汰
             for state in admitted:
-                hit_tokens = self.kv_cache_manager.allocate_computed_blocks(state.request)
-                state.prefix_cache_hit_tokens = hit_tokens
-                state.cache_length = hit_tokens
+                computed = self.kv_cache_manager.allocate_computed_blocks(state.request)
+                state.prefix_cache_hit_tokens = computed.num_tokens
+                state.cache_length = computed.num_tokens
+                if computed.block_ids:
+                    assert state.batch_slot_idx is not None
+                    computed_blocks_by_slot[state.batch_slot_idx] = computed.block_ids
+
+        new_blocks_by_slot: list[tuple[int, tuple[int, ...]]] = []
         allocations = [
             *((state, 1) for state in output.decode_requests),
             *((chunk.state, chunk.num_tokens) for chunk in output.prefill_chunks),
         ]
         for state, num_new_tokens in allocations:
-            if not self.kv_cache_manager.allocate_slots(
+            allocated_blocks = self.kv_cache_manager.allocate_slots(
                 state.request.request_idx, num_new_tokens
-            ):
+            )
+            if allocated_blocks is None:
                 raise RuntimeError(
                     "Paged KV Cache 物理块已耗尽（当前未实现抢占），请增大 num_blocks"
                 )
+            assert state.batch_slot_idx is not None
+            slot_idx = state.batch_slot_idx
+            prefix_blocks = computed_blocks_by_slot.pop(slot_idx, ())
+            delta_blocks = (*prefix_blocks, *allocated_blocks)
+            if delta_blocks:
+                new_blocks_by_slot.append((slot_idx, delta_blocks))
+
+        if new_blocks_by_slot or retired_batch_slots:
+            output = replace(
+                output,
+                new_blocks_by_slot=tuple(new_blocks_by_slot),
+                retired_batch_slots=retired_batch_slots,
+            )
         self._last_phase = output.phase
         return output
 
@@ -426,6 +461,8 @@ class IterationScheduler:
         )
         if finished:
             for state in finished:
+                assert state.batch_slot_idx is not None
+                self._pending_retired_slots.append(state.batch_slot_idx)
                 self.kv_cache_manager.free(state.request.request_idx)
             self.running_queue.retire(finished)
         return finished

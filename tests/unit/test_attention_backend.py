@@ -35,7 +35,7 @@ from mini_infra.model.legacy import (
     get_dense_attn_backend,
 )
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import PagedBlockCache, PagedRunner, PagedSeqInput
+from mini_infra.worker import PagedBlockCache, PagedRunner, SeqInput
 from mini_infra.worker.legacy import LockstepRunner, SlotRunner
 
 
@@ -173,28 +173,33 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立计算严格一致。"""
     model = build_tiny_model()
     runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=7)
+    batch = runner.input_batch
     assert (
-        runner.prepare_step_inputs(
-            [PagedSeqInput([1], 3, [1]), PagedSeqInput([2], 1, [2])]
+        batch.prepare_step(
+            [SeqInput(0, [1], 3), SeqInput(1, [2], 1)],
+            new_blocks_by_slot=[(0, [1]), (1, [2])],
         ).raw_attn_metadata.num_decode_seqs
         == 2
     )
     assert (
-        runner.prepare_step_inputs(
-            [PagedSeqInput([1, 2], 0, [1]), PagedSeqInput([3], 2, [2])]
+        batch.prepare_step(
+            [SeqInput(0, [1, 2], 0), SeqInput(1, [3], 2)],
         ).raw_attn_metadata.num_decode_seqs
         == 0
     )
     assert (
-        runner.prepare_step_inputs(
+        batch.prepare_step(
             [
-                PagedSeqInput([1], 3, [1]),
-                PagedSeqInput([2, 3, 4], 0, [2]),
-                PagedSeqInput([5], 1, [3]),
-            ]
+                SeqInput(0, [1], 3),
+                SeqInput(1, [2, 3, 4], 0),
+                SeqInput(2, [5], 1),
+            ],
+            new_blocks_by_slot=[(2, [3])],
         ).raw_attn_metadata.num_decode_seqs
         == 1
     )
+    runner.clear_batch()
 
     generator = torch.Generator().manual_seed(42)
     num_heads = model.config.num_attention_heads
@@ -207,13 +212,22 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     value_pool[0].zero_()
 
     seq_inputs = [
-        PagedSeqInput([1], start_pos=5, block_table=[2, 5]),
-        PagedSeqInput([2], start_pos=2, block_table=[1]),
-        PagedSeqInput([3, 4, 5, 6], start_pos=3, block_table=[3, 6]),
-        PagedSeqInput([7], start_pos=4, block_table=[4, 7]),
-        PagedSeqInput([8, 9, 10], start_pos=0, block_table=[7]),
+        SeqInput(0, [1], start_pos=5),
+        SeqInput(1, [2], start_pos=2),
+        SeqInput(2, [3, 4, 5, 6], start_pos=3),
+        SeqInput(3, [7], start_pos=4),
+        SeqInput(4, [8, 9, 10], start_pos=0),
     ]
-    mixed_inputs = runner.prepare_step_inputs(seq_inputs)
+    mixed_inputs = batch.prepare_step(
+        seq_inputs,
+        new_blocks_by_slot=[
+            (0, [2, 5]),
+            (1, [1]),
+            (2, [3, 6]),
+            (3, [4, 7]),
+            (4, [7]),
+        ],
+    )
     assert mixed_inputs.raw_attn_metadata.num_decode_seqs == 2
     total_tokens = mixed_inputs.input_ids.shape[0]
     query = torch.randn((total_tokens, num_heads, head_dim), generator=generator)
@@ -229,7 +243,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     serial_slices = []
     for seq in seq_inputs:
         q_len = len(seq.token_ids)
-        single_inputs = runner.prepare_step_inputs([seq])
+        single_inputs = batch.prepare_step([seq])
         single_out = EAGER_ATTENTION_BACKEND.forward(
             query[offset : offset + q_len],
             (key_pool, value_pool),
@@ -270,7 +284,11 @@ def test_model_and_dense_wrapper_reject_mismatched_backend():
         device=torch.device("cpu"),
     )
     runner = PagedRunner(model, 4)
-    step_inputs = runner.prepare_step_inputs([PagedSeqInput([1, 2, 3], 0, [1])])
+    runner.initialize_input_batch(max_blocks_per_req=2)
+    step_inputs = runner.input_batch.prepare_step(
+        [SeqInput(0, [1, 2, 3], 0)],
+        new_blocks_by_slot=[(0, [1])],
+    )
     paged_meta = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
     # 主干 forward 拒绝非 AttentionBackend、非一维 input_ids 及层数不匹配的 kv_pools。
     with pytest.raises(TypeError, match="AttentionBackend"):

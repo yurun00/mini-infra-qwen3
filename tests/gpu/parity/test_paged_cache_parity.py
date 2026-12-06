@@ -134,7 +134,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     from mini_infra.core import KVCacheManager
     from mini_infra.model.attention import AttentionBackendKind
     from mini_infra.verification.smoke import dense_eager_forward
-    from mini_infra.worker import PagedRunner, PagedSeqInput
+    from mini_infra.worker import PagedRunner, SeqInput
 
     backend_kind: AttentionBackendKind = (
         "flash" if attention_backend == "flash" else "eager"
@@ -156,45 +156,55 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     block_size = 16
     manager = KVCacheManager(block_size=block_size, num_blocks=64)
     runner = PagedRunner(model, block_size=block_size, attention_backend=backend_kind)
+    runner.initialize_input_batch(max_blocks_per_req=63)
     runner.initialize_kv_cache(num_blocks=64)
+    assert runner.input_batch.is_pinned
+    static_input_ptr = runner.input_batch.input_ids_gpu.data_ptr()
+    static_bt_ptr = runner.input_batch.block_tables_gpu.data_ptr()
 
     with torch.inference_mode():
-        # 预热：req 0 整段 Prefill，req 2 前半 chunk
-        assert manager.allocate_slots(0, len(prompt_0))
-        assert manager.allocate_slots(2, split_2)
+        # 预热：req 0 整段 Prefill (slot 0)，req 2 前半 chunk (slot 2)
+        warmup_blks_0 = manager.allocate_slots(0, len(prompt_0))
+        warmup_blks_2 = manager.allocate_slots(2, split_2)
+        assert warmup_blks_0 is not None and warmup_blks_2 is not None
         warmup_out = runner.execute_model(
             [
-                PagedSeqInput(prompt_0, 0, manager.block_table(0), should_sample=True),
-                PagedSeqInput(
-                    prompt_2[:split_2], 0, manager.block_table(2), should_sample=False
-                ),
-            ]
+                SeqInput(0, prompt_0, 0, should_sample=True),
+                SeqInput(2, prompt_2[:split_2], 0, should_sample=False),
+            ],
+            new_blocks_by_slot=[
+                (0, warmup_blks_0),
+                (2, warmup_blks_2),
+            ],
         )
         tok_0 = warmup_out.next_tokens[0]
 
         # 单步真混批：req 0 (Decode, q_len=1) + req 1 (中间 chunk, 不采样) + req 2 (尾 chunk, 采样)
-        assert manager.allocate_slots(0, 1)
-        assert manager.allocate_slots(1, split_1)
-        assert manager.allocate_slots(2, len(prompt_2) - split_2)
+        delta_0 = manager.allocate_slots(0, 1)
+        delta_1 = manager.allocate_slots(1, split_1)
+        delta_2 = manager.allocate_slots(2, len(prompt_2) - split_2)
+        assert delta_0 is not None and delta_1 is not None and delta_2 is not None
+        step2_new_blocks = [(0, delta_0), (1, delta_1), (2, delta_2)]
         mixed_out = runner.execute_model(
             [
-                PagedSeqInput(
-                    (tok_0,), len(prompt_0), manager.block_table(0), should_sample=True
-                ),
-                PagedSeqInput(
-                    prompt_1[:split_1], 0, manager.block_table(1), should_sample=False
-                ),
-                PagedSeqInput(
+                SeqInput(0, (tok_0,), len(prompt_0), should_sample=True),
+                SeqInput(1, prompt_1[:split_1], 0, should_sample=False),
+                SeqInput(
+                    2,
                     prompt_2[split_2:],
                     split_2,
-                    manager.block_table(2),
                     should_sample=True,
                 ),
+            ],
+            new_blocks_by_slot=[
+                (slot_idx, blks) for slot_idx, blks in step2_new_blocks if blks
             ],
             should_capture_logits=True,
         )
         assert mixed_out.captured_logits is not None
         assert len(mixed_out.next_tokens) == 2
+        assert runner.input_batch.input_ids_gpu.data_ptr() == static_input_ptr
+        assert runner.input_batch.block_tables_gpu.data_ptr() == static_bt_ptr
 
         ref_0_logits, _ = dense_eager_forward(
             model,
