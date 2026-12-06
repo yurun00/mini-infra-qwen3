@@ -70,13 +70,13 @@
 | 规范名 | 代码锚点 | 定义 |
 |---|---|---|
 | batch slot | `RequestState.batch_slot_idx`、`RunningQueue.free_batch_slots`、`InputBatch` 槽位维、`DenseSlotCache` 首维、`LockstepState` | 请求级常驻并发位：并发容量空间 `[0, max_running_requests)` 里的一个常驻槽位，一个活跃请求自入场至退场独占一个 |
-| input batch | `InputBatch`（`worker/input_batch.py`）、`PagedRunner.input_batch` | Paged 路径在 `PagedRunner` 内持久化的有状态输入批次容器：持有按 `batch_slot_idx` 索引的常驻 block table 状态，以及预分配的 CPU pinned memory + 固定基址 GPU 静态 buffer，仅消费 `SchedulerOutput` 增量 diff 原地更新并异步 H2D，为 CUDA Graph 提供恒定显存地址 |
+| input batch | `InputBatch`（`worker/input_batch.py`）、`PagedRunner.input_batch` | Paged 路径在 `PagedRunner` 内持久化的有状态输入批次容器：持有按 `batch_slot_idx` 永久定址的常驻槽位块表（退场与 P/D 切换零块表 H2D 拷贝）及预分配 CPU pinned memory + 固定基址 GPU 静态 buffer，仅消费 `SchedulerOutput` 增量 diff 原地更新并按需在设备端 `index_select` 汇聚至静态 `block_tables_gpu`，为 CUDA Graph 提供恒定显存地址 |
 | slot（physical slot） | `RawAttentionMetadata.slot_mapping` / `AttentionMetadata.slot_mapping`、`physical_block_id * block_size + offset` | Paged 路径的 token 级物理存储位：展平 physical block pool 的行号，本步新 token K/V 的写入地址 |
 | physical block pool | `PagedBlockCache`、`PagedKVPool` | 逐层 `(key_pool, value_pool)` 物理块张量池，布局 `[num_blocks, block_size, H_kv, D]` |
 | free block queue | `FreeKVCacheBlockQueue` | 物理块 ID 的 FIFO 空闲队列；只存整数 ID，不持有显存张量 |
 | block table | `block_tables` 张量 / `BaseKVCacheManager` / `KVCacheManager` / `NullKVCacheManager` | 请求级「logical block → physical block」映射，右侧以 null block（`0`）补齐；Dense 路径注入空对象 `NULL_KV_CACHE_MANAGER` 以消除调度侧判空 |
 | physical block / logical block / null block | `physical_block_id` / 逻辑块号 / `NULL_BLOCK_ID = 0` | 物理块 = 池内实际显存块；逻辑块 = 某请求的第 k 个块；null block = 永不分配、仅用于补齐寻址 |
-| row | `row_idx`（如 `PagedRunner` Prefill 散写行） | 单步前向临时 batch 张量的行号；与 batch slot（常驻并发位）不可混用 |
+| row | `row_idx`（如 `InputBatch` 紧凑物理行） | 单步前向紧凑 batch 张量的物理行号；与 batch slot（常驻并发位）不可混用 |
 | attention metadata | `Qwen3Model.forward` / `DenseQwen3Model.forward` 的 `attn_metadata` / `AttentionMetadata`（`EagerAttentionMetadata` / `FlashAttentionMetadata`） / `DenseAttentionMetadata`（`DenseEagerAttentionMetadata` / `DenseFlashAttentionMetadata`） | 模型前向入口的纯步级 backend 专属注意力元数据（不含 KV 张量数据），均在模型外由配对 builder 构建：现代主干由 `Qwen3Model.forward(attn_metadata=..., attn_backend=..., kv_pools=...)` 承接（定义于 `model/attention/`），模型入口只读 `slot_mapping` 就地写池，其余字段均由配对 backend 的 `forward` 消费；Dense 历史基线由 `model/legacy` 的 `DenseQwen3Model.forward(attn_metadata=..., attn_backend=..., past_key_values=...)` 承接 |
 | raw attention metadata | `RawAttentionMetadata` / `RawDenseAttentionMetadata`、`ModelInputs.raw_attn_metadata` | Runner 组装的 backend 无关寻址/掩码原料（现代主干含 `slot_mapping` / `query_start_loc` / `block_tables` / `context_lens` / `max_query_len` / `num_decode_seqs`；Dense 基线含 `attention_mask` / `past_len`），是 attention metadata builder 的唯一输入 |
 | attention metadata builder | `AttentionMetadataBuilder` / `DenseAttentionMetadataBuilder` / `get_builder_cls()` / Runner `attn_metadata_builder` | 各专职 Runner（`PagedRunner`、`SlotRunner`、`LockstepRunner`）构造时实例化配对 builder，每步在计时区内 `build(raw_attn_metadata)` 产出 backend 专属 `AttentionMetadata` / `DenseAttentionMetadata` |
