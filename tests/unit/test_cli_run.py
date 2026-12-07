@@ -365,6 +365,8 @@ def test_build_engine_config_from_flat_args():
         "64",
         "--feature-flags",
         "placeholder",
+        "--cuda-graph",
+        "enabled",
     )
     assert build_engine_config(args) == EngineConfig(
         PagedCacheConfig(block_size=8, num_blocks=32),
@@ -373,6 +375,7 @@ def test_build_engine_config_from_flat_args():
         scheduler_config=SchedulerConfig(
             max_running_requests=4, batching_policy=TokenBudgetConfig(64)
         ),
+        is_cudagraph_enabled=True,
     )
 
 
@@ -467,6 +470,12 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
         frozenset(),
         frozenset({FeatureFlag.PLACEHOLDER}),
     ]
+
+    configs, name = resolve_compare_feature(
+        parse_run_args(*base, "--compare-feature", "cuda-graph", "disabled", "enabled")
+    )
+    assert name == "cuda-graph: disabled vs enabled"
+    assert [c.is_cudagraph_enabled for c in configs] == [False, True]
 
 
 @pytest.mark.parametrize(

@@ -66,6 +66,7 @@ class EngineCore:
         self,
         model: torch.nn.Module,
         num_blocks: int,
+        max_blocks_per_req: int,
         max_running_requests: int,
         paged_cache_config: PagedCacheConfig,
         scheduler_config: SchedulerConfig,
@@ -73,7 +74,13 @@ class EngineCore:
         *,
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
+        is_cudagraph_enabled: bool = False,
     ) -> None:
+        """num_blocks: physical block pool 大小（含 null block）；
+        max_blocks_per_req: 单请求生命周期内最多持有的 logical block 数（<= num_blocks - 1），决定 InputBatch
+        block table 列宽，亦即 padded decode CUDA Graph 的静态 block table 宽度；
+        is_cudagraph_enabled: 是否在初始化末尾录制整步 Decode CUDA Graph（录制耗时不计入 run() 的墙钟）。
+        """
         self.model = model
         self.device = next(model.parameters()).device
         self.max_running_requests = max_running_requests
@@ -101,15 +108,14 @@ class EngineCore:
             paged_cache_config.block_size,
             pad_token_id,
             attention_backend,
+            is_cudagraph_enabled=is_cudagraph_enabled,
         )
-        # TODO(online-serving): 在线 Serving 下 num_blocks 按整卡剩余显存切分时会远大于单序列上限，
-        # 届时引入 max_model_len 并将 max_blocks_per_req 收紧为 min(num_blocks - 1, ceil(max_model_len / block_size))。
-        max_blocks_per_req = num_blocks - 1
         policy = scheduler_config.batching_policy
+        # 硬预算策略下单步 Token 数不超过 token_budget；否则（整批 Prefill）上界为物理池总容量。
         max_step_tokens = (
             policy.token_budget
             if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
-            else None
+            else (num_blocks - 1) * paged_cache_config.block_size
         )
         self.runner.initialize_input_batch(
             max_blocks_per_req,
@@ -119,6 +125,8 @@ class EngineCore:
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
+        if is_cudagraph_enabled:
+            self.runner.capture_model()
 
     def _execute_step(
         self,

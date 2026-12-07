@@ -153,4 +153,4 @@ eager 的增量显存包含 GQA 展开的 K/V 副本与加性 `attn_bias`，二�
 
 - 可推广的机制性结论：Online Softmax 不保存完整 Attention 矩阵即可得到相同数学结果；eager 中间显存随 Full Prefill 长度平方增长，flash 只随输出线性增长；Kernel 级加速会被 Projection / MLP / KV Cache 管理 / 调度稀释，端到端收益远小于微基准（Chunked Prefill 把 Query 长度限制在 token budget 内时尤甚）。
 - 不可推广的测量性结论：加速比只对本代码、版本、形状与 L4 负责；教学 Kernel 不代表 PyTorch SDPA、官方 flash-attn 或生产推理框架性能。
-- 后续演进：CUDA Graph（按 `num_tokens` / `batch_size` 分桶捕获静态图）与 prefill chunk + Decode 同一步混批调度。
+- 后续演进：Decode 步 CUDA Graph 已落地（见 [CUDA Graph](cuda-graph.md)，eager / flash backend 均可整图录制）；Prefill / MIXED 步按 `num_tokens` 分桶的分段捕获仍待演进。

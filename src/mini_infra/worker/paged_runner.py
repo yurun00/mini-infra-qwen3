@@ -5,7 +5,8 @@
   固定地址 GPU 静态 buffer），彻底消除每步动态构造 GPU Tensor 与全量重传 block_tables；
 - 只认整数物理索引（batch_slot_idx / physical_block_id）与裸张量，仅消费 Scheduler 下发的增量 diff
   （new_blocks_by_slot / retired_batch_slots），不感知 request_idx 或请求状态机；
-- 所有单步输入张量恒定切片自固定基址的静态 GPU 缓冲，为后续 CUDA Graph 录制与重放提供直接基础。
+- 所有单步输入张量恒定切片自固定基址的静态 GPU 缓冲；启用 cuda graph 时由 capture_model() 按 cudagraph batch size
+  录制整步 Decode 前向，execute_model 对 padded decode 步重放图、其余步 eager 执行。
 """
 
 import time
@@ -21,6 +22,10 @@ from mini_infra.model.attention import (
     get_attn_backend,
 )
 from mini_infra.worker.base_runner import BaseModelRunner
+from mini_infra.worker.cuda_graph import (
+    CUDAGraphWrapper,
+    compute_cudagraph_batch_sizes,
+)
 from mini_infra.worker.input_batch import (
     InputBatch,
     ModelInputs,
@@ -53,7 +58,9 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
     - 有状态 InputBatch 由 initialize_input_batch(max_blocks_per_req) 预分配并持有，
       physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 独立分配并持有，
       两者职责正交，运行期零输入张量动态分配；
-    - 单一入口 execute_model(seq_inputs, ...) 消费增量 diff，统一承接 Prefill、Chunked Prefill、Decode 及混批。
+    - 单一入口 execute_model(seq_inputs, ...) 消费增量 diff，统一承接 Prefill、Chunked Prefill、Decode 及混批；
+    - is_cudagraph_enabled 时 InputBatch 按 cudagraph batch size 做 padded decode，capture_model() 须在
+      initialize_kv_cache 之后、首次 execute_model 之前调用（图内固化 physical block pool 地址）。
     """
 
     def __init__(
@@ -62,14 +69,20 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         block_size: int,
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
+        *,
+        is_cudagraph_enabled: bool = False,
     ):
         super().__init__(model, pad_token_id, attention_backend)
+        if is_cudagraph_enabled and self.device.type != "cuda":
+            raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {self.device}")
         self.block_size = block_size
+        self.is_cudagraph_enabled = is_cudagraph_enabled
         self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
             block_size, self.dtype
         )
         self._block_cache: PagedBlockCache | None = None
         self._input_batch: InputBatch | None = None
+        self._cudagraph_wrapper: CUDAGraphWrapper | None = None
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> AttentionBackend:
         return get_attn_backend(kind)
@@ -109,6 +122,9 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             max_blocks_per_req=max_blocks_per_req,
             block_size=self.block_size,
             device=self.device,
+            cudagraph_batch_sizes=compute_cudagraph_batch_sizes(max_num_reqs)
+            if self.is_cudagraph_enabled
+            else (),
         )
 
     def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
@@ -158,6 +174,28 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             logits_indices=inputs.logits_indices,
         )
 
+    @torch.inference_mode()
+    def capture_model(self) -> None:
+        """按 cudagraph batch size 降序预热并录制整步 Decode 前向（共享 graph pool）。
+
+        录制以 InputBatch.prepare_dummy_decode 的伪序列为输入（仅写 null block），图内固化静态输入缓冲与
+        physical block pool 地址，故须在 initialize_input_batch / initialize_kv_cache 之后调用。
+        """
+        if not self.is_cudagraph_enabled:
+            raise RuntimeError("未启用 cuda graph（is_cudagraph_enabled=False）")
+        wrapper = CUDAGraphWrapper()
+        for batch_size in reversed(self.input_batch.cudagraph_batch_sizes):
+            wrapper.capture(
+                self._run_forward, self.input_batch.prepare_dummy_decode(batch_size)
+            )
+        synchronize(self.device)
+        self._cudagraph_wrapper = wrapper
+
+    def _require_cudagraph_wrapper(self) -> CUDAGraphWrapper:
+        if self._cudagraph_wrapper is None:
+            raise RuntimeError("CUDA Graph 尚未录制，请先调用 capture_model()")
+        return self._cudagraph_wrapper
+
     def execute_model(
         self,
         seq_inputs: Sequence[SeqInput],
@@ -171,6 +209,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len == 1）；
         仅 block_tables 按 retired_batch_slots / new_blocks_by_slot 做跨步增量同步，其余步级一维输入
         按 seq_inputs 原地覆写静态缓冲并异步 H2D；prepare_ms 覆盖输入准备 + H2D，model_ms 覆盖前向与采样。
+        padded decode 步（is_cudagraph_batch）重放对应 CUDA Graph 并截取前 len(seq_inputs) 行 Logits 采样。
         """
         synchronize(self.device)
         prepare_start = time.perf_counter()
@@ -183,7 +222,11 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         prepare_ms = (time.perf_counter() - prepare_start) * 1000.0
 
         with StepTimer(self.device) as timer:
-            logits = self._run_forward(step_inputs)
+            if step_inputs.is_cudagraph_batch:
+                # [padded_num_seqs, vocab_size] 图内静态输出 -> 前 num_seqs 行切片视图（丢弃伪序列行）
+                logits = self._require_cudagraph_wrapper()(step_inputs)[: len(seq_inputs)]
+            else:
+                logits = self._run_forward(step_inputs)
             next_token, sampled_logits = greedy_sample(logits)
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)

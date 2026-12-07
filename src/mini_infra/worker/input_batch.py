@@ -8,7 +8,9 @@
    batch_slots 在 GPU 显存内做一次极轻量的 index_select 汇聚至紧凑静态缓冲 block_tables_gpu；
 3. 所有输入张量（input_ids / position_ids / slot_mapping / query_start_loc / context_lens /
    block_tables / logits_indices）恒定切片自固定基址的静态 GPU buffer（data_ptr() 恒定不变），
-   直接满足后续 CUDA Graph 录制（capture）与重放（replay）的静态显存地址硬约束。
+   直接满足 CUDA Graph 录制（capture）与重放（replay）的静态显存地址硬约束；
+4. 启用 cudagraph batch size 时，uniform decode 步（全部序列 q_len == 1 且均采样）在同一次合并 H2D 内
+   补齐至最近的 cudagraph batch size（padded decode），并以满宽 block table 产出与录制时同形、同地址的视图。
 
 本模块严守 data plane 边界：只认整数物理索引（batch_slot_idx / physical_block_id）与裸张量，
 不感知 request_idx 或任何 control plane 请求对象。
@@ -24,6 +26,8 @@ from mini_infra.model.attention import RawAttentionMetadata
 
 # 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于 block table 右侧补齐。
 _NULL_BLOCK_ID = 0
+# padded decode 伪序列的 K/V 写入地址：null block 首个 slot（任何真实请求的读取均经 context_lens 屏蔽该块）。
+_PAD_SLOT_ID = _NULL_BLOCK_ID
 
 # Token 级一维元数据单次合并 DMA 阈值（<= 4096 时整段 arena 间隙不超过 64 KB，单次 cudaMemcpyAsync 优于分片调用）。
 _COALESCED_TOKEN_ARENA_THRESHOLD = 4096
@@ -47,16 +51,20 @@ class SeqInput(NamedTuple):
 class ModelInputs(NamedTuple):
     """单步 Paged 前向就绪的静态地址 GPU 张量切片视图（全部绑定自 InputBatch 预分配静态 buffer）。
 
-    input_ids:         [num_tokens],   long, contiguous（静态 input_ids_gpu 前缀切片）
-    position_ids:      [num_tokens],   long, contiguous（静态 positions_gpu 前缀切片）
-    raw_attn_metadata: RawAttentionMetadata（全部张量字段均为静态 GPU buffer 前缀切片）
-    logits_indices:    [num_sampled],  long, contiguous（静态 logits_indices_gpu 前缀切片）
+    input_ids:          [num_tokens],   long, contiguous（静态 input_ids_gpu 前缀切片）
+    position_ids:       [num_tokens],   long, contiguous（静态 positions_gpu 前缀切片）
+    raw_attn_metadata:  RawAttentionMetadata（全部张量字段均为静态 GPU buffer 前缀切片）
+    logits_indices:     [num_sampled],  long, contiguous（静态 logits_indices_gpu 前缀切片）
+    is_cudagraph_batch: 是否为 padded decode 布局：True 时 num_tokens == num_sampled == num_seqs ==
+                        某个 cudagraph batch size（右侧伪序列只写 null block，输出须截取前 len(seq_inputs) 行），
+                        block_tables 为满宽 [num_seqs, max_blocks_per_req]，与 CUDA Graph 录制时同形同地址
     """
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
     raw_attn_metadata: RawAttentionMetadata
     logits_indices: torch.Tensor
+    is_cudagraph_batch: bool
 
 
 class _CpuGpuBuffer:
@@ -88,7 +96,10 @@ class InputBatch:
        [len(blocks), max_blocks_per_req) 恒为 0（_NULL_BLOCK_ID）；
     3. 按需汇聚不变量：紧凑缓冲 block_tables_gpu[:num_seqs] 仅在本步序列槽位元组或槽位块表变动时经设备端
        torch.index_select(..., out=...) 原地刷新，稳态 Decode 零 H2D、零额外 Kernel；
-    4. 静态基址不变量：所有 *_gpu 属性及 prepare_step 返回的切片视图的基址 data_ptr() 终生恒定不变。
+    4. 静态基址不变量：所有 *_gpu 属性及 prepare_step 返回的切片视图的基址 data_ptr() 终生恒定不变；
+    5. padded decode 不变量：is_cudagraph_batch 步中伪序列 [num_seqs, padded_num_seqs) 的 Token 恒为
+       (input_id=0, position=0, slot=_PAD_SLOT_ID, context_len=1)：只写 null block、只读各自 block table 行
+       首个 slot（有限值），与真实序列互不可见。
     """
 
     def __init__(
@@ -98,6 +109,7 @@ class InputBatch:
         max_blocks_per_req: int,
         block_size: int,
         device: torch.device,
+        cudagraph_batch_sizes: Sequence[int] = (),
     ) -> None:
         """初始化持久化静态缓冲区与常驻槽位追踪表。
 
@@ -106,13 +118,14 @@ class InputBatch:
                                 对应 max_running_requests），决定序列级缓冲及二维块表首维的预分配行数。
             max_num_tokens:     单步前向允许送入的最大展平有效 Token 总数（硬预算策略下为 token_budget，
                                 否则为物理池总容量），决定 input_ids / positions / slot_mapping 的预分配长度。
-            max_blocks_per_req: 单个请求最多可持有的 logical block 数量上限（当前取 num_blocks - 1；
-                                TODO(online-serving): 接入在线 Serving 大物理池时，收紧为
-                                min(num_blocks - 1, ceil(max_model_len / block_size))），
-                                决定二维块表第二维（列宽与固定行 stride）的静态容量。
+            max_blocks_per_req: 单个请求最多可持有的 logical block 数量上限（由 Engine 按负载最长请求下发），
+                                决定二维块表第二维（列宽与固定行 stride）的静态容量，亦即 padded decode
+                                满宽 block table 的列数。
             block_size:         每个 physical block 容纳的 Token 数，用于将序列内位置 pos 映射为
                                 physical slot = block_id * block_size + pos % block_size。
             device:             静态设备缓冲驻留的目标设备（CUDA 下自动启用 Host 端 pin_memory 与异步 H2D）。
+            cudagraph_batch_sizes: 严格升序的 cudagraph batch size（各值落在 [1, max_num_reqs]）；为空时不做
+                                padded decode（baseline eager 路径）。
         """
         if max_num_reqs < 1:
             raise ValueError("max_num_reqs 必须大于 0")
@@ -122,6 +135,12 @@ class InputBatch:
             raise ValueError("max_blocks_per_req 必须大于 0")
         if block_size < 1:
             raise ValueError("block_size 必须大于 0")
+        if any(not 1 <= size <= max_num_reqs for size in cudagraph_batch_sizes) or list(
+            cudagraph_batch_sizes
+        ) != sorted(set(cudagraph_batch_sizes)):
+            raise ValueError(
+                f"cudagraph_batch_sizes={tuple(cudagraph_batch_sizes)} 必须严格升序且落在 [1, {max_num_reqs}]"
+            )
 
         self.max_num_reqs = max_num_reqs
         self.max_num_tokens = max_num_tokens
@@ -177,6 +196,24 @@ class InputBatch:
         self._dirty_block_slots: set[int] = set()
         self._gathered_batch_slots: list[int] = []
         self._zero_blocks: list[int] = [_NULL_BLOCK_ID] * max_blocks_per_req
+
+        # padded decode：cudagraph batch size 查表（num_seqs -> 不小于它的最小 cudagraph batch size）
+        # 与预分配伪序列填充模板（零临时 list 构造）。
+        self.cudagraph_batch_sizes: tuple[int, ...] = tuple(cudagraph_batch_sizes)
+        self._max_cudagraph_batch_size = (
+            self.cudagraph_batch_sizes[-1] if self.cudagraph_batch_sizes else 0
+        )
+        self._cudagraph_batch_size_by_num_seqs: list[int] = [0] * (
+            self._max_cudagraph_batch_size + 1
+        )
+        for num_seqs in range(1, self._max_cudagraph_batch_size + 1):
+            self._cudagraph_batch_size_by_num_seqs[num_seqs] = next(
+                size for size in self.cudagraph_batch_sizes if size >= num_seqs
+            )
+        self._pad_zeros: list[int] = [0] * self._max_cudagraph_batch_size
+        self._pad_ones: list[int] = [1] * self._max_cudagraph_batch_size
+        self._pad_slots: list[int] = [_PAD_SLOT_ID] * self._max_cudagraph_batch_size
+        self._pad_arange: list[int] = list(range(self._max_cudagraph_batch_size + 1))
 
         # Test-only：常驻槽位表 H2D 同步步数、脏槽位写入数与设备端紧凑 gather 步数观测计数。
         self.num_block_table_syncs: int = 0
@@ -310,7 +347,9 @@ class InputBatch:
 
         - _slot_block_tables：按 batch_slot_idx 永久定址，仅同步 new_blocks_by_slot 脏槽位（退场与稳态零 H2D）；
         - block_tables_gpu：仅当本步序列槽位元组或槽位块表变动时，经设备端 index_select 原地汇聚至静态缓冲；
-        - 一维步级向量：原地覆写 pinned CPU arena 并单次合并异步 H2D 至固定基址 GPU 缓冲。
+        - 一维步级向量：原地覆写 pinned CPU arena 并单次合并异步 H2D 至固定基址 GPU 缓冲；
+        - uniform decode 且 num_seqs <= 最大 cudagraph batch size 时，同一次 H2D 内补齐伪序列并返回
+          is_cudagraph_batch=True 的满宽布局（与 prepare_dummy_decode 同形同地址）。
         """
         if not seq_inputs:
             raise ValueError("seq_inputs 不能为空")
@@ -413,7 +452,96 @@ class InputBatch:
             flat_slot_mapping
         )
 
-        # 常规容量下单次合并 DMA 异步上卡；超大池稀疏 Decode 下分段异步拷贝避免无效带宽消耗。
+        # 当前仅对纯 Decode 步（每序列 1 Token 且全部采样）启用整步 cuda graph，
+        # 故补齐后恒满足 num_tokens == num_sampled == padded_num_seqs；Prefill / MIXED 步保持 eager。
+        # TODO(piecewise-cudagraph): 扩展支持 Prefill / MIXED 步（按 num_tokens 分桶补齐、
+        # Attention 切出图外分段捕获，并将 lm_head 移出图外以解耦 num_tokens 与 num_sampled）。
+        is_cudagraph_batch = (
+            max_query_len == 1
+            and num_sampled == num_seqs
+            and num_seqs <= self._max_cudagraph_batch_size
+        )
+        padded_num_seqs = num_seqs
+        if is_cudagraph_batch:
+            padded_num_seqs = self._cudagraph_batch_size_by_num_seqs[num_seqs]
+            if padded_num_seqs > num_seqs:
+                self._write_pad_decode(num_seqs, padded_num_seqs)
+            num_tokens = num_sampled = padded_num_seqs
+
+        self._copy_meta_arena_to_device(num_tokens, num_sampled)
+
+        if has_slot_update or step_batch_slots != self._gathered_batch_slots:
+            torch.index_select(
+                self._slot_block_tables.gpu,
+                0,
+                self._batch_slots_gpu[:num_seqs],
+                out=self.block_tables_gpu[:num_seqs],
+            )
+            self._gathered_batch_slots = step_batch_slots
+            self.num_block_table_gathers += 1
+
+        if is_cudagraph_batch:
+            return self._padded_decode_inputs(padded_num_seqs)
+        return ModelInputs(
+            input_ids=self.input_ids_gpu[:num_tokens],
+            position_ids=self.positions_gpu[:num_tokens],
+            raw_attn_metadata=RawAttentionMetadata(
+                slot_mapping=self.slot_mapping_gpu[:num_tokens],
+                query_start_loc=self.query_start_loc_gpu[: num_seqs + 1],
+                # [num_seqs, max_blocks]，stride=(max_blocks_per_req, 1)，末维连续且基址恒定为 block_tables_gpu.data_ptr()。
+                block_tables=self.block_tables_gpu[:num_seqs, :max_blocks],
+                context_lens=self.context_lens_gpu[:num_seqs],
+                max_query_len=max_query_len,
+                num_decode_seqs=num_decode_seqs,
+            ),
+            logits_indices=self.logits_indices_gpu[:num_sampled],
+            is_cudagraph_batch=False,
+        )
+
+    def prepare_dummy_decode(self, num_seqs: int) -> ModelInputs:
+        """构造 num_seqs 条伪序列的 padded decode 输入（供 CUDA Graph 预热与录制）。
+
+        num_seqs 必须是某个 cudagraph batch size；不触碰常驻槽位块表与 block_tables_gpu 内容，
+        返回视图与 prepare_step 的 is_cudagraph_batch 步同形、同 stride、同基址。
+        """
+        if num_seqs not in self.cudagraph_batch_sizes:
+            raise ValueError(
+                f"num_seqs={num_seqs} 不在 cudagraph_batch_sizes={self.cudagraph_batch_sizes} 中"
+            )
+        self._write_pad_decode(0, num_seqs)
+        self._copy_meta_arena_to_device(num_seqs, num_seqs)
+        return self._padded_decode_inputs(num_seqs)
+
+    def _write_pad_decode(self, num_seqs: int, padded_num_seqs: int) -> None:
+        """向 Host arena 写入伪序列 [num_seqs, padded_num_seqs) 的 padded decode 元数据（前缀须为 uniform decode）。"""
+        arena_view = self._meta_arena.host_view
+        num_pad = padded_num_seqs - num_seqs
+        zeros = self._pad_zeros[:num_pad]
+        arena_view[
+            self._qsl_offset + num_seqs : self._qsl_offset + padded_num_seqs + 1
+        ] = self._pad_arange[num_seqs : padded_num_seqs + 1]
+        arena_view[self._ctx_offset + num_seqs : self._ctx_offset + padded_num_seqs] = (
+            self._pad_ones[:num_pad]
+        )
+        arena_view[
+            self._logits_offset + num_seqs : self._logits_offset + padded_num_seqs
+        ] = self._pad_arange[num_seqs:padded_num_seqs]
+        arena_view[
+            self._input_offset + num_seqs : self._input_offset + padded_num_seqs
+        ] = zeros
+        arena_view[self._pos_offset + num_seqs : self._pos_offset + padded_num_seqs] = (
+            zeros
+        )
+        arena_view[
+            self._slot_mapping_offset + num_seqs : self._slot_mapping_offset
+            + padded_num_seqs
+        ] = self._pad_slots[:num_pad]
+
+    def _copy_meta_arena_to_device(self, num_tokens: int, num_sampled: int) -> None:
+        """将 Host arena 中本步有效前缀异步 H2D 至固定基址 GPU arena。
+
+        常规容量下单次合并 DMA；超大池稀疏 Decode 下分段异步拷贝避免无效带宽消耗。
+        """
         cpu_arena = self._meta_arena.cpu
         gpu_arena = self._meta_arena.gpu
         if (
@@ -444,29 +572,25 @@ class InputBatch:
                 non_blocking=self.is_non_blocking,
             )
 
-        if has_slot_update or step_batch_slots != self._gathered_batch_slots:
-            torch.index_select(
-                self._slot_block_tables.gpu,
-                0,
-                self._batch_slots_gpu[:num_seqs],
-                out=self.block_tables_gpu[:num_seqs],
-            )
-            self._gathered_batch_slots = step_batch_slots
-            self.num_block_table_gathers += 1
+    def _padded_decode_inputs(self, padded_num_seqs: int) -> ModelInputs:
+        """padded decode 布局的唯一视图构造点（保证录制与重放同形、同 stride、同基址）。
 
+        block_tables: [padded_num_seqs, max_blocks_per_req], long, 满宽（与本步真实最大块数无关）；
+                      伪序列行保留旧内容，但其 context_len == 1 仅读该行首个 slot（池内恒为有限值）。
+        """
         return ModelInputs(
-            input_ids=self.input_ids_gpu[:num_tokens],
-            position_ids=self.positions_gpu[:num_tokens],
+            input_ids=self.input_ids_gpu[:padded_num_seqs],
+            position_ids=self.positions_gpu[:padded_num_seqs],
             raw_attn_metadata=RawAttentionMetadata(
-                slot_mapping=self.slot_mapping_gpu[:num_tokens],
-                query_start_loc=self.query_start_loc_gpu[: num_seqs + 1],
-                # [num_seqs, max_blocks]，stride=(max_blocks_per_req, 1)，末维连续且基址恒定为 block_tables_gpu.data_ptr()。
-                block_tables=self.block_tables_gpu[:num_seqs, :max_blocks],
-                context_lens=self.context_lens_gpu[:num_seqs],
-                max_query_len=max_query_len,
-                num_decode_seqs=num_decode_seqs,
+                slot_mapping=self.slot_mapping_gpu[:padded_num_seqs],
+                query_start_loc=self.query_start_loc_gpu[: padded_num_seqs + 1],
+                block_tables=self.block_tables_gpu[:padded_num_seqs],
+                context_lens=self.context_lens_gpu[:padded_num_seqs],
+                max_query_len=1,
+                num_decode_seqs=padded_num_seqs,
             ),
-            logits_indices=self.logits_indices_gpu[:num_sampled],
+            logits_indices=self.logits_indices_gpu[:padded_num_seqs],
+            is_cudagraph_batch=True,
         )
 
 

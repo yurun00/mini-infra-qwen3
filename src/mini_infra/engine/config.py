@@ -52,6 +52,8 @@ class EngineConfig:
       TODO 后续可扩展聚合 queue_policy 与 preemption_mode）。
     - attention_backend: attention 核心计算后端（eager / flash）；
       与 KV Cache、批处理、调度维度正交，由 worker 层 Runner 解析为 attn_backend 实例。
+    - is_cudagraph_enabled: 是否启用整步 Decode CUDA Graph（引擎初始化时按 cudagraph batch size 录制，
+      运行期 uniform decode 步补齐重放，Prefill / MIXED 步保持 eager；仅支持 paged-kv-cache 且需 CUDA）。
     """
 
     kv_cache_config: KVCacheConfig = NoCacheConfig()
@@ -59,6 +61,7 @@ class EngineConfig:
     flags: frozenset[FeatureFlag] = frozenset()
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
+    is_cudagraph_enabled: bool = False
 
     def with_flag(self, flag: FeatureFlag, enabled: bool = True) -> "EngineConfig":
         """返回指定 FeatureFlag 状态修改后的新 EngineConfig 实例。"""
@@ -101,6 +104,10 @@ class EngineConfig:
         """返回指定 attention_backend 修改后的新 EngineConfig 实例。"""
         return replace(self, attention_backend=attention_backend)
 
+    def with_cudagraph(self, is_enabled: bool = True) -> "EngineConfig":
+        """返回指定 is_cudagraph_enabled 修改后的新 EngineConfig 实例。"""
+        return replace(self, is_cudagraph_enabled=is_enabled)
+
     @property
     def has_kv_cache(self) -> bool:
         """是否使用任一 KV Cache 实现（Dense 或 Paged）。"""
@@ -125,6 +132,9 @@ class EngineConfig:
         # 默认 eager 不输出，保证历史 Record 的 engine_config 标识不变
         if self.attention_backend != "eager":
             parts.append(f"{self.attention_backend}-attention")
+        # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
+        if self.is_cudagraph_enabled:
+            parts.append("cuda-graph")
         return "+".join(parts)
 
 
@@ -174,6 +184,12 @@ def validate_engine_config(config: EngineConfig) -> None:
         policy_kind = config.scheduler_config.batching_policy.kind
         raise ValueError(
             f"{policy_kind} 组批策略仅支持 paged-kv-cache（chunk 的历史 K/V 取自 physical block pool）"
+        )
+    if config.is_cudagraph_enabled and not isinstance(
+        config.kv_cache_config, PagedCacheConfig
+    ):
+        raise ValueError(
+            "cuda-graph 仅支持 paged-kv-cache（依赖 InputBatch 固定基址静态输入缓冲）"
         )
     _validate_scheduler_config(config.scheduler_config, config.batching_method)
 

@@ -75,12 +75,14 @@ def run_scheduler(
         engine = EngineCore(
             model=model,
             num_blocks=num_blocks,
+            max_blocks_per_req=largest_request_blocks,
             max_running_requests=max_running_requests,
             paged_cache_config=kv_cache_config,
             scheduler_config=config.scheduler_config,
             batching_method=batching_method,
             pad_token_id=pad_token_id,
             attention_backend=config.attention_backend,
+            is_cudagraph_enabled=config.is_cudagraph_enabled,
         )
         return engine.run(
             requests,

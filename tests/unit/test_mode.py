@@ -84,6 +84,15 @@ def test_engine_config_with_flag():
     )
 
 
+def test_engine_config_with_cudagraph():
+    base = EngineConfig(PagedCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
+    assert not base.is_cudagraph_enabled
+    enabled = base.with_cudagraph(True)
+    assert enabled.is_cudagraph_enabled
+    assert str(enabled) == "paged-kv-cache(block_size=16)+continuous-batching+cuda-graph"
+    assert enabled.with_cudagraph(False) == base
+
+
 def test_engine_config_with_kv_cache_config():
     cfg = EngineConfig(batching_method=BatchingMethod.FIXED)
     dense = cfg.with_kv_cache_config(DenseCacheConfig())
@@ -143,6 +152,14 @@ def test_validate_engine_config():
         validate_engine_config(
             EngineConfig(NoCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
         )
+    paged_cuda_graph = EngineConfig(
+        PagedCacheConfig(),
+        batching_method=BatchingMethod.CONTINUOUS,
+        is_cudagraph_enabled=True,
+    )
+    validate_engine_config(paged_cuda_graph)
+    with pytest.raises(ValueError, match="cuda-graph 仅支持 paged-kv-cache"):
+        validate_engine_config(paged_cuda_graph.with_kv_cache_config(DenseCacheConfig()))
 
 
 def test_batching_policy_kind_and_config_from_str():

@@ -422,6 +422,7 @@ def test_engine_core_rejects_unreleased_blocks_when_idle(model):
     engine = EngineCore(
         model=model,
         num_blocks=4,
+        max_blocks_per_req=3,
         max_running_requests=1,
         paged_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
         scheduler_config=SchedulerConfig(max_running_requests=1),

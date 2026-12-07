@@ -21,6 +21,7 @@
 - **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
 - **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流（`[num_tokens]`），层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`FlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
 - **Ragged Batch（统一 Token-Budget 混批调度）**：`--batching-policy ragged-batch`（仅 `paged-kv-cache` + `continuous-batching`）解除 P/D 相位互斥，单步以真实 Token 总数为硬预算（零 Padding 计费），先保障全部在途 Decode 零停顿推进，再将剩余预算按 FCFS 贪心切分并混批在途与新入场 Prefill chunk（`SchedulePhase.MIXED`），与 `prefix-caching` 和 `flash` attention backend 完全正交组合。
+- **CUDA Graph（整步 Decode 图捕获）**：`--cuda-graph enabled`（`EngineConfig.is_cudagraph_enabled`，仅 `paged-kv-cache`，需 CUDA）在引擎初始化时按 cudagraph batch size（`[1, 2, 4]` + 8 的倍数 + 并发上限）降序、共享 graph pool 录制含 Attention 与 `lm_head` 的整步前向，运行期 uniform decode 步在 `InputBatch` 内补齐伪序列（只写 null block）后重放，Prefill / MIXED 步保持 eager；`eager` / `flash` backend 均可录制，详见 [CUDA Graph](docs/architecture/cuda-graph.md)。
 
 ### 规划中特性 (Roadmap)
 - [x] **Continuous Batching 调度**：支持多请求动态并发与动态组批（DenseSlotCache + `mini-infra bench scheduler`）
@@ -31,7 +32,7 @@
 - [x] **FlashAttention 算子融合**：Triton 手写 FlashAttention 前向 Kernel，消除 Score / Probability 物化的显存与访存瓶颈
 - [x] **FlashAttention-Varlen**：针对可变长度输入的 Paged Varlen FlashAttention 与 Split-KV FlashDecoding
 - [x] **Ragged Batch（P+D 统一混批调度）**：统一 Token-Budget 范式，零 Padding 计费与 Decode-first 混批 Prefill chunk
-- [ ] **CUDA Graph**：捕获 Decode 步计算图以消除主机侧 Kernel Launch 墙
+- [x] **CUDA Graph**：按 cudagraph batch size 录制整步 Decode 前向（含 Attention），padded decode 重放消除主机侧 Kernel Launch 墙
 - [ ] **Tensor Parallelism (TP)**：张量并行分布式推理
 
 ---
@@ -59,7 +60,8 @@ mini-infra-qwen3/
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend）
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
-│       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲与增量块表同步
+│       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲、增量块表同步与 padded decode
+│       │   ├── cuda_graph.py          # CUDAGraphWrapper：按 cudagraph batch size 录制 / 重放整步 Decode CUDA Graph
 │       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（持有 InputBatch 与物理池，消费增量 diff 执行）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）

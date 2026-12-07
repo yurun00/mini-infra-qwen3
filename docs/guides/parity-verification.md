@@ -19,6 +19,7 @@
 | **7. Chunked Prefill 对照** | `compare_chunked_prefill.py` | `mini-infra verify chunked-prefill` | `pytest tests/gpu/parity/test_scheduler_batch_parity.py -k chunked_prefill` | `float32` | 在含超长 Prompt 的错峰负载下验证 `token-budget` 与 `chunked-prefill` 的逐请求输出一致性、首 Token Logits 误差（`atol <= 1e-4`）与硬预算轨迹 |
 | **8. Prefix Caching 对照** | `compare_prefix_caching.py` | `mini-infra verify prefix-caching` | `pytest tests/gpu/parity/test_scheduler_batch_parity.py -k prefix_caching` | `float32` | 在共享长前缀负载下验证 prefix caching 关闭 / 开启的逐请求输出一致性、命中前缀后只算剩余 Prompt 的首 Token Logits 误差（`atol <= 1e-4`）与 Prefill 计算量下降 |
 | **9. FlashAttention 对照** | `compare_flash_attention.py` | `mini-infra verify flash-attention` | `pytest tests/gpu/parity/test_flash_attention_parity.py` | `float32` | Kernel 级：Full Prefill / 非整 Tile / Chunked Prefill / 左 Padding Batch / Decode 对照 float32 eager Reference；模型级：Lockstep 与 Paged chunked-prefill 两条路径 eager 与 flash 的 Greedy Token 100% 一致且 Logits 误差 `atol <= 1e-4` |
+| **10. CUDA Graph 对照** | `compare_cuda_graph.py` | `mini-infra verify cuda-graph` | `pytest tests/gpu/parity/test_cuda_graph_parity.py` | `float32` | Runner 级：padded decode（3 -> 4、5 -> 6）、退场复用、跨块与混批回落下逐步 Logits `atol <= 1e-5`；模型级：eager / flash × prefill-first / ragged-batch 下 eager 与 cuda-graph 的 Greedy Token 100% 一致 |
 
 ---
 
@@ -350,11 +351,27 @@ pytest tests/gpu/parity/test_flash_attention_parity.py
 
 ---
 
+### 10. CUDA Graph 对照（eager vs `cuda-graph`）
+
+* **对应源码**：[`src/mini_infra/verification/parity/compare_cuda_graph.py`](../../src/mini_infra/verification/parity/compare_cuda_graph.py)
+* **核心目标**：验证整步 Decode CUDA Graph 的录制 / 重放与 padded decode 不改变任何请求的输出（原理见 [CUDA Graph](../architecture/cuda-graph.md)）。
+
+```bash
+mini-infra verify cuda-graph --output tmp/parity_cuda_graph.json
+pytest tests/gpu/parity/test_cuda_graph_parity.py
+```
+
+* **判定标准**：
+  - Runner 级（随机 tiny 模型，无需权重）：同一组 seq_inputs 以 teacher forcing 驱动 eager 与 cuda-graph 两个 `PagedRunner`，`float32` 下逐步 Logits 最大绝对误差 `<= 1e-5`，并断言走图步按预期 cudagraph batch size 重放；
+  - 模型级：`float32` 下四种组合 Greedy Token 100% 一致且首 Token Logits 误差 `<= logits_atol`（默认 `1e-4`），并输出走图 Decode 步数与 busy_ms 对比。
+
+---
+
 ## 三、一键运行全部验证
 
 ### 1. 使用 CLI 依次执行全部对齐命令
 ```bash
-# 执行全部 10 项精度对齐命令
+# 执行全部 11 项精度对齐命令
 mini-infra verify transformers
 mini-infra verify cache
 mini-infra verify batch-lockstep
@@ -365,6 +382,7 @@ mini-infra verify schedulers-token-budget
 mini-infra verify chunked-prefill
 mini-infra verify prefix-caching
 mini-infra verify flash-attention
+mini-infra verify cuda-graph
 ```
 
 ### 2. 使用 Pytest 一键回归全部 GPU 对齐测试

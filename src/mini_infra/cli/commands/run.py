@@ -102,6 +102,12 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "help": "Attention 核心计算后端：eager 显式物化 Score / Probability（baseline），"
         "flash 为 Triton 手写 FlashAttention 前向 Kernel（需 CUDA；默认: %(default)s）",
     },
+    "--cuda-graph": {
+        "default": "disabled",
+        "choices": ["disabled", "enabled"],
+        "help": "整步 Decode CUDA Graph：录制并重放 uniform decode 步前向以消除发射开销，"
+        "仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
+    },
     "--feature-flags": {
         "type": _parse_feature_flags,
         "default": frozenset(),
@@ -190,6 +196,7 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
             token_budget=args.token_budget,
         ),
         attention_backend=parse_attention_backend_kind(args.attention_backend),
+        is_cudagraph_enabled=args.cuda_graph == "enabled",
     )
 
 
