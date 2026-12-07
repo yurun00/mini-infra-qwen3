@@ -26,7 +26,7 @@ from mini_infra.core import (
     parse_batching_policy_kind,
     scheduler_config_from_str,
 )
-from mini_infra.engine.config import BatchingMethod, EngineConfig, FeatureFlag
+from mini_infra.engine.config import BatchingMethod, EngineConfig
 from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
 
 DEFAULT_WARMUP = 3
@@ -43,7 +43,7 @@ class ProfilingMode(str, Enum):
         return self.value
 
 
-CaseDimensionValue = str | BatchingMethod | frozenset[FeatureFlag] | bool | int | None
+CaseDimensionValue = str | BatchingMethod | bool | int | None
 
 
 class CaseDimension(str, Enum):
@@ -56,7 +56,6 @@ class CaseDimension(str, Enum):
     WORKLOAD_ID = "workload_id"
     CACHING_METHOD = "caching_method"
     BATCHING_METHOD = "batching_method"
-    FLAGS = "flags"
     MAX_RUNNING_REQUESTS = "max_running_requests"
     BLOCK_SIZE = "block_size"
     NUM_BLOCKS = "num_blocks"
@@ -111,7 +110,6 @@ class CaseKey:
     caching_method: KVCacheKind = "dense-kv-cache"
     batching_method: BatchingMethod = BatchingMethod.NONE
     max_running_requests: int | None = None
-    flags: frozenset[FeatureFlag] = frozenset()
     block_size: int | None = None
     num_blocks: int | None = None
     prefix_caching: bool = False
@@ -130,7 +128,6 @@ class CaseKey:
                 is_prefix_caching_enabled=self.prefix_caching,
             ),
             batching_method=self.batching_method,
-            flags=self.flags,
             scheduler_config=scheduler_config_from_str(
                 self.batching_policy,
                 max_running_requests=self.max_running_requests,
@@ -171,9 +168,6 @@ class CaseKey:
         ]
         if self.max_running_requests is not None:
             parts.append(f"mrr={self.max_running_requests}")
-        if self.flags:
-            flags_str = ",".join(sorted(f.value for f in self.flags))
-            parts.append(f"flags={flags_str}")
         if self.block_size is not None:
             parts.append(f"block={self.block_size}")
         if self.num_blocks is not None:
@@ -206,7 +200,7 @@ class CaseKey:
         开启 prefix caching 时紧随缓存类型（如 pkc+pc+cb+cp）。
         """
         cache_label = "no-cache" if self.caching_method == "none" else self.caching_method
-        parts = [*sorted(f.value for f in self.flags), cache_label]
+        parts = [cache_label]
         if self.prefix_caching:
             parts.append("prefix-caching")
         if self.batching_method != BatchingMethod.NONE:
@@ -251,8 +245,6 @@ class CaseKey:
         }
         if self.max_running_requests is not None:
             data["max_running_requests"] = self.max_running_requests
-        if self.flags:
-            data["flags"] = [f.value for f in self.flags]
         if self.block_size is not None:
             data["block_size"] = self.block_size
         if self.num_blocks is not None:
@@ -270,7 +262,6 @@ class CaseKey:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CaseKey:
         """从字典反向重构 CaseKey。专供测试使用（Test-only）。"""
-        raw_flags = data.get("flags", ())
         return cls(
             workload_id=str(data["workload_id"]),
             caching_method=cast(KVCacheKind, str(data["caching_method"])),
@@ -280,9 +271,6 @@ class CaseKey:
                 if data.get("max_running_requests") is not None
                 else None
             ),
-            flags=frozenset(FeatureFlag(f) for f in raw_flags)
-            if raw_flags
-            else frozenset(),
             block_size=int(data["block_size"])
             if data.get("block_size") is not None
             else None,
@@ -410,7 +398,6 @@ class BenchmarkCase:
     profile: WorkloadProfile
     batching_method: BatchingMethod = BatchingMethod.NONE
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
-    flags: frozenset[FeatureFlag] = frozenset()
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
     suite_name: str | None = None
@@ -434,7 +421,6 @@ class BenchmarkCase:
         return EngineConfig(
             kv_cache_config=self.kv_cache_config,
             batching_method=self.batching_method,
-            flags=self.flags,
             scheduler_config=self.scheduler_config,
             attention_backend=self.attention_backend,
         )
@@ -457,7 +443,6 @@ class BenchmarkCase:
             caching_method=self.kv_cache_config.kind,
             batching_method=self.batching_method,
             max_running_requests=self.scheduler_config.max_running_requests,
-            flags=self.flags,
             block_size=paged.block_size if paged is not None else None,
             num_blocks=paged.num_blocks if paged is not None else None,
             prefix_caching=paged is not None and paged.is_prefix_caching_enabled,

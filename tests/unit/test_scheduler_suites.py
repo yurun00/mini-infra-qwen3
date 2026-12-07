@@ -559,7 +559,6 @@ def test_format_table_abbreviations():
             caching_method=cfg.kv_cache_config.kind,
             batching_method=cfg.batching_method,
             max_running_requests=16,
-            flags=cfg.flags,
         ).abbreviated_engine_config
 
     assert wid_abbr("variable_output_length") == "var_out_len"

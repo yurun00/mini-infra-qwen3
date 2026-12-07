@@ -79,7 +79,7 @@ mini-infra-qwen3/
 │       │   ├── tokenizer.py           # 纯原生 Python Qwen3Tokenizer
 │       │   ├── engine_core.py         # 现代主干引擎核心（EngineCore：串联 IterationScheduler 与 PagedRunner）
 │       │   ├── dispatch.py            # 引擎薄路由入口（run_scheduler：分派主干 EngineCore 或 legacy Dense）
-│       │   ├── config.py              # EngineConfig（含 SchedulerConfig）、FeatureFlag 与 BatchingMethod 引擎配置定义
+│       │   ├── config.py              # EngineConfig（含 SchedulerConfig）与 BatchingMethod 引擎配置定义
 │       │   ├── preprocessing.py       # Prompt 规约、左填充（Left Padding）与 Batch 张量初始化
 │       │   ├── results.py             # GenerationResult, ScheduleResult 引擎层结果容器与对齐
 │       │   ├── metrics.py             # MemoryProfile, BatchScheduleInfo, ScheduleMetrics, GenerationTrace, ScheduleEvent 指标与统计画像

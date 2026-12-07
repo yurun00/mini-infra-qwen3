@@ -169,7 +169,7 @@ check_spec        = "free_batch_slot_at_t0"
 (* 7. 基础词法与枚举终结符 (Terminals)                                         *)
 (* ========================================================================== *)
 
-case_dim          = "workload_id" | "caching_method" | "batching_method" | "flags"
+case_dim          = "workload_id" | "caching_method" | "batching_method"
                   | "max_running_requests" | "block_size" | "num_blocks"
                   | "prefix_caching" | "batching_policy" | "token_budget"
                   | "attention_backend" ;

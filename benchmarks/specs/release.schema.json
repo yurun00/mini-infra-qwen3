@@ -16,7 +16,6 @@
         "workload_id",
         "caching_method",
         "batching_method",
-        "flags",
         "max_running_requests",
         "block_size",
         "num_blocks",

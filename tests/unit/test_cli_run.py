@@ -26,7 +26,6 @@ from mini_infra.core import (
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
-    FeatureFlag,
     GenerationResult,
     ScheduleResult,
 )
@@ -363,15 +362,12 @@ def test_build_engine_config_from_flat_args():
         "token-budget",
         "--token-budget",
         "64",
-        "--feature-flags",
-        "placeholder",
         "--cuda-graph",
         "enabled",
     )
     assert build_engine_config(args) == EngineConfig(
         PagedCacheConfig(block_size=8, num_blocks=32),
         batching_method=BatchingMethod.CONTINUOUS,
-        flags=frozenset({FeatureFlag.PLACEHOLDER}),
         scheduler_config=SchedulerConfig(
             max_running_requests=4, batching_policy=TokenBudgetConfig(64)
         ),
@@ -463,15 +459,6 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
     ]
 
     configs, name = resolve_compare_feature(
-        parse_run_args(*base, "--compare-feature", "feature-flags", "none", "placeholder")
-    )
-    assert name == "feature-flags: none vs placeholder"
-    assert [c.flags for c in configs] == [
-        frozenset(),
-        frozenset({FeatureFlag.PLACEHOLDER}),
-    ]
-
-    configs, name = resolve_compare_feature(
         parse_run_args(*base, "--compare-feature", "cuda-graph", "disabled", "enabled")
     )
     assert name == "cuda-graph: disabled vs enabled"
@@ -497,7 +484,7 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
             "prefill-first",
             "token-budget",
         ),  # 未提供 --token-budget
-        ("feature-flags", "none", "unknown"),
+        ("cuda-graph", "disabled", "unknown"),
     ],
 )
 def test_resolve_compare_feature_rejects_invalid(compare):

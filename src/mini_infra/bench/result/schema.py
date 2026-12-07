@@ -232,7 +232,6 @@ class CaseKeyRecord(_RecordModel):
     workload_id: str
     caching_method: str
     batching_method: str
-    flags: list[str] = Field(default_factory=list)
     max_running_requests: int
     block_size: int | None = None
     num_blocks: int | None = None

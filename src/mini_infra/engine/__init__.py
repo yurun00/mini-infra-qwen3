@@ -14,7 +14,6 @@ from mini_infra.core import (
 from mini_infra.engine.config import (
     BatchingMethod,
     EngineConfig,
-    FeatureFlag,
     validate_engine_config,
 )
 from mini_infra.engine.dispatch import run_scheduler
@@ -57,7 +56,6 @@ __all__ = [
     "EngineConfig",
     "EngineCore",
     "ExecutionMetrics",
-    "FeatureFlag",
     "GenerationResult",
     "GenerationTrace",
     "KVCacheConfig",

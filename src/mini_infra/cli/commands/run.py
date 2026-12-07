@@ -25,7 +25,6 @@ from mini_infra.device import synchronize
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
-    FeatureFlag,
     GenerationResult,
     Qwen3Tokenizer,
     ScheduleResult,
@@ -42,14 +41,6 @@ from mini_infra.model import (
     resolve_model_directory,
 )
 from mini_infra.profiling import TensorBoardOptions
-
-
-def _parse_feature_flags(value: str) -> frozenset[FeatureFlag]:
-    """解析逗号分隔的 FeatureFlag 列表；空串或 none 表示不启用任何特性。"""
-    if value in ("", "none"):
-        return frozenset()
-    return frozenset(FeatureFlag.from_str(item) for item in value.split(","))
-
 
 # 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可选的对比维度。
 # 新增 EngineConfig 字段时只需在此登记并在 build_engine_config 中消费，对比能力自动获得。
@@ -107,11 +98,6 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "choices": ["disabled", "enabled"],
         "help": "整步 Decode CUDA Graph：录制并重放 uniform decode 步前向以消除发射开销，"
         "仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
-    },
-    "--feature-flags": {
-        "type": _parse_feature_flags,
-        "default": frozenset(),
-        "help": f"逗号分隔的启用特性标志，可选: {[f.value for f in FeatureFlag]}（默认: 不启用）",
     },
 }
 
@@ -189,7 +175,6 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
             is_prefix_caching_enabled=args.prefix_caching == "enabled",
         ),
         batching_method=BatchingMethod.from_str(args.batching_method),
-        flags=args.feature_flags,
         scheduler_config=scheduler_config_from_str(
             args.batching_policy,
             max_running_requests=args.max_running_requests,
