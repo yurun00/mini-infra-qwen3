@@ -19,9 +19,10 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
 在 EngineCore（Paged 主干）与 legacy Dense 调度循环中，内置了以下细粒度阶段快照：
 1. `00_paged_before_pool_init`：模型加载完毕，尚未分配 physical block pool（基准模型权重显存）；
 2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定格点）；
-3. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；
-4. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；
-5. `snapshot_full.pickle`：全生命周期连续时间线快照。
+3. `01b_paged_cudagraph_captured`：启用 CUDA Graph 时，全部 cudagraph batch size 录制完成（观察 graph pool 显存增量）；
+4. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；
+5. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；
+6. `snapshot_full.pickle`：全生命周期连续时间线快照。
 
 ================================================================================
 三、使用方式

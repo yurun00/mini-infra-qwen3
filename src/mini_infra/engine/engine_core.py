@@ -34,6 +34,7 @@ from mini_infra.device import (
     synchronize,
 )
 from mini_infra.engine.metrics import (
+    CUDAGraphCaptureProfile,
     PagedCacheProfile,
     ScheduleEvent,
     summarize_schedule,
@@ -125,8 +126,10 @@ class EngineCore:
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
+        self.cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None
         if is_cudagraph_enabled:
-            self.runner.capture_model()
+            self.cudagraph_capture_profile = self.runner.capture_model()
+            self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
 
     def _execute_step(
         self,
@@ -340,6 +343,7 @@ class EngineCore:
             is_cuda=self.device.type == "cuda",
             kv_cache_config=self.paged_cache_config,
             paged_cache_profile=self._collect_paged_cache_profile(),
+            cudagraph_capture_profile=self.cudagraph_capture_profile,
             first_token_logits=first_token_logits,
         )
 

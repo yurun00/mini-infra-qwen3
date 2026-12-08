@@ -16,6 +16,7 @@ from mini_infra.core.types import (
     SequenceOutput,
 )
 from mini_infra.utils import percentile
+from mini_infra.worker.cuda_graph import CUDAGraphCaptureProfile
 
 _MetricT = TypeVar("_MetricT")
 
@@ -209,6 +210,30 @@ def summarize_repeated_kv_cache_profiles(
         paged_cache=summarize_repeated_paged_cache_profiles(
             [p.paged_cache for p in profiles if p.paged_cache is not None]
         ),
+    )
+
+
+def summarize_repeated_cudagraph_capture_profiles(
+    profiles: Sequence[CUDAGraphCaptureProfile],
+) -> CUDAGraphCaptureProfile | None:
+    """汇总同一 Case 多轮重复运行的 CUDA Graph 录制画像：固定配置保持一致，耗时取均值，显存增量取 max。"""
+    if not profiles:
+        return None
+    first = profiles[0]
+    assert all(
+        (p.captured_batch_sizes, p.static_buffer_bytes)
+        == (first.captured_batch_sizes, first.static_buffer_bytes)
+        for p in profiles
+    ), (
+        "All CUDA Graph capture profiles must share identical static configuration "
+        "(captured_batch_sizes, static_buffer_bytes)"
+    )
+    return CUDAGraphCaptureProfile(
+        captured_batch_sizes=first.captured_batch_sizes,
+        capture_ms=sum(p.capture_ms for p in profiles) / len(profiles),
+        capture_allocated_bytes=max(p.capture_allocated_bytes for p in profiles),
+        capture_reserved_bytes=max(p.capture_reserved_bytes for p in profiles),
+        static_buffer_bytes=first.static_buffer_bytes,
     )
 
 
@@ -419,6 +444,7 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     )
     max_prefill_step_tokens: _MetricT  # 含 Prefill 的单步最大计费 token 数（chunked-prefill / ragged-batch 下 <= token_budget）
     max_prefill_step_ms: _MetricT  # 含 Prefill 的单步最长耗时：在途 Decode 延迟波动的上界
+    mean_decode_step_ms: _MetricT  # 纯 Decode 步（SchedulePhase.DECODE）的平均单步耗时；无纯 Decode 步时为 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -443,6 +469,7 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             "num_prefill_chunks": _serialize_metric(self.num_prefill_chunks),
             "max_prefill_step_tokens": _serialize_metric(self.max_prefill_step_tokens),
             "max_prefill_step_ms": _serialize_metric(self.max_prefill_step_ms),
+            "mean_decode_step_ms": _serialize_metric(self.mean_decode_step_ms),
         }
 
 
@@ -452,6 +479,22 @@ def _max_consecutive_prefill_steps(events: Sequence[ScheduleEvent]) -> int:
         streak = streak + 1 if event.phase is SchedulePhase.PREFILL else 0
         longest = max(longest, streak)
     return longest
+
+
+def estimate_capture_break_even_decode_steps(
+    capture_ms: float,
+    baseline_decode_step_ms: float,
+    cudagraph_decode_step_ms: float,
+) -> float | None:
+    """估算摊平 CUDA Graph 录制耗时所需的 Decode 步数：capture_ms / 每步节省时间。
+
+    仅当单步 Decode 存在正向加速（baseline_decode_step_ms > cudagraph_decode_step_ms）时返回浮点步数；
+    无加速或退化时返回 None。
+    """
+    saved_per_step_ms = baseline_decode_step_ms - cudagraph_decode_step_ms
+    if saved_per_step_ms <= 0.0:
+        return None
+    return capture_ms / saved_per_step_ms
 
 
 def summarize_schedule(
@@ -466,6 +509,7 @@ def summarize_schedule(
     is_cuda: bool = False,
     kv_cache_config: KVCacheConfig | None = None,
     paged_cache_profile: PagedCacheProfile | None = None,
+    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
 ) -> Any:
     """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous 共用）。"""
@@ -498,6 +542,7 @@ def summarize_schedule(
     cache_ms = sum(e.cache_management_ms for e in events)
     scheduler_ms = sum(e.scheduler_ms for e in events)
     pure_prefill_events = [e for e in events if e.phase is SchedulePhase.PREFILL]
+    decode_events = [e for e in events if e.phase is SchedulePhase.DECODE]
     mixed_events = [e for e in events if e.phase is SchedulePhase.MIXED]
     prefill_bearing_events = [
         e for e in events if e.phase in (SchedulePhase.PREFILL, SchedulePhase.MIXED)
@@ -575,7 +620,7 @@ def summarize_schedule(
         cache_management_fraction=cache_ms / busy_ms if busy_ms else 0.0,
         scheduler_ms=scheduler_ms,
         num_prefill_steps=len(pure_prefill_events),
-        num_decode_steps=sum(1 for e in events if e.phase is SchedulePhase.DECODE),
+        num_decode_steps=len(decode_events),
         num_mixed_steps=len(mixed_events),
         max_consecutive_prefill_steps=_max_consecutive_prefill_steps(events),
         num_oversize_prefill_steps=sum(1 for e in events if e.is_oversize_prefill),
@@ -587,6 +632,11 @@ def summarize_schedule(
             (e.num_scheduled_tokens for e in prefill_bearing_events), default=0
         ),
         max_prefill_step_ms=max((e.step_ms for e in prefill_bearing_events), default=0.0),
+        mean_decode_step_ms=(
+            sum(e.step_ms for e in decode_events) / len(decode_events)
+            if decode_events
+            else 0.0
+        ),
     )
     trace = GenerationTrace(
         step_latencies_ms=[event.step_ms for event in events],
@@ -605,12 +655,14 @@ def summarize_schedule(
         request_metrics=requests,
         batching_method=batching_method,
         kv_cache_config=resolved_kv_config,
+        cudagraph_capture_profile=cudagraph_capture_profile,
         first_token_logits=first_token_logits,
     )
 
 
 __all__ = [
     "BatchScheduleInfo",
+    "CUDAGraphCaptureProfile",
     "ExecutionMetrics",
     "GenerationTrace",
     "KVCacheProfile",
@@ -622,6 +674,8 @@ __all__ = [
     "build_memory_profile",
     "compute_execution_metrics",
     "compute_request_aggregated_metrics",
+    "estimate_capture_break_even_decode_steps",
+    "summarize_repeated_cudagraph_capture_profiles",
     "summarize_repeated_kv_cache_profiles",
     "summarize_repeated_paged_cache_profiles",
     "summarize_schedule",

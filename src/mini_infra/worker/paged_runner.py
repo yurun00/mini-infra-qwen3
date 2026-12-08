@@ -23,6 +23,7 @@ from mini_infra.model.attention import (
 )
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.cuda_graph import (
+    CUDAGraphCaptureProfile,
     CUDAGraphWrapper,
     compute_cudagraph_batch_sizes,
 )
@@ -175,21 +176,49 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         )
 
     @torch.inference_mode()
-    def capture_model(self) -> None:
-        """按 cudagraph batch size 降序预热并录制整步 Decode 前向（共享 graph pool）。
+    def capture_model(self) -> CUDAGraphCaptureProfile:
+        """按 cudagraph batch size 降序预热并录制整步 Decode 前向（共享 graph pool），返回录制耗时与显存画像。
 
-        录制以 InputBatch.prepare_dummy_decode 的伪序列为输入（仅写 null block），图内固化静态输入缓冲与
-        physical block pool 地址，故须在 initialize_input_batch / initialize_kv_cache 之后调用。
+        先完成全部 cudagraph batch size 的 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace 初始化），
+        再在同步后统一起止计量纯录制阶段的耗时与显存增量；录制以 InputBatch.prepare_dummy_decode 的伪序列为输入
+        （仅写 null block），图内固化静态输入缓冲与 physical block pool 地址，故须在 initialize_input_batch /
+        initialize_kv_cache 之后调用。
         """
         if not self.is_cudagraph_enabled:
             raise RuntimeError("未启用 cuda graph（is_cudagraph_enabled=False）")
+        batch_sizes = self.input_batch.cudagraph_batch_sizes
         wrapper = CUDAGraphWrapper()
-        for batch_size in reversed(self.input_batch.cudagraph_batch_sizes):
-            wrapper.capture(
+        for batch_size in reversed(batch_sizes):
+            wrapper.warmup(
                 self._run_forward, self.input_batch.prepare_dummy_decode(batch_size)
             )
         synchronize(self.device)
+
+        allocated_before = torch.cuda.memory_allocated(self.device)
+        reserved_before = torch.cuda.memory_reserved(self.device)
+        capture_start = time.perf_counter()
+        for batch_size in reversed(batch_sizes):
+            wrapper.capture(
+                self._run_forward,
+                self.input_batch.prepare_dummy_decode(batch_size),
+            )
+        synchronize(self.device)
+        capture_ms = (time.perf_counter() - capture_start) * 1000.0
+        capture_allocated_bytes = max(
+            0, torch.cuda.memory_allocated(self.device) - allocated_before
+        )
+        capture_reserved_bytes = max(
+            0, torch.cuda.memory_reserved(self.device) - reserved_before
+        )
+
         self._cudagraph_wrapper = wrapper
+        return CUDAGraphCaptureProfile(
+            captured_batch_sizes=batch_sizes,
+            capture_ms=capture_ms,
+            capture_allocated_bytes=capture_allocated_bytes,
+            capture_reserved_bytes=capture_reserved_bytes,
+            static_buffer_bytes=self.input_batch.static_buffer_bytes,
+        )
 
     def _require_cudagraph_wrapper(self) -> CUDAGraphWrapper:
         if self._cudagraph_wrapper is None:

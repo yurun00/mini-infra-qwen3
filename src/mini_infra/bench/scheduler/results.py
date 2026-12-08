@@ -14,12 +14,14 @@ from mini_infra.bench.stats import DistributionStats
 from mini_infra.core import collapse_uniform
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
+    CUDAGraphCaptureProfile,
     ExecutionMetrics,
     MemoryProfile,
     RequestAggregatedMetrics,
     ScheduleEvent,
     ScheduleMetrics,
     compute_request_aggregated_metrics,
+    summarize_repeated_cudagraph_capture_profiles,
     summarize_repeated_kv_cache_profiles,
 )
 from mini_infra.engine.results import ScheduleResult
@@ -77,6 +79,7 @@ class SchedulerCaseResult:
     group_metrics: dict[str, RequestAggregatedMetrics[DistributionStats]] = field(
         default_factory=dict
     )
+    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None
     scale: str | None = None
     seed: int | None = None
 
@@ -100,8 +103,15 @@ class SchedulerCaseResult:
             f"ttft_p95 {self.schedule_metrics.ttft_ms_p95.mean:.2f} ms | "
             f"itl_p95 {self.schedule_metrics.itl_ms_p95.mean:.2f} ms"
             f"{cache_info}{pool_info}{self._format_token_budget_info()}"
-            f"{self._format_prefix_caching_info()}{self._format_group_info()}"
+            f"{self._format_prefix_caching_info()}{self._format_cudagraph_info()}"
+            f"{self._format_group_info()}"
         )
+
+    def _format_cudagraph_info(self) -> str:
+        """启用 CUDA Graph 的用例追加录制耗时摘要。"""
+        if self.cudagraph_capture_profile is None:
+            return ""
+        return f" | capture {self.cudagraph_capture_profile.capture_ms:.1f} ms"
 
     def _format_prefix_caching_info(self) -> str:
         """开启 prefix caching 的用例追加实际计算 Prompt Token 数与命中率。"""
@@ -174,6 +184,8 @@ class SchedulerCaseResult:
             }
             if self.key.prefix_caching:
                 rec["paged_cache_config"]["prefix_caching"] = True
+        if self.cudagraph_capture_profile is not None:
+            rec["cudagraph_capture_profile"] = self.cudagraph_capture_profile.to_dict()
         if self.group_metrics:
             rec["group_metrics"] = {
                 name: gm.to_dict() for name, gm in self.group_metrics.items()
@@ -311,6 +323,9 @@ class SchedulerCaseResult:
             max_prefill_step_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.max_prefill_step_ms for r in runs]
             ),
+            mean_decode_step_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_decode_step_ms for r in runs]
+            ),
         )
 
         batch_infos = [r.batch_info for r in runs if r.batch_info is not None]
@@ -346,6 +361,14 @@ class SchedulerCaseResult:
             for g in workload.groups
         }
 
+        cudagraph_capture_profile = summarize_repeated_cudagraph_capture_profiles(
+            [
+                r.cudagraph_capture_profile
+                for r in runs
+                if r.cudagraph_capture_profile is not None
+            ]
+        )
+
         return cls(
             key=case_key,
             workload=workload,
@@ -358,6 +381,7 @@ class SchedulerCaseResult:
             repeat_samples=repeat_samples,
             sample_events=list(runs[0].events),
             group_metrics=group_metrics,
+            cudagraph_capture_profile=cudagraph_capture_profile,
             scale=scale,
             seed=seed,
         )

@@ -28,6 +28,7 @@ from mini_infra.engine import (
     GenerationResult,
     Qwen3Tokenizer,
     ScheduleResult,
+    estimate_capture_break_even_decode_steps,
     run_scheduler,
 )
 from mini_infra.engine.legacy import LockstepResult
@@ -396,6 +397,23 @@ def print_result(
                     pc.prefix_cache_block_eviction_count,
                 )
             )
+    if (
+        isinstance(result, ScheduleResult)
+        and result.cudagraph_capture_profile is not None
+    ):
+        cg = result.cudagraph_capture_profile
+        mib = 1024**2
+        print(
+            "CUDA Graph 录制: batch_sizes=%s, capture_ms=%.2f ms, "
+            "allocated_delta=%.2f MiB, reserved_delta=%.2f MiB, static_buffer=%.2f MiB"
+            % (
+                list(cg.captured_batch_sizes),
+                cg.capture_ms,
+                cg.capture_allocated_bytes / mib,
+                cg.capture_reserved_bytes / mib,
+                cg.static_buffer_bytes / mib,
+            )
+        )
     if isinstance(result, LockstepResult):
         decode_times = result.trace.step_latencies_ms[1:]
         if decode_times:
@@ -524,6 +542,37 @@ def _handle_run(args: argparse.Namespace) -> int:
             optimized_decode = optimized.lockstep_metrics.mean_tpot_ms
             if optimized_decode > 0:
                 print("平均 Decode 加速比: %.2fx" % (baseline_decode / optimized_decode))
+        elif isinstance(baseline, ScheduleResult) and isinstance(
+            optimized, ScheduleResult
+        ):
+            baseline_decode_ms = baseline.schedule_metrics.mean_decode_step_ms
+            optimized_decode_ms = optimized.schedule_metrics.mean_decode_step_ms
+            if (
+                baseline.schedule_metrics.num_decode_steps > 0
+                and optimized.schedule_metrics.num_decode_steps > 0
+                and optimized_decode_ms > 0
+            ):
+                print(
+                    "平均 Decode 单步耗时: %.2f ms -> %.2f ms (%.2fx)"
+                    % (
+                        baseline_decode_ms,
+                        optimized_decode_ms,
+                        baseline_decode_ms / optimized_decode_ms,
+                    )
+                )
+                if (
+                    optimized.cudagraph_capture_profile is not None
+                    and baseline.cudagraph_capture_profile is None
+                ):
+                    break_even = estimate_capture_break_even_decode_steps(
+                        optimized.cudagraph_capture_profile.capture_ms,
+                        baseline_decode_ms,
+                        optimized_decode_ms,
+                    )
+                    if break_even is not None:
+                        print(
+                            "CUDA Graph 录制摊销步数（估算）: %.2f Decode 步" % break_even
+                        )
         if baseline.metrics.e2e_wall_ms > 0 and optimized.metrics.e2e_wall_ms > 0:
             print(
                 "端到端 Wall-clock 耗时: %.2f ms -> %.2f ms"

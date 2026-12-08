@@ -13,6 +13,8 @@
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -22,6 +24,33 @@ from mini_infra.worker.input_batch import ModelInputs
 _MAX_CUDAGRAPH_BATCH_SIZE = 512
 # 每个 cudagraph batch size 录制前的 eager 预热次数。
 _NUM_CUDAGRAPH_WARMUPS = 1
+
+
+@dataclass(frozen=True)
+class CUDAGraphCaptureProfile:
+    """CUDA Graph 录制阶段的耗时与显存占用纯元数据画像（不含任何张量，可安全跨层传递）。
+
+    captured_batch_sizes:    已录制的 cudagraph batch size（升序）
+    capture_ms:              全部 cudagraph batch size 纯录制阶段的总耗时（ms，不含预热）
+    capture_allocated_bytes: 录制阶段的 CUDA 已分配显存增量（bytes）
+    capture_reserved_bytes:  录制阶段的 CUDA 已预留显存增量（bytes）
+    static_buffer_bytes:     InputBatch 预分配的设备静态输入缓冲区字节数（bytes）
+    """
+
+    captured_batch_sizes: tuple[int, ...] = ()
+    capture_ms: float = 0.0
+    capture_allocated_bytes: int = 0
+    capture_reserved_bytes: int = 0
+    static_buffer_bytes: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "captured_batch_sizes": list(self.captured_batch_sizes),
+            "capture_ms": self.capture_ms,
+            "capture_allocated_bytes": self.capture_allocated_bytes,
+            "capture_reserved_bytes": self.capture_reserved_bytes,
+            "static_buffer_bytes": self.static_buffer_bytes,
+        }
 
 
 def compute_cudagraph_batch_sizes(max_num_reqs: int) -> tuple[int, ...]:
@@ -86,19 +115,26 @@ class CUDAGraphWrapper:
         self._graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._outputs: dict[int, torch.Tensor] = {}
 
+    @staticmethod
+    def warmup(
+        runnable: Callable[[ModelInputs], torch.Tensor],
+        inputs: ModelInputs,
+    ) -> None:
+        """在录制前对指定 inputs 执行 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace 初始化）。"""
+        for _ in range(_NUM_CUDAGRAPH_WARMUPS):
+            runnable(inputs)
+
     def capture(
         self,
         runnable: Callable[[ModelInputs], torch.Tensor],
         inputs: ModelInputs,
     ) -> None:
-        """eager 预热后在共享 graph pool 内录制 runnable(inputs)（调用方须按 batch size 降序、不重复地调用）。
+        """在共享 graph pool 内录制 runnable(inputs)（调用方须先完成预热，并按 batch size 降序、不重复地调用）。
 
         runnable: ModelInputs -> [num_seqs, vocab_size] Logits（model_dtype）；inputs 须为 is_cudagraph_batch 布局，
                   图键为 inputs.input_ids.shape[0]。
         """
         batch_size = inputs.input_ids.shape[0]
-        for _ in range(_NUM_CUDAGRAPH_WARMUPS):
-            runnable(inputs)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self._pool):
@@ -118,6 +154,7 @@ class CUDAGraphWrapper:
 
 
 __all__ = [
+    "CUDAGraphCaptureProfile",
     "CUDAGraphWrapper",
     "compute_cudagraph_batch_sizes",
     "weak_ref_tensor",

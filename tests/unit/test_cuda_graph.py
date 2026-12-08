@@ -6,6 +6,30 @@ CUDA Graph 录制 / 重放本身需要 GPU，见 tests/gpu/parity/test_cuda_grap
 import pytest
 import torch
 
+from mini_infra.bench.cases import CaseKey
+from mini_infra.bench.result.schema import SchedulerCaseRecord
+from mini_infra.bench.scheduler.results import SchedulerCaseResult
+from mini_infra.cli.commands.run import print_result
+from mini_infra.core import (
+    BatchingMethod,
+    PagedCacheConfig,
+    Request,
+    RequestState,
+    RequestStatus,
+    SchedulePhase,
+    SchedulerConfig,
+    make_requests,
+)
+from mini_infra.engine import (
+    CUDAGraphCaptureProfile,
+    EngineConfig,
+    EngineCore,
+    ScheduleEvent,
+    estimate_capture_break_even_decode_steps,
+    summarize_schedule,
+)
+from mini_infra.engine.metrics import summarize_repeated_cudagraph_capture_profiles
+from mini_infra.profiling import MemorySnapshotTracker
 from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import (
     InputBatch,
@@ -192,3 +216,281 @@ def test_paged_runner_cudagraph_guards():
 def test_weak_ref_tensor_rejects_cpu_tensor():
     with pytest.raises(ValueError, match="CUDA"):
         weak_ref_tensor(torch.zeros((2, 4)))
+
+
+def test_input_batch_static_buffer_bytes_counts_backing_buffers_without_views():
+    """static_buffer_bytes 只计入底层 3 个独立静态缓冲（meta_arena / slot_block_tables / block_tables），
+    不重复统计共享切片视图。"""
+    max_num_reqs, max_num_tokens, max_blocks_per_req = 4, 32, 5
+    batch = _make_batch()
+    arena_elems = 4 * max_num_reqs + 1 + 3 * max_num_tokens
+    block_table_elems = max_num_reqs * max_blocks_per_req
+    expected_bytes = (arena_elems + 2 * block_table_elems) * torch.long.itemsize
+    assert batch.static_buffer_bytes == expected_bytes
+
+
+def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
+    assert summarize_repeated_cudagraph_capture_profiles([]) is None
+
+    p1 = CUDAGraphCaptureProfile(
+        captured_batch_sizes=(1, 2, 4),
+        capture_ms=100.0,
+        capture_allocated_bytes=1024,
+        capture_reserved_bytes=4 * 1024**2,
+        static_buffer_bytes=8192,
+    )
+    p2 = CUDAGraphCaptureProfile(
+        captured_batch_sizes=(1, 2, 4),
+        capture_ms=140.0,
+        capture_allocated_bytes=2048,
+        capture_reserved_bytes=2 * 1024**2,
+        static_buffer_bytes=8192,
+    )
+    agg = summarize_repeated_cudagraph_capture_profiles([p1, p2])
+    assert agg == CUDAGraphCaptureProfile(
+        captured_batch_sizes=(1, 2, 4),
+        capture_ms=120.0,
+        capture_allocated_bytes=2048,
+        capture_reserved_bytes=4 * 1024**2,
+        static_buffer_bytes=8192,
+    )
+    assert agg.to_dict() == {
+        "captured_batch_sizes": [1, 2, 4],
+        "capture_ms": 120.0,
+        "capture_allocated_bytes": 2048,
+        "capture_reserved_bytes": 4 * 1024**2,
+        "static_buffer_bytes": 8192,
+    }
+
+    mismatch = CUDAGraphCaptureProfile(
+        captured_batch_sizes=(1, 2),
+        capture_ms=90.0,
+        static_buffer_bytes=8192,
+    )
+    with pytest.raises(AssertionError, match="identical static configuration"):
+        summarize_repeated_cudagraph_capture_profiles([p1, mismatch])
+
+    assert estimate_capture_break_even_decode_steps(100.0, 40.0, 10.0) == pytest.approx(
+        100.0 / 30.0
+    )
+    assert estimate_capture_break_even_decode_steps(100.0, 10.0, 10.0) is None
+    assert estimate_capture_break_even_decode_steps(100.0, 10.0, 15.0) is None
+
+    events = [
+        ScheduleEvent(
+            phase=SchedulePhase.PREFILL,
+            admitted_request_ids=(0,),
+            finished_request_ids=(),
+            physical_batch_size=1,
+            num_active_requests=1,
+            num_generated_tokens=1,
+            num_scheduled_tokens=8,
+            step_ms=50.0,
+            model_ms=48.0,
+            cache_management_ms=2.0,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+        ),
+        ScheduleEvent(
+            phase=SchedulePhase.DECODE,
+            admitted_request_ids=(),
+            finished_request_ids=(),
+            physical_batch_size=1,
+            num_active_requests=1,
+            num_generated_tokens=1,
+            num_scheduled_tokens=1,
+            step_ms=10.0,
+            model_ms=9.0,
+            cache_management_ms=1.0,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+        ),
+        ScheduleEvent(
+            phase=SchedulePhase.DECODE,
+            admitted_request_ids=(),
+            finished_request_ids=(0,),
+            physical_batch_size=1,
+            num_active_requests=1,
+            num_generated_tokens=1,
+            num_scheduled_tokens=1,
+            step_ms=14.0,
+            model_ms=13.0,
+            cache_management_ms=1.0,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+        ),
+    ]
+    state = RequestState(
+        request=Request(request_idx=0, token_ids=tuple(range(8)), max_new_tokens=3),
+        status=RequestStatus.FINISHED,
+        generated=[10, 11, 12],
+        admitted_ms=0.0,
+        first_token_ms=50.0,
+        completion_ms=74.0,
+        token_times_ms=[50.0, 60.0, 74.0],
+        finish_reason="max_tokens",
+    )
+    summary_with_decode = summarize_schedule(
+        BatchingMethod.CONTINUOUS, [state], events, 1, 0.0, 0.0
+    )
+    assert summary_with_decode.schedule_metrics.num_decode_steps == 2
+    assert summary_with_decode.schedule_metrics.mean_decode_step_ms == pytest.approx(12.0)
+
+    summary_prefill_only = summarize_schedule(
+        BatchingMethod.CONTINUOUS, [state], events[:1], 1, 0.0, 0.0
+    )
+    assert summary_prefill_only.schedule_metrics.num_decode_steps == 0
+    assert summary_prefill_only.schedule_metrics.mean_decode_step_ms == 0.0
+
+
+def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """在纯 CPU 下模拟 CUDA Graph 录制与显存统计，验证：
+    1. capture_model 先对全部 cudagraph batch size 降序 warmup，再统一起止计量 capture_ms / 显存增量；
+    2. EngineCore 在录制完成后打 01b_paged_cudagraph_captured 快照并将画像透传至 ScheduleResult；
+    3. SchedulerCaseResult.from_runs / to_record_dict / SchedulerCaseRecord 端到端往返无损；
+    4. CLI print_result 正确打印录制耗时与显存增量摘要。
+    """
+    call_log: list[tuple[str, int]] = []
+    recorded_stages: list[str] = []
+    mem_state = {"allocated": 100 * 1024**2, "reserved": 200 * 1024**2}
+
+    class _FakeCUDAGraphWrapper:
+        def warmup(self, runnable, inputs) -> None:
+            call_log.append(("warmup", inputs.input_ids.shape[0]))
+            # 预热期的分配不应被计入 capture 增量
+            mem_state["allocated"] += 16 * 1024**2
+            mem_state["reserved"] += 32 * 1024**2
+            runnable(inputs)
+
+        def capture(self, runnable, inputs) -> None:
+            call_log.append(("capture", inputs.input_ids.shape[0]))
+            mem_state["allocated"] += 2 * 1024**2
+            mem_state["reserved"] += 8 * 1024**2
+            self._last_runnable = runnable
+
+        def __call__(self, inputs):
+            return self._last_runnable(inputs)
+
+    import mini_infra.worker.paged_runner as paged_runner_mod
+
+    monkeypatch.setattr(paged_runner_mod, "CUDAGraphWrapper", _FakeCUDAGraphWrapper)
+    monkeypatch.setattr(
+        torch.cuda, "memory_allocated", lambda _device=None: mem_state["allocated"]
+    )
+    monkeypatch.setattr(
+        torch.cuda, "memory_reserved", lambda _device=None: mem_state["reserved"]
+    )
+
+    orig_init = PagedRunner.__init__
+
+    def _allow_cpu_cudagraph_init(
+        self,
+        model,
+        block_size,
+        pad_token_id=0,
+        attention_backend="eager",
+        *,
+        is_cudagraph_enabled=False,
+    ):
+        orig_init(
+            self,
+            model,
+            block_size,
+            pad_token_id,
+            attention_backend,
+            is_cudagraph_enabled=False,
+        )
+        self.is_cudagraph_enabled = is_cudagraph_enabled
+
+    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(
+        MemorySnapshotTracker,
+        "record_stage",
+        lambda self, stage_name, dump=True, sampling_rate=None: (
+            recorded_stages.append(stage_name) or (0.0, 0.0)
+        ),
+    )
+
+    model = build_tiny_model()
+    engine = EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=4,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(max_running_requests=4),
+        batching_method=BatchingMethod.CONTINUOUS,
+        is_cudagraph_enabled=True,
+    )
+
+    # 降序先全部 warmup，再全部 capture
+    assert call_log == [
+        ("warmup", 4),
+        ("warmup", 2),
+        ("warmup", 1),
+        ("capture", 4),
+        ("capture", 2),
+        ("capture", 1),
+    ]
+    assert recorded_stages[:3] == [
+        "00_paged_before_pool_init",
+        "01_paged_pool_allocated",
+        "01b_paged_cudagraph_captured",
+    ]
+    assert engine.cudagraph_capture_profile is not None
+    assert engine.cudagraph_capture_profile.captured_batch_sizes == (1, 2, 4)
+    assert engine.cudagraph_capture_profile.capture_ms >= 0.0
+    assert engine.cudagraph_capture_profile.capture_allocated_bytes == 6 * 1024**2
+    assert engine.cudagraph_capture_profile.capture_reserved_bytes == 24 * 1024**2
+    assert (
+        engine.cudagraph_capture_profile.static_buffer_bytes
+        == engine.runner.input_batch.static_buffer_bytes
+    )
+
+    requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [3, 2])
+    run_res = engine.run(requests, stop_on_eos=False)
+    assert run_res.cudagraph_capture_profile == engine.cudagraph_capture_profile
+
+    # SchedulerCaseResult -> record dict -> Pydantic SchedulerCaseRecord 端到端校验
+    case_key = CaseKey(
+        workload_id="cg_unit",
+        caching_method="paged-kv-cache",
+        batching_method=BatchingMethod.CONTINUOUS,
+        max_running_requests=4,
+        block_size=4,
+        num_blocks=16,
+    )
+    case_res = SchedulerCaseResult.from_runs(case_key, [run_res, run_res])
+    assert case_res.cudagraph_capture_profile == engine.cudagraph_capture_profile
+    assert "capture " in case_res.format_summary()
+    record = SchedulerCaseRecord.model_validate(case_res.to_record_dict())
+    assert record.schedule.mean_decode_step_ms is not None
+    assert record.schedule.mean_decode_step_ms.mean == pytest.approx(
+        run_res.schedule_metrics.mean_decode_step_ms
+    )
+    assert record.cudagraph_capture_profile is not None
+    assert record.cudagraph_capture_profile.captured_batch_sizes == [1, 2, 4]
+    assert record.cudagraph_capture_profile.capture_allocated_bytes == 6 * 1024**2
+    assert record.cudagraph_capture_profile.capture_reserved_bytes == 24 * 1024**2
+    assert (
+        record.cudagraph_capture_profile.static_buffer_bytes
+        == engine.runner.input_batch.static_buffer_bytes
+    )
+
+    # CLI print_result 输出录制摘要
+    class _DummyTokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return str(token_ids)
+
+    cfg = EngineConfig(
+        PagedCacheConfig(block_size=4, num_blocks=16),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=4),
+        is_cudagraph_enabled=True,
+    )
+    print_result(cfg, run_res, _DummyTokenizer())  # type: ignore[arg-type]
+    stdout = capsys.readouterr().out
+    assert "CUDA Graph 录制:" in stdout
+    assert "static_buffer=" in stdout

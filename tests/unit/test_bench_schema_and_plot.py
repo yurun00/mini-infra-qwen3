@@ -454,6 +454,7 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
         ("num_prefill_chunks", 9.0),
         ("max_prefill_step_tokens", 256.0),
         ("max_prefill_step_ms", 31.5),
+        ("mean_decode_step_ms", 8.2),
     ):
         schedule[key] = {"median": value, "mean": value}
     schedule["itl_ms_max"] = {"median": 120.0, "mean": 120.0}
@@ -468,6 +469,8 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert rec_current.cases[0].schedule.max_consecutive_prefill_steps is not None
     assert rec_legacy.cases[0].schedule.max_prefill_step_ms is None
     assert rec_current.cases[0].schedule.max_prefill_step_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_decode_step_ms is None
+    assert rec_current.cases[0].schedule.mean_decode_step_ms is not None
 
     wide_df = records_to_wide_df([rec_legacy, rec_current])
     assert wide_df["prefill_ms_p50.median"].isna().iloc[0]

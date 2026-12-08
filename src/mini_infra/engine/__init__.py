@@ -20,6 +20,7 @@ from mini_infra.engine.dispatch import run_scheduler
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
+    CUDAGraphCaptureProfile,
     ExecutionMetrics,
     GenerationTrace,
     KVCacheProfile,
@@ -31,6 +32,7 @@ from mini_infra.engine.metrics import (
     build_memory_profile,
     compute_execution_metrics,
     compute_request_aggregated_metrics,
+    estimate_capture_break_even_decode_steps,
     summarize_schedule,
 )
 from mini_infra.engine.preprocessing import (
@@ -51,6 +53,7 @@ __all__ = [
     "BatchScheduleInfo",
     "BatchingMethod",
     "BatchingPolicy",
+    "CUDAGraphCaptureProfile",
     "ChunkedPrefillConfig",
     "DenseCacheConfig",
     "EngineConfig",
@@ -76,6 +79,7 @@ __all__ = [
     "build_memory_profile",
     "compute_execution_metrics",
     "compute_request_aggregated_metrics",
+    "estimate_capture_break_even_decode_steps",
     "normalize_budgets",
     "normalize_token_sequences",
     "pad_output_tokens",

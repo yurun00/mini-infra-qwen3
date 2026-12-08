@@ -391,6 +391,7 @@ def test_compute_comparisons():
             num_prefill_chunks=dist(8.0),
             max_prefill_step_tokens=dist(512.0),
             max_prefill_step_ms=dist(20.0),
+            mean_decode_step_ms=dist(5.0),
             num_computed_prompt_tokens=dist(1024.0),
         )
         key = CaseKey(

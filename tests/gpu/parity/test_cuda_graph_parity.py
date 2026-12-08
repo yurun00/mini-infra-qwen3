@@ -155,7 +155,15 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
         return original_call(self, inputs)
 
     with torch.inference_mode():
-        graph_runner.capture_model()
+        capture_profile = graph_runner.capture_model()
+        assert capture_profile.captured_batch_sizes == (1, 2, 4, 6)
+        assert capture_profile.capture_ms > 0.0
+        assert capture_profile.capture_allocated_bytes >= 0
+        assert capture_profile.capture_reserved_bytes >= 0
+        assert (
+            capture_profile.static_buffer_bytes
+            == graph_runner.input_batch.static_buffer_bytes
+        )
         monkeypatch.setattr(CUDAGraphWrapper, "__call__", spy_call)
 
         generator = torch.Generator().manual_seed(7)
@@ -243,12 +251,12 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
         return embed[inputs.input_ids] @ weight
 
     with torch.inference_mode():
-        # 预热默认流 cuBLAS handle
-        _ = runnable(batch.prepare_dummy_decode(64)).sum()
+        wrapper = CUDAGraphWrapper()
+        for batch_size in reversed(batch.cudagraph_batch_sizes):
+            wrapper.warmup(runnable, batch.prepare_dummy_decode(batch_size))
         torch.cuda.synchronize()
         alloc_before_capture = torch.cuda.memory_allocated()
 
-        wrapper = CUDAGraphWrapper()
         for batch_size in reversed(batch.cudagraph_batch_sizes):
             wrapper.capture(runnable, batch.prepare_dummy_decode(batch_size))
         torch.cuda.synchronize()
@@ -284,7 +292,12 @@ def test_cuda_graph_engine_is_freed_by_refcount() -> None:
     try:
         torch.cuda.synchronize()
         allocated_before = torch.cuda.memory_allocated()
-        run_scheduler(config, model, requests, stop_on_eos=False)
+        result = run_scheduler(config, model, requests, stop_on_eos=False)
+        assert result.cudagraph_capture_profile is not None
+        assert result.cudagraph_capture_profile.captured_batch_sizes == (1, 2, 4, 6)
+        assert result.cudagraph_capture_profile.capture_ms > 0.0
+        assert result.cudagraph_capture_profile.static_buffer_bytes > 0
+        del result
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated() == allocated_before
     finally:

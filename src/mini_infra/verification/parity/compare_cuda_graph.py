@@ -24,6 +24,7 @@ from mini_infra.core import (
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
+    estimate_capture_break_even_decode_steps,
     run_scheduler,
 )
 from mini_infra.model import (
@@ -108,6 +109,30 @@ def run_compare_cuda_graph(
                     if event.phase is SchedulePhase.DECODE
                 }
             )
+            capture_profile = cuda_graph.cudagraph_capture_profile
+            baseline_decode_step_ms = (
+                baseline.schedule_metrics.mean_decode_step_ms
+                if baseline.schedule_metrics.num_decode_steps > 0
+                else None
+            )
+            cuda_graph_decode_step_ms = (
+                cuda_graph.schedule_metrics.mean_decode_step_ms
+                if cuda_graph.schedule_metrics.num_decode_steps > 0
+                else None
+            )
+            break_even_steps = (
+                estimate_capture_break_even_decode_steps(
+                    capture_profile.capture_ms,
+                    baseline_decode_step_ms,
+                    cuda_graph_decode_step_ms,
+                )
+                if (
+                    capture_profile is not None
+                    and baseline_decode_step_ms is not None
+                    and cuda_graph_decode_step_ms is not None
+                )
+                else None
+            )
             case = {
                 "attention_backend": attention_backend,
                 "batching_policy": str(policy),
@@ -119,11 +144,29 @@ def run_compare_cuda_graph(
                 "decode_batch_sizes": decode_batch_sizes,
                 "baseline_busy_ms": baseline.schedule_metrics.busy_ms,
                 "cuda_graph_busy_ms": cuda_graph.schedule_metrics.busy_ms,
+                "baseline_decode_step_ms": baseline_decode_step_ms,
+                "cuda_graph_decode_step_ms": cuda_graph_decode_step_ms,
+                "capture": (
+                    capture_profile.to_dict() if capture_profile is not None else None
+                ),
+                "estimated_capture_break_even_decode_steps": break_even_steps,
             }
             cases.append(case)
+            capture_summary = ""
+            if capture_profile is not None:
+                break_even_str = (
+                    f", 摊销约 {break_even_steps:.1f} 步"
+                    if break_even_steps is not None
+                    else ""
+                )
+                capture_summary = (
+                    f", capture={capture_profile.capture_ms:.1f} ms"
+                    f" (+{capture_profile.capture_reserved_bytes / 1024**2:.1f} MiB res"
+                    f"{break_even_str})"
+                )
             print(
                 "[%s | %s] Token 一致: %s, 首 Token Logits 最大误差: %.8f, 走图 Decode 步: %d (batch sizes=%s), "
-                "busy_ms: %.1f -> %.1f"
+                "busy_ms: %.1f -> %.1f%s"
                 % (
                     attention_backend,
                     policy,
@@ -133,6 +176,7 @@ def run_compare_cuda_graph(
                     decode_batch_sizes,
                     case["baseline_busy_ms"],
                     case["cuda_graph_busy_ms"],
+                    capture_summary,
                 )
             )
 

@@ -225,6 +225,18 @@ class InputBatch:
         """底层 Host 缓冲区是否启用了页锁定内存（CUDA 设备下恒为 True）。"""
         return self._meta_arena.is_pinned and self._slot_block_tables.is_pinned
 
+    @property
+    def static_buffer_bytes(self) -> int:
+        """预分配在目标设备上的静态输入缓冲区总字节数（不含底层共享视图的重复计数）。"""
+        return sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in (
+                self._meta_arena.gpu,
+                self._slot_block_tables.gpu,
+                self.block_tables_gpu,
+            )
+        )
+
     def _validate_batch_slot_idx(self, batch_slot_idx: int) -> None:
         if batch_slot_idx < 0 or batch_slot_idx >= self.max_num_reqs:
             raise ValueError(
