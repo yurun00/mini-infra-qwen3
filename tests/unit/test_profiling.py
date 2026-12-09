@@ -1,6 +1,7 @@
 """单元测试：算子性能剖析 (profiling) 与在 generate() 中可选启用剖析。"""
 
 from dataclasses import FrozenInstanceError, is_dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,13 +14,18 @@ from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import (
     KERNEL_CATEGORIES,
     MODULE_SCOPES,
+    CpuEvent,
+    CudaRuntimeEvent,
     KernelInfo,
+    LaunchProfile,
     MemorySnapshotTracker,
     OpLatencyBreakdown,
     TensorBoardOptions,
     install_scope_hooks,
     kernel_category,
     merge_op_latency_breakdowns,
+    parse_launch_profile,
+    profile_scope,
 )
 from mini_infra.verification.smoke import build_tiny_model
 
@@ -549,3 +555,162 @@ def test_memory_snapshot_tracker_sampling_rate(monkeypatch):
 
     # 5. 不同 stage 的计数器互不影响
     assert tracker.record_stage("stage_other", dump=False, sampling_rate=3)[0] > 0
+
+
+def test_parse_launch_profile_extracts_runtime_driver_and_top_cpu_events():
+    """验证 parse_launch_profile 正确归类 CUDA Runtime/Driver API、过滤设备侧与 mi_scope 事件并汇总调用数。"""
+    fake_averages = [
+        SimpleNamespace(
+            key="cudaLaunchKernel",
+            count=1850,
+            self_cpu_time_total=9250.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cuLaunchKernel",
+            count=28,
+            self_cpu_time_total=420.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cudaGraphLaunch",
+            count=1,
+            self_cpu_time_total=15.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cudaMemcpyAsync",
+            count=4,
+            self_cpu_time_total=80.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cudaStreamSynchronize",
+            count=2,
+            self_cpu_time_total=300.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="mi_scope::attention_block",
+            count=28,
+            self_cpu_time_total=50000.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="aten::mm",
+            count=112,
+            self_cpu_time_total=1200.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        # 设备侧活动事件（即使名称含 cuda/memcpy 也不得混入 Host CUDA Runtime 列表或 Top CPU）
+        SimpleNamespace(
+            key="cuda_memcpy_device_kernel",
+            count=4,
+            self_cpu_time_total=0.0,
+            self_device_time_total=200.0,
+            device_type="DeviceType.CUDA",
+        ),
+    ]
+    fake_raw_events = [
+        SimpleNamespace(device_type="DeviceType.CPU"),
+        SimpleNamespace(device_type="DeviceType.CUDA"),
+        SimpleNamespace(device_type="DeviceType.CUDA"),
+        SimpleNamespace(device_type="DeviceType.CUDA"),
+    ]
+    fake_prof = SimpleNamespace(
+        key_averages=lambda: fake_averages,
+        events=lambda: fake_raw_events,
+    )
+
+    profile = parse_launch_profile(fake_prof, top_cpu=3)
+    assert is_dataclass(profile)
+    assert isinstance(profile, LaunchProfile)
+    assert isinstance(profile.cuda_runtime_events, tuple)
+    assert isinstance(profile.top_cpu_events, tuple)
+    assert profile.raw_cuda_activity_event_count == 3
+    assert profile.kernel_launch_calls == 1878  # 1850 + 28
+    assert profile.graph_launch_calls == 1
+    assert profile.memcpy_calls == 4
+
+    runtime_names = [e.name for e in profile.cuda_runtime_events]
+    assert runtime_names == [
+        "cudaLaunchKernel",
+        "cuLaunchKernel",
+        "cudaMemcpyAsync",
+        "cudaGraphLaunch",
+    ]
+    assert profile.cuda_runtime_events[0] == CudaRuntimeEvent(
+        name="cudaLaunchKernel", calls=1850, self_cpu_ms=9.25, self_device_ms=0.0
+    )
+
+    # mi_scope::* 与 CUDA 设备事件不进入 top_cpu_events，且按 self_cpu_ms 降序截断为 3 项
+    assert [e.name for e in profile.top_cpu_events] == [
+        "cudaLaunchKernel",
+        "aten::mm",
+        "cuLaunchKernel",
+    ]
+    assert profile.top_cpu_events[1] == CpuEvent(
+        name="aten::mm", calls=112, self_cpu_ms=1.2
+    )
+
+    serialized = profile.to_dict()
+    assert serialized["kernel_launch_calls"] == 1878
+    assert serialized["graph_launch_calls"] == 1
+    assert serialized["memcpy_calls"] == 4
+    assert serialized["raw_cuda_activity_event_count"] == 3
+
+    with pytest.raises(FrozenInstanceError):
+        profile.raw_cuda_activity_event_count = 0  # type: ignore[misc]
+
+    # top_cpu=0 返回空元组
+    assert parse_launch_profile(fake_prof, top_cpu=0).top_cpu_events == ()
+
+
+def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
+    """验证 profile_scope 支持跳过 module scope hooks，并可通过 ProfileCollector.get_launch_profile() 采集事件。"""
+    model = build_tiny_model()
+    x = torch.tensor([[1, 2, 3]])
+    cpu = torch.device("cpu")
+
+    # 1. model=None：仅开 Profiler，不挂 scope hooks
+    with profile_scope(device=cpu) as collector_no_model:
+        with torch.inference_mode():
+            model.model.embed_tokens(x)
+    launch_no_model = collector_no_model.get_launch_profile(top_cpu=5)
+    assert launch_no_model.cuda_runtime_events == ()
+    assert launch_no_model.raw_cuda_activity_event_count == 0
+    assert len(launch_no_model.top_cpu_events) > 0
+    assert all(
+        not e.name.startswith("mi_scope::") for e in launch_no_model.top_cpu_events
+    )
+    assert all(
+        not e.key.startswith("mi_scope::") for e in collector_no_model.prof.key_averages()
+    )
+
+    # 2. 传入 model 但显式关闭 should_install_scope_hooks：不得注册 mi_scope::*
+    with profile_scope(
+        model, device=cpu, should_install_scope_hooks=False
+    ) as collector_no_hooks:
+        with torch.inference_mode():
+            model.model.embed_tokens(x)
+    assert all(
+        not e.key.startswith("mi_scope::") for e in collector_no_hooks.prof.key_averages()
+    )
+
+    # 3. 默认 should_install_scope_hooks=True：保留既有模块归因能力，同时 get_launch_profile 仍自动排除 mi_scope::*
+    with profile_scope(model, device=cpu) as collector_with_hooks:
+        with torch.inference_mode():
+            model.model.embed_tokens(x)
+    breakdown = collector_with_hooks.get_latency_breakdown(top=5)
+    assert "embedding" in breakdown.time_share_by_module
+    launch_with_hooks = collector_with_hooks.get_launch_profile(top_cpu=10)
+    assert all(
+        not e.name.startswith("mi_scope::") for e in launch_with_hooks.top_cpu_events
+    )

@@ -19,8 +19,10 @@ import pytest
 import torch
 
 from mini_infra.core import PagedCacheConfig, SchedulerConfig, make_requests
+from mini_infra.device import synchronize
 from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+from mini_infra.profiling import profile_scope
 from mini_infra.verification.parity.compare_cuda_graph import execute_compare_cuda_graph
 from mini_infra.worker import (
     CUDAGraphWrapper,
@@ -302,6 +304,48 @@ def test_cuda_graph_engine_is_freed_by_refcount() -> None:
         assert torch.cuda.memory_allocated() == allocated_before
     finally:
         gc.enable()
+
+
+def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
+    """单步稳态 Decode 经 profile_scope(device=cuda) 剖析：eager 触发大量 kernel launch，
+    cuda-graph 触发恰好 1 次 cudaGraphLaunch 且普通 kernel launch 锐减（仅图外采样算子）。"""
+    device = torch.device("cuda")
+    model = _build_random_model(device)
+    profiles = {}
+    for mode, is_cudagraph_enabled in (("eager", False), ("cuda_graph", True)):
+        runner = PagedRunner(
+            model,
+            _BLOCK_SIZE,
+            attention_backend="flash",
+            is_cudagraph_enabled=is_cudagraph_enabled,
+        )
+        runner.initialize_input_batch(
+            _MAX_BLOCKS_PER_REQ, max_num_reqs=2, max_num_tokens=64
+        )
+        runner.initialize_kv_cache(_NUM_BLOCKS)
+        if is_cudagraph_enabled:
+            runner.capture_model()
+        with torch.inference_mode():
+            # Prefill (5 tokens -> 2 blocks) + 1 步预热 Decode (pos=5，仍落在第 2 块)
+            out = runner.execute_model(
+                [SeqInput(0, [1, 2, 3, 4, 5], start_pos=0)],
+                new_blocks_by_slot=[(0, (1, 2))],
+            )
+            out = runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
+            synchronize(device)
+            # 单步稳态 Decode（pos=6，零块表 H2D、零 gather）
+            with profile_scope(device=device) as collector:
+                runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=6)])
+                synchronize(device)
+        profiles[mode] = collector.get_launch_profile()
+
+    eager_prof = profiles["eager"]
+    graph_prof = profiles["cuda_graph"]
+    assert eager_prof.graph_launch_calls == 0
+    assert eager_prof.kernel_launch_calls > 20
+    assert graph_prof.graph_launch_calls == 1
+    assert graph_prof.kernel_launch_calls < eager_prof.kernel_launch_calls
+    assert graph_prof.raw_cuda_activity_event_count > 0
 
 
 def test_cuda_graph_model_level_parity() -> None:

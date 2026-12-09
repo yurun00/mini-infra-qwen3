@@ -493,7 +493,7 @@ class InputBatch:
             self.num_block_table_gathers += 1
 
         if is_cudagraph_batch:
-            return self._padded_decode_inputs(padded_num_seqs)
+            return self._build_cudagraph_decode_inputs(padded_num_seqs)
         return ModelInputs(
             input_ids=self.input_ids_gpu[:num_tokens],
             position_ids=self.positions_gpu[:num_tokens],
@@ -522,7 +522,7 @@ class InputBatch:
             )
         self._write_pad_decode(0, num_seqs)
         self._copy_meta_arena_to_device(num_seqs, num_seqs)
-        return self._padded_decode_inputs(num_seqs)
+        return self._build_cudagraph_decode_inputs(num_seqs)
 
     def _write_pad_decode(self, num_seqs: int, padded_num_seqs: int) -> None:
         """向 Host arena 写入伪序列 [num_seqs, padded_num_seqs) 的 padded decode 元数据（前缀须为 uniform decode）。"""
@@ -584,8 +584,8 @@ class InputBatch:
                 non_blocking=self.is_non_blocking,
             )
 
-    def _padded_decode_inputs(self, padded_num_seqs: int) -> ModelInputs:
-        """padded decode 布局的唯一视图构造点（保证录制与重放同形、同 stride、同基址）。
+    def _build_cudagraph_decode_inputs(self, padded_num_seqs: int) -> ModelInputs:
+        """构造 CUDA Graph Decode 步的静态输入视图（padded decode 唯一构造点，保证录制与重放同形、同 stride、同基址）。
 
         block_tables: [padded_num_seqs, max_blocks_per_req], long, 满宽（与本步真实最大块数无关）；
                       伪序列行保留旧内容，但其 context_len == 1 仅读该行首个 slot（池内恒为有限值）。

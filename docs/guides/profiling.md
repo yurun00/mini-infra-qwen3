@@ -78,3 +78,24 @@ TensorBoard 提供了算子层面的统计表格、显存占用折线图以及 G
 | **算子与访存** | GEMM 矩阵乘 vs. Elementwise / Memory 搬运占比 | • 若 Elementwise 与搬运占比高：中间临时张量多，需横向/纵向算子融合减少 HBM 读写回 |
 | **硬件利用率** | MBU（显存带宽利用率）与 MFU（计算利用率） | • Decode 阶段为典型 Memory-bound，理想 MBU 在 60%~80% 之间<br>• 若 MBU 极低且 GPU 忙碌：存在大量低算力开销的重复计算 |
 | **显存足迹** | 动态激活显存 vs. PyTorch Allocator 预留与碎片 | • 长序列或多批处理下若碎片大：引入分页式内存管理（PagedAttention） |
+| **Host 提交开销** | `cudaLaunchKernel` / `cuLaunchKernel` vs. `cudaGraphLaunch` 次数 | • 单步 Decode 出现数百至上千次 Kernel 提交时，启用 CUDA Graph 将前向提交收敛为单次 `cudaGraphLaunch` |
+
+---
+
+## 四、CUDA Runtime Launch 事件剖析（Eager vs CUDA Graph）
+
+除 GPU Kernel 耗时归因外，`mini_infra.profiling` 也支持通过 `profile_scope(device=device)`（跳过 `mi_scope::*` 钩子以避免干扰 CPU 事件排行）与 `ProfileCollector.get_launch_profile()` 解析 Host 侧 CUDA Runtime / Driver API 提交次数（`cudaLaunchKernel*`、`cuLaunchKernel*`、`cudaGraphLaunch`、`cudaMemcpy*`）及 Top CPU 事件。
+
+直接运行配套脚本即可对比单步稳态 Decode 在 `eager` 与 `cuda-graph` 下的提交事件数（可选导出 Perfetto / TensorBoard Trace）：
+
+```bash
+python scripts/profiling/cuda_graph_launches.py \
+  --batch-size 1 \
+  --prompt-length 128 \
+  --attention-backend flash \
+  --tensorboard-dir tmp/tb_launch_trace \
+  --output tmp/results/profile_cuda_graph_launches.local.json
+```
+
+> [!NOTE]
+> PyTorch Profiler 本身会显著扰动单步延迟，该剖析脚本仅用于观察 Host 提交事件次数与 Trace 时序结构，延迟与吞吐结论以不开启 Profiler 的正式评测为准。

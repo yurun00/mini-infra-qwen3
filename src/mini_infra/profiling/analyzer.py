@@ -1,9 +1,15 @@
 """算子分类归因与耗时聚合分析器。"""
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
-from mini_infra.profiling.types import KernelInfo, OpLatencyBreakdown
+from mini_infra.profiling.types import (
+    CpuEvent,
+    CudaRuntimeEvent,
+    KernelInfo,
+    LaunchProfile,
+    OpLatencyBreakdown,
+)
 
 # 算子类别关键字（按顺序匹配，小写）。kernel 名无法区分 attention 的 matmul 与线性层 GEMM，
 # 这部分归因交给 module 级 scope 统计。
@@ -232,4 +238,90 @@ def merge_op_latency_breakdowns(
         time_share_by_kernel_category=time_share_by_kernel_category,
         time_share_by_module=time_share_by_module,
         all_kernels=all_kernels,
+    )
+
+
+def _is_cuda_device_event(event: Any) -> bool:
+    """判断 PyTorch Profiler 事件是否归属 CUDA 设备侧 Activity（而非 Host CPU API）。"""
+    return str(getattr(event, "device_type", "")).endswith("CUDA")
+
+
+_CudaRuntimeKind = Literal["kernel_launch", "graph_launch", "memcpy", "graph"]
+
+
+def _classify_cuda_runtime_event(name: str) -> _CudaRuntimeKind | None:
+    """将 Host 侧 CUDA Runtime / Driver 的提交或拷贝 API 一次归类，非目标事件返回 None。
+
+    覆盖 PyTorch CUDA Runtime（cudaLaunchKernel* / cudaGraphLaunch / cudaMemcpy*）与
+    Triton CUDA Driver（cuLaunchKernel* / cuGraphLaunch / cuMemcpy*）。
+    """
+    lowered = name.lower()
+    is_cuda_api = lowered.startswith("cu") and (
+        "cuda" in lowered or lowered.startswith(("culaunch", "cugraph", "cumemcpy"))
+    )
+    if not is_cuda_api:
+        return None
+    if "graph" in lowered:
+        return "graph_launch" if "launch" in lowered else "graph"
+    if "launch" in lowered:
+        return "kernel_launch"
+    if "memcpy" in lowered:
+        return "memcpy"
+    return None
+
+
+def parse_launch_profile(prof: Any, top_cpu: int = 20) -> LaunchProfile:
+    """从已完成的 PyTorch Profiler 实例解析 Host 侧 CUDA Runtime 提交事件与 Top CPU 事件。"""
+    averages = list(prof.key_averages())
+
+    cuda_runtime_events: list[CudaRuntimeEvent] = []
+    cpu_events: list[CpuEvent] = []
+    kernel_launch_calls = 0
+    graph_launch_calls = 0
+    memcpy_calls = 0
+    for event in averages:
+        if _is_cuda_device_event(event):
+            continue
+        self_cpu_ms = float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0
+        self_device_ms = float(getattr(event, "self_device_time_total", 0.0)) / 1000.0
+        calls = int(event.count)
+        runtime_kind = _classify_cuda_runtime_event(event.key)
+        if runtime_kind is not None:
+            cuda_runtime_events.append(
+                CudaRuntimeEvent(
+                    name=event.key,
+                    calls=calls,
+                    self_cpu_ms=self_cpu_ms,
+                    self_device_ms=self_device_ms,
+                )
+            )
+            if runtime_kind == "kernel_launch":
+                kernel_launch_calls += calls
+            elif runtime_kind == "graph_launch":
+                graph_launch_calls += calls
+            elif runtime_kind == "memcpy":
+                memcpy_calls += calls
+        if self_cpu_ms > 0.0 and not event.key.startswith("mi_scope::"):
+            cpu_events.append(
+                CpuEvent(
+                    name=event.key,
+                    calls=calls,
+                    self_cpu_ms=self_cpu_ms,
+                )
+            )
+
+    cuda_runtime_events.sort(key=lambda e: (-e.calls, -e.self_cpu_ms, e.name))
+    cpu_events.sort(key=lambda e: (-e.self_cpu_ms, -e.calls, e.name))
+    top_cpu_slice = cpu_events[:top_cpu] if top_cpu > 0 else []
+
+    raw_cuda_activity_event_count = sum(
+        1 for event in prof.events() if _is_cuda_device_event(event)
+    )
+    return LaunchProfile(
+        cuda_runtime_events=tuple(cuda_runtime_events),
+        top_cpu_events=tuple(top_cpu_slice),
+        raw_cuda_activity_event_count=raw_cuda_activity_event_count,
+        kernel_launch_calls=kernel_launch_calls,
+        graph_launch_calls=graph_launch_calls,
+        memcpy_calls=memcpy_calls,
     )
