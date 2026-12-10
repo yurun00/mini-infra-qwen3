@@ -128,8 +128,8 @@ class BaseProfiler(abc.ABC):
     def _stop(self) -> None:
         """子类实现具体后端的停止与清理原语。"""
 
-    def get_latency_breakdown(self, top: int | None = 10) -> OpLatencyBreakdown | None:
-        """解析算子分类与模块耗时归因（未采集或后端不支持时返回 None）。"""
+    def get_latency_breakdown(self, top: int | None = None) -> OpLatencyBreakdown | None:
+        """解析算子分类与模块耗时归因（未采集或后端不支持时返回 None；top 为 None 时遵循配置 report_top_kernels）。"""
         return None
 
     def get_launch_profile(self, top_cpu: int = 20) -> LaunchProfile | None:
@@ -246,10 +246,11 @@ class TorchProfiler(BaseProfiler):
             for handle in handles:
                 handle.remove()
 
-    def get_latency_breakdown(self, top: int | None = 10) -> OpLatencyBreakdown | None:
+    def get_latency_breakdown(self, top: int | None = None) -> OpLatencyBreakdown | None:
         if self.prof is None:
             return None
-        return parse_op_latency_breakdown(self.prof, top=top)
+        resolved_top = self.config.report_top_kernels if top is None else top
+        return parse_op_latency_breakdown(self.prof, top=resolved_top)
 
     def get_launch_profile(self, top_cpu: int = 20) -> LaunchProfile | None:
         if self.prof is None:

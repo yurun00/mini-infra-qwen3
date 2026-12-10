@@ -31,6 +31,7 @@ from mini_infra.engine import (
 )
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions
+from mini_infra.profiling import ProfilerConfig
 
 KV = DenseCacheConfig()
 SEQS = [[3, 5, 7, 9], [11, 13], [2, 4, 6], [8, 10, 12, 14, 16]]
@@ -199,16 +200,30 @@ def test_run_config_uses_scheduler_for_all_methods_when_via_scheduler(
     assert tokens == [s.token_ids for s in none_sched.sequences]
 
 
-def test_run_config_scheduler_rejects_profile_and_missing_kv(diverse_model):
+def test_run_config_scheduler_supports_profile_and_rejects_all_steps_or_missing_kv(
+    diverse_model,
+):
     fixed = EngineConfig(KV, batching_method=BatchingMethod.FIXED)
-    with pytest.raises(ValueError, match="profile"):
+    profiled = run_config(
+        fixed,
+        diverse_model,
+        SEQS,
+        SEQS,
+        2,
+        make_opts(profiler_config=ProfilerConfig()),
+        via_scheduler=True,
+    )
+    assert profiled.op_breakdown is not None
+    assert profiled.op_breakdown.total_ms > 0
+
+    with pytest.raises(ValueError, match="all-steps"):
         run_config(
             fixed,
             diverse_model,
             SEQS,
             SEQS,
             2,
-            make_opts(profile=True),
+            make_opts(logits_capture="all-steps"),
             via_scheduler=True,
         )
     no_kv = EngineConfig(batching_method=BatchingMethod.FIXED)

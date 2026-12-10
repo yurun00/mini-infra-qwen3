@@ -6,10 +6,19 @@
 
 ## 一、运行性能剖析与导出 Trace
 
-使用 `mini-infra bench lockstep case` 附带 `--profiling-mode all-repeats`（或 `dedicated-pass`）进行采样分析，可同时生成结构化性能 JSON 并导出底层的 Chrome / TensorBoard Trace：
+使用 `mini-infra bench lockstep case` 附带 `--profiling-mode all-repeats`（或 `dedicated-pass`），或使用 `mini-infra run --profile`（支持 Lockstep、Dense / Paged Continuous Batching、Ragged Batch 与 CUDA Graph 全部路径）进行采样分析，可同时生成结构化算子归因并导出底层的 Chrome / TensorBoard Trace：
 
 ```bash
-# 运行轻量压测进行算子耗时诊断，落盘诊断 JSON 并导出 Trace 日志
+# 方式 A：主干 Paged Continuous Batching + CUDA Graph 路径在线剖析并导出 Trace
+mini-infra run \
+  --caching-method paged-kv-cache \
+  --batching-method continuous-batching \
+  --attention-backend flash \
+  --cuda-graph enabled \
+  --profile \
+  --tensorboard-dir tmp/tb_paged_trace
+
+# 方式 B：运行轻量压测进行算子耗时诊断，落盘诊断 JSON 并导出 Trace 日志
 mini-infra bench lockstep case \
   --tag debug \
   --prompt-lens 512 \

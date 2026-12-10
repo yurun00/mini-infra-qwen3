@@ -15,6 +15,7 @@ from mini_infra.core.types import (
     RequestMetrics,
     SequenceOutput,
 )
+from mini_infra.profiling import OpLatencyBreakdown
 from mini_infra.utils import percentile
 from mini_infra.worker.cuda_graph import CUDAGraphCaptureProfile
 
@@ -510,6 +511,7 @@ def summarize_schedule(
     kv_cache_config: KVCacheConfig | None = None,
     paged_cache_profile: PagedCacheProfile | None = None,
     cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None,
+    op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
 ) -> Any:
     """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous 共用）。"""
@@ -649,6 +651,7 @@ def summarize_schedule(
         memory=memory,
         trace=trace,
         batch_size=len(requests),
+        op_breakdown=op_breakdown,
         batch_info=batch_info,
         schedule_metrics=schedule_metrics,
         events=list(events),

@@ -8,7 +8,14 @@ import torch
 
 from mini_infra.bench.cases import BenchmarkCase, ProfilingMode, WorkloadProfile
 from mini_infra.bench.lockstep.run_case import run_case
-from mini_infra.core import NoCacheConfig, PagedCacheConfig, Request, SchedulerConfig
+from mini_infra.core import (
+    DenseCacheConfig,
+    NoCacheConfig,
+    PagedCacheConfig,
+    Request,
+    SchedulerConfig,
+    make_requests,
+)
 from mini_infra.engine import BatchingMethod, EngineConfig, EngineCore
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import (
@@ -77,7 +84,7 @@ def test_generate_without_profile():
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=False),
+        options=GenerationOptions(),
     )
     assert res.op_breakdown is None
     assert res.padded_output_tokens().shape == (1, 2)
@@ -93,14 +100,14 @@ def test_generate_with_profile():
         model,
         ids,
         max_new_tokens=3,
-        options=GenerationOptions(profile=False),
+        options=GenerationOptions(),
     )
     res_prof = generate(
         config,
         model,
         ids,
         max_new_tokens=3,
-        options=GenerationOptions(profile=True, top_kernels=5),
+        options=GenerationOptions(profiler_config=ProfilerConfig(report_top_kernels=5)),
     )
 
     # 1. 验证生成 Token 结果一致
@@ -141,7 +148,7 @@ def test_generate_profile_breakdown():
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True, top_kernels=3),
+        options=GenerationOptions(profiler_config=ProfilerConfig(report_top_kernels=3)),
     )
     breakdown = res.op_breakdown
     assert breakdown is not None
@@ -163,7 +170,7 @@ def test_generate_with_batching_and_profile():
         model,
         prompts,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True),
+        options=GenerationOptions(profiler_config=ProfilerConfig()),
     )
     assert res.op_breakdown is not None
     assert res.batch_size == 2
@@ -179,12 +186,14 @@ def test_profiler_config_structure_and_validation():
     assert default_cfg.profile_memory is False
     assert default_cfg.with_stack is False
     assert default_cfg.should_install_scope_hooks is True
+    assert default_cfg.report_top_kernels == 10
 
     trace_cfg = ProfilerConfig.for_trace()
     assert str(trace_cfg.trace_dir) == "./log"
     assert trace_cfg.record_shapes is True
     assert trace_cfg.profile_memory is True
     assert trace_cfg.with_stack is True
+    assert trace_cfg.report_top_kernels == 10
 
     custom_cfg = ProfilerConfig.for_trace(
         "/tmp/test_tb",
@@ -193,6 +202,7 @@ def test_profiler_config_structure_and_validation():
         record_shapes=False,
         profile_memory=False,
         should_install_scope_hooks=False,
+        report_top_kernels=5,
     )
     assert str(custom_cfg.trace_dir) == "/tmp/test_tb"
     assert custom_cfg.delay_steps == 2
@@ -201,11 +211,15 @@ def test_profiler_config_structure_and_validation():
     assert custom_cfg.profile_memory is False
     assert custom_cfg.with_stack is True
     assert custom_cfg.should_install_scope_hooks is False
+    assert custom_cfg.report_top_kernels == 5
+    assert ProfilerConfig(report_top_kernels=None).report_top_kernels is None
 
     with pytest.raises(ValueError, match="delay_steps"):
         ProfilerConfig(delay_steps=-1)
     with pytest.raises(ValueError, match="max_steps"):
         ProfilerConfig(max_steps=0)
+    with pytest.raises(ValueError, match="report_top_kernels"):
+        ProfilerConfig(report_top_kernels=0)
 
 
 def test_profile_with_profiler_config(tmp_path):
@@ -213,7 +227,7 @@ def test_profile_with_profiler_config(tmp_path):
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
-    # 1. 结构化传参：profile=True 且传入 ProfilerConfig 对象到 generate
+    # 结构化传参：传入 ProfilerConfig 对象到 generate（为 None 时不进行剖析）
     tb_dir = tmp_path / "profiler_tb"
     prof_cfg = ProfilerConfig.for_trace(tb_dir)
     res = generate(
@@ -221,7 +235,7 @@ def test_profile_with_profiler_config(tmp_path):
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True, profiler_config=prof_cfg),
+        options=GenerationOptions(profiler_config=prof_cfg),
     )
 
     assert res.op_breakdown is not None
@@ -231,13 +245,12 @@ def test_profile_with_profiler_config(tmp_path):
     assert len(trace_files) >= 1
     assert trace_files[0].stat().st_size > 0
 
-    # 2. profile=False 时即使传入 profiler_config 也不进行剖析
     res_no_profile = generate(
         config,
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=False, profiler_config=prof_cfg),
+        options=GenerationOptions(profiler_config=None),
     )
     assert res_no_profile.op_breakdown is None
 
@@ -881,5 +894,108 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
         batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         assert engine.snapshot_tracker.device == torch.device("cpu")
+        assert engine.profiler is NULL_PROFILER
         assert stop_calls == []
     assert stop_calls == [True]
+
+
+def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown():
+    """验证 EngineCore 按 delay_steps / max_steps 窗口剖析主循环，并在结束后自动停止与回填 op_breakdown。"""
+    model = build_tiny_model()
+    requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [4, 4])
+
+    # 1. 未配置 profiler_config：注入 NULL_PROFILER，op_breakdown 为 None
+    with EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        batching_method=BatchingMethod.CONTINUOUS,
+    ) as baseline_engine:
+        assert baseline_engine.profiler is NULL_PROFILER
+        baseline = baseline_engine.run(requests, stop_on_eos=False)
+    assert baseline.op_breakdown is None
+
+    # 2. delay_steps=1, max_steps=2：跳过步 0（Prefill），仅采集步 1、2（Decode），步 3 自动停止
+    active_trace: list[bool] = []
+    with EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        batching_method=BatchingMethod.CONTINUOUS,
+        profiler_config=ProfilerConfig(delay_steps=1, max_steps=2, report_top_kernels=5),
+    ) as profiled_engine:
+        orig_execute = profiled_engine._execute_step
+
+        def _spy_execute(*args, **kwargs):
+            active_trace.append(profiled_engine.profiler.is_active)
+            return orig_execute(*args, **kwargs)
+
+        profiled_engine._execute_step = _spy_execute  # type: ignore[method-assign]
+        profiled = profiled_engine.run(requests, stop_on_eos=False)
+        assert not profiled_engine.profiler.is_active
+        launch_profile = profiled_engine.profiler.get_launch_profile(top_cpu=5)
+
+    # 共 4 步（1 Prefill + 3 Decode）：仅步 1、2 处于活跃采集窗口
+    assert active_trace == [False, True, True, False]
+    assert [s.token_ids for s in profiled.sequences] == [
+        s.token_ids for s in baseline.sequences
+    ]
+    assert profiled.op_breakdown is not None
+    assert profiled.op_breakdown.total_ms > 0
+    assert len(profiled.op_breakdown.top_kernels) <= 5
+    assert "attention_block" in profiled.op_breakdown.time_share_by_module
+    assert "mlp_block" in profiled.op_breakdown.time_share_by_module
+    assert launch_profile is not None
+    assert len(launch_profile.top_cpu_events) > 0
+
+
+@pytest.mark.parametrize(
+    "kv_cache_config",
+    [PagedCacheConfig(block_size=4), DenseCacheConfig()],
+    ids=["paged", "dense"],
+)
+def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tmp_path):
+    """验证 generate() 在 Paged / Dense continuous-batching 路径均支持 profiler_config 与 Trace 落盘。"""
+    model = build_tiny_model()
+    config = EngineConfig(
+        kv_cache_config,
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+    )
+    prompts = [[1, 2, 3, 4], [5, 6, 7]]
+
+    ref = generate(
+        config,
+        model,
+        prompts,
+        max_new_tokens=3,
+        options=GenerationOptions(stop_on_eos=False),
+    )
+    assert ref.op_breakdown is None
+
+    trace_dir = tmp_path / f"trace_{kv_cache_config.kind}"
+    prof_cfg = ProfilerConfig.for_trace(trace_dir, report_top_kernels=4)
+    res = generate(
+        config,
+        model,
+        prompts,
+        max_new_tokens=3,
+        options=GenerationOptions(
+            stop_on_eos=False,
+            profiler_config=prof_cfg,
+        ),
+    )
+    assert [s.token_ids for s in res.sequences] == [s.token_ids for s in ref.sequences]
+    assert res.op_breakdown is not None
+    assert res.op_breakdown.total_ms > 0
+    assert len(res.op_breakdown.top_kernels) <= 4
+    assert "attention_block" in res.op_breakdown.time_share_by_module
+    trace_files = list(trace_dir.glob("*.pt.trace.json"))
+    assert len(trace_files) >= 1
+    assert trace_files[0].stat().st_size > 0

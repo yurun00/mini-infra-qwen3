@@ -616,10 +616,7 @@ class TestGenerateDispatch:
         with pytest.raises(ValueError, match="KV Cache"):
             generate(config, model, make_prompts([3, 4]), 2)
 
-    @pytest.mark.parametrize(
-        "kwargs", [{"logits_capture": "all-steps"}, {"profile": True}]
-    )
-    def test_continuous_mode_rejects_unsupported_options(self, model, kwargs):
+    def test_continuous_mode_rejects_all_steps_logits_capture(self, model):
         config = EngineConfig(
             DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS
         )
@@ -629,7 +626,7 @@ class TestGenerateDispatch:
                 model,
                 make_prompts([3, 4]),
                 2,
-                options=GenerationOptions(**kwargs),
+                options=GenerationOptions(logits_capture="all-steps"),
             )
 
     def test_continuous_mode_respects_max_running_requests(self, model):

@@ -16,8 +16,6 @@ class GenerationOptions:
     stop_on_eos: bool = True
     pad_token_id: int = 0
     logits_capture: LogitsCaptureMode = "none"
-    profile: bool = False
-    top_kernels: int = 10
     profiler_config: ProfilerConfig | None = None
     tokenizer: Any | None = None
 

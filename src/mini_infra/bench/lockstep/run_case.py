@@ -165,8 +165,9 @@ def run_case(
     run_opts = GenerationOptions(
         eos_token_id=-1,
         stop_on_eos=False,
-        profile=is_all_repeats_profile,
-        profiler_config=profiler_config if is_all_repeats_profile else None,
+        profiler_config=(
+            (profiler_config or ProfilerConfig()) if is_all_repeats_profile else None
+        ),
     )
     runs = [
         run_case_once(model, device, case, options=run_opts, prompts=prompts)
@@ -181,8 +182,7 @@ def run_case(
         prof_opts = GenerationOptions(
             eos_token_id=-1,
             stop_on_eos=False,
-            profile=True,
-            profiler_config=profiler_config,
+            profiler_config=profiler_config or ProfilerConfig(),
         )
         prof_res = run_case_once(model, device, case, options=prof_opts)
         op_breakdown = prof_res.op_breakdown

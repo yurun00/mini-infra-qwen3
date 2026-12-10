@@ -275,10 +275,8 @@ def run_config(
             raise ValueError(
                 "调度路径依赖 KV Cache，请将 --caching-method 设为 dense-kv-cache 或 paged-kv-cache"
             )
-        if options.logits_capture == "all-steps" or options.profile:
-            raise ValueError(
-                '调度路径暂不支持 logits_capture="all-steps" 或 profile，请去掉 --profile 或 continuous 对比'
-            )
+        if options.logits_capture == "all-steps":
+            raise ValueError('调度路径暂不支持 logits_capture="all-steps"')
         requests = make_requests(sequences, budgets)
         return run_scheduler(
             config,
@@ -288,6 +286,7 @@ def run_config(
             pad_token_id=options.pad_token_id,
             stop_on_eos=options.stop_on_eos,
             should_capture_first_token_logits=(options.logits_capture == "first-token"),
+            profiler_config=options.profiler_config,
         )
     return generate(config, model, input_ids, budgets, options=options)
 
@@ -504,24 +503,27 @@ def _handle_run(args: argparse.Namespace) -> int:
             "[warn] 指定了 --tensorboard-dir 但未开启 --profile，将不会采集并导出 TensorBoard 日志。"
         )
 
-    do_profile = args.profile
     results = {}
     for cfg in configs:
-        if do_profile and args.tensorboard_dir is not None:
+        tb_dir = None
+        if args.profile and args.tensorboard_dir is not None:
             tb_dir = (
                 args.tensorboard_dir / str(cfg)
                 if args.compare_feature
                 else args.tensorboard_dir
             )
-            profiler_config = ProfilerConfig.for_trace(tb_dir)
-        else:
-            tb_dir = None
-            profiler_config = None
+        profiler_config: ProfilerConfig | None = (
+            ProfilerConfig.for_trace(tb_dir, report_top_kernels=args.top_kernels)
+            if tb_dir is not None
+            else (
+                ProfilerConfig(report_top_kernels=args.top_kernels)
+                if args.profile
+                else None
+            )
+        )
 
         run_opts = GenerationOptions(
             eos_token_id=tokenizer.eos_token_id,
-            profile=do_profile,
-            top_kernels=args.top_kernels,
             profiler_config=profiler_config,
         )
         results[cfg] = run_config(

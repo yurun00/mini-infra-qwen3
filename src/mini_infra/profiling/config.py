@@ -15,6 +15,7 @@ class ProfilerConfig:
     profile_memory:             是否记录 GPU 显存分配与释放轨迹
     with_stack:                 是否记录 Python 调用栈回溯
     should_install_scope_hooks: 是否挂载 module 级 record_function 钩子（统计 Host launch 时建议置 False）
+    report_top_kernels:         汇总展示截断条数（非 Kineto 采集参数，仅控制 OpLatencyBreakdown.top_kernels 长度；None 表示保留全部）
     """
 
     trace_dir: str | Path | None = None
@@ -24,12 +25,17 @@ class ProfilerConfig:
     profile_memory: bool = False
     with_stack: bool = False
     should_install_scope_hooks: bool = True
+    report_top_kernels: int | None = 10
 
     def __post_init__(self) -> None:
         if self.delay_steps < 0:
             raise ValueError(f"delay_steps 不能为负数，实际为 {self.delay_steps}")
         if self.max_steps is not None and self.max_steps < 1:
             raise ValueError(f"max_steps 必须大于 0，实际为 {self.max_steps}")
+        if self.report_top_kernels is not None and self.report_top_kernels < 1:
+            raise ValueError(
+                f"report_top_kernels 必须大于 0，实际为 {self.report_top_kernels}"
+            )
 
     @classmethod
     def for_trace(
@@ -42,6 +48,7 @@ class ProfilerConfig:
         profile_memory: bool = True,
         with_stack: bool = True,
         should_install_scope_hooks: bool = True,
+        report_top_kernels: int | None = 10,
     ) -> "ProfilerConfig":
         """面向 Perfetto / TensorBoard Trace 导出的快捷构造（默认开启形状、显存与调用栈采集）。"""
         return cls(
@@ -52,6 +59,7 @@ class ProfilerConfig:
             profile_memory=profile_memory,
             with_stack=with_stack,
             should_install_scope_hooks=should_install_scope_hooks,
+            report_top_kernels=report_top_kernels,
         )
 
 

@@ -28,7 +28,13 @@ from mini_infra.device import (
 from mini_infra.engine.metrics import ScheduleEvent, summarize_schedule
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.profiling import MemorySnapshotTracker
+from mini_infra.profiling import (
+    NULL_PROFILER,
+    BaseProfiler,
+    MemorySnapshotTracker,
+    ProfilerConfig,
+    create_profiler,
+)
 from mini_infra.worker.legacy import DenseSlotCache, SlotRunner
 
 __all__ = ["run_dense_scheduler"]
@@ -47,6 +53,7 @@ def run_dense_scheduler(
     attention_backend: AttentionBackendKind = "eager",
     stop_on_eos: bool = True,
     should_capture_first_token_logits: bool = False,
+    profiler_config: ProfilerConfig | None = None,
 ) -> ScheduleResult:
     """驱动基于 DenseSlotCache + SlotRunner 的历史对照调度主循环。"""
     device = next(model.parameters()).device
@@ -55,10 +62,12 @@ def run_dense_scheduler(
     reset_peak_memory(device)
     snapshot_tracker = MemorySnapshotTracker(device=device)
     snapshot_tracker.start()
+    profiler: BaseProfiler = NULL_PROFILER
 
     try:
         is_continuous = batching_method is BatchingMethod.CONTINUOUS
         runner = SlotRunner(model, pad_token_id, attention_backend)
+        profiler = create_profiler(profiler_config, device=device, model=runner.model)
         dense_slot_cache = DenseSlotCache(max_running_requests, device)
         snapshot_tracker.record_stage("01_dense_init")
 
@@ -87,6 +96,7 @@ def run_dense_scheduler(
             pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
 
             num_active_requests = len(scheduler.running_queue)
+            profiler.step()
             if output.phase is SchedulePhase.PREFILL:
                 chunks = output.prefill_chunks
                 scheduled_requests = [c.state for c in chunks]
@@ -206,6 +216,7 @@ def run_dense_scheduler(
             )
 
         synchronize(device)
+        profiler.stop()
         e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
         first_token_logits = (
             tuple(
@@ -227,7 +238,9 @@ def run_dense_scheduler(
             is_cuda=device.type == "cuda",
             kv_cache_config=DenseCacheConfig(),
             paged_cache_profile=None,
+            op_breakdown=profiler.get_latency_breakdown(),
             first_token_logits=first_token_logits,
         )
     finally:
+        profiler.stop()
         snapshot_tracker.stop()
