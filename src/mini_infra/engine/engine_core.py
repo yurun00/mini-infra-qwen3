@@ -10,6 +10,7 @@ Data Plane（PagedRunner），驱动「外部到达 → 迭代调度 → 统一�
 
 import time
 from collections.abc import Sequence
+from types import TracebackType
 from typing import NamedTuple
 
 import torch
@@ -91,7 +92,7 @@ class EngineCore:
         synchronize(self.device)
         self.baseline_mb = allocated_memory_mb(self.device)
         reset_peak_memory(self.device)
-        self.snapshot_tracker = MemorySnapshotTracker()
+        self.snapshot_tracker = MemorySnapshotTracker(device=self.device)
         self.snapshot_tracker.start()
 
         self.kv_cache_manager = KVCacheManager(
@@ -347,6 +348,21 @@ class EngineCore:
             first_token_logits=first_token_logits,
         )
 
+    def _close(self) -> None:
+        """确定性释放引擎持有的诊断追踪资源（如显存快照记录器），幂等可重入。"""
+        self.snapshot_tracker.stop()
+
+    def __enter__(self) -> "EngineCore":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self._close()
+
     def __del__(self) -> None:
         if hasattr(self, "snapshot_tracker"):
-            self.snapshot_tracker.stop()
+            self._close()

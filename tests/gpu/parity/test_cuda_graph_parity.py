@@ -334,10 +334,12 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
             out = runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
             synchronize(device)
             # 单步稳态 Decode（pos=6，零块表 H2D、零 gather）
-            with profile_scope(device=device) as collector:
+            with profile_scope(device=device) as profiler:
                 runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=6)])
                 synchronize(device)
-        profiles[mode] = collector.get_launch_profile()
+        launch_profile = profiler.get_launch_profile()
+        assert launch_profile is not None
+        profiles[mode] = launch_profile
 
     eager_prof = profiles["eager"]
     graph_prof = profiles["cuda_graph"]

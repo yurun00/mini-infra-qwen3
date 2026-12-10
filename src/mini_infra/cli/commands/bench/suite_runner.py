@@ -35,7 +35,7 @@ from mini_infra.bench.scheduler.run_suite import (
 from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.bench.sweep import SuiteRunSummary
 from mini_infra.engine import EngineConfig
-from mini_infra.profiling import TensorBoardOptions
+from mini_infra.profiling import ProfilerConfig
 
 
 def _ensure_suite_correctness(
@@ -74,8 +74,8 @@ def execute_lockstep_suite(
         ctx, configs, allow_mismatch=args.allow_mismatch
     )
 
-    tb_options = (
-        TensorBoardOptions(log_dir=args.tensorboard_dir)
+    profiler_config = (
+        ProfilerConfig.for_trace(args.tensorboard_dir)
         if args.tensorboard_dir is not None
         else None
     )
@@ -103,7 +103,7 @@ def execute_lockstep_suite(
         cost=ctx.cost,
         peaks=ctx.peaks,
         profiling_mode=args.profiling_mode,
-        tensorboard_options=tb_options,
+        profiler_config=profiler_config,
         on_case_progress=on_progress,
         on_case_result=lambda r: print(r.format_summary()),
     )

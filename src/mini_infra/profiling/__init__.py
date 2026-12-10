@@ -1,4 +1,4 @@
-"""性能剖析域：Module Scope 打点、算子分类与 Trace 导出。"""
+"""性能剖析域：声明式配置、统一 Profiler 生命周期抽象、Module Scope 钩子、算子分析与显存快照。"""
 
 from mini_infra.profiling.analyzer import (
     KERNEL_CATEGORIES,
@@ -7,33 +7,43 @@ from mini_infra.profiling.analyzer import (
     parse_launch_profile,
     parse_op_latency_breakdown,
 )
-from mini_infra.profiling.snapshot import MemorySnapshotTracker
-from mini_infra.profiling.tracer import (
+from mini_infra.profiling.config import ProfilerConfig
+from mini_infra.profiling.hooks import (
     MODULE_SCOPES,
-    ProfileCollector,
     install_scope_hooks,
+)
+from mini_infra.profiling.profiler import (
+    NULL_PROFILER,
+    BaseProfiler,
+    NullProfiler,
+    TorchProfiler,
+    create_profiler,
     profile_scope,
 )
+from mini_infra.profiling.snapshot import MemorySnapshotTracker
 from mini_infra.profiling.types import (
     CpuEvent,
     CudaRuntimeEvent,
     KernelInfo,
     LaunchProfile,
     OpLatencyBreakdown,
-    TensorBoardOptions,
 )
 
 __all__ = [
     "KERNEL_CATEGORIES",
+    "MODULE_SCOPES",
+    "NULL_PROFILER",
+    "BaseProfiler",
     "CpuEvent",
     "CudaRuntimeEvent",
     "KernelInfo",
     "LaunchProfile",
-    "MODULE_SCOPES",
     "MemorySnapshotTracker",
+    "NullProfiler",
     "OpLatencyBreakdown",
-    "ProfileCollector",
-    "TensorBoardOptions",
+    "ProfilerConfig",
+    "TorchProfiler",
+    "create_profiler",
     "install_scope_hooks",
     "kernel_category",
     "merge_op_latency_breakdowns",

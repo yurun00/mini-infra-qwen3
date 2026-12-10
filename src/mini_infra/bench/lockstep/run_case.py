@@ -38,7 +38,7 @@ from mini_infra.core import PagedCacheConfig
 from mini_infra.engine import BatchingMethod
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.profiling import TensorBoardOptions, merge_op_latency_breakdowns
+from mini_infra.profiling import ProfilerConfig, merge_op_latency_breakdowns
 
 
 def broadcast_case_lengths(
@@ -139,7 +139,7 @@ def run_case(
     cost: ModelCostProfile | None = None,
     peaks: HardwarePeakSpecs | None = None,
     profiling_mode: ProfilingMode | None = None,
-    tensorboard_options: TensorBoardOptions | None = None,
+    profiler_config: ProfilerConfig | None = None,
     scale: str | None = None,
     seed: int | None = None,
 ) -> LockstepCaseResult:
@@ -166,7 +166,7 @@ def run_case(
         eos_token_id=-1,
         stop_on_eos=False,
         profile=is_all_repeats_profile,
-        tensorboard_options=tensorboard_options if is_all_repeats_profile else None,
+        profiler_config=profiler_config if is_all_repeats_profile else None,
     )
     runs = [
         run_case_once(model, device, case, options=run_opts, prompts=prompts)
@@ -182,7 +182,7 @@ def run_case(
             eos_token_id=-1,
             stop_on_eos=False,
             profile=True,
-            tensorboard_options=tensorboard_options,
+            profiler_config=profiler_config,
         )
         prof_res = run_case_once(model, device, case, options=prof_opts)
         op_breakdown = prof_res.op_breakdown

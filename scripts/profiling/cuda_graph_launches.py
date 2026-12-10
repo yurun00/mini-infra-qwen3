@@ -34,7 +34,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.profiling import LaunchProfile, TensorBoardOptions, profile_scope
+from mini_infra.profiling import LaunchProfile, ProfilerConfig, profile_scope
 from mini_infra.worker import CUDAGraphCaptureProfile, PagedRunner, SeqInput
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
@@ -200,23 +200,22 @@ def profile_single_decode_step(
         manager, [(token_id,) for token_id in last_tokens], position
     )
 
-    tb_opts = (
-        TensorBoardOptions(
-            log_dir=tensorboard_dir,
-            record_shapes=False,
-            profile_memory=False,
-            with_stack=False,
-        )
-        if tensorboard_dir is not None
-        else None
+    prof_config = ProfilerConfig(
+        trace_dir=tensorboard_dir,
+        record_shapes=False,
+        profile_memory=False,
+        with_stack=False,
+        should_install_scope_hooks=False,
     )
 
     synchronize(device)
-    with profile_scope(device=device, tensorboard_options=tb_opts) as collector:
+    with profile_scope(device=device, config=prof_config) as profiler:
         runner.execute_model(profile_inputs, new_blocks_by_slot=profile_new_blocks)
         synchronize(device)
 
-    return collector.get_launch_profile(top_cpu=top_cpu), capture_profile
+    launch_profile = profiler.get_launch_profile(top_cpu=top_cpu)
+    assert launch_profile is not None
+    return launch_profile, capture_profile
 
 
 def _build_environment(

@@ -109,7 +109,7 @@ def _dispatch_lockstep(
         logits_capture=opts.logits_capture,
         profile=opts.profile,
         top_kernels=opts.top_kernels,
-        tensorboard_options=opts.tensorboard_options,
+        profiler_config=opts.profiler_config,
     )
 
 

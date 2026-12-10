@@ -76,15 +76,25 @@ import torch
 class MemorySnapshotTracker:
     """分阶段 PyTorch CUDA 显存快照记录器。"""
 
-    def __init__(self, output_dir: str | Path | None = None, enabled: bool | None = None):
+    def __init__(
+        self,
+        output_dir: str | Path | None = None,
+        enabled: bool | None = None,
+        *,
+        device: torch.device | None = None,
+    ):
         env_dir = os.environ.get("MINI_INFRA_SNAPSHOT_DIR")
         target_dir = output_dir or env_dir
         self.output_dir = Path(target_dir).expanduser().resolve() if target_dir else None
+        self.device = device
+        is_cuda_target = (
+            device.type == "cuda" if device is not None else torch.cuda.is_available()
+        )
 
         if enabled is not None:
-            self.enabled = enabled and torch.cuda.is_available()
+            self.enabled = enabled and is_cuda_target
         else:
-            self.enabled = bool(self.output_dir) and torch.cuda.is_available()
+            self.enabled = bool(self.output_dir) and is_cuda_target
 
         self._step_counter = 0
         self._stage_counts: dict[str, int] = {}
@@ -138,9 +148,14 @@ class MemorySnapshotTracker:
             if stage_count % interval != 0:
                 return 0.0, 0.0
 
-        torch.cuda.synchronize()
-        alloc_mb = torch.cuda.memory_allocated() / (1024**2)
-        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+        if self.device is not None:
+            torch.cuda.synchronize(self.device)
+            alloc_mb = torch.cuda.memory_allocated(self.device) / (1024**2)
+            peak_mb = torch.cuda.max_memory_allocated(self.device) / (1024**2)
+        else:
+            torch.cuda.synchronize()
+            alloc_mb = torch.cuda.memory_allocated() / (1024**2)
+            peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
         msg = (
             f"[Memory Snapshot] [{self._step_counter:03d}_{stage_name}] "
             f"已分配: {alloc_mb:.2f} MiB | 峰值: {peak_mb:.2f} MiB"

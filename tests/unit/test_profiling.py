@@ -8,19 +8,24 @@ import torch
 
 from mini_infra.bench.cases import BenchmarkCase, ProfilingMode, WorkloadProfile
 from mini_infra.bench.lockstep.run_case import run_case
-from mini_infra.core import NoCacheConfig, Request
-from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.core import NoCacheConfig, PagedCacheConfig, Request, SchedulerConfig
+from mini_infra.engine import BatchingMethod, EngineConfig, EngineCore
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import (
     KERNEL_CATEGORIES,
     MODULE_SCOPES,
+    NULL_PROFILER,
+    BaseProfiler,
     CpuEvent,
     CudaRuntimeEvent,
     KernelInfo,
     LaunchProfile,
     MemorySnapshotTracker,
+    NullProfiler,
     OpLatencyBreakdown,
-    TensorBoardOptions,
+    ProfilerConfig,
+    TorchProfiler,
+    create_profiler,
     install_scope_hooks,
     kernel_category,
     merge_op_latency_breakdowns,
@@ -165,36 +170,58 @@ def test_generate_with_batching_and_profile():
     assert res.padded_output_tokens().shape == (2, 2)
 
 
-def test_tensorboard_options_structure():
-    opt = TensorBoardOptions()
-    assert str(opt.log_dir) == "./log"
-    assert opt.record_shapes is True
-    assert opt.profile_memory is True
-    assert opt.with_stack is True
+def test_profiler_config_structure_and_validation():
+    default_cfg = ProfilerConfig()
+    assert default_cfg.trace_dir is None
+    assert default_cfg.delay_steps == 0
+    assert default_cfg.max_steps is None
+    assert default_cfg.record_shapes is False
+    assert default_cfg.profile_memory is False
+    assert default_cfg.with_stack is False
+    assert default_cfg.should_install_scope_hooks is True
 
-    custom_opt = TensorBoardOptions(
-        log_dir="/tmp/test_tb", record_shapes=False, profile_memory=False
+    trace_cfg = ProfilerConfig.for_trace()
+    assert str(trace_cfg.trace_dir) == "./log"
+    assert trace_cfg.record_shapes is True
+    assert trace_cfg.profile_memory is True
+    assert trace_cfg.with_stack is True
+
+    custom_cfg = ProfilerConfig.for_trace(
+        "/tmp/test_tb",
+        delay_steps=2,
+        max_steps=4,
+        record_shapes=False,
+        profile_memory=False,
+        should_install_scope_hooks=False,
     )
-    assert str(custom_opt.log_dir) == "/tmp/test_tb"
-    assert custom_opt.record_shapes is False
-    assert custom_opt.profile_memory is False
-    assert custom_opt.with_stack is True
+    assert str(custom_cfg.trace_dir) == "/tmp/test_tb"
+    assert custom_cfg.delay_steps == 2
+    assert custom_cfg.max_steps == 4
+    assert custom_cfg.record_shapes is False
+    assert custom_cfg.profile_memory is False
+    assert custom_cfg.with_stack is True
+    assert custom_cfg.should_install_scope_hooks is False
+
+    with pytest.raises(ValueError, match="delay_steps"):
+        ProfilerConfig(delay_steps=-1)
+    with pytest.raises(ValueError, match="max_steps"):
+        ProfilerConfig(max_steps=0)
 
 
-def test_profile_with_tensorboard_option(tmp_path):
+def test_profile_with_profiler_config(tmp_path):
     model = build_tiny_model()
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
-    # 1. 结构化传参：profile=True 且传入 TensorBoardOptions 对象到 generate
+    # 1. 结构化传参：profile=True 且传入 ProfilerConfig 对象到 generate
     tb_dir = tmp_path / "profiler_tb"
-    tb_opt = TensorBoardOptions(log_dir=tb_dir)
+    prof_cfg = ProfilerConfig.for_trace(tb_dir)
     res = generate(
         config,
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True, tensorboard_options=tb_opt),
+        options=GenerationOptions(profile=True, profiler_config=prof_cfg),
     )
 
     assert res.op_breakdown is not None
@@ -204,13 +231,13 @@ def test_profile_with_tensorboard_option(tmp_path):
     assert len(trace_files) >= 1
     assert trace_files[0].stat().st_size > 0
 
-    # 2. profile=False 时即使传入 tensorboard_options 也不进行剖析
+    # 2. profile=False 时即使传入 profiler_config 也不进行剖析
     res_no_profile = generate(
         config,
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=False, tensorboard_options=tb_opt),
+        options=GenerationOptions(profile=False, profiler_config=prof_cfg),
     )
     assert res_no_profile.op_breakdown is None
 
@@ -674,16 +701,17 @@ def test_parse_launch_profile_extracts_runtime_driver_and_top_cpu_events():
 
 
 def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
-    """验证 profile_scope 支持跳过 module scope hooks，并可通过 ProfileCollector.get_launch_profile() 采集事件。"""
+    """验证 profile_scope 支持跳过 module scope hooks，并可通过 TorchProfiler.get_launch_profile() 采集事件。"""
     model = build_tiny_model()
     x = torch.tensor([[1, 2, 3]])
     cpu = torch.device("cpu")
 
     # 1. model=None：仅开 Profiler，不挂 scope hooks
-    with profile_scope(device=cpu) as collector_no_model:
+    with profile_scope(device=cpu) as profiler_no_model:
         with torch.inference_mode():
             model.model.embed_tokens(x)
-    launch_no_model = collector_no_model.get_launch_profile(top_cpu=5)
+    launch_no_model = profiler_no_model.get_launch_profile(top_cpu=5)
+    assert launch_no_model is not None
     assert launch_no_model.cuda_runtime_events == ()
     assert launch_no_model.raw_cuda_activity_event_count == 0
     assert len(launch_no_model.top_cpu_events) > 0
@@ -691,26 +719,167 @@ def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
         not e.name.startswith("mi_scope::") for e in launch_no_model.top_cpu_events
     )
     assert all(
-        not e.key.startswith("mi_scope::") for e in collector_no_model.prof.key_averages()
+        not e.key.startswith("mi_scope::") for e in profiler_no_model.prof.key_averages()
     )
 
-    # 2. 传入 model 但显式关闭 should_install_scope_hooks：不得注册 mi_scope::*
+    # 2. 传入 model 但在 ProfilerConfig 中显式关闭 should_install_scope_hooks：不得注册 mi_scope::*
     with profile_scope(
-        model, device=cpu, should_install_scope_hooks=False
-    ) as collector_no_hooks:
+        model,
+        device=cpu,
+        config=ProfilerConfig(should_install_scope_hooks=False),
+    ) as profiler_no_hooks:
         with torch.inference_mode():
             model.model.embed_tokens(x)
     assert all(
-        not e.key.startswith("mi_scope::") for e in collector_no_hooks.prof.key_averages()
+        not e.key.startswith("mi_scope::") for e in profiler_no_hooks.prof.key_averages()
     )
 
     # 3. 默认 should_install_scope_hooks=True：保留既有模块归因能力，同时 get_launch_profile 仍自动排除 mi_scope::*
-    with profile_scope(model, device=cpu) as collector_with_hooks:
+    with profile_scope(model, device=cpu) as profiler_with_hooks:
         with torch.inference_mode():
             model.model.embed_tokens(x)
-    breakdown = collector_with_hooks.get_latency_breakdown(top=5)
+    breakdown = profiler_with_hooks.get_latency_breakdown(top=5)
+    assert breakdown is not None
     assert "embedding" in breakdown.time_share_by_module
-    launch_with_hooks = collector_with_hooks.get_launch_profile(top_cpu=10)
+    launch_with_hooks = profiler_with_hooks.get_launch_profile(top_cpu=10)
+    assert launch_with_hooks is not None
     assert all(
         not e.name.startswith("mi_scope::") for e in launch_with_hooks.top_cpu_events
     )
+
+
+def test_null_profiler_and_create_profiler_factory():
+    """未配置 ProfilerConfig 时返回无状态单例 NULL_PROFILER，全部操作为安全 no-op。"""
+    profiler = create_profiler(None)
+    assert profiler is NULL_PROFILER
+    assert isinstance(profiler, NullProfiler)
+    assert isinstance(profiler, BaseProfiler)
+    assert not profiler.is_active
+
+    with profiler:
+        assert not profiler.is_active
+        profiler.step()
+        assert not profiler.is_active
+    profiler.stop()
+    assert profiler.get_latency_breakdown() is None
+    assert profiler.get_launch_profile() is None
+
+
+def test_torch_profiler_step_window_state_machine():
+    """验证 TorchProfiler 按 delay_steps 延迟启动、按 max_steps 自动停止，且 start/stop 幂等。"""
+    model = build_tiny_model()
+    x = torch.tensor([[1, 2, 3]])
+    profiler = create_profiler(
+        ProfilerConfig(delay_steps=2, max_steps=2),
+        device=torch.device("cpu"),
+        model=model,
+    )
+    assert isinstance(profiler, TorchProfiler)
+    assert not profiler.is_active
+
+    active_by_step: list[bool] = []
+    try:
+        for _ in range(6):
+            profiler.step()
+            active_by_step.append(profiler.is_active)
+            with torch.inference_mode():
+                model.model.embed_tokens(x)
+    finally:
+        profiler.stop()
+        profiler.stop()  # 幂等保护
+
+    # 步 0、1 跳过；步 2、3 活跃采集；步 4 自动停止并保持关闭
+    assert active_by_step == [False, False, True, True, False, False]
+    assert not profiler.is_active
+
+    breakdown = profiler.get_latency_breakdown(top=5)
+    assert breakdown is not None
+    assert breakdown.total_ms > 0
+    assert "embedding" in breakdown.time_share_by_module
+    launch = profiler.get_launch_profile(top_cpu=5)
+    assert launch is not None
+    assert len(launch.top_cpu_events) > 0
+
+
+def test_torch_profiler_cleans_up_hooks_on_exception():
+    """with 块内抛出异常时，TorchProfiler 仍须卸除全部 scope hooks 并恢复非活跃状态。"""
+    model = build_tiny_model()
+    embed = model.model.embed_tokens
+    profiler = TorchProfiler(ProfilerConfig(), device=torch.device("cpu"), model=model)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with profiler:
+            assert profiler.is_active
+            assert len(embed._forward_pre_hooks) == 1
+            raise RuntimeError("boom")
+
+    assert not profiler.is_active
+    assert len(embed._forward_pre_hooks) == 0
+    assert len(embed._forward_hooks) == 0
+
+
+def test_install_scope_hooks_supports_custom_scope_mapping():
+    """支持通过 scope_by_class_name / scope_by_module_name 自定义归因映射。"""
+    model = build_tiny_model()
+    handles = install_scope_hooks(
+        model,
+        scope_by_class_name={},
+        scope_by_module_name={"model.embed_tokens": "custom_embed"},
+    )
+    try:
+        assert len(handles) == 2
+        with profile_scope(device=torch.device("cpu")) as profiler:
+            with torch.inference_mode():
+                model.model.embed_tokens(torch.tensor([[1, 2]]))
+        breakdown = profiler.get_latency_breakdown()
+        assert breakdown is not None
+        assert "custom_embed" in breakdown.time_share_by_module
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
+    """验证 MemorySnapshotTracker 透传显式 device，以及 EngineCore 上下文退出确定性停止快照追踪。"""
+    seen_devices: list[torch.device] = []
+    target_device = torch.device("cuda:1")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: seen_devices.append(d))
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_allocated",
+        lambda d=None: seen_devices.append(d) or 64 * 1024**2,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "max_memory_allocated",
+        lambda d=None: seen_devices.append(d) or 128 * 1024**2,
+    )
+
+    tracker = MemorySnapshotTracker(enabled=True, device=target_device)
+    assert tracker.enabled
+    alloc_mb, peak_mb = tracker.record_stage("explicit_device_stage", dump=False)
+    assert alloc_mb == 64.0
+    assert peak_mb == 128.0
+    assert seen_devices == [target_device, target_device, target_device]
+
+    # CPU 设备即使传入 enabled=True 也不会激活 CUDA 快照
+    cpu_tracker = MemorySnapshotTracker(enabled=True, device=torch.device("cpu"))
+    assert not cpu_tracker.enabled
+
+    # EngineCore 上下文退出确定性调用 snapshot_tracker.stop()
+    stop_calls: list[bool] = []
+    monkeypatch.setattr(
+        MemorySnapshotTracker, "stop", lambda self, *a, **kw: stop_calls.append(True)
+    )
+    with EngineCore(
+        model=build_tiny_model(),
+        num_blocks=8,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=8),
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        batching_method=BatchingMethod.CONTINUOUS,
+    ) as engine:
+        assert engine.snapshot_tracker.device == torch.device("cpu")
+        assert stop_calls == []
+    assert stop_calls == [True]

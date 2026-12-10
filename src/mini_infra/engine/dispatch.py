@@ -72,7 +72,7 @@ def run_scheduler(
                 f"num_blocks={num_blocks} 无法容纳单个请求所需的 {largest_request_blocks} "
                 "个物理块（另需 1 个 null block）"
             )
-        engine = EngineCore(
+        with EngineCore(
             model=model,
             num_blocks=num_blocks,
             max_blocks_per_req=largest_request_blocks,
@@ -83,13 +83,13 @@ def run_scheduler(
             pad_token_id=pad_token_id,
             attention_backend=config.attention_backend,
             is_cudagraph_enabled=config.is_cudagraph_enabled,
-        )
-        return engine.run(
-            requests,
-            eos_token_id=eos_token_id,
-            stop_on_eos=stop_on_eos,
-            should_capture_first_token_logits=should_capture_first_token_logits,
-        )
+        ) as engine:
+            return engine.run(
+                requests,
+                eos_token_id=eos_token_id,
+                stop_on_eos=stop_on_eos,
+                should_capture_first_token_logits=should_capture_first_token_logits,
+            )
 
     effective_max_running_requests = (
         1

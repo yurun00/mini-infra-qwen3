@@ -41,7 +41,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.profiling import TensorBoardOptions
+from mini_infra.profiling import ProfilerConfig
 
 # 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可选的对比维度。
 # 新增 EngineConfig 字段时只需在此登记并在 build_engine_config 中消费，对比能力自动获得。
@@ -513,16 +513,16 @@ def _handle_run(args: argparse.Namespace) -> int:
                 if args.compare_feature
                 else args.tensorboard_dir
             )
-            tb_options = TensorBoardOptions(log_dir=tb_dir)
+            profiler_config = ProfilerConfig.for_trace(tb_dir)
         else:
             tb_dir = None
-            tb_options = None
+            profiler_config = None
 
         run_opts = GenerationOptions(
             eos_token_id=tokenizer.eos_token_id,
             profile=do_profile,
             top_kernels=args.top_kernels,
-            tensorboard_options=tb_options,
+            profiler_config=profiler_config,
         )
         results[cfg] = run_config(
             cfg, model, input_ids, sequences, budgets, run_opts, via_scheduler

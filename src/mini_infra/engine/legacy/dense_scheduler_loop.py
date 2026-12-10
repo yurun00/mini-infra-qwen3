@@ -53,7 +53,7 @@ def run_dense_scheduler(
     synchronize(device)
     baseline_mb = allocated_memory_mb(device)
     reset_peak_memory(device)
-    snapshot_tracker = MemorySnapshotTracker()
+    snapshot_tracker = MemorySnapshotTracker(device=device)
     snapshot_tracker.start()
 
     try:

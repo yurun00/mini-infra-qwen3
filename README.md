@@ -85,10 +85,12 @@ mini-infra-qwen3/
 │       │   ├── metrics.py             # MemoryProfile, BatchScheduleInfo, ScheduleMetrics, GenerationTrace, ScheduleEvent 指标与统计画像
 │       │   └── legacy/                # 已被取代的历史对照执行路径（lockstep_loop / dense_scheduler_loop / LockstepResult）
 │       ├── profiling/                 # 算子耗时剖析域
-│       │   ├── snapshot.py            # MemorySnapshot, ProfilingStepTimer, PendingStepLatencies 显存快照与双轨计时器
-│       │   ├── tracer.py              # PyTorch Profiler 打点、Scope 注入与 ProfileCollector
-│       │   ├── analyzer.py            # 耗时统计、Kernel 分类与跨 run 聚合
-│       │   └── types.py               # OpLatencyBreakdown, KernelInfo, TensorBoardOptions
+│       │   ├── config.py              # ProfilerConfig：声明式 Profiler 配置（trace_dir / delay_steps / max_steps / scope hooks）
+│       │   ├── profiler.py            # BaseProfiler / NullProfiler / TorchProfiler / create_profiler / profile_scope
+│       │   ├── hooks.py               # MODULE_SCOPES 与可扩展的 install_scope_hooks 钩子
+│       │   ├── snapshot.py            # MemorySnapshotTracker 分阶段 CUDA 显存快照追踪器
+│       │   ├── analyzer.py            # 耗时归因、Launch 事件解析与跨 run 聚合
+│       │   └── types.py               # OpLatencyBreakdown, KernelInfo, LaunchProfile, CudaRuntimeEvent, CpuEvent
 │       ├── cli/                       # 统一命令行门面层（mini-infra 统一主入口）
 │       │   ├── main.py                # 根命令 mini-infra 注册与分发
 │       │   └── commands/              # run / bench / verify 分级子命令实现

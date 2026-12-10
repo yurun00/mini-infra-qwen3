@@ -84,7 +84,7 @@ TensorBoard 提供了算子层面的统计表格、显存占用折线图以及 G
 
 ## 四、CUDA Runtime Launch 事件剖析（Eager vs CUDA Graph）
 
-除 GPU Kernel 耗时归因外，`mini_infra.profiling` 也支持通过 `profile_scope(device=device)`（跳过 `mi_scope::*` 钩子以避免干扰 CPU 事件排行）与 `ProfileCollector.get_launch_profile()` 解析 Host 侧 CUDA Runtime / Driver API 提交次数（`cudaLaunchKernel*`、`cuLaunchKernel*`、`cudaGraphLaunch`、`cudaMemcpy*`）及 Top CPU 事件。
+除 GPU Kernel 耗时归因外，`mini_infra.profiling` 提供统一配置 `ProfilerConfig` 与 `BaseProfiler` / `TorchProfiler`（支持 `delay_steps` / `max_steps` 步级采样与 `NULL_PROFILER` 零开销占位），也支持通过 `profile_scope(device=device)`（跳过 `mi_scope::*` 钩子以避免干扰 CPU 事件排行）与 `TorchProfiler.get_launch_profile()` 解析 Host 侧 CUDA Runtime / Driver API 提交次数（`cudaLaunchKernel*`、`cuLaunchKernel*`、`cudaGraphLaunch`、`cudaMemcpy*`）及 Top CPU 事件。
 
 直接运行配套脚本即可对比单步稳态 Decode 在 `eager` 与 `cuda-graph` 下的提交事件数（可选导出 Perfetto / TensorBoard Trace）：
 
