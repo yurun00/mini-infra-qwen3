@@ -779,7 +779,7 @@ def test_null_profiler_and_create_profiler_factory():
 
 
 def test_torch_profiler_step_window_state_machine():
-    """验证 TorchProfiler 按 delay_steps 延迟启动、按 max_steps 自动停止，且 start/stop 幂等。"""
+    """验证 TorchProfiler 三态显式状态机（IDLE -> WAITING -> ACTIVE -> IDLE）与幂等保护。"""
     model = build_tiny_model()
     x = torch.tensor([[1, 2, 3]])
     profiler = create_profiler(
@@ -788,20 +788,26 @@ def test_torch_profiler_step_window_state_machine():
         model=model,
     )
     assert isinstance(profiler, TorchProfiler)
+    # 1. IDLE 态：未调用 start() 时 step() 为 no-op，不隐式启动
     assert not profiler.is_active
+    for _ in range(3):
+        profiler.step()
+    assert not profiler.is_active
+    assert profiler.get_latency_breakdown() is None
 
+    # 2. with profiler 显式武装：进入 WAITING（is_active=False）
     active_by_step: list[bool] = []
-    try:
+    with profiler:
+        assert not profiler.is_active
+        profiler.start()  # 幂等保护：不重置已武装状态
         for _ in range(6):
-            profiler.step()
             active_by_step.append(profiler.is_active)
             with torch.inference_mode():
                 model.model.embed_tokens(x)
-    finally:
-        profiler.stop()
-        profiler.stop()  # 幂等保护
+            profiler.step()
+    profiler.stop()  # 幂等保护
 
-    # 步 0、1 跳过；步 2、3 活跃采集；步 4 自动停止并保持关闭
+    # 步 0、1 WAITING；步 2、3 ACTIVE；步 4、5 自动回到 IDLE
     assert active_by_step == [False, False, True, True, False, False]
     assert not profiler.is_active
 
@@ -812,6 +818,18 @@ def test_torch_profiler_step_window_state_machine():
     launch = profiler.get_launch_profile(top_cpu=5)
     assert launch is not None
     assert len(launch.top_cpu_events) > 0
+
+    # 3. 提前在 WAITING 态退出 with：安全归位 IDLE，不误启动后端
+    waiting_only = TorchProfiler(
+        ProfilerConfig(delay_steps=3, max_steps=2),
+        device=torch.device("cpu"),
+        model=model,
+    )
+    with waiting_only:
+        assert not waiting_only.is_active
+        waiting_only.step()
+    assert not waiting_only.is_active
+    assert waiting_only.get_latency_breakdown() is None
 
 
 def test_torch_profiler_cleans_up_hooks_on_exception():

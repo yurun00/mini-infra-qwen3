@@ -102,6 +102,8 @@ class EngineCore:
         reset_peak_memory(self.device)
         self.snapshot_tracker = MemorySnapshotTracker(device=self.device)
         self.snapshot_tracker.start()
+        # TODO(online-serving): 在线 Serving 常驻引擎下暴露 start_profile() / stop_profile() 透传给 self.profiler，
+        # 支持运行期按需动态启停剖析而无需重启引擎。
         self.profiler: BaseProfiler = create_profiler(
             profiler_config, device=self.device, model=model
         )
@@ -257,7 +259,7 @@ class EngineCore:
         wall_start = time.perf_counter()
         pending_scheduler_ms = 0.0
 
-        try:
+        with self.profiler:
             while arrival_queue or self.scheduler.has_unfinished_requests:
                 # 1. 外部到达：把当前时刻已到达的请求移入等待队列
                 sched_start = time.perf_counter()
@@ -271,13 +273,13 @@ class EngineCore:
                     continue
                 pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
 
-                # 3. 推进步级 Profiler 状态机并执行单步前向
+                # 3. 执行单步前向并在步尾推进 Profiler 状态机
                 num_active_requests = len(self.scheduler.running_queue)
-                self.profiler.step()
                 step_exec = self._execute_step(
                     output,
                     should_capture_first_token_logits=should_capture_first_token_logits,
                 )
+                self.profiler.step()
                 admitted_request_ids = tuple(
                     c.state.request.request_idx
                     for c in output.prefill_chunks
@@ -340,8 +342,6 @@ class EngineCore:
                 )
 
             synchronize(self.device)
-        finally:
-            self.profiler.stop()
 
         e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
         first_token_logits = (

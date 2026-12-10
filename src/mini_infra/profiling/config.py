@@ -16,6 +16,9 @@ class ProfilerConfig:
     with_stack:                 是否记录 Python 调用栈回溯
     should_install_scope_hooks: 是否挂载 module 级 record_function 钩子（统计 Host launch 时建议置 False）
     report_top_kernels:         汇总展示截断条数（非 Kineto 采集参数，仅控制 OpLatencyBreakdown.top_kernels 长度；None 表示保留全部）
+
+    TODO(nsys-profiler): 后续扩展 backend ("torch" | "cuda")，支持对接 Nsight Systems（cudaProfilerStart/Stop + NVTX）。
+    TODO(tensor-parallel): 后续引入 rank_idx，使多卡 TP 下各 rank 的 Trace 落盘目录与文件名自动隔离。
     """
 
     trace_dir: str | Path | None = None

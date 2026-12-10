@@ -85,6 +85,7 @@ class MemorySnapshotTracker:
     ):
         env_dir = os.environ.get("MINI_INFRA_SNAPSHOT_DIR")
         target_dir = output_dir or env_dir
+        # TODO(tensor-parallel): 接入 TP 后引入 rank_idx，按 rank_{rank_idx} 隔离快照落盘目录与文件名。
         self.output_dir = Path(target_dir).expanduser().resolve() if target_dir else None
         self.device = device
         is_cuda_target = (

@@ -23,17 +23,19 @@
 
 3. 步级延迟/窗口采样（跳过前 delay_steps 步，仅采集 max_steps 步）：
 
-    from mini_infra.profiling import ProfilerConfig, create_profiler
+    # 推荐：直接传给 EngineCore / run_scheduler / generate，由引擎主循环内部驱动
+    from mini_infra.profiling import ProfilerConfig
 
-    profiler = create_profiler(
-        ProfilerConfig(delay_steps=2, max_steps=3), device=device, model=model
-    )
-    try:
+    cfg = ProfilerConfig(delay_steps=2, max_steps=3)
+
+    # 或在自定义循环中显式武装（with profiler 负责 start/stop，每步结束后调 step()）：
+    from mini_infra.profiling import create_profiler
+
+    profiler = create_profiler(cfg, device=device, model=model)
+    with profiler:
         for _ in range(10):
-            profiler.step()
             run_one_step()
-    finally:
-        profiler.stop()
+            profiler.step()
     breakdown = profiler.get_latency_breakdown()
 
 4. Host 侧 CUDA Runtime Launch 提交事件统计（关闭 Scope Hooks，避免扰动 CPU 排行）：
@@ -49,6 +51,7 @@
 import abc
 from collections.abc import Generator
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -65,60 +68,86 @@ from mini_infra.profiling.hooks import install_scope_hooks
 from mini_infra.profiling.types import LaunchProfile, OpLatencyBreakdown
 
 
-class BaseProfiler(abc.ABC):
-    """Profiler 后端抽象基类：统一管理 start / stop / step 生命周期与延迟窗口状态机。
+class _ProfilerState(Enum):
+    """BaseProfiler 内部三态生命周期状态。"""
 
-    两种驱动模式：
-    - 区间模式：`with profiler:` 进入即 start()，退出即 stop()；
-    - 步级窗口模式：每步执行前调用 `profiler.step()`，循环结束在 `finally:` 中调用 `profiler.stop()`，
-      按 `delay_steps` 延迟启动并在累计 `max_steps` 步后自动停止。
+    IDLE = "idle"
+    WAITING = "waiting"
+    ACTIVE = "active"
+
+
+class BaseProfiler(abc.ABC):
+    """Profiler 后端抽象基类：对齐 vLLM WorkerProfiler 的三态显式生命周期状态机。
+
+    三态流转（IDLE -> WAITING -> ACTIVE -> IDLE）：
+    - IDLE（空闲）：初始态与 stop() 后状态，is_active=False，step() 为 no-op；
+    - WAITING（等待延迟）：显式 start() 且 delay_steps > 0 时进入，is_active=False；
+      每步结束后调用 step() 倒数 delay_steps，归零时触发后端 _start() 进入 ACTIVE；
+    - ACTIVE（采集中）：delay_steps == 0 时 start() 立即进入，或 WAITING 倒数归零进入，is_active=True；
+      每步结束后调用 step() 倒数 max_steps，归零时自动 stop() 回到 IDLE。
+
+    上下文协议 `with profiler:` 等价于显式 `start()` + 退出时兜底 `stop()`：
+    - 区间模式（delay_steps=0, max_steps=None）：`with profiler:` 内直接执行，无需调 step()；
+    - 步级窗口模式：`with profiler:` 包裹循环，每步执行完毕后调用 `profiler.step()`（与 PyTorch 惯例一致）。
     """
 
     def __init__(self, *, delay_steps: int = 0, max_steps: int | None = None) -> None:
         self._delay_steps = delay_steps
         self._max_steps = max_steps
-        self._is_active = False
-        self._is_finished = False
-        self._seen_steps = 0
-        self._profiled_steps = 0
+        self._state = _ProfilerState.IDLE
+        self._delay_remaining = 0
+        self._active_steps_remaining: int | None = None
 
     @property
     def is_active(self) -> bool:
-        """当前是否正处于 Profiler 采集窗口内。"""
-        return self._is_active
+        """当前是否正处于 Profiler 实际采集窗口内（ACTIVE 态）。"""
+        return self._state is _ProfilerState.ACTIVE
+
+    def _activate(self) -> None:
+        """触发后端 _start() 并切换至 ACTIVE；失败时回退至 IDLE。"""
+        try:
+            self._start()
+        except BaseException:
+            self._state = _ProfilerState.IDLE
+            raise
+        self._state = _ProfilerState.ACTIVE
 
     def start(self) -> None:
-        """幂等启动采集。"""
-        if self._is_active:
+        """显式启动状态机（幂等）：delay_steps == 0 立即进入 ACTIVE，否则进入 WAITING 等待 step() 倒数。"""
+        if self._state is not _ProfilerState.IDLE:
             return
-        self._start()
-        self._is_active = True
-        self._is_finished = False
-        self._profiled_steps = 0
+        self._delay_remaining = self._delay_steps
+        self._active_steps_remaining = self._max_steps
+        if self._delay_remaining == 0:
+            self._activate()
+        else:
+            self._state = _ProfilerState.WAITING
 
     def stop(self) -> None:
-        """幂等停止采集（无论内部是否异常，均保证状态置为非活跃）。"""
-        if not self._is_active:
+        """幂等停止并重置回 IDLE 态（无论处于 WAITING 或 ACTIVE，均安全清理）。"""
+        if self._state is _ProfilerState.IDLE:
             return
         try:
-            self._stop()
+            if self._state is _ProfilerState.ACTIVE:
+                self._stop()
         finally:
-            self._is_active = False
-            self._is_finished = True
+            self._state = _ProfilerState.IDLE
+            self._delay_remaining = 0
+            self._active_steps_remaining = None
 
     def step(self) -> None:
-        """步级状态机推进（在每步执行前调用）：按 delay_steps 延迟启动，按 max_steps 自动停止。"""
-        if self._is_finished:
+        """在每步执行完毕后调用：推进 WAITING 延迟倒数或 ACTIVE 步数上限（IDLE 态下为 no-op）。"""
+        if self._state is _ProfilerState.IDLE:
             return
-        if self._is_active:
-            self._profiled_steps += 1
-            self._seen_steps += 1
-            if self._max_steps is not None and self._profiled_steps >= self._max_steps:
+        if self._state is _ProfilerState.WAITING:
+            self._delay_remaining -= 1
+            if self._delay_remaining <= 0:
+                self._activate()
+            return
+        if self._active_steps_remaining is not None:
+            self._active_steps_remaining -= 1
+            if self._active_steps_remaining <= 0:
                 self.stop()
-            return
-        if self._seen_steps >= self._delay_steps:
-            self.start()
-        self._seen_steps += 1
 
     @abc.abstractmethod
     def _start(self) -> None:
@@ -208,6 +237,7 @@ class TorchProfiler(BaseProfiler):
 
         on_trace_ready = None
         if self.config.trace_dir is not None:
+            # TODO(tensor-parallel): 引入 rank_idx 后按 rank_{rank_idx} 隔离子目录或文件前缀，避免多卡覆盖。
             trace_dir = Path(self.config.trace_dir)
             trace_dir.mkdir(parents=True, exist_ok=True)
             on_trace_ready = tensorboard_trace_handler(str(trace_dir))
@@ -267,6 +297,8 @@ def create_profiler(
     """按 ProfilerConfig 构造对应 Profiler 实例；config 为 None 时返回无状态单例 NULL_PROFILER。"""
     if config is None:
         return NULL_PROFILER
+    # TODO(nsys-profiler): 按 config.backend 分派 CudaProfiler(BaseProfiler)（cudaProfilerStart/Stop + NVTX range），
+    # 实现面向 CUDA Graph / TP 通信重叠分析的零 Host 扰动硬件时间线采集。
     return TorchProfiler(config, device=device, model=model)
 
 
