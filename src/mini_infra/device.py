@@ -24,18 +24,29 @@ def synchronize(device: torch.device) -> None:
 
 
 class StepTimer:
-    """单步即时计时器：with 块退出后立即结算 elapsed_ms。
+    """单步即时计时器：用于独立测量调度主循环各步（Prefill / Decode）的模型前向耗时。
 
-    用于调度主循环中各步（Prefill/Decode）纯模型前向耗时的独立测量。
-    CUDA 下进入前与退出后各做一次硬件同步再结算（保证测得纯算子耗时）；非 CUDA 下使用 CPU 墙钟。
+    with 块退出后立即结算两个正交指标：
+    - elapsed_ms:     设备执行耗时（CUDA 下为 start_event -> end_event；CPU 下为墙钟耗时）
+    - host_submit_ms: Host 侧提交耗时（退出时在末尾 synchronize 之前结算；CPU 下等于 elapsed_ms）
+
+    CUDA 计时时序：
+        进入: synchronize -> start_event.record() -> 记录 CPU 起点
+        退出: 结算 host_submit_ms -> end_event.record() -> synchronize -> 结算 elapsed_ms
+
+    host_submit_ms 解读边界：
+    - 准确：稳态且未顶满 CUDA 异步命令队列（如 CUDA Graph replay、overhead-bound Decode）；
+    - 含额外阻塞：冷启动（Triton JIT / 首次 cudaMalloc）、开启 Profiler / CUDA_LAUNCH_BLOCKING，
+      或 GPU-bound 长步提交数超过驱动异步队列深度触发反压。
     """
 
     def __init__(self, device: torch.device):
         self.device = device
         self.elapsed_ms: float = 0.0
+        self.host_submit_ms: float = 0.0
         self._start_event: torch.cuda.Event | None = None
         self._end_event: torch.cuda.Event | None = None
-        self._wall_t0_ms: float = 0.0
+        self._host_t0: float = 0.0
 
     def __enter__(self) -> "StepTimer":
         if self.device.type == "cuda":
@@ -43,8 +54,7 @@ class StepTimer:
             self._start_event = torch.cuda.Event(enable_timing=True)
             self._end_event = torch.cuda.Event(enable_timing=True)
             self._start_event.record()
-        else:
-            self._wall_t0_ms = time.perf_counter() * 1000.0
+        self._host_t0 = time.perf_counter()
         return self
 
     def __exit__(
@@ -53,13 +63,15 @@ class StepTimer:
         exc_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        host_elapsed_ms = (time.perf_counter() - self._host_t0) * 1000.0
+        self.host_submit_ms = host_elapsed_ms
         if self.device.type == "cuda":
             assert self._end_event is not None and self._start_event is not None
             self._end_event.record()
             synchronize(self.device)
             self.elapsed_ms = self._start_event.elapsed_time(self._end_event)
         else:
-            self.elapsed_ms = time.perf_counter() * 1000.0 - self._wall_t0_ms
+            self.elapsed_ms = host_elapsed_ms
 
 
 class PendingStepLatencies:

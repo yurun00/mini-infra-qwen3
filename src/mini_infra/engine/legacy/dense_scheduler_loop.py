@@ -134,6 +134,7 @@ def run_dense_scheduler(
                         ):
                             first_token_logits_by_request_idx[request_idx] = req_logits
                     model_ms = prefill_out.model_ms
+                    host_submit_ms = prefill_out.host_submit_ms
                     del prefill_out
                     snapshot_tracker.record_stage("04_dense_prefill_cleaned")
                     physical_batch_size = len(scheduled_requests)
@@ -166,6 +167,7 @@ def run_dense_scheduler(
                     snapshot_tracker.record_stage("05_dense_decode_step", dump=False)
                     cache_ms = prepare_ms if is_continuous else 0.0
                     model_ms = decode_out.model_ms
+                    host_submit_ms = decode_out.host_submit_ms
                     next_tokens = [
                         decode_out.batch_slot_tokens[s.batch_slot_idx]
                         for s in scheduled_requests
@@ -219,6 +221,7 @@ def run_dense_scheduler(
                         is_oversize_prefill=output.is_oversize_prefill,
                         num_prefill_chunks=len(output.prefill_chunks),
                         num_prefill_tokens=output.num_prefill_tokens,
+                        host_submit_ms=host_submit_ms,
                     )
                 )
 

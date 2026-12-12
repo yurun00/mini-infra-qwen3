@@ -28,6 +28,7 @@ from mini_infra.engine import (
     GenerationResult,
     Qwen3Tokenizer,
     ScheduleResult,
+    compute_host_submit_reduction,
     estimate_capture_break_even_decode_steps,
     run_scheduler,
 )
@@ -320,6 +321,11 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
             sm.max_prefill_step_ms,
         )
     )
+    if sm.num_decode_steps > 0:
+        print(
+            "平均 Decode 单步耗时: %.2f ms（Host 提交: %.3f ms）"
+            % (sm.mean_decode_step_ms, sm.mean_decode_host_submit_ms)
+        )
     print("Cache 管理耗时占比: %.2f%%" % (sm.cache_management_fraction * 100))
     info = result.batch_info
     if info is not None and info.running_capacity_utilization is not None:
@@ -562,6 +568,21 @@ def _handle_run(args: argparse.Namespace) -> int:
                         baseline_decode_ms / optimized_decode_ms,
                     )
                 )
+                baseline_host_ms = baseline.schedule_metrics.mean_decode_host_submit_ms
+                optimized_host_ms = optimized.schedule_metrics.mean_decode_host_submit_ms
+                host_reduction = compute_host_submit_reduction(
+                    baseline_host_ms, optimized_host_ms
+                )
+                if host_reduction is not None:
+                    delta_label = (
+                        f"下降 {host_reduction * 100.0:.1f}%"
+                        if host_reduction >= 0.0
+                        else f"增加 {-host_reduction * 100.0:.1f}%"
+                    )
+                    print(
+                        "平均 Decode Host 提交耗时: %.3f ms -> %.3f ms (%s)"
+                        % (baseline_host_ms, optimized_host_ms, delta_label)
+                    )
                 if (
                     optimized.cudagraph_capture_profile is not None
                     and baseline.cudagraph_capture_profile is None

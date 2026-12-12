@@ -40,14 +40,16 @@ class PagedStepOutput(NamedTuple):
     """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / 混批共用）。
 
     next_tokens:     按 logits_indices 次序采样的下一个 Token ID 列表（长度为 num_sampled）
-    model_ms:        模型前向 + 就地写池 + 采样耗时（ms）
+    model_ms:        模型前向 + 就地写池 + 采样设备执行耗时（ms）
     prepare_ms:      InputBatch 增量更新 + 异步 H2D 耗时（ms）
+    host_submit_ms:  模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾 synchronize 等待时间）
     captured_logits: [num_sampled, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
     """
 
     next_tokens: list[int]
     model_ms: float
     prepare_ms: float
+    host_submit_ms: float = 0.0
     captured_logits: torch.Tensor | None = None
 
 
@@ -266,6 +268,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             next_tokens=next_token.squeeze(-1).tolist(),
             model_ms=timer.elapsed_ms,
             prepare_ms=prepare_ms,
+            host_submit_ms=timer.host_submit_ms,
             captured_logits=captured_logits,
         )
 

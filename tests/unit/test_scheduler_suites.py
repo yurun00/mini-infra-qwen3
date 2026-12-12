@@ -392,6 +392,8 @@ def test_compute_comparisons():
             max_prefill_step_tokens=dist(512.0),
             max_prefill_step_ms=dist(20.0),
             mean_decode_step_ms=dist(5.0),
+            host_submit_ms=dist(32.0),
+            mean_decode_host_submit_ms=dist(0.3),
             num_computed_prompt_tokens=dist(1024.0),
         )
         key = CaseKey(

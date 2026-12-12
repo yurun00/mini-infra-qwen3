@@ -20,6 +20,7 @@ def test_step_timer_cpu():
         time.sleep(0.005)
 
     assert timer.elapsed_ms > 0.0
+    assert timer.host_submit_ms == timer.elapsed_ms
 
 
 def test_step_timer_cuda_mock():
@@ -28,15 +29,23 @@ def test_step_timer_cuda_mock():
     mock_start = MagicMock()
     mock_end = MagicMock()
     mock_start.elapsed_time.return_value = 12.34
+    # 验证 host_submit_ms 严格在末尾 synchronize() 之前结算，不受设备同步等待时间污染。
+    call_order: list[str] = []
+
+    def fake_sync(_device):
+        call_order.append("sync")
+        if len(call_order) == 2:
+            time.sleep(0.015)
 
     with (
-        patch("torch.cuda.synchronize") as mock_sync,
+        patch("torch.cuda.synchronize", side_effect=fake_sync) as mock_sync,
         patch("torch.cuda.Event", side_effect=[mock_start, mock_end]),
     ):
         with StepTimer(cuda_device) as timer:
-            pass
+            time.sleep(0.002)
 
         assert timer.elapsed_ms == 12.34
+        assert 1.0 <= timer.host_submit_ms < 12.0
         assert mock_start.record.called
         assert mock_end.record.called
         assert mock_sync.call_count == 2

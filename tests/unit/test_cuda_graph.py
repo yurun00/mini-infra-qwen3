@@ -25,6 +25,7 @@ from mini_infra.engine import (
     EngineConfig,
     EngineCore,
     ScheduleEvent,
+    compute_host_submit_reduction,
     estimate_capture_break_even_decode_steps,
     summarize_schedule,
 )
@@ -282,6 +283,10 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     )
     assert estimate_capture_break_even_decode_steps(100.0, 10.0, 10.0) is None
     assert estimate_capture_break_even_decode_steps(100.0, 10.0, 15.0) is None
+    assert compute_host_submit_reduction(40.0, 0.4) == pytest.approx(0.99)
+    assert compute_host_submit_reduction(10.0, 15.0) == pytest.approx(-0.5)
+    assert compute_host_submit_reduction(0.0, 1.0) is None
+    assert compute_host_submit_reduction(-1.0, 1.0) is None
 
     events = [
         ScheduleEvent(
@@ -297,6 +302,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             cache_management_ms=2.0,
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
+            host_submit_ms=12.0,
         ),
         ScheduleEvent(
             phase=SchedulePhase.DECODE,
@@ -311,6 +317,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             cache_management_ms=1.0,
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
+            host_submit_ms=0.4,
         ),
         ScheduleEvent(
             phase=SchedulePhase.DECODE,
@@ -325,6 +332,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             cache_management_ms=1.0,
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
+            host_submit_ms=0.6,
         ),
     ]
     state = RequestState(
@@ -342,12 +350,19 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     )
     assert summary_with_decode.schedule_metrics.num_decode_steps == 2
     assert summary_with_decode.schedule_metrics.mean_decode_step_ms == pytest.approx(12.0)
+    assert summary_with_decode.schedule_metrics.host_submit_ms == pytest.approx(13.0)
+    assert (
+        summary_with_decode.schedule_metrics.mean_decode_host_submit_ms
+        == pytest.approx(0.5)
+    )
 
     summary_prefill_only = summarize_schedule(
         BatchingMethod.CONTINUOUS, [state], events[:1], 1, 0.0, 0.0
     )
     assert summary_prefill_only.schedule_metrics.num_decode_steps == 0
     assert summary_prefill_only.schedule_metrics.mean_decode_step_ms == 0.0
+    assert summary_prefill_only.schedule_metrics.host_submit_ms == pytest.approx(12.0)
+    assert summary_prefill_only.schedule_metrics.mean_decode_host_submit_ms == 0.0
 
 
 def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
@@ -477,6 +492,16 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     assert record.schedule.mean_decode_step_ms.mean == pytest.approx(
         run_res.schedule_metrics.mean_decode_step_ms
     )
+    assert record.schedule.host_submit_ms is not None
+    assert record.schedule.host_submit_ms.mean == pytest.approx(
+        run_res.schedule_metrics.host_submit_ms
+    )
+    assert record.schedule.mean_decode_host_submit_ms is not None
+    assert record.schedule.mean_decode_host_submit_ms.mean == pytest.approx(
+        run_res.schedule_metrics.mean_decode_host_submit_ms
+    )
+    assert run_res.schedule_metrics.host_submit_ms > 0.0
+    assert run_res.schedule_metrics.mean_decode_host_submit_ms > 0.0
     assert record.cudagraph_capture_profile is not None
     assert record.cudagraph_capture_profile.captured_batch_sizes == [1, 2, 4]
     assert record.cudagraph_capture_profile.capture_allocated_bytes == 6 * 1024**2
@@ -501,6 +526,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     stdout = capsys.readouterr().out
     assert "CUDA Graph 录制:" in stdout
     assert "static_buffer=" in stdout
+    assert "Host 提交:" in stdout
 
 
 @pytest.mark.parametrize(

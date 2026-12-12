@@ -59,6 +59,7 @@ class _StepExecution(NamedTuple):
     next_tokens: list[int]
     model_ms: float
     cache_ms: float
+    host_submit_ms: float
     physical_batch_size: int
     live_kv_cache_bytes: int
     kv_cache_pool_bytes: int
@@ -208,6 +209,7 @@ class EngineCore:
             next_tokens=step_out.next_tokens,
             model_ms=step_out.model_ms,
             cache_ms=step_out.prepare_ms,
+            host_submit_ms=step_out.host_submit_ms,
             physical_batch_size=len(seq_inputs),
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
             * self.pool_spec.bytes_per_block,
@@ -338,6 +340,7 @@ class EngineCore:
                         is_oversize_prefill=output.is_oversize_prefill,
                         num_prefill_chunks=len(output.prefill_chunks),
                         num_prefill_tokens=output.num_prefill_tokens,
+                        host_submit_ms=step_exec.host_submit_ms,
                     )
                 )
 

@@ -23,7 +23,12 @@ import torch
 
 from mini_infra.core import PagedCacheConfig, SchedulerConfig, make_requests
 from mini_infra.device import synchronize
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.engine import (
+    BatchingMethod,
+    EngineConfig,
+    compute_host_submit_reduction,
+    run_scheduler,
+)
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import profile_scope
 from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
@@ -338,6 +343,59 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
     assert graph_prof.graph_launch_calls == 1
     assert graph_prof.kernel_launch_calls < eager_prof.kernel_launch_calls
     assert graph_prof.raw_cuda_activity_event_count > 0
+
+
+def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
+    """CUDA 下 StepTimer 将 Host 提交耗时（host_submit_ms）与设备执行耗时（model_ms）正交拆解：
+    开启 cuda-graph 后纯 Decode 步平均 Host 提交耗时相对 eager 显著下降。"""
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    config = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="bfloat16",
+        tie_word_embeddings=False,
+    )
+    model = Qwen3ForCausalLM(config).to(device=device, dtype=torch.bfloat16).eval()
+    requests = make_requests([[1, 2, 3, 4, 5, 6, 7, 8]] * 2, [12] * 2)
+    base_cfg = EngineConfig(
+        PagedCacheConfig(block_size=_BLOCK_SIZE, num_blocks=_NUM_BLOCKS),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        attention_backend="flash",
+    )
+    # 预热一次吸收 Triton JIT 与 Allocator 冷启动
+    run_scheduler(base_cfg, model, requests[:1], stop_on_eos=False)
+    eager_res = run_scheduler(base_cfg, model, requests, stop_on_eos=False)
+    graph_res = run_scheduler(
+        base_cfg.with_cudagraph(True), model, requests, stop_on_eos=False
+    )
+
+    eager_sm = eager_res.schedule_metrics
+    graph_sm = graph_res.schedule_metrics
+    assert eager_sm.num_decode_steps > 0 and graph_sm.num_decode_steps > 0
+    assert eager_sm.host_submit_ms == pytest.approx(
+        sum(e.host_submit_ms for e in eager_res.events)
+    )
+    assert graph_sm.host_submit_ms == pytest.approx(
+        sum(e.host_submit_ms for e in graph_res.events)
+    )
+    assert eager_sm.mean_decode_host_submit_ms > 0.0
+    assert graph_sm.mean_decode_host_submit_ms > 0.0
+    reduction = compute_host_submit_reduction(
+        eager_sm.mean_decode_host_submit_ms, graph_sm.mean_decode_host_submit_ms
+    )
+    assert reduction is not None and reduction > 0.5, (
+        f"expected >50% host_submit_ms reduction, got eager={eager_sm.mean_decode_host_submit_ms:.3f}ms "
+        f"vs graph={graph_sm.mean_decode_host_submit_ms:.3f}ms ({reduction})"
+    )
 
 
 def test_cuda_graph_model_level_parity() -> None:

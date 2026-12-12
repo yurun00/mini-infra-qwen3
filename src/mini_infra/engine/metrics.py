@@ -351,6 +351,9 @@ class ScheduleEvent:
     num_prefill_tokens: int = (
         0  # 本事件计入 Prefill 的 Token 数（MIXED 下扣除 Decode 的 1 Token/请求）
     )
+    host_submit_ms: float = (
+        0.0  # 模型前向 + 采样的 Host 侧提交耗时（CUDA 下不含末尾 synchronize 等待时间）
+    )
 
 
 def _serialize_metric(val: Any) -> Any:
@@ -446,6 +449,10 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     max_prefill_step_tokens: _MetricT  # 含 Prefill 的单步最大计费 token 数（chunked-prefill / ragged-batch 下 <= token_budget）
     max_prefill_step_ms: _MetricT  # 含 Prefill 的单步最长耗时：在途 Decode 延迟波动的上界
     mean_decode_step_ms: _MetricT  # 纯 Decode 步（SchedulePhase.DECODE）的平均单步耗时；无纯 Decode 步时为 0.0
+    host_submit_ms: _MetricT  # 全部调度步累计的 Host 侧前向/采样提交耗时（CUDA 下不含同步等待 GPU 完成）
+    mean_decode_host_submit_ms: (
+        _MetricT  # 纯 Decode 步的平均单步 Host 提交耗时；无纯 Decode 步时为 0.0
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -471,6 +478,10 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             "max_prefill_step_tokens": _serialize_metric(self.max_prefill_step_tokens),
             "max_prefill_step_ms": _serialize_metric(self.max_prefill_step_ms),
             "mean_decode_step_ms": _serialize_metric(self.mean_decode_step_ms),
+            "host_submit_ms": _serialize_metric(self.host_submit_ms),
+            "mean_decode_host_submit_ms": _serialize_metric(
+                self.mean_decode_host_submit_ms
+            ),
         }
 
 
@@ -496,6 +507,19 @@ def estimate_capture_break_even_decode_steps(
     if saved_per_step_ms <= 0.0:
         return None
     return capture_ms / saved_per_step_ms
+
+
+def compute_host_submit_reduction(
+    baseline_host_submit_ms: float,
+    optimized_host_submit_ms: float,
+) -> float | None:
+    """计算相对基线的 Host 提交耗时下降比例：(baseline - optimized) / baseline。
+
+    baseline_host_submit_ms <= 0 时返回 None；正值表示下降（如 0.99 表示下降 99%），负值表示回退。
+    """
+    if baseline_host_submit_ms <= 0.0:
+        return None
+    return (baseline_host_submit_ms - optimized_host_submit_ms) / baseline_host_submit_ms
 
 
 def summarize_schedule(
@@ -543,6 +567,7 @@ def summarize_schedule(
     model_ms = sum(e.model_ms for e in events)
     cache_ms = sum(e.cache_management_ms for e in events)
     scheduler_ms = sum(e.scheduler_ms for e in events)
+    host_submit_ms = sum(e.host_submit_ms for e in events)
     pure_prefill_events = [e for e in events if e.phase is SchedulePhase.PREFILL]
     decode_events = [e for e in events if e.phase is SchedulePhase.DECODE]
     mixed_events = [e for e in events if e.phase is SchedulePhase.MIXED]
@@ -639,6 +664,12 @@ def summarize_schedule(
             if decode_events
             else 0.0
         ),
+        host_submit_ms=host_submit_ms,
+        mean_decode_host_submit_ms=(
+            sum(e.host_submit_ms for e in decode_events) / len(decode_events)
+            if decode_events
+            else 0.0
+        ),
     )
     trace = GenerationTrace(
         step_latencies_ms=[event.step_ms for event in events],
@@ -676,6 +707,7 @@ __all__ = [
     "ScheduleMetrics",
     "build_memory_profile",
     "compute_execution_metrics",
+    "compute_host_submit_reduction",
     "compute_request_aggregated_metrics",
     "estimate_capture_break_even_decode_steps",
     "summarize_repeated_cudagraph_capture_profiles",

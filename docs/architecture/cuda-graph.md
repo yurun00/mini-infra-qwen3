@@ -30,7 +30,7 @@ flowchart TD
 | `InputBatch`（`worker/input_batch.py`） | `prepare_step` 判定 uniform decode（`max_query_len == 1` 且全部采样）后，在同一次合并 H2D 内补齐伪序列；`prepare_dummy_decode(B)` 为录制构造同布局输入；二者共用 `_build_cudagraph_decode_inputs`，保证录制与重放同形、同 stride、同基址 |
 | `CUDAGraphWrapper` / `weak_ref_tensor`（`worker/cuda_graph.py`） | 每个 batch size 一张 `torch.cuda.CUDAGraph`，共享 `graph_pool_handle()`；录制前 eager 预热 1 次（Triton JIT、cuBLAS workspace）；录制末尾通过 `weak_ref_tensor`（基于 `__cuda_array_interface__` 构造不持有 `StorageImpl` 引用计数的裸地址视图）让各桶输出 Logits 块立即归还 `self._pool` 空闲表跨桶重叠复用；不持有 runnable（仅 `capture(runnable, inputs)` 时传入），避免 Runner ↔ wrapper 引用环推迟显存释放 |
 | `PagedRunner.capture_model()` | 按 batch size **降序**先全部 eager 预热、再在同步后统一起止录制（最大图先占池，小图复用其中间激活显存），返回 `CUDAGraphCaptureProfile`（`captured_batch_sizes` / `capture_ms` / `capture_allocated_bytes` / `capture_reserved_bytes` / `static_buffer_bytes`）；`execute_model` 按 `ModelInputs.is_cudagraph_batch` 分派重放或 eager |
-| `EngineCore` / `run_scheduler` | `config.is_cudagraph_enabled` 为真时于初始化末尾调用 `capture_model()`、打 `01b_paged_cudagraph_captured` 显存阶段快照，并将 `CUDAGraphCaptureProfile` 透传至 `ScheduleResult.cudagraph_capture_profile`（录制耗时计入启动成本，不计入 `run()` 墙钟）；对照入口可通过 `estimate_capture_break_even_decode_steps()` 估算摊销 Decode 步数 |
+| `EngineCore` / `run_scheduler` | `config.is_cudagraph_enabled` 为真时于初始化末尾调用 `capture_model()`、打 `01b_paged_cudagraph_captured` 显存阶段快照，并将 `CUDAGraphCaptureProfile` 透传至 `ScheduleResult.cudagraph_capture_profile`（录制耗时计入启动成本，不计入 `run()` 墙钟）；每步由 `StepTimer` 正交拆分设备执行耗时（`model_ms`）与纯 CPU 提交耗时（`host_submit_ms`，在末尾 `synchronize` 之前结算）并汇总为 `ScheduleMetrics.host_submit_ms` / `mean_decode_host_submit_ms`；对照入口可通过 `estimate_capture_break_even_decode_steps()` 与 `compute_host_submit_reduction()` 分别量化摊销 Decode 步数与 Host 提交耗时下降比例 |
 
 ## 三、静态形状与地址契约
 
@@ -81,4 +81,5 @@ warmup 1 + repeats 3 取中位数；`bfloat16` 下两侧全部请求 Greedy Toke
 
 - 仅 uniform decode 步走图；Prefill / MIXED 步的 Kernel 发射开销仍在，`ragged-batch` 下大量 MIXED 步时收益随之缩小。后续可演进为分段图捕获（piecewise）：按 `num_tokens` 分桶、以 Attention 为切分点分段捕获非 Attention 算子。
 - 满宽 block table 使 flash Split-KV 按 `max_blocks_per_req` 而非本步真实最大上下文切分；小并发下若实际上下文远短于最长请求，Split-KV 并行度低于 eager 步。
+- `host_submit_ms` / `mean_decode_host_submit_ms` 仅衡量 `StepTimer` 区间内（前向/图重放 + 采样）末尾 `synchronize` 之前的 Host 提交耗时，不含 `InputBatch.prepare_step`（已单列为 `cache_management_ms`）与 `.tolist()` D2H 回传；在稳态 overhead-bound Decode 与 CUDA Graph 步中准确反映发射开销，但在冷启动（Triton JIT / `cudaMalloc`）、开启 Profiler 或 GPU-bound 步（单步 eager 发射数超过驱动异步命令队列深度触发反压）下会混入阻塞等待时间，不应将 GPU-bound 步的 `host_submit_ms` 直接等同于纯 CPU 发射开销。
 - 每次 `run_scheduler` 都会新建 `EngineCore` 并重新录制（离线评测语义）；在线 Serving 常驻引擎时只需录制一次。

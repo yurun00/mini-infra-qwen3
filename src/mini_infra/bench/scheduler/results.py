@@ -326,6 +326,12 @@ class SchedulerCaseResult:
             mean_decode_step_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.mean_decode_step_ms for r in runs]
             ),
+            host_submit_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.host_submit_ms for r in runs]
+            ),
+            mean_decode_host_submit_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_decode_host_submit_ms for r in runs]
+            ),
         )
 
         batch_infos = [r.batch_info for r in runs if r.batch_info is not None]

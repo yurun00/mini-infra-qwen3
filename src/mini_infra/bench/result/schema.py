@@ -176,6 +176,9 @@ class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
     max_prefill_step_ms: DistributionStatsRecord | None = None
     # 纯 Decode 步平均单步耗时：早于 cuda-graph 的历史记录无此字段，缺省为 None（不回填）
     mean_decode_step_ms: DistributionStatsRecord | None = None
+    # Host 侧前向/采样提交耗时（不含同步等待 GPU 完成）：早于 host_submit_ms 拆分的历史记录缺省为 None（不回填）
+    host_submit_ms: DistributionStatsRecord | None = None
+    mean_decode_host_submit_ms: DistributionStatsRecord | None = None
 
 
 # ============================================================================

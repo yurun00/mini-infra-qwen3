@@ -62,6 +62,8 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "max_prefill_step_tokens",
     "max_prefill_step_ms",
     "mean_decode_step_ms",
+    "host_submit_ms",
+    "mean_decode_host_submit_ms",
     "num_computed_prompt_tokens",
 )
 

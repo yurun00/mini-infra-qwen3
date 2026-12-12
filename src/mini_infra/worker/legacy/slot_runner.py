@@ -24,7 +24,7 @@ from mini_infra.worker.sampler import greedy_sample
 
 
 class PrefillOutput(NamedTuple):
-    """Dense Prefill 单步产出：各请求首个 Token ID 列表、逐层 present_key_values、模型耗时（ms）与可选末位 Logits。
+    """Dense Prefill 单步产出：各请求首个 Token ID 列表、逐层 present_key_values、模型耗时（ms）、Host 提交耗时与可选末位 Logits。
 
     present_key_values: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype, contiguous
     last_logits:        [B, vocab_size], float32, cpu, contiguous（should_capture_logits=False 时为 None）
@@ -33,14 +33,16 @@ class PrefillOutput(NamedTuple):
     next_tokens: list[int]
     present_key_values: tuple[PastKeyValue, ...]
     model_ms: float
+    host_submit_ms: float = 0.0
     last_logits: torch.Tensor | None = None
 
 
 class SlotDecodeOutput(NamedTuple):
-    """一步 batch slot Decode 的产出：按 batch slot 索引排列的下一个 Token ID 列表与模型耗时（ms）。"""
+    """一步 batch slot Decode 的产出：按 batch slot 索引排列的下一个 Token ID 列表、模型耗时与 Host 提交耗时（ms）。"""
 
     batch_slot_tokens: list[int]
     model_ms: float
+    host_submit_ms: float = 0.0
 
 
 def _prepare_decode_inputs(
@@ -136,6 +138,7 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
             next_tokens=next_token.squeeze(-1).tolist(),
             present_key_values=tuple(present_key_values),
             model_ms=timer.elapsed_ms,
+            host_submit_ms=timer.host_submit_ms,
             last_logits=captured_logits,
         )
 
@@ -193,6 +196,7 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
         return SlotDecodeOutput(
             batch_slot_tokens=next_token.squeeze(-1).tolist(),
             model_ms=timer.elapsed_ms,
+            host_submit_ms=timer.host_submit_ms,
         )
 
 
