@@ -3,10 +3,12 @@
 包含：
 1. Runner 级（无需权重）：同一组 seq_inputs（teacher forcing）分别驱动 eager 与 cuda-graph 两个 PagedRunner，
    覆盖补齐伪序列（3 -> 4、5 -> 6）、恰好命中 cudagraph batch size、跨块追加、batch slot 退场复用与
-   混批回落 eager，float32 下逐步 Logits 误差 <= 1e-5 且 Greedy Token 一致，并断言走图步确实发生重放；
+   混批回落 eager，float32 下逐步 Logits 与逐层落盘 K/V 误差 <= 1e-5、Greedy Token 一致、未分配物理块
+   与活跃末块未写尾部保持全零，并断言走图步确实发生重放；
 2. 图输出池复用：weak_ref_tensor 脱钩 StorageImpl 引用计数，多桶输出共享同一私有池物理区间而不按桶累加；
 3. 引擎生命周期：run_scheduler 返回后显存按引用计数立即释放（无 Runner <-> CUDA Graph 引用环）；
-4. 模型级（需权重）：mini-infra verify cuda-graph 在 eager / flash 与 prefill-first / ragged-batch 下 100% Token 一致。
+4. 模型级（需权重）：mini-infra verify cuda-graph 在 flash backend 下校验逐步 Decode Logits、落盘 K/V、
+   physical block pool / 非活跃 batch slot 隔离，以及 ragged-batch 调度端到端 100% Token 一致。
 
 运行：pytest tests/gpu/parity/test_cuda_graph_parity.py
 """
@@ -14,6 +16,7 @@
 from __future__ import annotations
 
 import gc
+from dataclasses import dataclass, field
 
 import pytest
 import torch
@@ -23,7 +26,10 @@ from mini_infra.device import synchronize
 from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import profile_scope
-from mini_infra.verification.parity.compare_cuda_graph import execute_compare_cuda_graph
+from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
+from mini_infra.verification.parity.compare_cuda_graph import (
+    execute_compare_cuda_graph,
+)
 from mini_infra.worker import (
     CUDAGraphWrapper,
     InputBatch,
@@ -42,6 +48,16 @@ _BLOCK_SIZE = 4
 _NUM_BLOCKS = 128
 _MAX_BLOCKS_PER_REQ = 16
 _MAX_NUM_REQS = 6  # cudagraph batch sizes: (1, 2, 4, 6)
+
+
+@dataclass(frozen=True)
+class _ReplayStep:
+    """Runner 级多步回归脚本的单步指令（未填字段默认为空或期望走 eager）。"""
+
+    prefills: dict[int, list[int]] = field(default_factory=dict)
+    decode_batch_slots: list[int] = field(default_factory=list)
+    retired_batch_slots: tuple[int, ...] = ()
+    expected_replay_batch_size: int | None = None
 
 
 def _build_random_model(device: torch.device) -> Qwen3ForCausalLM:
@@ -67,87 +83,22 @@ def _build_random_model(device: torch.device) -> Qwen3ForCausalLM:
     return model
 
 
-class _StepDriver:
-    """手工 block 分配的单步驱动器：两个 runner 共享同一份 block 分配序列与 seq_inputs。"""
-
-    def __init__(self, runners: tuple[PagedRunner, PagedRunner]) -> None:
-        self.runners = runners
-        self.next_block_id = 1  # block 0 为 null block
-        self.blocks_by_slot: dict[int, list[int]] = {}
-        self.history_by_slot: dict[int, list[int]] = {}
-
-    def _grow(self, batch_slot_idx: int, num_tokens: int) -> tuple[int, ...]:
-        blocks = self.blocks_by_slot.setdefault(batch_slot_idx, [])
-        new_blocks: list[int] = []
-        while len(blocks) * _BLOCK_SIZE < num_tokens:
-            blocks.append(self.next_block_id)
-            new_blocks.append(self.next_block_id)
-            self.next_block_id += 1
-        return tuple(new_blocks)
-
-    def step(
-        self,
-        prefills: dict[int, list[int]],
-        decode_slots: list[int],
-        retired_batch_slots: tuple[int, ...] = (),
-    ) -> list[torch.Tensor]:
-        """执行一步（Decode 在前、Prefill 在后），返回两个 runner 的 captured_logits 并推进历史。"""
-        for batch_slot_idx in retired_batch_slots:
-            del self.blocks_by_slot[batch_slot_idx]
-            del self.history_by_slot[batch_slot_idx]
-        seq_inputs: list[SeqInput] = []
-        new_blocks_by_slot: list[tuple[int, tuple[int, ...]]] = []
-        for batch_slot_idx in decode_slots:
-            history = self.history_by_slot[batch_slot_idx]
-            new_blocks = self._grow(batch_slot_idx, len(history))
-            if new_blocks:
-                new_blocks_by_slot.append((batch_slot_idx, new_blocks))
-            seq_inputs.append(SeqInput(batch_slot_idx, (history[-1],), len(history) - 1))
-        for batch_slot_idx, prompt in prefills.items():
-            self.history_by_slot[batch_slot_idx] = list(prompt)
-            new_blocks_by_slot.append(
-                (batch_slot_idx, self._grow(batch_slot_idx, len(prompt)))
-            )
-            seq_inputs.append(SeqInput(batch_slot_idx, prompt, 0))
-
-        outputs = [
-            runner.execute_model(
-                seq_inputs,
-                new_blocks_by_slot=new_blocks_by_slot,
-                retired_batch_slots=retired_batch_slots,
-                should_capture_logits=True,
-            )
-            for runner in self.runners
-        ]
-        reference = outputs[0]
-        # teacher forcing：两个 runner 均以 eager 参考 Token 推进历史
-        for seq_input, token in zip(seq_inputs, reference.next_tokens):
-            self.history_by_slot[seq_input.batch_slot_idx].append(token)
-        assert outputs[0].next_tokens == outputs[1].next_tokens
-        return [output.captured_logits for output in outputs]
-
-
 @pytest.mark.parametrize("attention_backend", ["eager", "flash"])
 def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
     attention_backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device = torch.device("cuda")
     model = _build_random_model(device)
-    runners: list[PagedRunner] = []
-    for is_cudagraph_enabled in (False, True):
-        runner = PagedRunner(
-            model,
-            _BLOCK_SIZE,
-            attention_backend=attention_backend,
-            is_cudagraph_enabled=is_cudagraph_enabled,
-        )
-        runner.initialize_input_batch(
-            _MAX_BLOCKS_PER_REQ, max_num_reqs=_MAX_NUM_REQS, max_num_tokens=128
-        )
-        runner.initialize_kv_cache(_NUM_BLOCKS)
-        runners.append(runner)
-    eager_runner, graph_runner = runners
-    assert graph_runner.input_batch.cudagraph_batch_sizes == (1, 2, 4, 6)
+    pairwise_runner = PairwisePagedRunner(
+        model,
+        block_size=_BLOCK_SIZE,
+        num_blocks=_NUM_BLOCKS,
+        max_blocks_per_req=_MAX_BLOCKS_PER_REQ,
+        max_num_reqs=_MAX_NUM_REQS,
+        max_num_tokens=128,
+        attention_backend=attention_backend,
+    )
+    assert pairwise_runner.graph_runner.input_batch.cudagraph_batch_sizes == (1, 2, 4, 6)
 
     replayed_batch_sizes: list[int] = []
     original_call = CUDAGraphWrapper.__call__
@@ -157,14 +108,14 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
         return original_call(self, inputs)
 
     with torch.inference_mode():
-        capture_profile = graph_runner.capture_model()
+        capture_profile = pairwise_runner.capture()
         assert capture_profile.captured_batch_sizes == (1, 2, 4, 6)
         assert capture_profile.capture_ms > 0.0
         assert capture_profile.capture_allocated_bytes >= 0
         assert capture_profile.capture_reserved_bytes >= 0
         assert (
             capture_profile.static_buffer_bytes
-            == graph_runner.input_batch.static_buffer_bytes
+            == pairwise_runner.graph_runner.input_batch.static_buffer_bytes
         )
         monkeypatch.setattr(CUDAGraphWrapper, "__call__", spy_call)
 
@@ -173,43 +124,82 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
         def prompt(length: int) -> list[int]:
             return torch.randint(1, 128, (length,), generator=generator).tolist()
 
-        driver = _StepDriver((eager_runner, graph_runner))
-        # (prefills, decode_slots, retired_batch_slots, 期望重放的 cudagraph batch size 或 None)
-        script: list[
-            tuple[dict[int, list[int]], list[int], tuple[int, ...], int | None]
-        ] = [
-            (
-                {0: prompt(5), 1: prompt(9), 2: prompt(3), 3: prompt(12), 4: prompt(7)},
-                [],
-                (),
-                None,
+        script: list[_ReplayStep] = [
+            _ReplayStep(
+                prefills={
+                    0: prompt(5),
+                    1: prompt(9),
+                    2: prompt(3),
+                    3: prompt(12),
+                    4: prompt(7),
+                }
             ),
-            ({}, [0, 1, 2, 3, 4], (), 6),  # 5 -> 6
-            ({}, [0, 1, 2, 3, 4], (), 6),
-            ({}, [0, 2, 3, 4], (1,), 4),  # 退场后恰为 4
-            ({}, [0, 2, 3, 4], (), 4),
-            ({1: prompt(6)}, [0, 2, 3, 4], (), None),  # 混批回落 eager，slot 1 复用
-            ({}, [0, 1, 2, 3, 4], (), 6),
-            ({}, [1, 2, 4], (0, 3), 4),  # 3 -> 4
-            ({}, [1, 2, 4], (), 4),
-            ({}, [1, 4], (2,), 2),
-            ({}, [4], (1,), 1),
-            ({}, [4], (), 1),
-            ({5: prompt(4)}, [4], (), None),
-            ({}, [4, 5], (), 2),
-            ({}, [4, 5], (), 2),
+            _ReplayStep(
+                decode_batch_slots=[0, 1, 2, 3, 4], expected_replay_batch_size=6
+            ),  # 5 -> 6
+            _ReplayStep(decode_batch_slots=[0, 1, 2, 3, 4], expected_replay_batch_size=6),
+            _ReplayStep(
+                decode_batch_slots=[0, 2, 3, 4],
+                retired_batch_slots=(1,),
+                expected_replay_batch_size=4,
+            ),  # 退场后恰为 4
+            _ReplayStep(decode_batch_slots=[0, 2, 3, 4], expected_replay_batch_size=4),
+            _ReplayStep(
+                prefills={1: prompt(6)}, decode_batch_slots=[0, 2, 3, 4]
+            ),  # 混批回落 eager，batch slot 1 复用
+            _ReplayStep(decode_batch_slots=[0, 1, 2, 3, 4], expected_replay_batch_size=6),
+            _ReplayStep(
+                decode_batch_slots=[1, 2, 4],
+                retired_batch_slots=(0, 3),
+                expected_replay_batch_size=4,
+            ),  # 3 -> 4
+            _ReplayStep(decode_batch_slots=[1, 2, 4], expected_replay_batch_size=4),
+            _ReplayStep(
+                decode_batch_slots=[1, 4],
+                retired_batch_slots=(2,),
+                expected_replay_batch_size=2,
+            ),
+            _ReplayStep(
+                decode_batch_slots=[4],
+                retired_batch_slots=(1,),
+                expected_replay_batch_size=1,
+            ),
+            _ReplayStep(decode_batch_slots=[4], expected_replay_batch_size=1),
+            _ReplayStep(
+                prefills={5: prompt(4)}, decode_batch_slots=[4]
+            ),  # 混批回落 eager
+            _ReplayStep(decode_batch_slots=[4, 5], expected_replay_batch_size=2),
+            _ReplayStep(decode_batch_slots=[4, 5], expected_replay_batch_size=2),
         ]
         expected_replays: list[int] = []
-        for prefills, decode_slots, retired, expected_size in script:
-            eager_logits, graph_logits = driver.step(prefills, decode_slots, retired)
-            torch.testing.assert_close(graph_logits, eager_logits, atol=1e-5, rtol=0)
+        for step in script:
+            baseline_logits, graph_logits = pairwise_runner.step(
+                prefills=step.prefills,
+                decode_batch_slots=step.decode_batch_slots,
+                retired_batch_slots=step.retired_batch_slots,
+            )
+            torch.testing.assert_close(graph_logits, baseline_logits, atol=1e-5, rtol=0)
             assert torch.isfinite(graph_logits).all()
-            if expected_size is not None:
-                expected_replays.append(expected_size)
+            if step.expected_replay_batch_size is not None:
+                expected_replays.append(step.expected_replay_batch_size)
 
+    assert pairwise_runner.is_tokens_matched
     assert replayed_batch_sizes == expected_replays
-    # 覆盖跨块追加：至少一条序列持有多个 physical block
-    assert max(len(blocks) for blocks in driver.blocks_by_slot.values()) >= 4
+    # 覆盖跨块追加：至少一条存活序列持有多个 physical block
+    assert (
+        max(
+            len(pairwise_runner.manager.block_table(s))
+            for s in pairwise_runner.history_by_batch_slot
+        )
+        >= 4
+    )
+
+    report = pairwise_runner.check_kv_and_isolation()
+    assert report.is_kv_finite
+    assert report.max_kv_error <= 1e-5
+    assert report.is_pool_isolated
+    assert report.is_padding_rows_trimmed
+    assert report.is_inactive_batch_slots_isolated
 
 
 def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None:

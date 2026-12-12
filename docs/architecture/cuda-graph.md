@@ -51,7 +51,7 @@ flowchart TD
 
 ## 五、正确性验证
 
-- `mini-infra verify cuda-graph` / `pytest tests/gpu/parity/test_cuda_graph_parity.py`：Runner 级（teacher forcing 逐步 Logits `<= 1e-5`，覆盖 3 → 4、5 → 6 补齐、恰好命中、退场复用、跨块追加、混批回落 eager，并断言重放序列）、Host launch 事件剖析断言与模型级（`eager` / `flash` × `prefill-first` / `ragged-batch`，`float32` Greedy Token 100% 一致）。
+- `mini-infra verify cuda-graph` / `pytest tests/gpu/parity/test_cuda_graph_parity.py`：共享 `PairwisePagedRunner` 驱动 Runner 级（tiny 模型覆盖 `eager` / `flash` 及 3 → 4、5 → 6 补齐、恰好命中、退场复用、跨块追加、混批回落，校验逐步 Logits / 逐层落盘 K/V `<= 1e-5`、physical block pool 隔离与重放序列）与真实权重 `flash` 级（padded decode 逐步 Logits、落盘 K/V 与非活跃 batch slot 隔离），辅以 Host launch 事件剖析断言及 `flash` + `ragged-batch` 调度端到端 `float32` Greedy Token 100% 一致校验。
 - `tests/unit/test_cuda_graph.py`（CPU）：分桶策略、padded decode 布局与地址、非 uniform decode 回落、参数守卫。
 - `python scripts/profiling/cuda_graph_launches.py`：基于 `mini_infra.profiling` 对比单步稳态 Decode 在 eager 与 cuda-graph 下的 `cudaLaunchKernel` / `cuLaunchKernel` / `cudaGraphLaunch` / `cudaMemcpyAsync` 提交事件次数（详见 [Profiling 指南](../guides/profiling.md)）。
 

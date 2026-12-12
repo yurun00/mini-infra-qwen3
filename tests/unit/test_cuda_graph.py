@@ -30,6 +30,13 @@ from mini_infra.engine import (
 )
 from mini_infra.engine.metrics import summarize_repeated_cudagraph_capture_profiles
 from mini_infra.profiling import MemorySnapshotTracker
+from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
+from mini_infra.verification.parity.compare_cuda_graph import (
+    DecodeParityCase,
+    SchedulerParityCase,
+    _select_padded_decode_batch_sizes,
+    run_compare_cuda_graph,
+)
 from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import (
     InputBatch,
@@ -494,3 +501,240 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     stdout = capsys.readouterr().out
     assert "CUDA Graph 录制:" in stdout
     assert "static_buffer=" in stdout
+
+
+@pytest.mark.parametrize(
+    ("num_sequences", "max_running_requests", "expected"),
+    [
+        (5, 4, (3, 4)),  # 默认配置：3 不在 (1, 2, 4) 中 -> 触发 3 -> 4 padded decode
+        (5, 6, (5, 6)),  # 5 -> 6
+        (5, 8, (5, 8)),  # 5 -> 8
+        (5, 3, (3, 3)),  # 1/2/3 全在桶中，回落取满并发
+        (2, 4, (2, 2)),  # 仅 2 条请求，1/2 均在桶中
+        (1, 1, (1, 1)),
+    ],
+)
+def test_select_padded_decode_batch_sizes(
+    num_sequences: int, max_running_requests: int, expected: tuple[int, int]
+):
+    assert (
+        _select_padded_decode_batch_sizes(num_sequences, max_running_requests) == expected
+    )
+
+
+def _enable_cpu_fake_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在 CPU 单测中放行 PagedRunner(is_cudagraph_enabled=True) 并以直接调用替身替代真实 CUDA Graph。"""
+    import mini_infra.worker.paged_runner as paged_runner_mod
+
+    class _FakeCUDAGraphWrapper:
+        def warmup(self, runnable, inputs) -> None:
+            runnable(inputs)
+
+        def capture(self, runnable, inputs) -> None:
+            self._runnable = runnable
+
+        def __call__(self, inputs):
+            return self._runnable(inputs)
+
+    orig_init = PagedRunner.__init__
+
+    def _allow_cpu_cudagraph_init(
+        self,
+        model,
+        block_size,
+        pad_token_id=0,
+        attention_backend="eager",
+        *,
+        is_cudagraph_enabled=False,
+    ):
+        orig_init(
+            self,
+            model,
+            block_size,
+            pad_token_id,
+            attention_backend,
+            is_cudagraph_enabled=False,
+        )
+        self.is_cudagraph_enabled = is_cudagraph_enabled
+
+    monkeypatch.setattr(paged_runner_mod, "CUDAGraphWrapper", _FakeCUDAGraphWrapper)
+    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
+
+
+def test_pairwise_runner_check_kv_and_isolation(
+    diverse_model: torch.nn.Module,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """通过公开入口 PairwisePagedRunner.check_kv_and_isolation 验证 KV 误差与隔离校验不漏报、不误报。"""
+    _enable_cpu_fake_cudagraph(monkeypatch)
+    # block_size=4, num_blocks=6 (block 0 为 null block，空闲队 [1..5])；max_num_reqs=4 触发 3 -> 4 padded decode。
+    pairwise_runner = PairwisePagedRunner(
+        diverse_model,
+        block_size=4,
+        num_blocks=6,
+        max_blocks_per_req=4,
+        max_num_reqs=4,
+        max_num_tokens=32,
+        attention_backend="eager",
+    )
+    pairwise_runner.capture()
+    # Prefill 分配块 [1, 2, 3]，2 步 Decode 后：
+    # - slot 0: prompt 3 + decode 2 -> written_len=5，块 [1, 4]（末块 4 尾部 offset 1..3 未写）
+    # - slot 1: prompt 1 + decode 2 -> written_len=3，块 [2]（末块 2 尾部 offset 3 未写）
+    # - slot 2: prompt 2 + decode 2 -> written_len=4，块 [3]（写满）
+    # - block 5 未分配（哨兵块）；slot 3 从未使用；block 0 offset 0 已被 3 -> 4 伪序列写入
+    pairwise_runner.prefill({0: [1, 2, 3], 1: [4], 2: [5, 6]})
+    pairwise_runner.decode([0, 1, 2])
+    pairwise_runner.decode([0, 1, 2])
+
+    clean = pairwise_runner.check_kv_and_isolation()
+    assert clean.is_kv_finite
+    assert clean.max_kv_error <= 1e-5
+    assert clean.is_pool_isolated
+    assert clean.is_padding_rows_trimmed
+    assert clean.is_inactive_batch_slots_isolated
+
+    graph_pools = pairwise_runner.graph_runner._require_block_cache().kv_pools
+    slot_0_blocks = pairwise_runner.manager.block_table(0)  # (1, 4)
+    sentinel_block_id = 5
+
+    # 1. 整池比对覆盖所有物理 slot（Prompt 区与 Decode 区扰动、以及 slot 0 的 NaN 均能捕获；slot 0 有限值放行）
+    orig_prompt_val = graph_pools[0][0][slot_0_blocks[0], 0, 0, 0].item()
+    graph_pools[0][0][slot_0_blocks[0], 0, 0, 0] = orig_prompt_val + 0.5
+    assert pairwise_runner.check_kv_and_isolation().max_kv_error == pytest.approx(
+        0.5, abs=1e-5
+    )
+    graph_pools[0][0][slot_0_blocks[0], 0, 0, 0] = orig_prompt_val
+
+    orig_decode_val = graph_pools[1][1][slot_0_blocks[-1], 0, 0, 0].item()
+    graph_pools[1][1][slot_0_blocks[-1], 0, 0, 0] = orig_decode_val + 1e-3
+    drifted = pairwise_runner.check_kv_and_isolation()
+    assert drifted.is_kv_finite
+    assert drifted.max_kv_error == pytest.approx(1e-3, abs=1e-5)
+    graph_pools[1][1][slot_0_blocks[-1], 0, 0, 0] = orig_decode_val
+
+    # slot 0（null block offset 0）允许写入任意有限值，但 NaN 必须被 is_kv_finite 拦截
+    orig_pad_val = graph_pools[0][0][0, 0, 0, 0].item()
+    graph_pools[0][0][0, 0, 0, 0] = orig_pad_val + 42.0
+    pad_ok = pairwise_runner.check_kv_and_isolation()
+    assert pad_ok.is_kv_finite and pad_ok.is_pool_isolated
+    assert pad_ok.max_kv_error == clean.max_kv_error
+    graph_pools[0][0][0, 0, 0, 0] = float("nan")
+    assert not pairwise_runner.check_kv_and_isolation().is_kv_finite
+    graph_pools[0][0][0, 0, 0, 0] = orig_pad_val
+
+    # 2. 空白物理 slot 隔离：未分配哨兵块 / 活跃末块未写尾部 / null block 非 0 偏移越界写脏均判 False
+    for coords in (
+        (0, 0, sentinel_block_id, 0),
+        (1, 1, slot_0_blocks[-1], 2),
+        (0, 0, 0, 1),
+    ):
+        layer_idx, kv_idx, block_id, offset = coords
+        graph_pools[layer_idx][kv_idx][block_id, offset, 0, 0] = 1.0
+        assert not pairwise_runner.check_kv_and_isolation().is_pool_isolated
+        graph_pools[layer_idx][kv_idx][block_id, offset, 0, 0] = 0.0
+
+    # 3. 未使用 batch slot 的常驻块表被污染时 is_inactive_batch_slots_isolated 判 False
+    slot_tables_gpu = pairwise_runner.graph_runner.input_batch._slot_block_tables.gpu
+    slot_tables_gpu[3, 0] = 1
+    assert not pairwise_runner.check_kv_and_isolation().is_inactive_batch_slots_isolated
+    slot_tables_gpu[3, 0] = 0
+
+    # 4. 退场后回收复用块（双侧尾部残留相同历史 K/V）：直接整池比对零误报
+    pairwise_runner.step(
+        prefills={0: [10, 11, 12, 13, 14]},
+        decode_batch_slots=[1, 2],
+        retired_batch_slots=(0,),
+    )
+    reused_last_block = pairwise_runner.manager.block_table(0)[-1]
+    assert reused_last_block == slot_0_blocks[0]
+    assert bool(graph_pools[0][0][reused_last_block, 1:].any().item())
+    recycled_report = pairwise_runner.check_kv_and_isolation()
+    assert recycled_report.is_pool_isolated
+    assert recycled_report.max_kv_error <= 1e-5
+
+
+def test_parity_case_pass_predicates():
+    decode_ok = DecodeParityCase(
+        attention_backend="flash",
+        active_batch_size=3,
+        padded_batch_size=4,
+        num_decode_steps=4,
+        is_tokens_matched=True,
+        is_finite=True,
+        max_decode_logit_error=1e-6,
+        max_decode_kv_error=1e-6,
+        is_pool_isolated=True,
+        is_padding_rows_trimmed=True,
+        is_inactive_batch_slots_isolated=True,
+        step_max_logit_errors=(1e-6,) * 4,
+    )
+    assert decode_ok.is_passed("float32", 1e-4)
+    assert decode_ok.is_passed("bfloat16", 1e-4)
+    # float32 拒绝 KV 误差超标；bfloat16 容忍数值误差但仍拒绝非有限、padding row 泄漏或隔离破坏
+    kv_drift = DecodeParityCase(**{**decode_ok.__dict__, "max_decode_kv_error": 1e-3})
+    assert not kv_drift.is_passed("float32", 1e-4)
+    assert kv_drift.is_passed("bfloat16", 1e-4)
+    pool_leak = DecodeParityCase(**{**decode_ok.__dict__, "is_pool_isolated": False})
+    assert not pool_leak.is_passed("float32", 1e-4)
+    assert not pool_leak.is_passed("bfloat16", 1e-4)
+    pad_leak = DecodeParityCase(
+        **{**decode_ok.__dict__, "is_padding_rows_trimmed": False}
+    )
+    assert not pad_leak.is_passed("float32", 1e-4)
+    assert not pad_leak.is_passed("bfloat16", 1e-4)
+
+    sched_ok = SchedulerParityCase(
+        attention_backend="flash",
+        batching_policy="ragged-batch(token_budget=64)",
+        is_tokens_matched=True,
+        max_first_token_logit_error=0.0,
+        num_cudagraph_decode_steps=10,
+        decode_batch_sizes=(1, 2, 3, 4),
+    )
+    assert sched_ok.is_passed("float32", 1e-4)
+    assert not SchedulerParityCase(
+        **{**sched_ok.__dict__, "is_tokens_matched": False}
+    ).is_passed("float32", 1e-4)
+
+
+def test_run_compare_cuda_graph_end_to_end_on_cpu(
+    diverse_model: torch.nn.Module,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """在纯 CPU 下端到端驱动 run_compare_cuda_graph（覆盖 PairwisePagedRunner 3 -> 4 + ragged-batch 调度集成）。"""
+    _enable_cpu_fake_cudagraph(monkeypatch)
+
+    sequences = [
+        [1, 2, 3],
+        [4, 5, 6, 7, 8],
+        [9, 10, 11, 12],
+        [13, 14],
+        [15, 16, 17],
+    ]
+    result = run_compare_cuda_graph(
+        diverse_model,
+        sequences,
+        budgets=[7, 6, 5, 3, 6],
+        arrivals=[0.0, 0.0, 1.0, 1.0, 2.0],
+        block_size=4,
+        max_running_requests=4,
+        token_budget=16,
+        attention_backend="eager",
+    )
+    assert result["is_passed_float32"]
+    assert result["is_passed_low_precision"]
+    assert result["tokens_match"]
+    decode_case = result["decode_case"]
+    assert decode_case["active_batch_size"] == 3
+    assert decode_case["padded_batch_size"] == 4
+    assert decode_case["num_decode_steps"] == 4
+    assert decode_case["is_pool_isolated"]
+    assert decode_case["is_padding_rows_trimmed"]
+    assert decode_case["is_inactive_batch_slots_isolated"]
+    assert decode_case["max_decode_logit_error"] <= 1e-5
+    assert decode_case["max_decode_kv_error"] <= 1e-5
+    assert result["scheduler_case"]["is_tokens_matched"]
+    assert result["scheduler_case"]["num_cudagraph_decode_steps"] > 0

@@ -206,11 +206,11 @@ _COMMANDS: tuple[_ParityCommandSpec, ...] = (
     ),
     _ParityCommandSpec(
         name="cuda-graph",
-        help="eager 与 cuda-graph（整步 Decode CUDA Graph）在 eager / flash backend 与 prefill-first / ragged-batch 下的输出一致性验证",
+        help="关闭与开启 cuda-graph（整步 Decode CUDA Graph）的逐步 Decode Logits、落盘 K/V、隔离性与 ragged-batch 调度一致性验证",
         runner=execute_compare_cuda_graph,
         help_overrides={
             "token_budget": "ragged-batch 单步最大真实 Token 预算（默认: %(default)s）",
-            "logits_atol": "首 Token Logits 最大绝对误差阈值（默认: %(default)s）",
+            "logits_atol": "首 Token / 逐步 Decode Logits 与落盘 K/V 的最大绝对误差阈值（默认: %(default)s）",
         },
     ),
 )
