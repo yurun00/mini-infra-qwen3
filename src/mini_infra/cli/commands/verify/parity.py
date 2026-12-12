@@ -1,7 +1,7 @@
 """CLI 子命令：mini-infra verify 数值对齐与请求隔离验证。
 
 包含 transformers / cache / batch-lockstep / batch-scheduler / schedulers-token-budget /
-chunked-prefill / prefix-caching / paged-cache-logits / paged-cache-scheduler。
+chunked-prefill / prefix-caching / paged-cache-logits / paged-cache-scheduler / cuda-graph。
 各子命令的参数集合与默认值均以对应 execute_compare_* 函数签名为唯一真源。
 """
 
@@ -20,6 +20,9 @@ from mini_infra.verification.parity.compare_batch_scheduler import (
 from mini_infra.verification.parity.compare_cache import execute_compare_cache
 from mini_infra.verification.parity.compare_chunked_prefill import (
     execute_compare_chunked_prefill,
+)
+from mini_infra.verification.parity.compare_cuda_graph import (
+    execute_compare_cuda_graph,
 )
 from mini_infra.verification.parity.compare_flash_attention import (
     execute_compare_flash_attention,
@@ -199,6 +202,15 @@ _COMMANDS: tuple[_ParityCommandSpec, ...] = (
             "logits_atol": (
                 "模型级 Logits 最大绝对误差阈值（默认: float32 为 1e-4，bfloat16 首 Token 为 1.0）"
             ),
+        },
+    ),
+    _ParityCommandSpec(
+        name="cuda-graph",
+        help="关闭与开启 cuda-graph（整步 Decode CUDA Graph）的逐步 Decode Logits、落盘 K/V、隔离性与 ragged-batch 调度一致性验证",
+        runner=execute_compare_cuda_graph,
+        help_overrides={
+            "token_budget": "ragged-batch 单步最大真实 Token 预算（默认: %(default)s）",
+            "logits_atol": "首 Token / 逐步 Decode Logits 与落盘 K/V 的最大绝对误差阈值（默认: %(default)s）",
         },
     ),
 )

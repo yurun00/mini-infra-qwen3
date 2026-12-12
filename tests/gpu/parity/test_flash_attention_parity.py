@@ -20,10 +20,12 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
     Qwen3Config,
-    RawDenseAttentionMetadata,
-    get_dense_attn_backend,
     load_model,
     resolve_model_directory,
+)
+from mini_infra.model.legacy import (
+    RawDenseAttentionMetadata,
+    get_dense_attn_backend,
 )
 from mini_infra.verification.parity.compare_flash_attention import (
     DEFAULT_PROMPTS,
@@ -96,8 +98,8 @@ def test_flash_kernel_zeroes_padding_query_rows() -> None:
 
 
 def test_flash_kernel_rejects_invalid_inputs() -> None:
-    from mini_infra.model.attention.dense_flash import flash_attention_forward
     from mini_infra.model.attention.flash import paged_flash_attention_forward
+    from mini_infra.model.legacy.attention.dense_flash import flash_attention_forward
 
     device = torch.device("cuda")
     query = torch.randn((1, 4, 8, 48), device=device)

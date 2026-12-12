@@ -123,11 +123,11 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 
 - **逐 chunk 分配**：`schedule()` 对每个 chunk 调用 `KVCacheManager.allocate_slots(request_idx, chunk.num_tokens)` 追加块（累计 Token 数判定是否跨块边界）。
 - **入场预留**：`num_admissible(requests, prefilling_states)` 先扣除在途 chunked prefill 请求尚未写入的 Prompt 块，保证新请求不抢占其后续 chunk 的块，避免两个半截 Prefill 互相等块而卡死。Decode 增长吞掉预留块时 `allocate_slots` 失败，显式 `RuntimeError`（未实现抢占，见 `preemption_mode` TODO）。
-- **worker 路径**：`PagedRunner.execute_model` 将每步有效 Token 紧凑展平为一维无 Padding `[1, num_tokens]` 流，经 `Qwen3Model.forward_paged` 层内按 `slot_mapping` 就地写池并由 `AttentionBackend`（`eager` / `flash`）直接按 `query_start_loc` 与 `block_tables` 寻址历史 K/V。
+- **worker 路径**：`PagedRunner.execute_model` 将每步有效 Token 紧凑展平为一维无 Padding `[num_tokens]` 流，经 `Qwen3Model.forward` 层内按 `slot_mapping` 就地写池并由 `AttentionBackend`（`eager` / `flash`）直接按 `query_start_loc` 与 `block_tables` 寻址历史 K/V。
 
 ## 四之二、ragged-batch 策略（统一 Token-Budget 混批）
 
-在 Paged Varlen Attention（`PagedRunner.execute_model` + `Qwen3Model.forward_paged`）之上，`ragged-batch`（`RaggedBatchConfig(token_budget)`）实现统一的 P+D 迭代调度策略：
+在 Paged Varlen Attention（`PagedRunner.execute_model` + `Qwen3Model.forward`）之上，`ragged-batch`（`RaggedBatchConfig(token_budget)`）实现统一的 P+D 迭代调度策略：
 
 1. **解除 P/D 相位互斥（`SchedulePhase.MIXED`）**：不再在 PREFILL 与 DECODE 间相位交替；同一步可同时包含在途 Decode 请求与多个 Prefill chunk，使 Decode token 搭便车共享 Prefill 的模型权重 GEMM 读取，同时消除 Decode 停顿。
 2. **三段优先级 + 真实 Token 贪心填充（零 Padding 计费）**：单步硬预算 `sum(num_tokens) <= token_budget`：

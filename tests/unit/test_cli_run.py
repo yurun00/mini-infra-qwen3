@@ -26,12 +26,12 @@ from mini_infra.core import (
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
-    FeatureFlag,
     GenerationResult,
     ScheduleResult,
 )
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions
+from mini_infra.profiling import ProfilerConfig
 
 KV = DenseCacheConfig()
 SEQS = [[3, 5, 7, 9], [11, 13], [2, 4, 6], [8, 10, 12, 14, 16]]
@@ -200,16 +200,30 @@ def test_run_config_uses_scheduler_for_all_methods_when_via_scheduler(
     assert tokens == [s.token_ids for s in none_sched.sequences]
 
 
-def test_run_config_scheduler_rejects_profile_and_missing_kv(diverse_model):
+def test_run_config_scheduler_supports_profile_and_rejects_all_steps_or_missing_kv(
+    diverse_model,
+):
     fixed = EngineConfig(KV, batching_method=BatchingMethod.FIXED)
-    with pytest.raises(ValueError, match="profile"):
+    profiled = run_config(
+        fixed,
+        diverse_model,
+        SEQS,
+        SEQS,
+        2,
+        make_opts(profiler_config=ProfilerConfig()),
+        via_scheduler=True,
+    )
+    assert profiled.op_breakdown is not None
+    assert profiled.op_breakdown.total_ms > 0
+
+    with pytest.raises(ValueError, match="all-steps"):
         run_config(
             fixed,
             diverse_model,
             SEQS,
             SEQS,
             2,
-            make_opts(profile=True),
+            make_opts(logits_capture="all-steps"),
             via_scheduler=True,
         )
     no_kv = EngineConfig(batching_method=BatchingMethod.FIXED)
@@ -363,16 +377,16 @@ def test_build_engine_config_from_flat_args():
         "token-budget",
         "--token-budget",
         "64",
-        "--feature-flags",
-        "placeholder",
+        "--cuda-graph",
+        "enabled",
     )
     assert build_engine_config(args) == EngineConfig(
         PagedCacheConfig(block_size=8, num_blocks=32),
         batching_method=BatchingMethod.CONTINUOUS,
-        flags=frozenset({FeatureFlag.PLACEHOLDER}),
         scheduler_config=SchedulerConfig(
             max_running_requests=4, batching_policy=TokenBudgetConfig(64)
         ),
+        is_cudagraph_enabled=True,
     )
 
 
@@ -460,13 +474,10 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
     ]
 
     configs, name = resolve_compare_feature(
-        parse_run_args(*base, "--compare-feature", "feature-flags", "none", "placeholder")
+        parse_run_args(*base, "--compare-feature", "cuda-graph", "disabled", "enabled")
     )
-    assert name == "feature-flags: none vs placeholder"
-    assert [c.flags for c in configs] == [
-        frozenset(),
-        frozenset({FeatureFlag.PLACEHOLDER}),
-    ]
+    assert name == "cuda-graph: disabled vs enabled"
+    assert [c.is_cudagraph_enabled for c in configs] == [False, True]
 
 
 @pytest.mark.parametrize(
@@ -488,7 +499,7 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
             "prefill-first",
             "token-budget",
         ),  # 未提供 --token-budget
-        ("feature-flags", "none", "unknown"),
+        ("cuda-graph", "disabled", "unknown"),
     ],
 )
 def test_resolve_compare_feature_rejects_invalid(compare):

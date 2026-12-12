@@ -10,7 +10,6 @@ GPU 张量组装、物理 KV Cache 更新与采样由 Worker 层的 LockstepRunn
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 
@@ -32,7 +31,7 @@ from mini_infra.engine.metrics import (
     build_memory_profile,
     compute_execution_metrics,
 )
-from mini_infra.profiling import profile_scope
+from mini_infra.profiling import ProfilerConfig, profile_scope
 from mini_infra.worker.legacy import LockstepRunner
 
 
@@ -147,9 +146,7 @@ def run_lockstep(
     eos_token_id: int | None = None,
     stop_on_eos: bool = True,
     logits_capture: LogitsCaptureMode = "none",
-    profile: bool = False,
-    top_kernels: int = 10,
-    tensorboard_options: Any = None,
+    profiler_config: ProfilerConfig | None = None,
 ) -> LockstepResult:
     """执行齐步（Lockstep）自回归生成迭代循环（所有请求同时开始，含 step 0 Prefill 与后续 Decode 步）。
 
@@ -233,12 +230,12 @@ def run_lockstep(
             )
 
     op_breakdown = None
-    if profile:
+    if profiler_config is not None:
         with profile_scope(
-            model, device=device, tensorboard_options=tensorboard_options
-        ) as prof_collector:
+            runner.model, device=device, config=profiler_config
+        ) as profiler:
             _execute_loop()
-        op_breakdown = prof_collector.get_latency_breakdown(top=top_kernels)
+        op_breakdown = profiler.get_latency_breakdown()
     else:
         _execute_loop()
 

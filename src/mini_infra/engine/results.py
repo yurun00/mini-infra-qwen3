@@ -14,6 +14,7 @@ from mini_infra.core.types import (
 )
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
+    CUDAGraphCaptureProfile,
     ExecutionMetrics,
     GenerationTrace,
     MemoryProfile,
@@ -115,6 +116,7 @@ class ScheduleResult(GenerationResult):
     request_metrics: list[RequestMetrics] = field(kw_only=True)
     batching_method: BatchingMethod = BatchingMethod.CONTINUOUS
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
+    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None
 
 
 __all__ = [

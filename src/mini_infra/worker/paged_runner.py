@@ -1,9 +1,12 @@
-"""Paged KV Cache 专职执行器：统一承载 Prefill、Chunked Prefill、Decode 及混批的单次 H2D 组装与前向执行。
+"""Paged KV Cache 专职执行器：持有持久化 InputBatch 与 physical block pool，驱动静态缓冲前向执行。
 
-只认 physical_block_id 与裸张量（block table 由 control plane 以 Sequence[int] 下发），
-不感知 request_id / 调度状态；新 K/V 在模型层按 slot_mapping 就地写入 physical block pool。
-Runner 只组装 backend 无关的 RawAttentionMetadata，backend 专属 metadata 交由
-attn_backend.get_builder_cls() 给出的 AttentionMetadataBuilder 构建。
+核心职责与边界：
+- 内部私有持有 physical block pool（PagedBlockCache）与有状态 InputBatch（预分配 CPU pinned memory +
+  固定地址 GPU 静态 buffer），彻底消除每步动态构造 GPU Tensor 与全量重传 block_tables；
+- 只认整数物理索引（batch_slot_idx / physical_block_id）与裸张量，仅消费 Scheduler 下发的增量 diff
+  （new_blocks_by_slot / retired_batch_slots），不感知 request_idx 或请求状态机；
+- 所有单步输入张量恒定切片自固定基址的静态 GPU 缓冲；启用 cuda graph 时由 capture_model() 按 cudagraph batch size
+  录制整步 Decode 前向，execute_model 对 padded decode 步重放图、其余步 eager 执行。
 """
 
 import time
@@ -16,70 +19,51 @@ from mini_infra.device import StepTimer, synchronize
 from mini_infra.model.attention import (
     AttentionBackend,
     AttentionBackendKind,
-    RawAttentionMetadata,
     get_attn_backend,
 )
 from mini_infra.worker.base_runner import BaseModelRunner
+from mini_infra.worker.cuda_graph import (
+    CUDAGraphCaptureProfile,
+    CUDAGraphWrapper,
+    compute_cudagraph_batch_sizes,
+)
+from mini_infra.worker.input_batch import (
+    InputBatch,
+    ModelInputs,
+    SeqInput,
+)
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
 from mini_infra.worker.sampler import greedy_sample
-
-# 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于 block table 右侧补齐。
-_NULL_BLOCK_ID = 0
-
-
-class PagedSeqInput(NamedTuple):
-    """单步变长执行中单个序列的纯物理输入描述（Prefill / Chunked Prefill / Decode / 混批通用）。
-
-    token_ids:     本步送入前向的真实 Token 序列（无 Padding，长度 >= 1；Decode 为单元素）
-    start_pos:     首 Token 的逻辑位置（前序历史已写入 physical block pool；Decode 即 cache_length）
-    block_table:   该序列的 physical_block_id 序列（须已覆盖 start_pos + len(token_ids)）
-    should_sample: 是否在末位 Token 处计算 lm_head 并采样（中间 prefill chunk 为 False）
-    """
-
-    token_ids: Sequence[int]
-    start_pos: int
-    block_table: Sequence[int]
-    should_sample: bool = True
-
-
-class PagedStepInputs(NamedTuple):
-    """单步 Paged 前向已单次 H2D 上卡的打包输入（全部切片均为 contiguous 视图）。
-
-    input_ids:         [1, num_tokens], long, contiguous
-    position_ids:      [1, num_tokens], long, contiguous
-    raw_attn_metadata: RawAttentionMetadata（backend 专属 metadata 由前向时的 builder 构建）
-    logits_indices:    [num_sampled],   long, contiguous；需要计算 lm_head 并采样的 Token 位置索引
-    """
-
-    input_ids: torch.Tensor
-    position_ids: torch.Tensor
-    raw_attn_metadata: RawAttentionMetadata
-    logits_indices: torch.Tensor
 
 
 class PagedStepOutput(NamedTuple):
     """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / 混批共用）。
 
     next_tokens:     按 logits_indices 次序采样的下一个 Token ID 列表（长度为 num_sampled）
-    model_ms:        模型前向 + 就地写池 + 采样耗时（ms）
-    prepare_ms:      Host 侧变长元数据组装 + 单次 H2D 耗时（ms）
+    model_ms:        模型前向 + 就地写池 + 采样设备执行耗时（ms）
+    prepare_ms:      InputBatch 增量更新 + 异步 H2D 耗时（ms）
+    host_submit_ms:  模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾 synchronize 等待时间）
     captured_logits: [num_sampled, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
     """
 
     next_tokens: list[int]
     model_ms: float
     prepare_ms: float
+    host_submit_ms: float = 0.0
     captured_logits: torch.Tensor | None = None
 
 
 class PagedRunner(BaseModelRunner[AttentionBackend]):
-    """Paged KV Cache 场景专职执行器：持有 physical block pool 生命周期，统一驱动任意变长混批前向。
+    """Paged KV Cache 场景专职执行器：持有 physical block pool 与持久化 InputBatch，驱动任意变长混批前向。
 
     - attention_backend 在构造时解析为无状态 AttentionBackend 实例，并按 block_size 与模型 dtype
       实例化配对的 attention metadata builder；
-    - physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 在 data plane 分配并私有持有，
-      Engine 只下发块数等配置、不接触任何物理张量；
-    - 单一入口 execute_model(seq_inputs) 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批。
+    - 有状态 InputBatch 由 initialize_input_batch(max_blocks_per_req) 预分配并持有，
+      physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 独立分配并持有，
+      两者职责正交，运行期零输入张量动态分配；
+    - 单一入口 execute_model(seq_inputs, ...) 消费增量 diff，统一承接 Prefill、Chunked Prefill、Decode 及混批；
+    - is_cudagraph_enabled 时 InputBatch 按 cudagraph batch size 做 padded decode，capture_model() 须在
+      initialize_kv_cache 之后、首次 execute_model 之前调用（图内固化 physical block pool 地址）。
     """
 
     def __init__(
@@ -88,22 +72,68 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         block_size: int,
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
+        *,
+        is_cudagraph_enabled: bool = False,
     ):
         super().__init__(model, pad_token_id, attention_backend)
+        if is_cudagraph_enabled and self.device.type != "cuda":
+            raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {self.device}")
         self.block_size = block_size
+        self.is_cudagraph_enabled = is_cudagraph_enabled
         self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
             block_size, self.dtype
         )
         self._block_cache: PagedBlockCache | None = None
+        self._input_batch: InputBatch | None = None
+        self._cudagraph_wrapper: CUDAGraphWrapper | None = None
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> AttentionBackend:
         return get_attn_backend(kind)
 
+    @property
+    def input_batch(self) -> InputBatch:
+        """返回已初始化的持久化 InputBatch（供内部前向、CUDA Graph 静态缓冲绑定与测试验证）。"""
+        if self._input_batch is None:
+            raise RuntimeError(
+                "InputBatch 尚未初始化，请先调用 initialize_input_batch(max_blocks_per_req)"
+            )
+        return self._input_batch
+
+    def initialize_input_batch(
+        self,
+        max_blocks_per_req: int,
+        *,
+        max_num_reqs: int = 64,
+        max_num_tokens: int | None = None,
+    ) -> None:
+        """预分配持久化 InputBatch（CPU pinned memory + 固定基址 GPU 静态缓冲）。
+
+        与 initialize_kv_cache 正交分离：仅依赖并发上限、单请求最大逻辑块数与单步最大 Token 数，
+        不涉及物理 KV 池显存分配。
+        """
+        if max_num_reqs < 1:
+            raise ValueError("max_num_reqs 必须大于 0")
+        resolved_max_tokens = max(
+            max_num_reqs,
+            max_num_tokens
+            if max_num_tokens is not None
+            else max_blocks_per_req * self.block_size,
+        )
+        self._input_batch = InputBatch(
+            max_num_reqs=max_num_reqs,
+            max_num_tokens=resolved_max_tokens,
+            max_blocks_per_req=max_blocks_per_req,
+            block_size=self.block_size,
+            device=self.device,
+            cudagraph_batch_sizes=compute_cudagraph_batch_sizes(max_num_reqs)
+            if self.is_cudagraph_enabled
+            else (),
+        )
+
     def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
         """按上层下发的物理块数分配并持有 physical block pool，返回不含张量的纯元数据规格。
 
-        物理张量生命周期归 Runner，Engine 仅持返回的 PagedBlockPoolSpec 做显存计量，
-        运行期无需经 Runner 查询池属性。
+        物理张量生命周期归 Runner，Engine 仅持返回的 PagedBlockPoolSpec 做显存计量。
         """
         config = self.model.config  # type: ignore[attr-defined]
         self._block_cache = PagedBlockCache(
@@ -125,137 +155,20 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             )
         return self._block_cache
 
-    def prepare_step_inputs(self, seq_inputs: Sequence[PagedSeqInput]) -> PagedStepInputs:
-        """Host 侧批量组装单步变长输入并单次 H2D 上卡（不 sync、不计时）。
+    def retire_slots(self, retired_batch_slots: Sequence[int]) -> None:
+        """清理已完成请求的常驻 batch_slot_idx 状态。"""
+        self.input_batch.retire_slots(retired_batch_slots)
 
-        统一承接 Prefill（q_len > 1）、Chunked Prefill、Decode（q_len == 1）及任意混批：
-        统计前导单 Token 序列数 num_decode_seqs，供下游 attention backend 将前半段 Decode 与后半段
-        Varlen Prefill 零拷贝分流至各自快路径。
-        """
-        block_size = self.block_size
-        num_seqs = len(seq_inputs)
-        max_blocks = max(len(seq.block_table) for seq in seq_inputs)
-        flat_input_ids: list[int] = []
-        flat_positions: list[int] = []
-        flat_slots: list[int] = []
-        query_start_loc: list[int] = [0]
-        context_lens: list[int] = []
-        logits_indices: list[int] = []
-        flat_block_tables: list[int] = []
-        max_query_len = 0
-        num_decode_seqs = 0
-        is_leading_decode = True
+    def clear_batch(self) -> None:
+        """清空 InputBatch 中全部活跃槽位映射（不释放底层预分配静态缓冲）。"""
+        self.input_batch.clear()
 
-        for token_ids, start_pos, block_table, should_sample in seq_inputs:
-            query_len = len(token_ids)
-            if query_len > max_query_len:
-                max_query_len = query_len
-            if is_leading_decode and query_len == 1:
-                num_decode_seqs += 1
-            else:
-                is_leading_decode = False
-            if query_len == 1:
-                flat_input_ids.append(token_ids[0])
-                flat_positions.append(start_pos)
-                flat_slots.append(
-                    block_table[start_pos // block_size] * block_size
-                    + start_pos % block_size
-                )
-            else:
-                flat_input_ids.extend(token_ids)
-                for token_offset in range(query_len):
-                    pos = start_pos + token_offset
-                    flat_positions.append(pos)
-                    flat_slots.append(
-                        block_table[pos // block_size] * block_size + pos % block_size
-                    )
-            end_loc = query_start_loc[-1] + query_len
-            query_start_loc.append(end_loc)
-            context_lens.append(start_pos + query_len)
-            if should_sample:
-                logits_indices.append(end_loc - 1)
-            flat_block_tables.extend(block_table)
-            if len(block_table) < max_blocks:
-                flat_block_tables.extend(
-                    [_NULL_BLOCK_ID] * (max_blocks - len(block_table))
-                )
-
-        return self._pack_step_inputs(
-            flat_input_ids=flat_input_ids,
-            flat_positions=flat_positions,
-            flat_slots=flat_slots,
-            query_start_loc=query_start_loc,
-            context_lens=context_lens,
-            logits_indices=logits_indices,
-            flat_block_tables=flat_block_tables,
-            num_seqs=num_seqs,
-            max_blocks=max_blocks,
-            max_query_len=max_query_len,
-            num_decode_seqs=num_decode_seqs,
-        )
-
-    def _pack_step_inputs(
-        self,
-        *,
-        flat_input_ids: Sequence[int],
-        flat_positions: Sequence[int],
-        flat_slots: Sequence[int],
-        query_start_loc: Sequence[int],
-        context_lens: Sequence[int],
-        logits_indices: Sequence[int],
-        flat_block_tables: Sequence[int],
-        num_seqs: int,
-        max_blocks: int,
-        max_query_len: int,
-        num_decode_seqs: int,
-    ) -> PagedStepInputs:
-        """将全部整数元数据拍平为一维连续 long 张量单次 H2D 上卡，再零拷贝切出 contiguous 视图。"""
-        num_tokens = len(flat_input_ids)
-        num_sampled = len(logits_indices)
-        packed = torch.tensor(
-            [
-                *flat_input_ids,
-                *flat_positions,
-                *flat_slots,
-                *query_start_loc,
-                *context_lens,
-                *logits_indices,
-                *flat_block_tables,
-            ],
-            dtype=torch.long,
-            device=self.device,
-        )
-        offset = 0
-        input_ids = packed[offset : (offset := offset + num_tokens)].view(1, num_tokens)
-        position_ids = packed[offset : (offset := offset + num_tokens)].view(
-            1, num_tokens
-        )
-        slot_mapping = packed[offset : (offset := offset + num_tokens)]
-        query_start_tensor = packed[offset : (offset := offset + num_seqs + 1)]
-        context_lens_tensor = packed[offset : (offset := offset + num_seqs)]
-        logits_indices_tensor = packed[offset : (offset := offset + num_sampled)]
-        block_tables_tensor = packed[offset:].view(num_seqs, max_blocks)
-
-        return PagedStepInputs(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            raw_attn_metadata=RawAttentionMetadata(
-                slot_mapping=slot_mapping,
-                query_start_loc=query_start_tensor,
-                block_tables=block_tables_tensor,
-                context_lens=context_lens_tensor,
-                max_query_len=max_query_len,
-                num_decode_seqs=num_decode_seqs,
-            ),
-            logits_indices=logits_indices_tensor,
-        )
-
-    def run_forward(self, inputs: PagedStepInputs) -> torch.Tensor:
+    def _run_forward(self, inputs: ModelInputs) -> torch.Tensor:
         """构建 backend 专属 metadata 并执行单步 Paged 前向（层内就地写池），返回待采样位 Logits。
 
         Returns: [num_sampled, vocab_size], model_dtype, contiguous（按 logits_indices 次序）
         """
-        return self.model.forward_paged(  # type: ignore[operator]
+        return self.model(
             inputs.input_ids,
             position_ids=inputs.position_ids,
             attn_metadata=self.attn_metadata_builder.build(inputs.raw_attn_metadata),
@@ -264,25 +177,87 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             logits_indices=inputs.logits_indices,
         )
 
+    @torch.inference_mode()
+    def capture_model(self) -> CUDAGraphCaptureProfile:
+        """按 cudagraph batch size 降序预热并录制整步 Decode 前向（共享 graph pool），返回录制耗时与显存画像。
+
+        先完成全部 cudagraph batch size 的 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace 初始化），
+        再在同步后统一起止计量纯录制阶段的耗时与显存增量；录制以 InputBatch.prepare_dummy_decode 的伪序列为输入
+        （仅写 null block），图内固化静态输入缓冲与 physical block pool 地址，故须在 initialize_input_batch /
+        initialize_kv_cache 之后调用。
+        """
+        if not self.is_cudagraph_enabled:
+            raise RuntimeError("未启用 cuda graph（is_cudagraph_enabled=False）")
+        batch_sizes = self.input_batch.cudagraph_batch_sizes
+        wrapper = CUDAGraphWrapper()
+        for batch_size in reversed(batch_sizes):
+            wrapper.warmup(
+                self._run_forward, self.input_batch.prepare_dummy_decode(batch_size)
+            )
+        synchronize(self.device)
+
+        allocated_before = torch.cuda.memory_allocated(self.device)
+        reserved_before = torch.cuda.memory_reserved(self.device)
+        capture_start = time.perf_counter()
+        for batch_size in reversed(batch_sizes):
+            wrapper.capture(
+                self._run_forward,
+                self.input_batch.prepare_dummy_decode(batch_size),
+            )
+        synchronize(self.device)
+        capture_ms = (time.perf_counter() - capture_start) * 1000.0
+        capture_allocated_bytes = max(
+            0, torch.cuda.memory_allocated(self.device) - allocated_before
+        )
+        capture_reserved_bytes = max(
+            0, torch.cuda.memory_reserved(self.device) - reserved_before
+        )
+
+        self._cudagraph_wrapper = wrapper
+        return CUDAGraphCaptureProfile(
+            captured_batch_sizes=batch_sizes,
+            capture_ms=capture_ms,
+            capture_allocated_bytes=capture_allocated_bytes,
+            capture_reserved_bytes=capture_reserved_bytes,
+            static_buffer_bytes=self.input_batch.static_buffer_bytes,
+        )
+
+    def _require_cudagraph_wrapper(self) -> CUDAGraphWrapper:
+        if self._cudagraph_wrapper is None:
+            raise RuntimeError("CUDA Graph 尚未录制，请先调用 capture_model()")
+        return self._cudagraph_wrapper
+
     def execute_model(
         self,
-        seq_inputs: Sequence[PagedSeqInput],
+        seq_inputs: Sequence[SeqInput],
         *,
+        new_blocks_by_slot: Sequence[tuple[int, Sequence[int]]] = (),
+        retired_batch_slots: Sequence[int] = (),
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
-        """统一单步执行入口：组装输入、前向写池与按需采样。
+        """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与按需采样。
 
         同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len == 1）；
-        prepare_ms 覆盖 Host 侧变长组装 + 单次 H2D，model_ms 覆盖 backend metadata 构建、前向与采样。
+        仅 block_tables 按 retired_batch_slots / new_blocks_by_slot 做跨步增量同步，其余步级一维输入
+        按 seq_inputs 原地覆写静态缓冲并异步 H2D；prepare_ms 覆盖输入准备 + H2D，model_ms 覆盖前向与采样。
+        padded decode 步（is_cudagraph_batch）重放对应 CUDA Graph 并截取前 len(seq_inputs) 行 Logits 采样。
         """
         synchronize(self.device)
         prepare_start = time.perf_counter()
-        step_inputs = self.prepare_step_inputs(seq_inputs)
+        step_inputs = self.input_batch.prepare_step(
+            seq_inputs,
+            new_blocks_by_slot=new_blocks_by_slot,
+            retired_batch_slots=retired_batch_slots,
+        )
         synchronize(self.device)
         prepare_ms = (time.perf_counter() - prepare_start) * 1000.0
 
         with StepTimer(self.device) as timer:
-            logits = self.run_forward(step_inputs)
+            if step_inputs.is_cudagraph_batch:
+                # [padded_num_seqs, vocab_size] 图内静态输出 -> 前 num_seqs 行切片视图（丢弃伪序列行）
+                logits = self._require_cudagraph_wrapper()(step_inputs)[: len(seq_inputs)]
+            else:
+                logits = self._run_forward(step_inputs)
             next_token, sampled_logits = greedy_sample(logits)
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
@@ -293,13 +268,14 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             next_tokens=next_token.squeeze(-1).tolist(),
             model_ms=timer.elapsed_ms,
             prepare_ms=prepare_ms,
+            host_submit_ms=timer.host_submit_ms,
             captured_logits=captured_logits,
         )
 
 
 __all__ = [
     "PagedRunner",
-    "PagedSeqInput",
-    "PagedStepInputs",
+    "SeqInput",
+    "ModelInputs",
     "PagedStepOutput",
 ]

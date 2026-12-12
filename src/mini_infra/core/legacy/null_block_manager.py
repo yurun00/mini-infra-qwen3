@@ -2,12 +2,16 @@
 
 from collections.abc import Sequence
 
-from mini_infra.core.block_manager import BaseKVCacheManager
+from mini_infra.core.block_manager import (
+    EMPTY_COMPUTED_BLOCKS,
+    BaseKVCacheManager,
+    ComputedBlocks,
+)
 from mini_infra.core.request import Request, RequestState
 
 
 class NullKVCacheManager(BaseKVCacheManager):
-    """无逻辑块管理器的空对象实现（Dense 路径）：不施加块容量约束，分配恒成功，登记与释放均为空操作。"""
+    """无逻辑块管理器的空对象实现（Dense 路径）：不施加块容量约束，分配恒返回空元组，登记与释放均为空操作。"""
 
     __slots__ = ()
 
@@ -22,11 +26,13 @@ class NullKVCacheManager(BaseKVCacheManager):
     def num_computed_tokens(self, request: Request) -> int:
         return 0
 
-    def allocate_computed_blocks(self, request: Request) -> int:
-        return 0
+    def allocate_computed_blocks(self, request: Request) -> ComputedBlocks:
+        return EMPTY_COMPUTED_BLOCKS
 
-    def allocate_slots(self, request_idx: int, num_new_tokens: int) -> bool:
-        return True
+    def allocate_slots(
+        self, request_idx: int, num_new_tokens: int
+    ) -> tuple[int, ...] | None:
+        return ()
 
     def cache_blocks(self, state: RequestState) -> None:
         return None

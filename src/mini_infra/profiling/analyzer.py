@@ -1,9 +1,24 @@
 """算子分类归因与耗时聚合分析器。"""
 
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Iterable, Sequence
+from typing import Any, Literal, Protocol
 
-from mini_infra.profiling.types import KernelInfo, OpLatencyBreakdown
+from mini_infra.profiling.types import (
+    CpuEvent,
+    CudaRuntimeEvent,
+    KernelInfo,
+    LaunchProfile,
+    OpLatencyBreakdown,
+)
+
+
+class _TorchProfilerProtocol(Protocol):
+    """PyTorch Profiler 对象的最小读取协议（隔离第三方类型细节）。"""
+
+    def key_averages(self) -> Iterable[Any]: ...
+
+    def events(self) -> Iterable[Any]: ...
+
 
 # 算子类别关键字（按顺序匹配，小写）。kernel 名无法区分 attention 的 matmul 与线性层 GEMM，
 # 这部分归因交给 module 级 scope 统计。
@@ -66,86 +81,55 @@ def kernel_category(name: str) -> str:
     return "other"
 
 
-def parse_op_latency_breakdown(prof: Any, top: int | None = 10) -> OpLatencyBreakdown:
-    """从 PyTorch profiler 收集到的事件中解析算子分类与耗时归因。"""
-    averages = list(prof.key_averages())
-    has_cuda_time = any(getattr(e, "self_device_time_total", 0) > 0 for e in averages)
+def _build_op_latency_breakdown(
+    averages: Sequence[Any],
+    *,
+    self_time_attr: str,
+    scope_time_attr: str,
+    top: int | None,
+) -> OpLatencyBreakdown:
+    """按指定时间属性（CUDA 设备时间或 CPU 回退时间）聚合算子耗时与模块占比。
 
-    if has_cuda_time:
-        kernels = [
-            e
-            for e in averages
-            if getattr(e, "self_device_time_total", 0) > 0
-            and not e.key.startswith("mi_scope::")
-        ]
-        total_time = sum(e.self_device_time_total for e in kernels)
-        total_ms = total_time / 1000
-        total_div = total_time or 1
-        kernels.sort(key=lambda e: e.self_device_time_total, reverse=True)
+    self_time_attr:  事件自身独占耗时属性（self_device_time_total / self_cpu_time_total，不含子调用），
+                     用于算子 / Kernel 级汇总，防止父子嵌套事件重复计费；
+    scope_time_attr: 含全部子调用的总耗时属性（device_time_total / cpu_time_total），
+                     用于 mi_scope::* 模块级范围归因（record_function 壳本身独占耗时为 0，耗时全在内部子算子）。
+    """
+    kernels = [
+        e
+        for e in averages
+        if getattr(e, self_time_attr, 0) > 0 and not e.key.startswith("mi_scope::")
+    ]
+    total_time = sum(getattr(e, self_time_attr) for e in kernels)
+    total_ms = total_time / 1000
+    total_div = total_time or 1
+    kernels.sort(key=lambda e: getattr(e, self_time_attr), reverse=True)
 
-        time_share_by_kernel_category: dict[str, float] = {}
-        for e in kernels:
-            c = kernel_category(e.key)
-            time_share_by_kernel_category[c] = (
-                time_share_by_kernel_category.get(c, 0.0)
-                + e.self_device_time_total / total_div
-            )
+    time_share_by_kernel_category: dict[str, float] = {}
+    for e in kernels:
+        category = kernel_category(e.key)
+        time_share_by_kernel_category[category] = (
+            time_share_by_kernel_category.get(category, 0.0)
+            + getattr(e, self_time_attr) / total_div
+        )
 
-        scopes = [e for e in averages if e.key.startswith("mi_scope::")]
-        scope_total = sum(e.device_time_total for e in scopes) or 1
-        time_share_by_module = {
-            e.key.split("::", 1)[1]: e.device_time_total / scope_total for e in scopes
-        }
+    scopes = [e for e in averages if e.key.startswith("mi_scope::")]
+    scope_total = sum(getattr(e, scope_time_attr) for e in scopes) or 1
+    time_share_by_module = {
+        e.key.split("::", 1)[1]: getattr(e, scope_time_attr) / scope_total for e in scopes
+    }
 
-        all_kernels: list[KernelInfo] = [
-            KernelInfo(
-                name=e.key[:80],
-                category=kernel_category(e.key),
-                cuda_ms=e.self_device_time_total / 1000,
-                share=e.self_device_time_total / total_div,
-                calls=e.count,
-            )
-            for e in kernels
-        ]
-        top_kernels = all_kernels[:top] if top is not None else all_kernels
-    else:
-        # Fallback to CPU time when no device time is recorded (e.g., CPU-only inference or unit tests)
-        kernels = [
-            e
-            for e in averages
-            if getattr(e, "self_cpu_time_total", 0) > 0
-            and not e.key.startswith("mi_scope::")
-        ]
-        total_time = sum(e.self_cpu_time_total for e in kernels)
-        total_ms = total_time / 1000
-        total_div = total_time or 1
-        kernels.sort(key=lambda e: e.self_cpu_time_total, reverse=True)
-
-        time_share_by_kernel_category = {}
-        for e in kernels:
-            c = kernel_category(e.key)
-            time_share_by_kernel_category[c] = (
-                time_share_by_kernel_category.get(c, 0.0)
-                + e.self_cpu_time_total / total_div
-            )
-
-        scopes = [e for e in averages if e.key.startswith("mi_scope::")]
-        scope_total = sum(e.cpu_time_total for e in scopes) or 1
-        time_share_by_module = {
-            e.key.split("::", 1)[1]: e.cpu_time_total / scope_total for e in scopes
-        }
-
-        all_kernels = [
-            KernelInfo(
-                name=e.key[:80],
-                category=kernel_category(e.key),
-                cuda_ms=e.self_cpu_time_total / 1000,
-                share=e.self_cpu_time_total / total_div,
-                calls=e.count,
-            )
-            for e in kernels
-        ]
-        top_kernels = all_kernels[:top] if top is not None else all_kernels
+    all_kernels: list[KernelInfo] = [
+        KernelInfo(
+            name=e.key[:80],
+            category=kernel_category(e.key),
+            cuda_ms=getattr(e, self_time_attr) / 1000,
+            share=getattr(e, self_time_attr) / total_div,
+            calls=e.count,
+        )
+        for e in kernels
+    ]
+    top_kernels = all_kernels[:top] if top is not None else all_kernels
 
     return OpLatencyBreakdown(
         total_ms=total_ms,
@@ -157,6 +141,28 @@ def parse_op_latency_breakdown(prof: Any, top: int | None = 10) -> OpLatencyBrea
             sorted(time_share_by_module.items(), key=lambda kv: -kv[1])
         ),
         all_kernels=all_kernels,
+    )
+
+
+def parse_op_latency_breakdown(
+    prof: _TorchProfilerProtocol, top: int | None = 10
+) -> OpLatencyBreakdown:
+    """从 PyTorch profiler 收集到的事件中解析算子分类与耗时归因。"""
+    averages = list(prof.key_averages())
+    has_cuda_time = any(getattr(e, "self_device_time_total", 0) > 0 for e in averages)
+    if has_cuda_time:
+        return _build_op_latency_breakdown(
+            averages,
+            self_time_attr="self_device_time_total",
+            scope_time_attr="device_time_total",
+            top=top,
+        )
+    # 无设备时间时（如纯 CPU 推理或单元测试）回退至 CPU 时间统计。
+    return _build_op_latency_breakdown(
+        averages,
+        self_time_attr="self_cpu_time_total",
+        scope_time_attr="cpu_time_total",
+        top=top,
     )
 
 
@@ -232,4 +238,92 @@ def merge_op_latency_breakdowns(
         time_share_by_kernel_category=time_share_by_kernel_category,
         time_share_by_module=time_share_by_module,
         all_kernels=all_kernels,
+    )
+
+
+def _is_cuda_device_event(event: Any) -> bool:
+    """判断 PyTorch Profiler 事件是否归属 CUDA 设备侧 Activity（而非 Host CPU API）。"""
+    return str(getattr(event, "device_type", "")).endswith("CUDA")
+
+
+_CudaRuntimeKind = Literal["kernel_launch", "graph_launch", "memcpy", "graph"]
+
+
+def _classify_cuda_runtime_event(name: str) -> _CudaRuntimeKind | None:
+    """将 Host 侧 CUDA Runtime / Driver 的提交或拷贝 API 一次归类，非目标事件返回 None。
+
+    覆盖 PyTorch CUDA Runtime（cudaLaunchKernel* / cudaGraphLaunch / cudaMemcpy*）与
+    Triton CUDA Driver（cuLaunchKernel* / cuGraphLaunch / cuMemcpy*）。
+    """
+    lowered = name.lower()
+    is_cuda_api = lowered.startswith("cu") and (
+        "cuda" in lowered or lowered.startswith(("culaunch", "cugraph", "cumemcpy"))
+    )
+    if not is_cuda_api:
+        return None
+    if "graph" in lowered:
+        return "graph_launch" if "launch" in lowered else "graph"
+    if "launch" in lowered:
+        return "kernel_launch"
+    if "memcpy" in lowered:
+        return "memcpy"
+    return None
+
+
+def parse_launch_profile(
+    prof: _TorchProfilerProtocol, top_cpu: int = 20
+) -> LaunchProfile:
+    """从已完成的 PyTorch Profiler 实例解析 Host 侧 CUDA Runtime 提交事件与 Top CPU 事件。"""
+    averages = list(prof.key_averages())
+
+    cuda_runtime_events: list[CudaRuntimeEvent] = []
+    cpu_events: list[CpuEvent] = []
+    kernel_launch_calls = 0
+    graph_launch_calls = 0
+    memcpy_calls = 0
+    for event in averages:
+        if _is_cuda_device_event(event):
+            continue
+        self_cpu_ms = float(getattr(event, "self_cpu_time_total", 0.0)) / 1000.0
+        self_device_ms = float(getattr(event, "self_device_time_total", 0.0)) / 1000.0
+        calls = int(event.count)
+        runtime_kind = _classify_cuda_runtime_event(event.key)
+        if runtime_kind is not None:
+            cuda_runtime_events.append(
+                CudaRuntimeEvent(
+                    name=event.key,
+                    calls=calls,
+                    self_cpu_ms=self_cpu_ms,
+                    self_device_ms=self_device_ms,
+                )
+            )
+            if runtime_kind == "kernel_launch":
+                kernel_launch_calls += calls
+            elif runtime_kind == "graph_launch":
+                graph_launch_calls += calls
+            elif runtime_kind == "memcpy":
+                memcpy_calls += calls
+        if self_cpu_ms > 0.0 and not event.key.startswith("mi_scope::"):
+            cpu_events.append(
+                CpuEvent(
+                    name=event.key,
+                    calls=calls,
+                    self_cpu_ms=self_cpu_ms,
+                )
+            )
+
+    cuda_runtime_events.sort(key=lambda e: (-e.calls, -e.self_cpu_ms, e.name))
+    cpu_events.sort(key=lambda e: (-e.self_cpu_ms, -e.calls, e.name))
+    top_cpu_slice = cpu_events[:top_cpu] if top_cpu > 0 else []
+
+    raw_cuda_activity_event_count = sum(
+        1 for event in prof.events() if _is_cuda_device_event(event)
+    )
+    return LaunchProfile(
+        cuda_runtime_events=tuple(cuda_runtime_events),
+        top_cpu_events=tuple(top_cpu_slice),
+        raw_cuda_activity_event_count=raw_cuda_activity_event_count,
+        kernel_launch_calls=kernel_launch_calls,
+        graph_launch_calls=graph_launch_calls,
+        memcpy_calls=memcpy_calls,
     )

@@ -25,10 +25,11 @@ from mini_infra.device import synchronize
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
-    FeatureFlag,
     GenerationResult,
     Qwen3Tokenizer,
     ScheduleResult,
+    compute_host_submit_reduction,
+    estimate_capture_break_even_decode_steps,
     run_scheduler,
 )
 from mini_infra.engine.legacy import LockstepResult
@@ -41,15 +42,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.profiling import TensorBoardOptions
-
-
-def _parse_feature_flags(value: str) -> frozenset[FeatureFlag]:
-    """解析逗号分隔的 FeatureFlag 列表；空串或 none 表示不启用任何特性。"""
-    if value in ("", "none"):
-        return frozenset()
-    return frozenset(FeatureFlag.from_str(item) for item in value.split(","))
-
+from mini_infra.profiling import ProfilerConfig
 
 # 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可选的对比维度。
 # 新增 EngineConfig 字段时只需在此登记并在 build_engine_config 中消费，对比能力自动获得。
@@ -102,10 +95,11 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "help": "Attention 核心计算后端：eager 显式物化 Score / Probability（baseline），"
         "flash 为 Triton 手写 FlashAttention 前向 Kernel（需 CUDA；默认: %(default)s）",
     },
-    "--feature-flags": {
-        "type": _parse_feature_flags,
-        "default": frozenset(),
-        "help": f"逗号分隔的启用特性标志，可选: {[f.value for f in FeatureFlag]}（默认: 不启用）",
+    "--cuda-graph": {
+        "default": "disabled",
+        "choices": ["disabled", "enabled"],
+        "help": "整步 Decode CUDA Graph：录制并重放 uniform decode 步前向以消除发射开销，"
+        "仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
     },
 }
 
@@ -183,13 +177,13 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
             is_prefix_caching_enabled=args.prefix_caching == "enabled",
         ),
         batching_method=BatchingMethod.from_str(args.batching_method),
-        flags=args.feature_flags,
         scheduler_config=scheduler_config_from_str(
             args.batching_policy,
             max_running_requests=args.max_running_requests,
             token_budget=args.token_budget,
         ),
         attention_backend=parse_attention_backend_kind(args.attention_backend),
+        is_cudagraph_enabled=args.cuda_graph == "enabled",
     )
 
 
@@ -282,10 +276,8 @@ def run_config(
             raise ValueError(
                 "调度路径依赖 KV Cache，请将 --caching-method 设为 dense-kv-cache 或 paged-kv-cache"
             )
-        if options.logits_capture == "all-steps" or options.profile:
-            raise ValueError(
-                '调度路径暂不支持 logits_capture="all-steps" 或 profile，请去掉 --profile 或 continuous 对比'
-            )
+        if options.logits_capture == "all-steps":
+            raise ValueError('调度路径暂不支持 logits_capture="all-steps"')
         requests = make_requests(sequences, budgets)
         return run_scheduler(
             config,
@@ -295,6 +287,7 @@ def run_config(
             pad_token_id=options.pad_token_id,
             stop_on_eos=options.stop_on_eos,
             should_capture_first_token_logits=(options.logits_capture == "first-token"),
+            profiler_config=options.profiler_config,
         )
     return generate(config, model, input_ids, budgets, options=options)
 
@@ -328,6 +321,11 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
             sm.max_prefill_step_ms,
         )
     )
+    if sm.num_decode_steps > 0:
+        print(
+            "平均 Decode 单步耗时: %.2f ms（Host 提交: %.3f ms）"
+            % (sm.mean_decode_step_ms, sm.mean_decode_host_submit_ms)
+        )
     print("Cache 管理耗时占比: %.2f%%" % (sm.cache_management_fraction * 100))
     info = result.batch_info
     if info is not None and info.running_capacity_utilization is not None:
@@ -404,6 +402,23 @@ def print_result(
                     pc.prefix_cache_block_eviction_count,
                 )
             )
+    if (
+        isinstance(result, ScheduleResult)
+        and result.cudagraph_capture_profile is not None
+    ):
+        cg = result.cudagraph_capture_profile
+        mib = 1024**2
+        print(
+            "CUDA Graph 录制: batch_sizes=%s, capture_ms=%.2f ms, "
+            "allocated_delta=%.2f MiB, reserved_delta=%.2f MiB, static_buffer=%.2f MiB"
+            % (
+                list(cg.captured_batch_sizes),
+                cg.capture_ms,
+                cg.capture_allocated_bytes / mib,
+                cg.capture_reserved_bytes / mib,
+                cg.static_buffer_bytes / mib,
+            )
+        )
     if isinstance(result, LockstepResult):
         decode_times = result.trace.step_latencies_ms[1:]
         if decode_times:
@@ -494,25 +509,28 @@ def _handle_run(args: argparse.Namespace) -> int:
             "[warn] 指定了 --tensorboard-dir 但未开启 --profile，将不会采集并导出 TensorBoard 日志。"
         )
 
-    do_profile = args.profile
     results = {}
     for cfg in configs:
-        if do_profile and args.tensorboard_dir is not None:
+        tb_dir = None
+        if args.profile and args.tensorboard_dir is not None:
             tb_dir = (
                 args.tensorboard_dir / str(cfg)
                 if args.compare_feature
                 else args.tensorboard_dir
             )
-            tb_options = TensorBoardOptions(log_dir=tb_dir)
-        else:
-            tb_dir = None
-            tb_options = None
+        profiler_config: ProfilerConfig | None = (
+            ProfilerConfig.for_trace(tb_dir, report_top_kernels=args.top_kernels)
+            if tb_dir is not None
+            else (
+                ProfilerConfig(report_top_kernels=args.top_kernels)
+                if args.profile
+                else None
+            )
+        )
 
         run_opts = GenerationOptions(
             eos_token_id=tokenizer.eos_token_id,
-            profile=do_profile,
-            top_kernels=args.top_kernels,
-            tensorboard_options=tb_options,
+            profiler_config=profiler_config,
         )
         results[cfg] = run_config(
             cfg, model, input_ids, sequences, budgets, run_opts, via_scheduler
@@ -532,6 +550,52 @@ def _handle_run(args: argparse.Namespace) -> int:
             optimized_decode = optimized.lockstep_metrics.mean_tpot_ms
             if optimized_decode > 0:
                 print("平均 Decode 加速比: %.2fx" % (baseline_decode / optimized_decode))
+        elif isinstance(baseline, ScheduleResult) and isinstance(
+            optimized, ScheduleResult
+        ):
+            baseline_decode_ms = baseline.schedule_metrics.mean_decode_step_ms
+            optimized_decode_ms = optimized.schedule_metrics.mean_decode_step_ms
+            if (
+                baseline.schedule_metrics.num_decode_steps > 0
+                and optimized.schedule_metrics.num_decode_steps > 0
+                and optimized_decode_ms > 0
+            ):
+                print(
+                    "平均 Decode 单步耗时: %.2f ms -> %.2f ms (%.2fx)"
+                    % (
+                        baseline_decode_ms,
+                        optimized_decode_ms,
+                        baseline_decode_ms / optimized_decode_ms,
+                    )
+                )
+                baseline_host_ms = baseline.schedule_metrics.mean_decode_host_submit_ms
+                optimized_host_ms = optimized.schedule_metrics.mean_decode_host_submit_ms
+                host_reduction = compute_host_submit_reduction(
+                    baseline_host_ms, optimized_host_ms
+                )
+                if host_reduction is not None:
+                    delta_label = (
+                        f"下降 {host_reduction * 100.0:.1f}%"
+                        if host_reduction >= 0.0
+                        else f"增加 {-host_reduction * 100.0:.1f}%"
+                    )
+                    print(
+                        "平均 Decode Host 提交耗时: %.3f ms -> %.3f ms (%s)"
+                        % (baseline_host_ms, optimized_host_ms, delta_label)
+                    )
+                if (
+                    optimized.cudagraph_capture_profile is not None
+                    and baseline.cudagraph_capture_profile is None
+                ):
+                    break_even = estimate_capture_break_even_decode_steps(
+                        optimized.cudagraph_capture_profile.capture_ms,
+                        baseline_decode_ms,
+                        optimized_decode_ms,
+                    )
+                    if break_even is not None:
+                        print(
+                            "CUDA Graph 录制摊销步数（估算）: %.2f Decode 步" % break_even
+                        )
         if baseline.metrics.e2e_wall_ms > 0 and optimized.metrics.e2e_wall_ms > 0:
             print(
                 "端到端 Wall-clock 耗时: %.2f ms -> %.2f ms"

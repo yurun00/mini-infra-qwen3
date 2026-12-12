@@ -61,6 +61,20 @@ class BlockHash(NamedTuple):
     token_ids: tuple[int, ...]
 
 
+class ComputedBlocks(NamedTuple):
+    """新请求入场时 prefix cache 命中的已缓存块结果。
+
+    block_ids:  命中的 physical_block_id 元组（未命中或未启用时为空元组）
+    num_tokens: 命中的 Prompt Token 数（恒为 len(block_ids) * block_size）
+    """
+
+    block_ids: tuple[int, ...]
+    num_tokens: int
+
+
+EMPTY_COMPUTED_BLOCKS = ComputedBlocks((), 0)
+
+
 def hash_block_tokens(
     parent_block_hash: BlockHash | None, token_ids: Sequence[int]
 ) -> BlockHash:
@@ -265,13 +279,15 @@ class BaseKVCacheManager(abc.ABC):
         ...
 
     @abc.abstractmethod
-    def allocate_computed_blocks(self, request: Request) -> int:
-        """新请求入场时引用已缓存块并建立初始映射，返回命中 Token 数。"""
+    def allocate_computed_blocks(self, request: Request) -> ComputedBlocks:
+        """新请求入场时引用已缓存块并建立初始映射，返回命中的块元组与命中 Token 数。"""
         ...
 
     @abc.abstractmethod
-    def allocate_slots(self, request_idx: int, num_new_tokens: int) -> bool:
-        """为请求追加 num_new_tokens 个 Token 的缓存位；容量不足时不做任何分配并返回 False。"""
+    def allocate_slots(
+        self, request_idx: int, num_new_tokens: int
+    ) -> tuple[int, ...] | None:
+        """为请求追加 num_new_tokens 个 Token 的缓存位，返回本次新分配的块号元组（未跨块为 ()）；容量不足返回 None。"""
         ...
 
     @abc.abstractmethod
@@ -328,7 +344,7 @@ class KVCacheManager(BaseKVCacheManager):
         return self.block_pool.free_block_queue.num_used_blocks
 
     def block_table(self, request_idx: int) -> list[int]:
-        """请求当前的 Block Table（逻辑块号 -> 物理块号），只读使用。"""
+        """Test-only：返回请求当前的 Block Table（逻辑块号 -> 物理块号），仅供单测与等价性核验只读使用。"""
         return self._block_tables[request_idx]
 
     def _get_computed_blocks(self, request: Request) -> list[int]:
@@ -399,8 +415,8 @@ class KVCacheManager(BaseKVCacheManager):
             admissible += 1
         return admissible
 
-    def allocate_computed_blocks(self, request: Request) -> int:
-        """新请求入场：以 prefix cache 命中的 computed blocks 作为 block table 前缀并引用之，返回命中 Token 数。
+    def allocate_computed_blocks(self, request: Request) -> ComputedBlocks:
+        """新请求入场：以 prefix cache 命中的 computed blocks 作为 block table 前缀并引用之，返回命中结果。
 
         同一步的多个新请求须先全部调用本方法、再统一 allocate_slots：新块分配可能从队首淘汰空闲 cached block，
         先引用可保证同批后续请求已规划的命中不被淘汰。
@@ -415,10 +431,12 @@ class KVCacheManager(BaseKVCacheManager):
         if self.is_prefix_caching_enabled:
             self.stats.prefix_cache_prompt_tokens += request.prompt_len
             self.stats.prefix_cache_hit_tokens += num_computed_tokens
-        return num_computed_tokens
+        return ComputedBlocks(tuple(computed_block_ids), num_computed_tokens)
 
-    def allocate_slots(self, request_idx: int, num_new_tokens: int) -> bool:
-        """为请求新增 num_new_tokens 个 Token 的缓存位，必要时追加物理块；块不足时不做任何分配并返回 False。"""
+    def allocate_slots(
+        self, request_idx: int, num_new_tokens: int
+    ) -> tuple[int, ...] | None:
+        """为请求新增 num_new_tokens 个 Token 的缓存位，返回本次新追加的块号元组（未跨块为 ()）；块不足时返回 None。"""
         block_table = self._block_tables.get(request_idx, [])
         total_tokens = (
             self._num_tokens_by_request_idx.get(request_idx, 0) + num_new_tokens
@@ -427,11 +445,12 @@ class KVCacheManager(BaseKVCacheManager):
             block_table
         )
         if extra_blocks > self.num_free_blocks:
-            return False
-        block_table.extend(self.block_pool.allocate(extra_blocks))
+            return None
+        new_block_ids = tuple(self.block_pool.allocate(extra_blocks))
+        block_table.extend(new_block_ids)
         self._block_tables[request_idx] = block_table
         self._num_tokens_by_request_idx[request_idx] = total_tokens
-        return True
+        return new_block_ids
 
     def cache_blocks(self, state: RequestState) -> None:
         """本步 K/V 落盘后把请求前 state.cache_length 个 Token 中新写满的块登记为 cached block。
@@ -492,6 +511,8 @@ __all__ = [
     "BaseKVCacheManager",
     "BlockHash",
     "BlockPool",
+    "ComputedBlocks",
+    "EMPTY_COMPUTED_BLOCKS",
     "FreeKVCacheBlockQueue",
     "KVCacheBlock",
     "KVCacheManager",

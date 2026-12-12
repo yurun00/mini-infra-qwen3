@@ -19,8 +19,9 @@
 - **Chunked Prefill 迭代级组批调度**：`chunked-prefill` 组批策略把长 Prompt 按 token budget 硬预算切成 chunk 跨步推进（仅 `paged-kv-cache` + `continuous-batching`），历史 K/V 经 block table 从 physical block pool 读回，新增 `num_prefill_chunks` / `max_prefill_step_tokens` / `max_prefill_step_ms` 指标，消除 oversize prefill 对在途 Decode 的整段阻塞。
 - **Prefix Caching（自动前缀缓存）**：`--prefix-caching enabled`（仅 `paged-kv-cache`）把写满的 physical block 按链式 block hash 登记为 cached block，新请求复用最长公共前缀的 K/V 并跳过其 Prefill；引用计数共享、惰性 LRU 淘汰（不额外占用显存），Decode 写满的块同样可被多轮对话命中。
 - **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
-- **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward_paged`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流，层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`FlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
+- **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流（`[num_tokens]`），层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`FlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
 - **Ragged Batch（统一 Token-Budget 混批调度）**：`--batching-policy ragged-batch`（仅 `paged-kv-cache` + `continuous-batching`）解除 P/D 相位互斥，单步以真实 Token 总数为硬预算（零 Padding 计费），先保障全部在途 Decode 零停顿推进，再将剩余预算按 FCFS 贪心切分并混批在途与新入场 Prefill chunk（`SchedulePhase.MIXED`），与 `prefix-caching` 和 `flash` attention backend 完全正交组合。
+- **CUDA Graph（整步 Decode 图捕获）**：`--cuda-graph enabled`（`EngineConfig.is_cudagraph_enabled`，仅 `paged-kv-cache`，需 CUDA）在引擎初始化时按 cudagraph batch size（`[1, 2, 4]` + 8 的倍数 + 并发上限）降序、共享 graph pool 录制含 Attention 与 `lm_head` 的整步前向，运行期 uniform decode 步在 `InputBatch` 内补齐伪序列（只写 null block）后重放，Prefill / MIXED 步保持 eager；`eager` / `flash` backend 均可录制，详见 [CUDA Graph](docs/architecture/cuda-graph.md)。
 
 ### 规划中特性 (Roadmap)
 - [x] **Continuous Batching 调度**：支持多请求动态并发与动态组批（DenseSlotCache + `mini-infra bench scheduler`）
@@ -31,7 +32,7 @@
 - [x] **FlashAttention 算子融合**：Triton 手写 FlashAttention 前向 Kernel，消除 Score / Probability 物化的显存与访存瓶颈
 - [x] **FlashAttention-Varlen**：针对可变长度输入的 Paged Varlen FlashAttention 与 Split-KV FlashDecoding
 - [x] **Ragged Batch（P+D 统一混批调度）**：统一 Token-Budget 范式，零 Padding 计费与 Decode-first 混批 Prefill chunk
-- [ ] **CUDA Graph**：捕获 Decode 步计算图以消除主机侧 Kernel Launch 墙
+- [x] **CUDA Graph**：按 cudagraph batch size 录制整步 Decode 前向（含 Attention），padded decode 重放消除主机侧 Kernel Launch 墙
 - [ ] **Tensor Parallelism (TP)**：张量并行分布式推理
 
 ---
@@ -46,20 +47,22 @@ mini-infra-qwen3/
 │       ├── device.py                  # 通用硬件设备同步与显存统计工具
 │       ├── utils.py                   # 通用基础数学与统计工具（percentile 分位数计算等）
 │       ├── model/                     # 统一模型算子面（Pure Tensor-In, Tensor-Out）
-│       │   ├── attention/             # Dense / Paged 同构 attention backend 与 metadata builder
-│       │   │   ├── backend.py         # AttentionBackend（主干）与 DenseAttentionBackend（基线）及 builder 抽象
-│       │   │   ├── selector.py        # get_attn_backend / get_dense_attn_backend 选择器
-│       │   │   ├── dense_eager.py     # DenseEagerAttentionBackend：显式物化 Score 的 Dense baseline
-│       │   │   ├── dense_flash.py     # DenseFlashAttentionBackend：Triton 稠密 FlashAttention 前向 Kernel
+│       │   ├── attention/             # 现代主干 attention backend 与 metadata builder
+│       │   │   ├── backend.py         # AttentionBackend 及 AttentionMetadataBuilder 抽象
+│       │   │   ├── selector.py        # get_attn_backend 选择器
 │       │   │   ├── eager.py           # EagerAttentionBackend：消费扁平 varlen Query 与 physical block pool 的参考实现
 │       │   │   └── flash.py           # FlashAttentionBackend：Triton Paged Varlen & Split-KV Decode Kernel
 │       │   ├── config.py              # Qwen3Config 模型配置
+│       │   ├── layers.py              # RMSNorm, RotaryEmbedding, Qwen3MLP 通用算子基础件
 │       │   ├── loader.py              # 模型目录解析与 safetensors 权重加载（resolve_model_directory, load_model）
-│       │   └── qwen3.py               # RMSNorm, RotaryEmbedding, Attention, MLP, Qwen3ForCausalLM
+│       │   ├── qwen3.py               # 现代主干扁平变长 Qwen3Attention, Qwen3Model, Qwen3ForCausalLM
+│       │   └── legacy/                # 历史对照模型子包（DenseAttentionBackend / DenseEager / DenseFlash / DenseQwen3ForCausalLM）
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
-│       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend 与左填充辅助）
+│       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend）
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
-│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（统一变长入口 execute_model 与物理池生命周期管理）
+│       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲、增量块表同步与 padded decode
+│       │   ├── cuda_graph.py          # CUDAGraphWrapper：按 cudagraph batch size 录制 / 重放整步 Decode CUDA Graph
+│       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（持有 InputBatch 与物理池，消费增量 diff 执行）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）
 │       ├── inputs/                    # 输入协议共享层（PromptInput：纯 Python，无 torch，不含 tokenize）
@@ -76,16 +79,18 @@ mini-infra-qwen3/
 │       │   ├── tokenizer.py           # 纯原生 Python Qwen3Tokenizer
 │       │   ├── engine_core.py         # 现代主干引擎核心（EngineCore：串联 IterationScheduler 与 PagedRunner）
 │       │   ├── dispatch.py            # 引擎薄路由入口（run_scheduler：分派主干 EngineCore 或 legacy Dense）
-│       │   ├── config.py              # EngineConfig（含 SchedulerConfig）、FeatureFlag 与 BatchingMethod 引擎配置定义
+│       │   ├── config.py              # EngineConfig（含 SchedulerConfig）与 BatchingMethod 引擎配置定义
 │       │   ├── preprocessing.py       # Prompt 规约、左填充（Left Padding）与 Batch 张量初始化
 │       │   ├── results.py             # GenerationResult, ScheduleResult 引擎层结果容器与对齐
 │       │   ├── metrics.py             # MemoryProfile, BatchScheduleInfo, ScheduleMetrics, GenerationTrace, ScheduleEvent 指标与统计画像
 │       │   └── legacy/                # 已被取代的历史对照执行路径（lockstep_loop / dense_scheduler_loop / LockstepResult）
 │       ├── profiling/                 # 算子耗时剖析域
-│       │   ├── snapshot.py            # MemorySnapshot, ProfilingStepTimer, PendingStepLatencies 显存快照与双轨计时器
-│       │   ├── tracer.py              # PyTorch Profiler 打点、Scope 注入与 ProfileCollector
-│       │   ├── analyzer.py            # 耗时统计、Kernel 分类与跨 run 聚合
-│       │   └── types.py               # OpLatencyBreakdown, KernelInfo, TensorBoardOptions
+│       │   ├── config.py              # ProfilerConfig：声明式 Profiler 配置（trace_dir / delay_steps / max_steps / scope hooks）
+│       │   ├── profiler.py            # BaseProfiler / NullProfiler / TorchProfiler / create_profiler / profile_scope
+│       │   ├── hooks.py               # MODULE_SCOPES 与可扩展的 install_scope_hooks 钩子
+│       │   ├── snapshot.py            # MemorySnapshotTracker 分阶段 CUDA 显存快照追踪器
+│       │   ├── analyzer.py            # 耗时归因、Launch 事件解析与跨 run 聚合
+│       │   └── types.py               # OpLatencyBreakdown, KernelInfo, LaunchProfile, CudaRuntimeEvent, CpuEvent
 │       ├── cli/                       # 统一命令行门面层（mini-infra 统一主入口）
 │       │   ├── main.py                # 根命令 mini-infra 注册与分发
 │       │   └── commands/              # run / bench / verify 分级子命令实现
@@ -301,7 +306,7 @@ mini-infra run \
   --max-new-tokens 16
 ```
 
-`--compare-feature ARG VALUE1 VALUE2` 中 ARG 为任一 EngineConfig 参数名（去掉 `--`），两个取值分别与其余参数合成两个 EngineConfig 后对照；若两个取值在当前参数下合成相同配置（如 dense-kv-cache 下对比 `kv-block-size`）会直接报错。`--max-new-tokens` 可传 1 个值（所有请求共用）或与 prompts 数量一致的逐请求预算。只要 `--batching-method` 或 `--compare-feature` 中出现 continuous-batching，所有 fixed/continuous 结果统一由 `run_scheduler` 产出（受 `--max-running-requests` 约束），并额外输出 Makespan、排队/TTFT/ITL 分位数与 Cache 管理耗时占比；该路径暂不支持 `--profile`。`--batching-policy token-budget --token-budget N` 以 padded prompt token 数限制单次 Prefill 规模并启用 decode protection（仅支持 continuous-batching，且 `N` 不小于并发上限），`--batching-policy chunked-prefill --token-budget N` 在此基础上把长 Prompt 切成 chunk（硬预算、无 oversize prefill，另需 paged-kv-cache），详见 [迭代级组批与调度策略](docs/architecture/iteration-scheduling.md)。
+`--compare-feature ARG VALUE1 VALUE2` 中 ARG 为任一 EngineConfig 参数名（去掉 `--`），两个取值分别与其余参数合成两个 EngineConfig 后对照；若两个取值在当前参数下合成相同配置（如 dense-kv-cache 下对比 `kv-block-size`）会直接报错。`--max-new-tokens` 可传 1 个值（所有请求共用）或与 prompts 数量一致的逐请求预算。只要 `--batching-method` 或 `--compare-feature` 中出现 continuous-batching，所有 fixed/continuous 结果统一由 `run_scheduler` 产出（受 `--max-running-requests` 约束），并额外输出 Makespan、排队/TTFT/ITL 分位数与 Cache 管理耗时占比（同样支持 `--profile` 与 `--tensorboard-dir`）。`--batching-policy token-budget --token-budget N` 以 padded prompt token 数限制单次 Prefill 规模并启用 decode protection（仅支持 continuous-batching，且 `N` 不小于并发上限），`--batching-policy chunked-prefill --token-budget N` 在此基础上把长 Prompt 切成 chunk（硬预算、无 oversize prefill，另需 paged-kv-cache），详见 [迭代级组批与调度策略](docs/architecture/iteration-scheduling.md)。
 
 输出包含生成 Token IDs、生成文本、Prefill 延迟、平均 Decode 延迟、P50/P95 步延迟、Prefill 后已分配显存、峰值显存与最终 KV Cache 数据量；在 `--compare-feature` 模式下自动给出两组生成的逐 Token 一致性校验及加速比分析。
 

@@ -355,14 +355,12 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
                 "workload_id": "length_ratio_2048",
                 "caching_method": "dense-kv-cache",
                 "batching_method": "continuous-batching",
-                "flags": [],
                 "max_running_requests": 8,
             },
             "candidate_key": {
                 "workload_id": "length_ratio_2048",
                 "caching_method": "paged-kv-cache",
                 "batching_method": "continuous-batching",
-                "flags": [],
                 "max_running_requests": 8,
                 "block_size": 16,
                 "num_blocks": 100,
@@ -456,6 +454,9 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
         ("num_prefill_chunks", 9.0),
         ("max_prefill_step_tokens", 256.0),
         ("max_prefill_step_ms", 31.5),
+        ("mean_decode_step_ms", 8.2),
+        ("host_submit_ms", 19.4),
+        ("mean_decode_host_submit_ms", 0.25),
     ):
         schedule[key] = {"median": value, "mean": value}
     schedule["itl_ms_max"] = {"median": 120.0, "mean": 120.0}
@@ -470,8 +471,18 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert rec_current.cases[0].schedule.max_consecutive_prefill_steps is not None
     assert rec_legacy.cases[0].schedule.max_prefill_step_ms is None
     assert rec_current.cases[0].schedule.max_prefill_step_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_decode_step_ms is None
+    assert rec_current.cases[0].schedule.mean_decode_step_ms is not None
+    assert rec_legacy.cases[0].schedule.host_submit_ms is None
+    assert rec_current.cases[0].schedule.host_submit_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_decode_host_submit_ms is None
+    assert rec_current.cases[0].schedule.mean_decode_host_submit_ms is not None
 
     wide_df = records_to_wide_df([rec_legacy, rec_current])
+    assert wide_df["host_submit_ms.median"].isna().iloc[0]
+    assert wide_df["host_submit_ms.median"].iloc[1] == pytest.approx(19.4)
+    assert wide_df["mean_decode_host_submit_ms.median"].isna().iloc[0]
+    assert wide_df["mean_decode_host_submit_ms.median"].iloc[1] == pytest.approx(0.25)
     assert wide_df["prefill_ms_p50.median"].isna().iloc[0]
     assert wide_df["prefill_ms_p50.median"].iloc[1] == pytest.approx(18.0)
     assert wide_df["max_consecutive_prefill_steps.median"].isna().iloc[0]

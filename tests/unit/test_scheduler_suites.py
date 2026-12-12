@@ -391,6 +391,9 @@ def test_compute_comparisons():
             num_prefill_chunks=dist(8.0),
             max_prefill_step_tokens=dist(512.0),
             max_prefill_step_ms=dist(20.0),
+            mean_decode_step_ms=dist(5.0),
+            host_submit_ms=dist(32.0),
+            mean_decode_host_submit_ms=dist(0.3),
             num_computed_prompt_tokens=dist(1024.0),
         )
         key = CaseKey(
@@ -559,7 +562,6 @@ def test_format_table_abbreviations():
             caching_method=cfg.kv_cache_config.kind,
             batching_method=cfg.batching_method,
             max_running_requests=16,
-            flags=cfg.flags,
         ).abbreviated_engine_config
 
     assert wid_abbr("variable_output_length") == "var_out_len"

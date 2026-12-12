@@ -3,10 +3,9 @@
 import pytest
 import torch
 
-from mini_infra.model import PastKeyValue
+from mini_infra.model.legacy import PastKeyValue
 from mini_infra.verification.smoke import build_tiny_model, dense_eager_forward
-from mini_infra.worker.base_runner import _left_pad_sequences
-from mini_infra.worker.legacy import DenseSlotCache
+from mini_infra.worker.legacy import DenseSlotCache, left_pad_sequences
 from mini_infra.worker.legacy.slot_runner import _prepare_decode_inputs
 
 CPU = torch.device("cpu")
@@ -19,7 +18,7 @@ def model():
 
 def prefill(model, prompts: list[list[int]]) -> list[PastKeyValue]:
     """对一批 Prompt 做左 Padding Prefill，返回逐层键值。"""
-    input_ids, attention_mask, position_ids, _ = _left_pad_sequences(prompts, 0, CPU)
+    input_ids, attention_mask, position_ids, _ = left_pad_sequences(prompts, 0, CPU)
     with torch.inference_mode():
         _, present = dense_eager_forward(
             model,

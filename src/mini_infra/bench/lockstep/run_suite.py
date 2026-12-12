@@ -12,7 +12,7 @@ from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.lockstep.results import LockstepCaseResult
 from mini_infra.bench.lockstep.run_case import run_case
 from mini_infra.bench.suite import BenchmarkSuite
-from mini_infra.profiling import TensorBoardOptions
+from mini_infra.profiling import ProfilerConfig
 
 
 def run_suite(
@@ -24,7 +24,7 @@ def run_suite(
     cost: ModelCostProfile | None = None,
     peaks: HardwarePeakSpecs | None = None,
     profiling_mode: ProfilingMode | None = None,
-    tensorboard_options: TensorBoardOptions | None = None,
+    profiler_config: ProfilerConfig | None = None,
     on_case_progress: Callable[[int, int, BenchmarkCase], None] | None = None,
     on_case_result: Callable[[LockstepCaseResult], None] | None = None,
 ) -> list[LockstepCaseResult]:
@@ -48,7 +48,7 @@ def run_suite(
                 cost=cost,
                 peaks=peaks,
                 profiling_mode=profiling_mode,
-                tensorboard_options=tensorboard_options,
+                profiler_config=profiler_config,
             )
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()

@@ -1,0 +1,209 @@
+"""CUDA Graph Runner 级双路同步步进比对器（PairwisePagedRunner）。
+
+供 compare_cuda_graph.py（真实权重 CLI 验证）与 tests/gpu/parity/test_cuda_graph_parity.py
+（tiny 模型全场景回归）共用：共享同一份 KVCacheManager 块分配，同步驱动关闭 / 开启 cuda-graph 的
+两个 PagedRunner，收集每步 Decode Logits 误差，并在终态直接整池比对双侧 physical block pool
+（排除 padded decode 伪序列独占的 null block slot 0）与未使用 batch slot 隔离性。
+"""
+
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
+
+import torch
+
+from mini_infra.core import KVCacheManager
+from mini_infra.model import AttentionBackendKind
+from mini_infra.verification.numerics import are_tensors_finite, logits_abs_error
+from mini_infra.worker import CUDAGraphCaptureProfile, PagedRunner, SeqInput
+
+
+class KVAndIsolationReport(NamedTuple):
+    """PairwisePagedRunner 终态 KV 精度、padding row 截断与显存/batch slot 隔离检查汇总。"""
+
+    is_kv_finite: bool
+    max_kv_error: float
+    is_pool_isolated: bool
+    is_padding_rows_trimmed: bool
+    is_inactive_batch_slots_isolated: bool
+
+
+class PairwisePagedRunner:
+    """共享 KVCacheManager 块分配的双 PagedRunner（关闭 vs 开启 cuda-graph）同步步进比对器。"""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        *,
+        block_size: int,
+        num_blocks: int,
+        max_blocks_per_req: int,
+        max_num_reqs: int,
+        max_num_tokens: int,
+        attention_backend: AttentionBackendKind,
+    ) -> None:
+        self.block_size = block_size
+        self.max_num_reqs = max_num_reqs
+        self.manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
+        self.baseline_runner = PagedRunner(
+            model,
+            block_size=block_size,
+            attention_backend=attention_backend,
+            is_cudagraph_enabled=False,
+        )
+        self.graph_runner = PagedRunner(
+            model,
+            block_size=block_size,
+            attention_backend=attention_backend,
+            is_cudagraph_enabled=True,
+        )
+        for runner in (self.baseline_runner, self.graph_runner):
+            runner.initialize_input_batch(
+                max_blocks_per_req,
+                max_num_reqs=max_num_reqs,
+                max_num_tokens=max_num_tokens,
+            )
+            runner.initialize_kv_cache(num_blocks)
+
+        self.history_by_batch_slot: dict[int, list[int]] = {}
+        self._ever_used_batch_slots: set[int] = set()
+
+        self.is_tokens_matched = True
+        self.is_logits_finite = True
+        self.is_padding_rows_trimmed = True
+        self.decode_step_logit_errors: list[float] = []
+
+    def capture(self) -> CUDAGraphCaptureProfile:
+        """录制开启 cuda-graph 一侧的整步 Decode 图并返回录制剖析。"""
+        return self.graph_runner.capture_model()
+
+    def prefill(
+        self, prompts_by_batch_slot: Mapping[int, Sequence[int]]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """执行纯 Prefill 步，返回 (baseline_logits, graph_logits)。"""
+        return self.step(prefills=prompts_by_batch_slot)
+
+    def decode(
+        self, batch_slots: Sequence[int], *, retired_batch_slots: Sequence[int] = ()
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """执行纯 Decode 步（可同时回收已退场 batch slot），返回 (baseline_logits, graph_logits)。"""
+        return self.step(
+            decode_batch_slots=batch_slots, retired_batch_slots=retired_batch_slots
+        )
+
+    def step(
+        self,
+        *,
+        prefills: Mapping[int, Sequence[int]] | None = None,
+        decode_batch_slots: Sequence[int] = (),
+        retired_batch_slots: Sequence[int] = (),
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """执行单步（Decode 在前、Prefill 在后），以 baseline Token 做 teacher forcing 并返回双侧 Logits。"""
+        for batch_slot_idx in retired_batch_slots:
+            self.manager.free(batch_slot_idx)
+            del self.history_by_batch_slot[batch_slot_idx]
+        prefill_map = prefills or {}
+
+        seq_inputs: list[SeqInput] = []
+        new_blocks: list[tuple[int, tuple[int, ...]]] = []
+        for batch_slot_idx in decode_batch_slots:
+            history = self.history_by_batch_slot[batch_slot_idx]
+            allocated = self.manager.allocate_slots(batch_slot_idx, 1)
+            assert allocated is not None
+            if allocated:
+                new_blocks.append((batch_slot_idx, allocated))
+            seq_inputs.append(SeqInput(batch_slot_idx, (history[-1],), len(history) - 1))
+        for batch_slot_idx, prompt in prefill_map.items():
+            tokens = list(prompt)
+            self._ever_used_batch_slots.add(batch_slot_idx)
+            self.history_by_batch_slot[batch_slot_idx] = tokens
+            allocated = self.manager.allocate_slots(batch_slot_idx, len(tokens))
+            assert allocated is not None
+            new_blocks.append((batch_slot_idx, allocated))
+            seq_inputs.append(SeqInput(batch_slot_idx, tokens, 0))
+
+        baseline_out = self.baseline_runner.execute_model(
+            seq_inputs,
+            new_blocks_by_slot=new_blocks,
+            retired_batch_slots=retired_batch_slots,
+            should_capture_logits=True,
+        )
+        graph_out = self.graph_runner.execute_model(
+            seq_inputs,
+            new_blocks_by_slot=new_blocks,
+            retired_batch_slots=retired_batch_slots,
+            should_capture_logits=True,
+        )
+        assert baseline_out.captured_logits is not None
+        assert graph_out.captured_logits is not None
+
+        has_expected_output_rows = len(graph_out.next_tokens) == len(
+            seq_inputs
+        ) and graph_out.captured_logits.shape[0] == len(seq_inputs)
+        self.is_padding_rows_trimmed &= has_expected_output_rows
+        self.is_tokens_matched &= baseline_out.next_tokens == graph_out.next_tokens
+        self.is_logits_finite &= are_tensors_finite(
+            (baseline_out.captured_logits, graph_out.captured_logits)
+        )
+        is_pure_decode = not prefill_map and bool(decode_batch_slots)
+        if is_pure_decode:
+            decode_logit_error = logits_abs_error(
+                baseline_out.captured_logits, graph_out.captured_logits
+            )[0]
+            self.decode_step_logit_errors.append(decode_logit_error)
+
+        # 用 baseline 采样出的 Token 推进历史（teacher forcing），保证双侧输入逐步对齐。
+        for seq_input, token in zip(seq_inputs, baseline_out.next_tokens):
+            self.history_by_batch_slot[seq_input.batch_slot_idx].append(token)
+        return baseline_out.captured_logits, graph_out.captured_logits
+
+    def _are_never_used_batch_slots_zero(self) -> bool:
+        """校验全程未被分配过的 batch slot 在常驻块表 GPU 缓冲中保持全零。"""
+        never_used_batch_slots = [
+            batch_slot_idx
+            for batch_slot_idx in range(self.max_num_reqs)
+            if batch_slot_idx not in self._ever_used_batch_slots
+        ]
+        if not never_used_batch_slots:
+            return True
+        slot_tables_gpu = self.graph_runner.input_batch._slot_block_tables.gpu
+        return not bool(slot_tables_gpu[never_used_batch_slots].any().item())
+
+    def check_kv_and_isolation(self) -> KVAndIsolationReport:
+        """直接整池比对双侧 physical block pool（排除 padded decode 伪序列独占的 slot 0）。
+
+        因双侧共享同一 KVCacheManager 且输入完全同构，展平后 [1:] 同时覆盖活跃 Prompt/Decode、
+        退场复用块尾部、未分配块、活跃末块未写尾部及 null block 其余偏移（1..block_size-1）。
+        """
+        baseline_pools = self.baseline_runner._require_block_cache().kv_pools
+        graph_pools = self.graph_runner._require_block_cache().kv_pools
+        is_kv_finite = True
+        max_kv_error = 0.0
+        is_pool_isolated = True
+        for ref_layer, cand_layer in zip(baseline_pools, graph_pools):
+            for ref_pool, cand_pool in zip(ref_layer, cand_layer):
+                # 整池含 slot 0 均须有限，防止 padded decode 伪序列向 null block 写入 NaN/Inf。
+                if not bool(torch.isfinite(cand_pool).all().item()):
+                    is_kv_finite = False
+                num_kv_heads, head_dim = ref_pool.shape[2], ref_pool.shape[3]
+                # [num_blocks * block_size - 1, H_kv, D]：跳过 slot 0（block 0, offset 0）
+                ref_slots = ref_pool.view(-1, num_kv_heads, head_dim)[1:]
+                cand_slots = cand_pool.view(-1, num_kv_heads, head_dim)[1:]
+                # baseline 未写过的空白物理 slot 在 graph 侧也必须严格保持全零（低精度下同样硬校验）。
+                unwritten_slots = ~ref_slots.any(dim=(1, 2))
+                if bool(cand_slots[unwritten_slots].any().item()):
+                    is_pool_isolated = False
+                slot_error = (ref_slots.float() - cand_slots.float()).abs().max().item()
+                max_kv_error = max(max_kv_error, slot_error)
+        return KVAndIsolationReport(
+            is_kv_finite=is_kv_finite,
+            max_kv_error=max_kv_error,
+            is_pool_isolated=is_pool_isolated,
+            is_padding_rows_trimmed=self.is_padding_rows_trimmed,
+            is_inactive_batch_slots_isolated=self._are_never_used_batch_slots_zero(),
+        )
+
+
+__all__ = [
+    "KVAndIsolationReport",
+    "PairwisePagedRunner",
+]

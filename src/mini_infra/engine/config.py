@@ -1,7 +1,6 @@
-"""引擎集中式运行配置（EngineConfig）与特性标志（FeatureFlag）定义。"""
+"""引擎集中式运行配置（EngineConfig）定义。"""
 
 from dataclasses import dataclass, replace
-from enum import Enum
 
 from mini_infra.core.types import (
     BatchingMethod,
@@ -18,52 +17,25 @@ from mini_infra.core.types import (
 from mini_infra.model.attention import AttentionBackendKind
 
 
-class FeatureFlag(str, Enum):
-    """支持的所有布尔型特性标志（Feature Flag）；每个成员对应一个可独立开启/关闭（enable/disable）的二值特性。
-
-    当前尚无布尔型特性，仅保留 PLACEHOLDER 占位成员，供后续新增特性标志时沿用 EngineConfig.flags 通路。
-    """
-
-    PLACEHOLDER = "placeholder"
-
-    @classmethod
-    def from_str(cls, value: "str | FeatureFlag") -> "FeatureFlag":
-        if isinstance(value, cls):
-            return value
-        try:
-            return cls(value)
-        except ValueError as err:
-            raise ValueError(
-                f"未知特性标志: {value}，可选特性: {[m.value for m in cls]}"
-            ) from err
-
-    def __str__(self) -> str:
-        return self.value
-
-
 @dataclass(frozen=True)
 class EngineConfig:
-    """引擎集中式运行配置：聚合 KV Cache 配置、批处理策略、特性标志与调度器配置。
+    """引擎集中式运行配置：聚合 KV Cache 配置、批处理策略、调度器配置、attention backend 与 CUDA Graph 开关。
 
     - kv_cache_config: 互斥的 KV Cache 配置（NoCacheConfig / DenseCacheConfig / PagedCacheConfig）。
     - batching_method: 互斥的宏观批处理策略（BatchingMethod.NONE / FIXED / CONTINUOUS）。
-    - flags: 正交的布尔型功能开关集合。
     - scheduler_config: 迭代级调度器配置（承载 max_running_requests 与 batching_policy；
       TODO 后续可扩展聚合 queue_policy 与 preemption_mode）。
     - attention_backend: attention 核心计算后端（eager / flash）；
       与 KV Cache、批处理、调度维度正交，由 worker 层 Runner 解析为 attn_backend 实例。
+    - is_cudagraph_enabled: 是否启用整步 Decode CUDA Graph（引擎初始化时按 cudagraph batch size 录制，
+      运行期 uniform decode 步补齐重放，Prefill / MIXED 步保持 eager；仅支持 paged-kv-cache 且需 CUDA）。
     """
 
     kv_cache_config: KVCacheConfig = NoCacheConfig()
     batching_method: BatchingMethod = BatchingMethod.NONE
-    flags: frozenset[FeatureFlag] = frozenset()
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
-
-    def with_flag(self, flag: FeatureFlag, enabled: bool = True) -> "EngineConfig":
-        """返回指定 FeatureFlag 状态修改后的新 EngineConfig 实例。"""
-        new_flags = (self.flags | {flag}) if enabled else (self.flags - {flag})
-        return replace(self, flags=new_flags)
+    is_cudagraph_enabled: bool = False
 
     def with_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> "EngineConfig":
         """返回指定 kv_cache_config 修改后的新 EngineConfig 实例。"""
@@ -101,6 +73,10 @@ class EngineConfig:
         """返回指定 attention_backend 修改后的新 EngineConfig 实例。"""
         return replace(self, attention_backend=attention_backend)
 
+    def with_cudagraph(self, is_enabled: bool = True) -> "EngineConfig":
+        """返回指定 is_cudagraph_enabled 修改后的新 EngineConfig 实例。"""
+        return replace(self, is_cudagraph_enabled=is_enabled)
+
     @property
     def has_kv_cache(self) -> bool:
         """是否使用任一 KV Cache 实现（Dense 或 Paged）。"""
@@ -111,10 +87,7 @@ class EngineConfig:
         return self.batching_method != BatchingMethod.NONE
 
     def __str__(self) -> str:
-        parts = [
-            *sorted(flag.value for flag in self.flags),
-            str(self.kv_cache_config),
-        ]
+        parts = [str(self.kv_cache_config)]
         if self.batching_method != BatchingMethod.NONE:
             parts.append(self.batching_method.value)
         if self.scheduler_config.max_running_requests is not None:
@@ -125,6 +98,9 @@ class EngineConfig:
         # 默认 eager 不输出，保证历史 Record 的 engine_config 标识不变
         if self.attention_backend != "eager":
             parts.append(f"{self.attention_backend}-attention")
+        # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
+        if self.is_cudagraph_enabled:
+            parts.append("cuda-graph")
         return "+".join(parts)
 
 
@@ -175,12 +151,17 @@ def validate_engine_config(config: EngineConfig) -> None:
         raise ValueError(
             f"{policy_kind} 组批策略仅支持 paged-kv-cache（chunk 的历史 K/V 取自 physical block pool）"
         )
+    if config.is_cudagraph_enabled and not isinstance(
+        config.kv_cache_config, PagedCacheConfig
+    ):
+        raise ValueError(
+            "cuda-graph 仅支持 paged-kv-cache（依赖 InputBatch 固定基址静态输入缓冲）"
+        )
     _validate_scheduler_config(config.scheduler_config, config.batching_method)
 
 
 __all__ = [
     "BatchingMethod",
     "EngineConfig",
-    "FeatureFlag",
     "validate_engine_config",
 ]

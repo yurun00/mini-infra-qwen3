@@ -5,7 +5,7 @@ from typing import Any
 
 from mini_infra.core.types import LogitsCaptureMode
 from mini_infra.inputs import PromptInput
-from mini_infra.profiling import TensorBoardOptions
+from mini_infra.profiling import ProfilerConfig
 
 
 @dataclass(frozen=True)
@@ -16,9 +16,7 @@ class GenerationOptions:
     stop_on_eos: bool = True
     pad_token_id: int = 0
     logits_capture: LogitsCaptureMode = "none"
-    profile: bool = False
-    top_kernels: int = 10
-    tensorboard_options: TensorBoardOptions | None = None
+    profiler_config: ProfilerConfig | None = None
     tokenizer: Any | None = None
 
 

@@ -316,7 +316,7 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
 
     # 3. 空闲块被占用后不可入场，运行队列为空时空闲返回 None
     manager_3 = KVCacheManager(block_size=4, num_blocks=4)
-    assert manager_3.allocate_slots(99, 12)
+    assert manager_3.allocate_slots(99, 12) is not None
     scheduler_3 = IterationScheduler(
         SchedulerConfig(max_running_requests=8, batching_policy=PrefillFirstConfig()),
         CONTINUOUS,
@@ -727,7 +727,9 @@ def test_chunked_prefill_chunk_allocation_failure_fails_loudly():
         scheduler, 0.0
     )  # 请求 0 [0, 4) 写满（1 块）；请求 1 (8 Token, 2 块) 受预留约束 3-0 >= 2 入场
     assert chunk_ranges(first) == [(0, 0, 2), (1, 0, 2)]
-    assert manager.allocate_slots(99, 4)  # 外部占走剩余的块，模拟 Decode 增长吞掉预留
+    assert (
+        manager.allocate_slots(99, 4) is not None
+    )  # 外部占走剩余的块，模拟 Decode 增长吞掉预留
     assert manager.num_free_blocks == 0
     step(scheduler, 1.0)  # 请求 0 写满进入 Decode；请求 1 [2, 4) 仍在已持有的 1 块内
     with pytest.raises(RuntimeError, match="物理块已耗尽"):

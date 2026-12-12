@@ -8,6 +8,9 @@ import mini_infra.core
 import mini_infra.core.legacy
 import mini_infra.engine
 import mini_infra.engine.legacy
+import mini_infra.model
+import mini_infra.model.attention
+import mini_infra.model.legacy
 import mini_infra.worker
 import mini_infra.worker.legacy
 
@@ -100,9 +103,10 @@ def test_spine_never_imports_legacy():
 
 
 def test_main_packages_do_not_reexport_legacy_symbols():
-    """顶层包与各层主包（core / engine / worker）严禁在公开命名空间重导出 legacy 符号。"""
+    """顶层包与各层主包（model / core / engine / worker）严禁在公开命名空间重导出 legacy 符号。"""
     legacy_symbols = (
-        set(mini_infra.core.legacy.__all__)
+        set(mini_infra.model.legacy.__all__)
+        | set(mini_infra.core.legacy.__all__)
         | set(mini_infra.worker.legacy.__all__)
         | set(mini_infra.engine.legacy.__all__)
     )
@@ -110,6 +114,8 @@ def test_main_packages_do_not_reexport_legacy_symbols():
 
     main_packages = (
         mini_infra,
+        mini_infra.model,
+        mini_infra.model.attention,
         mini_infra.core,
         mini_infra.engine,
         mini_infra.worker,
@@ -126,6 +132,21 @@ def test_main_packages_do_not_reexport_legacy_symbols():
 def test_legacy_subpackages_respect_five_layer_stack():
     """各层 legacy 子包内部依然必须严格遵守五层纵向单向依赖栈与纯 CPU 红线。"""
     rules: tuple[tuple[str, frozenset[str], bool], ...] = (
+        (
+            "model/legacy",
+            frozenset(
+                {
+                    "core",
+                    "worker",
+                    "engine",
+                    "entrypoints",
+                    "cli",
+                    "bench",
+                    "verification",
+                }
+            ),
+            False,
+        ),
         (
             "core/legacy",
             frozenset(
@@ -160,4 +181,20 @@ def test_legacy_subpackages_respect_five_layer_stack():
                     violations.append(f"{rel} -> {target}")
     assert not violations, "legacy 子包违反纵向分层依赖约束:\n  " + "\n  ".join(
         violations
+    )
+
+
+def test_dense_wrapper_shares_backbone_parameters_zero_copy():
+    """DenseQwen3ForCausalLM 与主干 Qwen3ForCausalLM 100% 共享底层参数存储（零额外显存拷贝）。"""
+    from mini_infra.model.legacy import DenseQwen3ForCausalLM
+    from mini_infra.verification.smoke import build_tiny_model
+
+    backbone = build_tiny_model()
+    dense_model = DenseQwen3ForCausalLM(backbone)
+
+    backbone_ptrs = {p.data_ptr() for p in backbone.parameters()}
+    dense_ptrs = {p.data_ptr() for p in dense_model.parameters()}
+    assert backbone_ptrs == dense_ptrs
+    assert backbone.model.rotary_emb.inv_freq.data_ptr() == (
+        dense_model.model.rotary_emb.inv_freq.data_ptr()
     )

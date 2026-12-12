@@ -1,4 +1,4 @@
-"""EngineConfig 与 FeatureFlag / KVCacheConfig / BatchingMethod / SchedulerConfig 的单元测试。"""
+"""EngineConfig 与 KVCacheConfig / BatchingMethod / SchedulerConfig 的单元测试。"""
 
 import pytest
 
@@ -20,18 +20,8 @@ from mini_infra.core import (
 from mini_infra.engine.config import (
     BatchingMethod,
     EngineConfig,
-    FeatureFlag,
     validate_engine_config,
 )
-
-
-def test_feature_flag():
-    assert FeatureFlag.from_str("placeholder") == FeatureFlag.PLACEHOLDER
-    assert FeatureFlag.from_str(FeatureFlag.PLACEHOLDER) == FeatureFlag.PLACEHOLDER
-    assert str(FeatureFlag.PLACEHOLDER) == "placeholder"
-
-    with pytest.raises(ValueError, match="未知特性标志"):
-        FeatureFlag.from_str("nonexistent-feature")
 
 
 def test_kv_cache_kind_and_config_from_str():
@@ -64,7 +54,7 @@ def test_batching_method():
 
 def test_engine_config_default():
     cfg = EngineConfig()
-    assert not cfg.flags
+    assert not cfg.is_cudagraph_enabled
     assert cfg.kv_cache_config == NoCacheConfig()
     assert cfg.batching_method == BatchingMethod.NONE
     assert cfg.scheduler_config == SchedulerConfig(batching_policy=PrefillFirstConfig())
@@ -74,14 +64,13 @@ def test_engine_config_default():
     assert str(cfg) == "no-cache"
 
 
-def test_engine_config_with_flag():
-    cfg = EngineConfig().with_flag(FeatureFlag.PLACEHOLDER, True)
-    assert FeatureFlag.PLACEHOLDER in cfg.flags
-    assert str(cfg) == "placeholder+no-cache"
-
-    assert (
-        FeatureFlag.PLACEHOLDER not in cfg.with_flag(FeatureFlag.PLACEHOLDER, False).flags
-    )
+def test_engine_config_with_cudagraph():
+    base = EngineConfig(PagedCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
+    assert not base.is_cudagraph_enabled
+    enabled = base.with_cudagraph(True)
+    assert enabled.is_cudagraph_enabled
+    assert str(enabled) == "paged-kv-cache(block_size=16)+continuous-batching+cuda-graph"
+    assert enabled.with_cudagraph(False) == base
 
 
 def test_engine_config_with_kv_cache_config():
@@ -143,6 +132,14 @@ def test_validate_engine_config():
         validate_engine_config(
             EngineConfig(NoCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
         )
+    paged_cuda_graph = EngineConfig(
+        PagedCacheConfig(),
+        batching_method=BatchingMethod.CONTINUOUS,
+        is_cudagraph_enabled=True,
+    )
+    validate_engine_config(paged_cuda_graph)
+    with pytest.raises(ValueError, match="cuda-graph 仅支持 paged-kv-cache"):
+        validate_engine_config(paged_cuda_graph.with_kv_cache_config(DenseCacheConfig()))
 
 
 def test_batching_policy_kind_and_config_from_str():
@@ -216,7 +213,7 @@ def test_engine_config_with_scheduler_config():
     expected_sched = SchedulerConfig(
         max_running_requests=4, batching_policy=TokenBudgetConfig(256)
     )
-    assert budgeted.with_flag(FeatureFlag.PLACEHOLDER).scheduler_config == expected_sched
+    assert budgeted.with_cudagraph(True).scheduler_config == expected_sched
     assert (
         budgeted.with_kv_cache_config(PagedCacheConfig()).scheduler_config
         == expected_sched

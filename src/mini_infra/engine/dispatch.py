@@ -20,6 +20,7 @@ from mini_infra.engine.config import EngineConfig, validate_engine_config
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult
+from mini_infra.profiling import ProfilerConfig
 
 __all__ = ["run_scheduler"]
 
@@ -34,6 +35,7 @@ def run_scheduler(
     pad_token_id: int = 0,
     stop_on_eos: bool = True,
     should_capture_first_token_logits: bool = False,
+    profiler_config: ProfilerConfig | None = None,
 ) -> ScheduleResult:
     """校验批处理策略并按 EngineConfig 分派至主干 EngineCore 或 legacy Dense 调度循环。"""
     if not requests:
@@ -72,22 +74,25 @@ def run_scheduler(
                 f"num_blocks={num_blocks} 无法容纳单个请求所需的 {largest_request_blocks} "
                 "个物理块（另需 1 个 null block）"
             )
-        engine = EngineCore(
+        with EngineCore(
             model=model,
             num_blocks=num_blocks,
+            max_blocks_per_req=largest_request_blocks,
             max_running_requests=max_running_requests,
             paged_cache_config=kv_cache_config,
             scheduler_config=config.scheduler_config,
             batching_method=batching_method,
             pad_token_id=pad_token_id,
             attention_backend=config.attention_backend,
-        )
-        return engine.run(
-            requests,
-            eos_token_id=eos_token_id,
-            stop_on_eos=stop_on_eos,
-            should_capture_first_token_logits=should_capture_first_token_logits,
-        )
+            is_cudagraph_enabled=config.is_cudagraph_enabled,
+            profiler_config=profiler_config,
+        ) as engine:
+            return engine.run(
+                requests,
+                eos_token_id=eos_token_id,
+                stop_on_eos=stop_on_eos,
+                should_capture_first_token_logits=should_capture_first_token_logits,
+            )
 
     effective_max_running_requests = (
         1
@@ -105,4 +110,5 @@ def run_scheduler(
         attention_backend=config.attention_backend,
         stop_on_eos=stop_on_eos,
         should_capture_first_token_logits=should_capture_first_token_logits,
+        profiler_config=profiler_config,
     )

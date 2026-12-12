@@ -20,7 +20,7 @@ from mini_infra.verification.parity._common import (
     prepare_cuda_model,
 )
 from mini_infra.verification.smoke import dense_eager_forward
-from mini_infra.worker import PagedRunner, PagedSeqInput
+from mini_infra.worker import PagedRunner, SeqInput
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -52,19 +52,23 @@ def compare_paged_prompt(
     num_blocks = blocks_needed + 1  # 包含 null block 0
 
     manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
-    if not manager.allocate_slots(0, num_new_tokens=len(token_ids)):
+    prefill_blocks = manager.allocate_slots(0, num_new_tokens=len(token_ids))
+    if prefill_blocks is None:
         raise RuntimeError("分配 Prefill 物理块失败")
 
     runner = PagedRunner(model, block_size)
+    runner.initialize_input_batch(max_blocks_per_req=blocks_needed, max_num_reqs=1)
     runner.initialize_kv_cache(num_blocks)
-    prefill_inputs = runner.prepare_step_inputs(
-        [PagedSeqInput(token_ids, 0, manager.block_table(0))]
+    prefill_out = runner.execute_model(
+        [SeqInput(0, token_ids, 0)],
+        new_blocks_by_slot=[(0, prefill_blocks)],
+        should_capture_logits=True,
     )
-    paged_prefill_logits = runner.run_forward(prefill_inputs)
+    assert prefill_out.captured_logits is not None
 
     prefill_cmp = compare_logits(
-        logits[0, -1],
-        paged_prefill_logits[0],
+        logits[0, -1].cpu(),
+        prefill_out.captured_logits[0],
         step=0,
         reference_name="dense",
         candidate_name="paged",
@@ -75,14 +79,17 @@ def compare_paged_prompt(
     # 3. 逐步 Decode 比较
     for step in range(max_new_tokens - 1):
         position = len(token_ids) + step
-        # Paged 分配本步新 slot 并构造输入
-        if not manager.allocate_slots(0, num_new_tokens=1):
+        # Paged 分配本步新 slot，allocate_slots 直接返回本次新增物理块元组（未跨块为 ()）
+        delta_blocks = manager.allocate_slots(0, num_new_tokens=1)
+        if delta_blocks is None:
             raise RuntimeError(f"步骤 {step + 1} 分配 Decode 物理块失败")
 
-        decode_inputs = runner.prepare_step_inputs(
-            [PagedSeqInput((next_token,), position, manager.block_table(0))]
+        decode_out = runner.execute_model(
+            [SeqInput(0, (next_token,), position)],
+            new_blocks_by_slot=[(0, delta_blocks)] if delta_blocks else (),
+            should_capture_logits=True,
         )
-        paged_logits = runner.run_forward(decode_inputs)
+        assert decode_out.captured_logits is not None
 
         # Dense Decode（单请求无 Padding，直接传 past_key_values）
         dense_input = torch.tensor([[next_token]], dtype=torch.long, device=device)
@@ -94,8 +101,8 @@ def compare_paged_prompt(
             past_key_values=dense_cache,
         )
 
-        dense_last = dense_logits[0, -1]
-        paged_last = paged_logits[0]
+        dense_last = dense_logits[0, -1].cpu()
+        paged_last = decode_out.captured_logits[0]
 
         comparison = compare_logits(
             dense_last,

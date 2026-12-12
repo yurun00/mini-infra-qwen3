@@ -19,9 +19,10 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
 在 EngineCore（Paged 主干）与 legacy Dense 调度循环中，内置了以下细粒度阶段快照：
 1. `00_paged_before_pool_init`：模型加载完毕，尚未分配 physical block pool（基准模型权重显存）；
 2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定格点）；
-3. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；
-4. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；
-5. `snapshot_full.pickle`：全生命周期连续时间线快照。
+3. `01b_paged_cudagraph_captured`：启用 CUDA Graph 时，全部 cudagraph batch size 录制完成（观察 graph pool 显存增量）；
+4. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；
+5. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；
+6. `snapshot_full.pickle`：全生命周期连续时间线快照。
 
 ================================================================================
 三、使用方式
@@ -75,15 +76,26 @@ import torch
 class MemorySnapshotTracker:
     """分阶段 PyTorch CUDA 显存快照记录器。"""
 
-    def __init__(self, output_dir: str | Path | None = None, enabled: bool | None = None):
+    def __init__(
+        self,
+        output_dir: str | Path | None = None,
+        enabled: bool | None = None,
+        *,
+        device: torch.device | None = None,
+    ):
         env_dir = os.environ.get("MINI_INFRA_SNAPSHOT_DIR")
         target_dir = output_dir or env_dir
+        # TODO(tensor-parallel): 接入 TP 后引入 rank_idx，按 rank_{rank_idx} 隔离快照落盘目录与文件名。
         self.output_dir = Path(target_dir).expanduser().resolve() if target_dir else None
+        self.device = device
+        is_cuda_target = (
+            device.type == "cuda" if device is not None else torch.cuda.is_available()
+        )
 
         if enabled is not None:
-            self.enabled = enabled and torch.cuda.is_available()
+            self.enabled = enabled and is_cuda_target
         else:
-            self.enabled = bool(self.output_dir) and torch.cuda.is_available()
+            self.enabled = bool(self.output_dir) and is_cuda_target
 
         self._step_counter = 0
         self._stage_counts: dict[str, int] = {}
@@ -137,9 +149,14 @@ class MemorySnapshotTracker:
             if stage_count % interval != 0:
                 return 0.0, 0.0
 
-        torch.cuda.synchronize()
-        alloc_mb = torch.cuda.memory_allocated() / (1024**2)
-        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+        if self.device is not None:
+            torch.cuda.synchronize(self.device)
+            alloc_mb = torch.cuda.memory_allocated(self.device) / (1024**2)
+            peak_mb = torch.cuda.max_memory_allocated(self.device) / (1024**2)
+        else:
+            torch.cuda.synchronize()
+            alloc_mb = torch.cuda.memory_allocated() / (1024**2)
+            peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
         msg = (
             f"[Memory Snapshot] [{self._step_counter:03d}_{stage_name}] "
             f"已分配: {alloc_mb:.2f} MiB | 峰值: {peak_mb:.2f} MiB"

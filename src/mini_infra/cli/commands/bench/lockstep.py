@@ -29,7 +29,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.profiling import TensorBoardOptions
+from mini_infra.profiling import ProfilerConfig
 
 
 def _add_lockstep_case_args(
@@ -162,8 +162,8 @@ def _handle_case(args: argparse.Namespace) -> int:
         print(
             f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
         )
-    tb_options = (
-        TensorBoardOptions(log_dir=args.tensorboard_dir)
+    profiler_config = (
+        ProfilerConfig.for_trace(args.tensorboard_dir)
         if args.tensorboard_dir is not None
         else None
     )
@@ -184,7 +184,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         cost=cost,
         peaks=peaks,
         profiling_mode=args.profiling_mode,
-        tensorboard_options=tb_options,
+        profiler_config=profiler_config,
     )
     if (
         getattr(args, "scale", None) is not None

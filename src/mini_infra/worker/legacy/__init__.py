@@ -6,6 +6,7 @@ from mini_infra.worker.legacy.lockstep_runner import (
     LockstepOutput,
     LockstepRunner,
 )
+from mini_infra.worker.legacy.padding import left_pad_sequences
 from mini_infra.worker.legacy.slot_runner import (
     PrefillOutput,
     SlotDecodeOutput,
@@ -20,4 +21,5 @@ __all__ = [
     "PrefillOutput",
     "SlotDecodeOutput",
     "SlotRunner",
+    "left_pad_sequences",
 ]

@@ -8,18 +8,18 @@
 |---|---|---|
 | ③ Core（CPU） | [`core/block_manager.py`](../../src/mini_infra/core/block_manager.py) | `FreeKVCacheBlockQueue`（free block queue，FIFO 空闲队列，block 0 为 null block）、`BlockPool`（引用计数与 cached block 索引）、`KVCacheManager`（请求级 block table、按需追加 physical block、整体释放引用、prefix caching）。纯 Python，无 `torch`。 |
 | ④ Worker（GPU） | [`worker/paged_block_cache.py`](../../src/mini_infra/worker/paged_block_cache.py) | `PagedBlockCache`（逐层 physical block pool，只认 `physical_block_id` / physical slot，由 `PagedRunner.initialize_kv_cache(num_blocks)` 分配并持有）与 `PagedBlockPoolSpec`（不含张量的纯元数据规格，供 Engine 独立计量显存）。 |
-| ④ Worker（GPU） | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner(model, block_size, ...)`：经 `initialize_kv_cache(num_blocks)` 分配并持有 `PagedBlockCache`、返回纯元数据 `PagedBlockPoolSpec`；单一变长入口 `execute_model(seq_inputs: Sequence[PagedSeqInput])` 统一承接 Prefill、Chunked Prefill、Decode 及 P+D 混批，经 `prepare_step_inputs` 单次 H2D 打包 `RawAttentionMetadata`，前向前由配对 builder 构建专属 metadata 并直接消费内部 `kv_pools`。 |
-| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward_paged(input_ids, position_ids, attn_metadata, attn_backend, kv_pools, logits_indices)`：Prefill、Chunked Prefill 与 Decode 走同一条 `[1, num_tokens]` 路径，层内按 `slot_mapping` 就地写入 `PagedKVPool`，委托 `AttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head` 直接返回 `logits`。 |
+| ④ Worker（GPU） | [`worker/input_batch.py`](../../src/mini_infra/worker/input_batch.py) / [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) | `PagedRunner` 正交分离 `initialize_input_batch(max_blocks_per_req, *, max_num_reqs, max_num_tokens)` 与 `initialize_kv_cache(num_blocks)`，对外仅暴露单一执行入口 `execute_model(...)`：每步消费 `SchedulerOutput` 增量 diff（`retired_batch_slots` / `new_blocks_by_slot`）增量同步常驻槽位块表并按需在 GPU 侧 `index_select` 汇聚至静态 `block_tables_gpu`（退场、P/D 切换与稳态未跨块 Decode 均零块表 H2D 拷贝），所有输入张量切片均保持恒定 `data_ptr()` 以支撑 CUDA Graph。 |
+| ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) | `forward(input_ids, position_ids, attn_metadata, attn_backend, kv_pools, logits_indices)`：Prefill、Chunked Prefill 与 Decode 走同一条扁平 `[num_tokens]` 路径，层内按 `slot_mapping` 就地写入 `PagedKVPool`，委托 `AttentionBackend.forward` 直接消费 `kv_pool`，并按 `logits_indices` 仅对待采样位计算 `lm_head` 直接返回 `logits`。 |
 | ② Engine | [`engine/engine_core.py`](../../src/mini_infra/engine/engine_core.py) | `EngineCore`：现代主干引擎核心，直接组装 `IterationScheduler`（含 `KVCacheManager`）与 `PagedRunner`，下发 `num_blocks` 并仅持有返回的纯元数据 `PagedBlockPoolSpec` 做显存计量，运行期不经 Runner 查询池属性、不接触任何物理 KV 张量。 |
 
 ## 二、张量契约
 
 ```text
 key_pool / value_pool: [num_blocks, block_size, num_kv_heads, head_dim], model dtype, contiguous（每层一对）
-input_ids / positions: [1, num_tokens]       long   紧凑拼接的全部有效输入 Token（无 Padding Token）
+input_ids / positions: [num_tokens]          long   紧凑拼接的全部有效输入 Token（无 Padding Token）
 slot_mapping:          [num_tokens]          long   physical_block_id * block_size + offset（每个输入 Token 的写入 physical slot）
 query_start_loc:       [num_seqs + 1]        long   各请求在 num_tokens 中的前缀和 [0, q_0, q_0 + q_1, ...]
-block_tables:          [num_seqs, max_blocks] long  logical block -> physical block，右侧以 null block(0) 补齐
+block_tables:          [num_seqs, max_blocks] long  logical block -> physical block（静态 2D buffer 切片，stride(-1)==1，右侧 null block 0 补齐）
 context_lens:          [num_seqs]            long   含本步新 Token 的有效上下文长度
 logits_indices:        [num_sampled]         long   需要过 lm_head 并采样的末位 Token 索引（中间 prefill chunk 为空张量）
 ```

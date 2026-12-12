@@ -1,25 +1,43 @@
 """单元测试：算子性能剖析 (profiling) 与在 generate() 中可选启用剖析。"""
 
 from dataclasses import FrozenInstanceError, is_dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from mini_infra.bench.cases import BenchmarkCase, ProfilingMode, WorkloadProfile
 from mini_infra.bench.lockstep.run_case import run_case
-from mini_infra.core import NoCacheConfig, Request
-from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.core import (
+    DenseCacheConfig,
+    NoCacheConfig,
+    PagedCacheConfig,
+    Request,
+    SchedulerConfig,
+    make_requests,
+)
+from mini_infra.engine import BatchingMethod, EngineConfig, EngineCore
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import (
     KERNEL_CATEGORIES,
     MODULE_SCOPES,
+    NULL_PROFILER,
+    BaseProfiler,
+    CpuEvent,
+    CudaRuntimeEvent,
     KernelInfo,
+    LaunchProfile,
     MemorySnapshotTracker,
+    NullProfiler,
     OpLatencyBreakdown,
-    TensorBoardOptions,
+    ProfilerConfig,
+    TorchProfiler,
+    create_profiler,
     install_scope_hooks,
     kernel_category,
     merge_op_latency_breakdowns,
+    parse_launch_profile,
+    profile_scope,
 )
 from mini_infra.verification.smoke import build_tiny_model
 
@@ -66,7 +84,7 @@ def test_generate_without_profile():
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=False),
+        options=GenerationOptions(),
     )
     assert res.op_breakdown is None
     assert res.padded_output_tokens().shape == (1, 2)
@@ -82,14 +100,14 @@ def test_generate_with_profile():
         model,
         ids,
         max_new_tokens=3,
-        options=GenerationOptions(profile=False),
+        options=GenerationOptions(),
     )
     res_prof = generate(
         config,
         model,
         ids,
         max_new_tokens=3,
-        options=GenerationOptions(profile=True, top_kernels=5),
+        options=GenerationOptions(profiler_config=ProfilerConfig(report_top_kernels=5)),
     )
 
     # 1. 验证生成 Token 结果一致
@@ -130,7 +148,7 @@ def test_generate_profile_breakdown():
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True, top_kernels=3),
+        options=GenerationOptions(profiler_config=ProfilerConfig(report_top_kernels=3)),
     )
     breakdown = res.op_breakdown
     assert breakdown is not None
@@ -152,43 +170,72 @@ def test_generate_with_batching_and_profile():
         model,
         prompts,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True),
+        options=GenerationOptions(profiler_config=ProfilerConfig()),
     )
     assert res.op_breakdown is not None
     assert res.batch_size == 2
     assert res.padded_output_tokens().shape == (2, 2)
 
 
-def test_tensorboard_options_structure():
-    opt = TensorBoardOptions()
-    assert str(opt.log_dir) == "./log"
-    assert opt.record_shapes is True
-    assert opt.profile_memory is True
-    assert opt.with_stack is True
+def test_profiler_config_structure_and_validation():
+    default_cfg = ProfilerConfig()
+    assert default_cfg.trace_dir is None
+    assert default_cfg.delay_steps == 0
+    assert default_cfg.max_steps is None
+    assert default_cfg.record_shapes is False
+    assert default_cfg.profile_memory is False
+    assert default_cfg.with_stack is False
+    assert default_cfg.should_install_scope_hooks is True
+    assert default_cfg.report_top_kernels == 10
 
-    custom_opt = TensorBoardOptions(
-        log_dir="/tmp/test_tb", record_shapes=False, profile_memory=False
+    trace_cfg = ProfilerConfig.for_trace()
+    assert str(trace_cfg.trace_dir) == "./log"
+    assert trace_cfg.record_shapes is True
+    assert trace_cfg.profile_memory is True
+    assert trace_cfg.with_stack is True
+    assert trace_cfg.report_top_kernels == 10
+
+    custom_cfg = ProfilerConfig.for_trace(
+        "/tmp/test_tb",
+        delay_steps=2,
+        max_steps=4,
+        record_shapes=False,
+        profile_memory=False,
+        should_install_scope_hooks=False,
+        report_top_kernels=5,
     )
-    assert str(custom_opt.log_dir) == "/tmp/test_tb"
-    assert custom_opt.record_shapes is False
-    assert custom_opt.profile_memory is False
-    assert custom_opt.with_stack is True
+    assert str(custom_cfg.trace_dir) == "/tmp/test_tb"
+    assert custom_cfg.delay_steps == 2
+    assert custom_cfg.max_steps == 4
+    assert custom_cfg.record_shapes is False
+    assert custom_cfg.profile_memory is False
+    assert custom_cfg.with_stack is True
+    assert custom_cfg.should_install_scope_hooks is False
+    assert custom_cfg.report_top_kernels == 5
+    assert ProfilerConfig(report_top_kernels=None).report_top_kernels is None
+
+    with pytest.raises(ValueError, match="delay_steps"):
+        ProfilerConfig(delay_steps=-1)
+    with pytest.raises(ValueError, match="max_steps"):
+        ProfilerConfig(max_steps=0)
+    with pytest.raises(ValueError, match="report_top_kernels"):
+        ProfilerConfig(report_top_kernels=0)
 
 
-def test_profile_with_tensorboard_option(tmp_path):
+def test_profile_with_profiler_config(tmp_path):
     model = build_tiny_model()
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
-    # 1. 结构化传参：profile=True 且传入 TensorBoardOptions 对象到 generate
+    # 结构化传参：传入 ProfilerConfig 对象到 generate（为 None 时不进行剖析）
     tb_dir = tmp_path / "profiler_tb"
-    tb_opt = TensorBoardOptions(log_dir=tb_dir)
+    prof_cfg = ProfilerConfig.for_trace(tb_dir)
     res = generate(
         config,
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=True, tensorboard_options=tb_opt),
+        options=GenerationOptions(profiler_config=prof_cfg),
     )
 
     assert res.op_breakdown is not None
@@ -198,13 +245,12 @@ def test_profile_with_tensorboard_option(tmp_path):
     assert len(trace_files) >= 1
     assert trace_files[0].stat().st_size > 0
 
-    # 2. profile=False 时即使传入 tensorboard_options 也不进行剖析
     res_no_profile = generate(
         config,
         model,
         ids,
         max_new_tokens=2,
-        options=GenerationOptions(profile=False, tensorboard_options=tb_opt),
+        options=GenerationOptions(profiler_config=None),
     )
     assert res_no_profile.op_breakdown is None
 
@@ -549,3 +595,425 @@ def test_memory_snapshot_tracker_sampling_rate(monkeypatch):
 
     # 5. 不同 stage 的计数器互不影响
     assert tracker.record_stage("stage_other", dump=False, sampling_rate=3)[0] > 0
+
+
+def test_parse_launch_profile_extracts_runtime_driver_and_top_cpu_events():
+    """验证 parse_launch_profile 正确归类 CUDA Runtime/Driver API、过滤设备侧与 mi_scope 事件并汇总调用数。"""
+    fake_averages = [
+        SimpleNamespace(
+            key="cudaLaunchKernel",
+            count=1850,
+            self_cpu_time_total=9250.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cuLaunchKernel",
+            count=28,
+            self_cpu_time_total=420.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cudaGraphLaunch",
+            count=1,
+            self_cpu_time_total=15.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cudaMemcpyAsync",
+            count=4,
+            self_cpu_time_total=80.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="cudaStreamSynchronize",
+            count=2,
+            self_cpu_time_total=300.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="mi_scope::attention_block",
+            count=28,
+            self_cpu_time_total=50000.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        SimpleNamespace(
+            key="aten::mm",
+            count=112,
+            self_cpu_time_total=1200.0,
+            self_device_time_total=0.0,
+            device_type="DeviceType.CPU",
+        ),
+        # 设备侧活动事件（即使名称含 cuda/memcpy 也不得混入 Host CUDA Runtime 列表或 Top CPU）
+        SimpleNamespace(
+            key="cuda_memcpy_device_kernel",
+            count=4,
+            self_cpu_time_total=0.0,
+            self_device_time_total=200.0,
+            device_type="DeviceType.CUDA",
+        ),
+    ]
+    fake_raw_events = [
+        SimpleNamespace(device_type="DeviceType.CPU"),
+        SimpleNamespace(device_type="DeviceType.CUDA"),
+        SimpleNamespace(device_type="DeviceType.CUDA"),
+        SimpleNamespace(device_type="DeviceType.CUDA"),
+    ]
+    fake_prof = SimpleNamespace(
+        key_averages=lambda: fake_averages,
+        events=lambda: fake_raw_events,
+    )
+
+    profile = parse_launch_profile(fake_prof, top_cpu=3)
+    assert is_dataclass(profile)
+    assert isinstance(profile, LaunchProfile)
+    assert isinstance(profile.cuda_runtime_events, tuple)
+    assert isinstance(profile.top_cpu_events, tuple)
+    assert profile.raw_cuda_activity_event_count == 3
+    assert profile.kernel_launch_calls == 1878  # 1850 + 28
+    assert profile.graph_launch_calls == 1
+    assert profile.memcpy_calls == 4
+
+    runtime_names = [e.name for e in profile.cuda_runtime_events]
+    assert runtime_names == [
+        "cudaLaunchKernel",
+        "cuLaunchKernel",
+        "cudaMemcpyAsync",
+        "cudaGraphLaunch",
+    ]
+    assert profile.cuda_runtime_events[0] == CudaRuntimeEvent(
+        name="cudaLaunchKernel", calls=1850, self_cpu_ms=9.25, self_device_ms=0.0
+    )
+
+    # mi_scope::* 与 CUDA 设备事件不进入 top_cpu_events，且按 self_cpu_ms 降序截断为 3 项
+    assert [e.name for e in profile.top_cpu_events] == [
+        "cudaLaunchKernel",
+        "aten::mm",
+        "cuLaunchKernel",
+    ]
+    assert profile.top_cpu_events[1] == CpuEvent(
+        name="aten::mm", calls=112, self_cpu_ms=1.2
+    )
+
+    serialized = profile.to_dict()
+    assert serialized["kernel_launch_calls"] == 1878
+    assert serialized["graph_launch_calls"] == 1
+    assert serialized["memcpy_calls"] == 4
+    assert serialized["raw_cuda_activity_event_count"] == 3
+
+    with pytest.raises(FrozenInstanceError):
+        profile.raw_cuda_activity_event_count = 0  # type: ignore[misc]
+
+    # top_cpu=0 返回空元组
+    assert parse_launch_profile(fake_prof, top_cpu=0).top_cpu_events == ()
+
+
+def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
+    """验证 profile_scope 支持跳过 module scope hooks，并可通过 TorchProfiler.get_launch_profile() 采集事件。"""
+    model = build_tiny_model()
+    x = torch.tensor([[1, 2, 3]])
+    cpu = torch.device("cpu")
+
+    # 1. model=None：仅开 Profiler，不挂 scope hooks
+    with profile_scope(device=cpu) as profiler_no_model:
+        with torch.inference_mode():
+            model.model.embed_tokens(x)
+    launch_no_model = profiler_no_model.get_launch_profile(top_cpu=5)
+    assert launch_no_model is not None
+    assert launch_no_model.cuda_runtime_events == ()
+    assert launch_no_model.raw_cuda_activity_event_count == 0
+    assert len(launch_no_model.top_cpu_events) > 0
+    assert all(
+        not e.name.startswith("mi_scope::") for e in launch_no_model.top_cpu_events
+    )
+    assert all(
+        not e.key.startswith("mi_scope::") for e in profiler_no_model.prof.key_averages()
+    )
+
+    # 2. 传入 model 但在 ProfilerConfig 中显式关闭 should_install_scope_hooks：不得注册 mi_scope::*
+    with profile_scope(
+        model,
+        device=cpu,
+        config=ProfilerConfig(should_install_scope_hooks=False),
+    ) as profiler_no_hooks:
+        with torch.inference_mode():
+            model.model.embed_tokens(x)
+    assert all(
+        not e.key.startswith("mi_scope::") for e in profiler_no_hooks.prof.key_averages()
+    )
+
+    # 3. 默认 should_install_scope_hooks=True：保留既有模块归因能力，同时 get_launch_profile 仍自动排除 mi_scope::*
+    with profile_scope(model, device=cpu) as profiler_with_hooks:
+        with torch.inference_mode():
+            model.model.embed_tokens(x)
+    breakdown = profiler_with_hooks.get_latency_breakdown(top=5)
+    assert breakdown is not None
+    assert "embedding" in breakdown.time_share_by_module
+    launch_with_hooks = profiler_with_hooks.get_launch_profile(top_cpu=10)
+    assert launch_with_hooks is not None
+    assert all(
+        not e.name.startswith("mi_scope::") for e in launch_with_hooks.top_cpu_events
+    )
+
+
+def test_null_profiler_and_create_profiler_factory():
+    """未配置 ProfilerConfig 时返回无状态单例 NULL_PROFILER，全部操作为安全 no-op。"""
+    profiler = create_profiler(None)
+    assert profiler is NULL_PROFILER
+    assert isinstance(profiler, NullProfiler)
+    assert isinstance(profiler, BaseProfiler)
+    assert not profiler.is_active
+
+    with profiler:
+        assert not profiler.is_active
+        profiler.step()
+        assert not profiler.is_active
+    profiler.stop()
+    assert profiler.get_latency_breakdown() is None
+    assert profiler.get_launch_profile() is None
+
+
+def test_torch_profiler_step_window_state_machine():
+    """验证 TorchProfiler 三态显式状态机（IDLE -> WAITING -> ACTIVE -> IDLE）与幂等保护。"""
+    model = build_tiny_model()
+    x = torch.tensor([[1, 2, 3]])
+    profiler = create_profiler(
+        ProfilerConfig(delay_steps=2, max_steps=2),
+        device=torch.device("cpu"),
+        model=model,
+    )
+    assert isinstance(profiler, TorchProfiler)
+    # 1. IDLE 态：未调用 start() 时 step() 为 no-op，不隐式启动
+    assert not profiler.is_active
+    for _ in range(3):
+        profiler.step()
+    assert not profiler.is_active
+    assert profiler.get_latency_breakdown() is None
+
+    # 2. with profiler 显式武装：进入 WAITING（is_active=False）
+    active_by_step: list[bool] = []
+    with profiler:
+        assert not profiler.is_active
+        profiler.start()  # 幂等保护：不重置已武装状态
+        for _ in range(6):
+            active_by_step.append(profiler.is_active)
+            with torch.inference_mode():
+                model.model.embed_tokens(x)
+            profiler.step()
+    profiler.stop()  # 幂等保护
+
+    # 步 0、1 WAITING；步 2、3 ACTIVE；步 4、5 自动回到 IDLE
+    assert active_by_step == [False, False, True, True, False, False]
+    assert not profiler.is_active
+
+    breakdown = profiler.get_latency_breakdown(top=5)
+    assert breakdown is not None
+    assert breakdown.total_ms > 0
+    assert "embedding" in breakdown.time_share_by_module
+    launch = profiler.get_launch_profile(top_cpu=5)
+    assert launch is not None
+    assert len(launch.top_cpu_events) > 0
+
+    # 3. 提前在 WAITING 态退出 with：安全归位 IDLE，不误启动后端
+    waiting_only = TorchProfiler(
+        ProfilerConfig(delay_steps=3, max_steps=2),
+        device=torch.device("cpu"),
+        model=model,
+    )
+    with waiting_only:
+        assert not waiting_only.is_active
+        waiting_only.step()
+    assert not waiting_only.is_active
+    assert waiting_only.get_latency_breakdown() is None
+
+
+def test_torch_profiler_cleans_up_hooks_on_exception():
+    """with 块内抛出异常时，TorchProfiler 仍须卸除全部 scope hooks 并恢复非活跃状态。"""
+    model = build_tiny_model()
+    embed = model.model.embed_tokens
+    profiler = TorchProfiler(ProfilerConfig(), device=torch.device("cpu"), model=model)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with profiler:
+            assert profiler.is_active
+            assert len(embed._forward_pre_hooks) == 1
+            raise RuntimeError("boom")
+
+    assert not profiler.is_active
+    assert len(embed._forward_pre_hooks) == 0
+    assert len(embed._forward_hooks) == 0
+
+
+def test_install_scope_hooks_supports_custom_scope_mapping():
+    """支持通过 scope_by_class_name / scope_by_module_name 自定义归因映射。"""
+    model = build_tiny_model()
+    handles = install_scope_hooks(
+        model,
+        scope_by_class_name={},
+        scope_by_module_name={"model.embed_tokens": "custom_embed"},
+    )
+    try:
+        assert len(handles) == 2
+        with profile_scope(device=torch.device("cpu")) as profiler:
+            with torch.inference_mode():
+                model.model.embed_tokens(torch.tensor([[1, 2]]))
+        breakdown = profiler.get_latency_breakdown()
+        assert breakdown is not None
+        assert "custom_embed" in breakdown.time_share_by_module
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
+    """验证 MemorySnapshotTracker 透传显式 device，以及 EngineCore 上下文退出确定性停止快照追踪。"""
+    seen_devices: list[torch.device] = []
+    target_device = torch.device("cuda:1")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: seen_devices.append(d))
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_allocated",
+        lambda d=None: seen_devices.append(d) or 64 * 1024**2,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "max_memory_allocated",
+        lambda d=None: seen_devices.append(d) or 128 * 1024**2,
+    )
+
+    tracker = MemorySnapshotTracker(enabled=True, device=target_device)
+    assert tracker.enabled
+    alloc_mb, peak_mb = tracker.record_stage("explicit_device_stage", dump=False)
+    assert alloc_mb == 64.0
+    assert peak_mb == 128.0
+    assert seen_devices == [target_device, target_device, target_device]
+
+    # CPU 设备即使传入 enabled=True 也不会激活 CUDA 快照
+    cpu_tracker = MemorySnapshotTracker(enabled=True, device=torch.device("cpu"))
+    assert not cpu_tracker.enabled
+
+    # EngineCore 上下文退出确定性调用 snapshot_tracker.stop()
+    stop_calls: list[bool] = []
+    monkeypatch.setattr(
+        MemorySnapshotTracker, "stop", lambda self, *a, **kw: stop_calls.append(True)
+    )
+    with EngineCore(
+        model=build_tiny_model(),
+        num_blocks=8,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=8),
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        batching_method=BatchingMethod.CONTINUOUS,
+    ) as engine:
+        assert engine.snapshot_tracker.device == torch.device("cpu")
+        assert engine.profiler is NULL_PROFILER
+        assert stop_calls == []
+    assert stop_calls == [True]
+
+
+def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown():
+    """验证 EngineCore 按 delay_steps / max_steps 窗口剖析主循环，并在结束后自动停止与回填 op_breakdown。"""
+    model = build_tiny_model()
+    requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [4, 4])
+
+    # 1. 未配置 profiler_config：注入 NULL_PROFILER，op_breakdown 为 None
+    with EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        batching_method=BatchingMethod.CONTINUOUS,
+    ) as baseline_engine:
+        assert baseline_engine.profiler is NULL_PROFILER
+        baseline = baseline_engine.run(requests, stop_on_eos=False)
+    assert baseline.op_breakdown is None
+
+    # 2. delay_steps=1, max_steps=2：跳过步 0（Prefill），仅采集步 1、2（Decode），步 3 自动停止
+    active_trace: list[bool] = []
+    with EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+        batching_method=BatchingMethod.CONTINUOUS,
+        profiler_config=ProfilerConfig(delay_steps=1, max_steps=2, report_top_kernels=5),
+    ) as profiled_engine:
+        orig_execute = profiled_engine._execute_step
+
+        def _spy_execute(*args, **kwargs):
+            active_trace.append(profiled_engine.profiler.is_active)
+            return orig_execute(*args, **kwargs)
+
+        profiled_engine._execute_step = _spy_execute  # type: ignore[method-assign]
+        profiled = profiled_engine.run(requests, stop_on_eos=False)
+        assert not profiled_engine.profiler.is_active
+        launch_profile = profiled_engine.profiler.get_launch_profile(top_cpu=5)
+
+    # 共 4 步（1 Prefill + 3 Decode）：仅步 1、2 处于活跃采集窗口
+    assert active_trace == [False, True, True, False]
+    assert [s.token_ids for s in profiled.sequences] == [
+        s.token_ids for s in baseline.sequences
+    ]
+    assert profiled.op_breakdown is not None
+    assert profiled.op_breakdown.total_ms > 0
+    assert len(profiled.op_breakdown.top_kernels) <= 5
+    assert "attention_block" in profiled.op_breakdown.time_share_by_module
+    assert "mlp_block" in profiled.op_breakdown.time_share_by_module
+    assert launch_profile is not None
+    assert len(launch_profile.top_cpu_events) > 0
+
+
+@pytest.mark.parametrize(
+    "kv_cache_config",
+    [PagedCacheConfig(block_size=4), DenseCacheConfig()],
+    ids=["paged", "dense"],
+)
+def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tmp_path):
+    """验证 generate() 在 Paged / Dense continuous-batching 路径均支持 profiler_config 与 Trace 落盘。"""
+    model = build_tiny_model()
+    config = EngineConfig(
+        kv_cache_config,
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+    )
+    prompts = [[1, 2, 3, 4], [5, 6, 7]]
+
+    ref = generate(
+        config,
+        model,
+        prompts,
+        max_new_tokens=3,
+        options=GenerationOptions(stop_on_eos=False),
+    )
+    assert ref.op_breakdown is None
+
+    trace_dir = tmp_path / f"trace_{kv_cache_config.kind}"
+    prof_cfg = ProfilerConfig.for_trace(trace_dir, report_top_kernels=4)
+    res = generate(
+        config,
+        model,
+        prompts,
+        max_new_tokens=3,
+        options=GenerationOptions(
+            stop_on_eos=False,
+            profiler_config=prof_cfg,
+        ),
+    )
+    assert [s.token_ids for s in res.sequences] == [s.token_ids for s in ref.sequences]
+    assert res.op_breakdown is not None
+    assert res.op_breakdown.total_ms > 0
+    assert len(res.op_breakdown.top_kernels) <= 4
+    assert "attention_block" in res.op_breakdown.time_share_by_module
+    trace_files = list(trace_dir.glob("*.pt.trace.json"))
+    assert len(trace_files) >= 1
+    assert trace_files[0].stat().st_size > 0

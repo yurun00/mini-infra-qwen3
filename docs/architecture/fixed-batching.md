@@ -42,11 +42,11 @@ flowchart TD
 * **左填充（Left Padding）的天然优势**：
   在左侧填充占位符后，**所有请求的最后一个有效 Token 天然对齐在张量的最右边界（列索引为 $L_{\max}-1$）**。后续自回归生成时，模型仅需在最右侧统一追加新 Token，所有请求在物理张量与自注意力缓存中的生成边界完全对齐。
 
-### 2. `_left_pad_sequences` 的张量构造实现
-在 [`src/mini_infra/worker/base_runner.py`](../../src/mini_infra/worker/base_runner.py#L26) 中，提供了严谨的张量构造逻辑：
+### 2. `left_pad_sequences` 的张量构造实现
+在 [`src/mini_infra/worker/legacy/padding.py`](../../src/mini_infra/worker/legacy/padding.py) 中，提供了严谨的张量构造逻辑：
 
 ```python
-def _left_pad_sequences(token_sequences, pad_token_id, device):
+def left_pad_sequences(token_sequences, pad_token_id, device):
     # 1. 计算最大序列长度并初始化张量
     padded_prompt_length = max(prompt_lengths)
     batch_size = len(normalized)

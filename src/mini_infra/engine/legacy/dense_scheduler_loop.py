@@ -28,7 +28,11 @@ from mini_infra.device import (
 from mini_infra.engine.metrics import ScheduleEvent, summarize_schedule
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.profiling import MemorySnapshotTracker
+from mini_infra.profiling import (
+    MemorySnapshotTracker,
+    ProfilerConfig,
+    create_profiler,
+)
 from mini_infra.worker.legacy import DenseSlotCache, SlotRunner
 
 __all__ = ["run_dense_scheduler"]
@@ -47,18 +51,20 @@ def run_dense_scheduler(
     attention_backend: AttentionBackendKind = "eager",
     stop_on_eos: bool = True,
     should_capture_first_token_logits: bool = False,
+    profiler_config: ProfilerConfig | None = None,
 ) -> ScheduleResult:
     """驱动基于 DenseSlotCache + SlotRunner 的历史对照调度主循环。"""
     device = next(model.parameters()).device
     synchronize(device)
     baseline_mb = allocated_memory_mb(device)
     reset_peak_memory(device)
-    snapshot_tracker = MemorySnapshotTracker()
+    snapshot_tracker = MemorySnapshotTracker(device=device)
     snapshot_tracker.start()
 
     try:
         is_continuous = batching_method is BatchingMethod.CONTINUOUS
         runner = SlotRunner(model, pad_token_id, attention_backend)
+        profiler = create_profiler(profiler_config, device=device, model=runner.model)
         dense_slot_cache = DenseSlotCache(max_running_requests, device)
         snapshot_tracker.record_stage("01_dense_init")
 
@@ -75,137 +81,152 @@ def run_dense_scheduler(
         wall_start = time.perf_counter()
         pending_scheduler_ms = 0.0
 
-        while arrival_queue or scheduler.has_unfinished_requests:
-            sched_start = time.perf_counter()
-            scheduler.add_requests(arrival_queue.pop_arrived(clock_ms))
+        with profiler:
+            while arrival_queue or scheduler.has_unfinished_requests:
+                sched_start = time.perf_counter()
+                scheduler.add_requests(arrival_queue.pop_arrived(clock_ms))
 
-            output = scheduler.schedule(clock_ms)
-            if output is None:
-                clock_ms = arrival_queue.next_arrival_ms()
+                output = scheduler.schedule(clock_ms)
+                if output is None:
+                    clock_ms = arrival_queue.next_arrival_ms()
+                    pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
+                    continue
                 pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
-                continue
-            pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
 
-            num_active_requests = len(scheduler.running_queue)
-            if output.phase is SchedulePhase.PREFILL:
-                chunks = output.prefill_chunks
-                scheduled_requests = [c.state for c in chunks]
-                prefill_out = runner.run_prefill_step(
-                    [s.request.token_ids for s in scheduled_requests],
-                    should_capture_logits=should_capture_first_token_logits,
-                )
-                snapshot_tracker.record_stage("02_dense_prefill_forward_done")
-                batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
-                cache_lengths = [c.end for c in chunks]
-                if is_continuous:
-                    synchronize(device)
-                    cache_start = time.perf_counter()
-                    moved_bytes = dense_slot_cache.absorb_prefill(
-                        batch_slot_indices, cache_lengths, prefill_out.present_key_values
+                num_active_requests = len(scheduler.running_queue)
+                if output.phase is SchedulePhase.PREFILL:
+                    chunks = output.prefill_chunks
+                    scheduled_requests = [c.state for c in chunks]
+                    prefill_out = runner.run_prefill_step(
+                        [s.request.token_ids for s in scheduled_requests],
+                        should_capture_logits=should_capture_first_token_logits,
                     )
-                    synchronize(device)
-                    cache_ms = (time.perf_counter() - cache_start) * 1000.0
+                    snapshot_tracker.record_stage("02_dense_prefill_forward_done")
+                    batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
+                    cache_lengths = [c.end for c in chunks]
+                    if is_continuous:
+                        synchronize(device)
+                        cache_start = time.perf_counter()
+                        moved_bytes = dense_slot_cache.absorb_prefill(
+                            batch_slot_indices,
+                            cache_lengths,
+                            prefill_out.present_key_values,
+                        )
+                        synchronize(device)
+                        cache_ms = (time.perf_counter() - cache_start) * 1000.0
+                    else:
+                        dense_slot_cache.adopt_prefill(
+                            batch_slot_indices,
+                            cache_lengths,
+                            prefill_out.present_key_values,
+                        )
+                        cache_ms = 0.0
+                        moved_bytes = 0
+                    snapshot_tracker.record_stage("03_dense_prefill_absorbed")
+                    next_tokens = prefill_out.next_tokens
+                    if first_token_logits_by_request_idx is not None:
+                        assert prefill_out.last_logits is not None
+                        completed_prefill_ids = (
+                            c.state.request.request_idx for c in chunks if c.is_last
+                        )
+                        for request_idx, req_logits in zip(
+                            completed_prefill_ids, prefill_out.last_logits.unbind(0)
+                        ):
+                            first_token_logits_by_request_idx[request_idx] = req_logits
+                    model_ms = prefill_out.model_ms
+                    host_submit_ms = prefill_out.host_submit_ms
+                    del prefill_out
+                    snapshot_tracker.record_stage("04_dense_prefill_cleaned")
+                    physical_batch_size = len(scheduled_requests)
+                    live_kv_cache_bytes = dense_slot_cache.total_bytes
+                    kv_cache_pool_bytes = dense_slot_cache.total_bytes
+                    accessed_kv_cache_tokens = 0
+                    admitted_request_ids = tuple(
+                        c.state.request.request_idx for c in chunks if c.is_first
+                    )
                 else:
-                    dense_slot_cache.adopt_prefill(
-                        batch_slot_indices, cache_lengths, prefill_out.present_key_values
+                    scheduled_requests = list(output.scheduled_requests)
+                    batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
+                    last_tokens = [s.generated[-1] for s in scheduled_requests]
+                    positions = [s.cache_length for s in scheduled_requests]
+                    synchronize(device)
+                    prepare_start = time.perf_counter()
+                    input_ids, position_ids, attention_mask = (
+                        runner.prepare_decode_inputs(
+                            dense_slot_cache,
+                            running_batch_slot_indices=batch_slot_indices,
+                            last_tokens=last_tokens,
+                            positions=positions,
+                        )
                     )
-                    cache_ms = 0.0
+                    synchronize(device)
+                    prepare_ms = (time.perf_counter() - prepare_start) * 1000.0
+                    decode_out = runner.run_decode_step(
+                        input_ids, attention_mask, position_ids, dense_slot_cache
+                    )
+                    snapshot_tracker.record_stage("05_dense_decode_step", dump=False)
+                    cache_ms = prepare_ms if is_continuous else 0.0
+                    model_ms = decode_out.model_ms
+                    host_submit_ms = decode_out.host_submit_ms
+                    next_tokens = [
+                        decode_out.batch_slot_tokens[s.batch_slot_idx]
+                        for s in scheduled_requests
+                    ]
+                    physical_batch_size = dense_slot_cache.capacity
+                    live_kv_cache_bytes = dense_slot_cache.total_bytes
+                    kv_cache_pool_bytes = dense_slot_cache.total_bytes
                     moved_bytes = 0
-                snapshot_tracker.record_stage("03_dense_prefill_absorbed")
-                next_tokens = prefill_out.next_tokens
-                if first_token_logits_by_request_idx is not None:
-                    assert prefill_out.last_logits is not None
-                    completed_prefill_ids = (
-                        c.state.request.request_idx for c in chunks if c.is_last
+                    accessed_kv_cache_tokens = (
+                        dense_slot_cache.capacity * dense_slot_cache.length
                     )
-                    for request_idx, req_logits in zip(
-                        completed_prefill_ids, prefill_out.last_logits.unbind(0)
-                    ):
-                        first_token_logits_by_request_idx[request_idx] = req_logits
-                model_ms = prefill_out.model_ms
-                del prefill_out
-                snapshot_tracker.record_stage("04_dense_prefill_cleaned")
-                physical_batch_size = len(scheduled_requests)
-                live_kv_cache_bytes = dense_slot_cache.total_bytes
-                kv_cache_pool_bytes = dense_slot_cache.total_bytes
-                accessed_kv_cache_tokens = 0
-                admitted_request_ids = tuple(
-                    c.state.request.request_idx for c in chunks if c.is_first
-                )
-            else:
-                scheduled_requests = list(output.scheduled_requests)
-                batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
-                last_tokens = [s.generated[-1] for s in scheduled_requests]
-                positions = [s.cache_length for s in scheduled_requests]
-                synchronize(device)
-                prepare_start = time.perf_counter()
-                input_ids, position_ids, attention_mask = runner.prepare_decode_inputs(
-                    dense_slot_cache,
-                    running_batch_slot_indices=batch_slot_indices,
-                    last_tokens=last_tokens,
-                    positions=positions,
-                )
-                synchronize(device)
-                prepare_ms = (time.perf_counter() - prepare_start) * 1000.0
-                decode_out = runner.run_decode_step(
-                    input_ids, attention_mask, position_ids, dense_slot_cache
-                )
-                snapshot_tracker.record_stage("05_dense_decode_step", dump=False)
-                cache_ms = prepare_ms if is_continuous else 0.0
-                model_ms = decode_out.model_ms
-                next_tokens = [
-                    decode_out.batch_slot_tokens[s.batch_slot_idx]
-                    for s in scheduled_requests
-                ]
-                physical_batch_size = dense_slot_cache.capacity
-                live_kv_cache_bytes = dense_slot_cache.total_bytes
-                kv_cache_pool_bytes = dense_slot_cache.total_bytes
-                moved_bytes = 0
-                accessed_kv_cache_tokens = (
-                    dense_slot_cache.capacity * dense_slot_cache.length
-                )
-                admitted_request_ids = ()
+                    admitted_request_ids = ()
 
-            step_ms = model_ms + cache_ms
-            clock_ms += step_ms
-            update_start = time.perf_counter()
-            finished = scheduler.commit_step(
-                output, next_tokens, clock_ms, eos_token_id, stop_on_eos
-            )
-            scheduler_ms = (
-                pending_scheduler_ms + (time.perf_counter() - update_start) * 1000.0
-            )
-            pending_scheduler_ms = 0.0
-            for state in finished:
-                assert state.batch_slot_idx is not None
-                dense_slot_cache.release(state.batch_slot_idx)
-            if not scheduler.running_queue:
-                dense_slot_cache.reset()
+                profiler.step()
 
-            events.append(
-                ScheduleEvent(
-                    phase=output.phase,
-                    admitted_request_ids=admitted_request_ids,
-                    finished_request_ids=tuple(s.request.request_idx for s in finished),
-                    physical_batch_size=physical_batch_size,
-                    num_active_requests=num_active_requests,
-                    num_generated_tokens=len(next_tokens),
-                    num_scheduled_tokens=output.num_scheduled_tokens,
-                    step_ms=step_ms,
-                    model_ms=model_ms,
-                    cache_management_ms=cache_ms,
-                    scheduler_ms=scheduler_ms,
-                    live_kv_cache_bytes=live_kv_cache_bytes,
-                    kv_cache_pool_bytes=kv_cache_pool_bytes,
-                    cache_realign_moved_bytes=moved_bytes,
-                    accessed_kv_cache_tokens=accessed_kv_cache_tokens,
-                    is_oversize_prefill=output.is_oversize_prefill,
-                    num_prefill_chunks=len(output.prefill_chunks),
-                    num_prefill_tokens=output.num_prefill_tokens,
+                step_ms = model_ms + cache_ms
+                clock_ms += step_ms
+                update_start = time.perf_counter()
+                finished = scheduler.commit_step(
+                    output, next_tokens, clock_ms, eos_token_id, stop_on_eos
                 )
-            )
+                scheduler_ms = (
+                    pending_scheduler_ms + (time.perf_counter() - update_start) * 1000.0
+                )
+                pending_scheduler_ms = 0.0
+                for state in finished:
+                    assert state.batch_slot_idx is not None
+                    dense_slot_cache.release(state.batch_slot_idx)
+                if not scheduler.running_queue:
+                    dense_slot_cache.reset()
 
-        synchronize(device)
+                events.append(
+                    ScheduleEvent(
+                        phase=output.phase,
+                        admitted_request_ids=admitted_request_ids,
+                        finished_request_ids=tuple(
+                            s.request.request_idx for s in finished
+                        ),
+                        physical_batch_size=physical_batch_size,
+                        num_active_requests=num_active_requests,
+                        num_generated_tokens=len(next_tokens),
+                        num_scheduled_tokens=output.num_scheduled_tokens,
+                        step_ms=step_ms,
+                        model_ms=model_ms,
+                        cache_management_ms=cache_ms,
+                        scheduler_ms=scheduler_ms,
+                        live_kv_cache_bytes=live_kv_cache_bytes,
+                        kv_cache_pool_bytes=kv_cache_pool_bytes,
+                        cache_realign_moved_bytes=moved_bytes,
+                        accessed_kv_cache_tokens=accessed_kv_cache_tokens,
+                        is_oversize_prefill=output.is_oversize_prefill,
+                        num_prefill_chunks=len(output.prefill_chunks),
+                        num_prefill_tokens=output.num_prefill_tokens,
+                        host_submit_ms=host_submit_ms,
+                    )
+                )
+
+            synchronize(device)
+
         e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
         first_token_logits = (
             tuple(
@@ -227,6 +248,7 @@ def run_dense_scheduler(
             is_cuda=device.type == "cuda",
             kv_cache_config=DenseCacheConfig(),
             paged_cache_profile=None,
+            op_breakdown=profiler.get_latency_breakdown(),
             first_token_logits=first_token_logits,
         )
     finally:
