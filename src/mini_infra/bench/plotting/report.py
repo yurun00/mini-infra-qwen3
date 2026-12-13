@@ -345,6 +345,11 @@ def _resolve_scheduler_roadmap(
     engine_cfg_lower = sched_case.engine_config.lower()
     feature_lower = (target_rec.release_feature or "").lower()
 
+    has_cuda_graph = (
+        "cuda-graph" in engine_cfg_lower
+        or "cuda graph" in feature_lower
+        or sched_case.cudagraph_capture_profile is not None
+    )
     has_ragged_batch = "ragged-batch" in engine_cfg_lower or "ragged" in feature_lower
     has_varlen_attention = "varlen" in feature_lower
     has_flash_attention = "flash-attention" in engine_cfg_lower
@@ -353,6 +358,12 @@ def _resolve_scheduler_roadmap(
     )
     is_paged = "paged" in engine_cfg_lower or "paged" in feature_lower
 
+    if has_cuda_graph:
+        return (
+            "引入 **Piecewise CUDA Graph（分段捕获 Prefill / MIXED 步非 Attention 算子）**、"
+            "**异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）** 与 "
+            "**Tensor Parallelism / 算子融合**，进一步压低混批步发射底噪并扩展单卡吞吐上限。"
+        )
     if has_ragged_batch:
         return (
             "引入 **CUDA Graph（捕获 Decode 与分桶 MIXED 步以消除主机侧 Kernel Launch 墙）**、"

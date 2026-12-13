@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: eager-vs-cuda-graph-decode-scaling
+description: >-
+  整步 Decode CUDA Graph 跨并发容量与上下文长度受控扫描主实验：相同 paged-kv-cache(block_size=16)、
+  flash attention backend、continuous-batching
+  与 max_running_requests=8 下，扫描请求并发数（1 / 2 / 4 / 8，均精确命中 cudagraph batch size 零 Padding）×
+  上下文长度（128 / 512 / 2048，固定生成 33 Token = 1 Prefill + 32 Decode），奇偶交替对比 eager 与 cuda-graph：
+  量化 Decode 单步耗时（mean_decode_step_ms）与 Host 提交开销（mean_decode_host_submit_ms）随计算负载加重时的
+  加速比递减规律，同时以 prefill_ms_p50（~1.0x）vs makespan_ms 直观呈现 Prefill 未入图对端到端加速的稀释效应。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [cuda_graph]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 8
+    batching_policy: prefill-first
+  attention_backend: flash
+  cuda_graph: false
+sweep:
+  system:
+    cuda_graph: [false, true]
+  workload:
+    count: [1, 2, 4, 8]
+    prompt_len: [128, 512, 2048]
+workload:
+  vars:
+    count: 1
+    prompt_len: 128
+    output_len: 33  # 1 Prefill + 32 Decode 步
+  id: b${count}_p${prompt_len}_o${output_len}
+  count: "${count}"
+  prompt_len: "${prompt_len}"
+  output_len: "${output_len}"
+comparison:
+  group_by: [workload_id]
+  baseline: {cuda_graph: false}
+  metrics:
+    - {path: schedule_metrics.mean_decode_step_ms, kind: speedup, name: decode-step}
+    - {path: schedule_metrics.mean_decode_host_submit_ms, kind: reduction, name: decode-host-submit}
+    - {path: schedule_metrics.itl_ms_p50, kind: speedup, name: ITL-p50}
+    - {path: schedule_metrics.prefill_ms_p50, kind: speedup, name: prefill-p50}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: memory.peak_allocated_mb, kind: reduction, name: peak-mem}
+checks:
+  - {min_output_len: 2}

@@ -449,6 +449,7 @@ class SystemSpec(_Strict):
     caching_spec: CachingSpec = DenseCacheSpec()
     scheduler_spec: SchedulerSpec = SchedulerSpec()
     attention_backend: AttentionBackendKind = "eager"
+    cuda_graph: Annotated[bool, Field(strict=True)] = False
 
     @property
     def default_engine_config(self) -> EngineConfig:
@@ -458,6 +459,7 @@ class SystemSpec(_Strict):
             batching_method=self.batching_method,
             scheduler_config=self.scheduler_spec.scheduler_config,
             attention_backend=self.attention_backend,
+            is_cudagraph_enabled=self.cuda_graph,
         )
 
 

@@ -70,6 +70,8 @@ class ReleaseSpec(_Strict):
         if isinstance(self.system.engine_mode, LockstepEngineSpec):
             if isinstance(self.system.caching_spec, PagedCacheSpec):
                 raise ValueError("lockstep release 不支持 paged-kv-cache")
+            if self.system.cuda_graph:
+                raise ValueError("lockstep release 不支持 cuda_graph")
             if self.system.scheduler_spec.max_running_requests is not None:
                 raise ValueError("lockstep release 不支持 max_running_requests")
             policy = self.system.scheduler_spec.batching_policy
@@ -86,6 +88,10 @@ class ReleaseSpec(_Strict):
                 raise ValueError(
                     "scheduler release 必须在 system.scheduler_spec 中提供 max_running_requests"
                 )
+            if self.system.cuda_graph and not isinstance(
+                self.system.caching_spec, PagedCacheSpec
+            ):
+                raise ValueError("cuda_graph 要求 caching_spec 为 paged-kv-cache")
             policy = self.system.scheduler_spec.batching_policy
             if isinstance(policy, BudgetedBatchingPolicySpec):
                 if self.system.batching_method is not BatchingMethod.CONTINUOUS:

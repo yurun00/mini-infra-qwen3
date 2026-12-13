@@ -886,3 +886,105 @@ def test_system_spec_engine_mode_discriminated_union():
                 },
             }
         )
+
+
+def test_suite_and_release_cuda_graph_validation():
+    """验证 cuda_graph 在 SuiteSpec / ReleaseSpec / Comparison 中的合法性校验与跨字段拒绝。"""
+    from mini_infra.bench.comparison import Comparison
+    from mini_infra.bench.spec import ReleaseSpec, SuiteSpec
+    from mini_infra.bench.spec.suite.schema import ComparisonSpec
+
+    # 1. scheduler + dense-kv-cache + cuda_graph=True 被拒绝
+    with pytest.raises(
+        ValueError, match="cuda_graph 要求生效的 caching_spec 全部为 paged-kv-cache"
+    ):
+        SuiteSpec.model_validate(
+            {
+                "name": "bad-dense-cg",
+                "system": {
+                    "engine_mode": "scheduler",
+                    "batching_method": "continuous-batching",
+                    "caching_spec": "dense-kv-cache",
+                    "scheduler_spec": {"max_running_requests": 4},
+                    "cuda_graph": True,
+                },
+                "workload": {"id": "w", "count": 1, "prompt_len": 8, "output_len": 4},
+            }
+        )
+
+    # 2. scheduler + sweep.system.cuda_graph=[False, True] 混配 dense-kv-cache 被拒绝
+    with pytest.raises(
+        ValueError, match="cuda_graph 要求生效的 caching_spec 全部为 paged-kv-cache"
+    ):
+        SuiteSpec.model_validate(
+            {
+                "name": "bad-sweep-cg",
+                "system": {
+                    "engine_mode": "scheduler",
+                    "batching_method": "continuous-batching",
+                    "caching_spec": "dense-kv-cache",
+                    "scheduler_spec": {"max_running_requests": 4},
+                },
+                "sweep": {"system": {"cuda_graph": [False, True]}},
+                "workload": {"id": "w", "count": 1, "prompt_len": 8, "output_len": 4},
+            }
+        )
+
+    # 3. lockstep + cuda_graph=True 被拒绝
+    with pytest.raises(ValueError, match="lockstep suite 不支持 cuda_graph"):
+        SuiteSpec.model_validate(
+            {
+                "name": "bad-lockstep-cg",
+                "system": {
+                    "engine_mode": "lockstep",
+                    "batching_method": "fixed-batching",
+                    "cuda_graph": True,
+                },
+                "workload": {"id": "w", "count": 1, "prompt_len": 8, "output_len": 4},
+            }
+        )
+
+    # 4. ReleaseSpec 校验 lockstep 与 non-paged 均拒绝 cuda_graph=True
+    scales = {
+        s: {"seed_salt": i, "workload": {"count": 1, "prompt_len": 8, "output_len": 4}}
+        for i, s in enumerate(("small", "medium", "large"))
+    }
+    with pytest.raises(ValueError, match="lockstep release 不支持 cuda_graph"):
+        ReleaseSpec.model_validate(
+            {
+                "default_seed": 42,
+                "system": {
+                    "engine_mode": "lockstep",
+                    "batching_method": "fixed-batching",
+                    "cuda_graph": True,
+                },
+                "scales": scales,
+            }
+        )
+    with pytest.raises(
+        ValueError, match="cuda_graph 要求 caching_spec 为 paged-kv-cache"
+    ):
+        ReleaseSpec.model_validate(
+            {
+                "default_seed": 42,
+                "system": {
+                    "engine_mode": "scheduler",
+                    "batching_method": "continuous-batching",
+                    "caching_spec": "dense-kv-cache",
+                    "scheduler_spec": {"max_running_requests": 4},
+                    "cuda_graph": True,
+                },
+                "scales": scales,
+            }
+        )
+
+    # 5. Comparison baseline.cuda_graph 非布尔值被拒绝
+    bad_comp = ComparisonSpec.model_validate(
+        {
+            "metrics": [{"path": "schedule_metrics.makespan_ms", "kind": "speedup"}],
+            "group_by": ["workload_id"],
+            "baseline": {"cuda_graph": "false"},
+        }
+    )
+    with pytest.raises(ValueError, match="baseline.cuda_graph 必须是布尔值"):
+        Comparison.from_spec(bad_comp)

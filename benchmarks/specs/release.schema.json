@@ -22,7 +22,8 @@
         "prefix_caching",
         "batching_policy",
         "token_budget",
-        "attention_backend"
+        "attention_backend",
+        "cuda_graph"
       ],
       "title": "CaseDimension",
       "type": "string"
@@ -378,6 +379,11 @@
           ],
           "title": "Attention Backend",
           "type": "string"
+        },
+        "cuda_graph": {
+          "default": false,
+          "title": "Cuda Graph",
+          "type": "boolean"
         }
       },
       "required": [

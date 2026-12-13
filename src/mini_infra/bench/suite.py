@@ -87,6 +87,7 @@ class BenchmarkSuite:
                     kv_cache_config=cs.caching_spec.kv_cache_config,
                     scheduler_config=cs.scheduler_spec.scheduler_config,
                     attention_backend=cs.attention_backend,
+                    is_cudagraph_enabled=cs.is_cudagraph_enabled,
                     suite_name=loaded.spec.name,
                     engine=engine,
                 )

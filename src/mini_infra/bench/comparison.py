@@ -97,6 +97,10 @@ class Comparison:
                 baseline[dim] = raw
             elif dim is CaseDimension.ATTENTION_BACKEND:
                 baseline[dim] = parse_attention_backend_kind(str(raw))
+            elif dim is CaseDimension.CUDA_GRAPH:
+                if not isinstance(raw, bool):
+                    raise ValueError("baseline.cuda_graph 必须是布尔值")
+                baseline[dim] = raw
             else:
                 raise ValueError(f"baseline 不支持维度 {dim.value}")
         return cls(

@@ -186,6 +186,8 @@ def _build_scheduler_case_cmd(
             cmd.extend(["--block-size", str(block_size)])
         if config.kv_cache_config.is_prefix_caching_enabled:
             cmd.extend(["--prefix-caching", "enabled"])
+    if config.is_cudagraph_enabled:
+        cmd.extend(["--cuda-graph", "enabled"])
     policy = config.scheduler_config.batching_policy
     if isinstance(policy, BudgetedBatchingPolicy):
         cmd.extend(
@@ -319,6 +321,12 @@ def _add_release_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="覆盖 Attention 核心计算后端（默认: eager）",
     )
     p.add_argument(
+        "--cuda-graph",
+        choices=["disabled", "enabled"],
+        default=None,
+        help="覆盖整步 Decode CUDA Graph 开关（默认: disabled，仅 scheduler + paged-kv-cache 生效）",
+    )
+    p.add_argument(
         "--profiling-mode",
         choices=["dedicated-pass", "all-repeats", "none"],
         default=None,
@@ -377,6 +385,9 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             if raw_attn is not None
             else loaded.default_engine_config.attention_backend
         )
+        raw_cg = getattr(args, "cuda_graph", None)
+        if raw_cg == "enabled":
+            raise ValueError("lockstep 引擎不支持 --cuda-graph enabled")
         config = EngineConfig(
             kv_cache_config, batching_method=bm, attention_backend=attn_backend
         )
@@ -441,11 +452,18 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             if raw_attn is not None
             else loaded.default_engine_config.attention_backend
         )
+        raw_cg = getattr(args, "cuda_graph", None)
+        is_cudagraph_enabled = (
+            raw_cg == "enabled"
+            if raw_cg is not None
+            else loaded.default_engine_config.is_cudagraph_enabled
+        )
         target_config = EngineConfig(
             kv_cache_config,
             batching_method=bm,
             scheduler_config=scheduler_config,
             attention_backend=attn_backend,
+            is_cudagraph_enabled=is_cudagraph_enabled,
         )
         validate_engine_config(target_config)
         block_size = getattr(args, "block_size", None)

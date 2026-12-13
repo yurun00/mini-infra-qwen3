@@ -1,4 +1,4 @@
-"""统一 Profiler 生命周期抽象与 PyTorch Profiler 后端（参考 vLLM WorkerProfiler 设计）。
+"""统一 Profiler 生命周期抽象与 PyTorch Profiler 后端。
 
 用法示例
 ========
@@ -77,7 +77,7 @@ class _ProfilerState(Enum):
 
 
 class BaseProfiler(abc.ABC):
-    """Profiler 后端抽象基类：对齐 vLLM WorkerProfiler 的三态显式生命周期状态机。
+    """Profiler 后端抽象基类：定义三态显式生命周期状态机。
 
     三态流转（IDLE -> WAITING -> ACTIVE -> IDLE）：
     - IDLE（空闲）：初始态与 stop() 后状态，is_active=False，step() 为 no-op；

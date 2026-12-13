@@ -241,6 +241,10 @@ mini-infra bench scheduler case \
 **Ragged Batch（P+D 统一混批）受控对比套件（交替维度 `interleave=(batching_policy,)`）**：
 16. **`chunked-prefill-vs-ragged-batch`**：在相同 `paged-kv-cache(block_size=16)`、`flash` attention backend、`continuous-batching`、`max_running_requests=8` 与硬预算 `token_budget=256` 下，通过 `pd_co_scheduling`（4 条 256-token 持续 Decode + 错峰插入 4 条 2048-token 长 Prompt）与 `mixed_length_burst`（两波 5×64 短 Prompt + 1×2048/1536 超长 Prompt 突发到达）两类场景，奇偶交替对比 P/D 相位互斥的 `chunked-prefill` 与统一混批的 `ragged-batch` 在 `e2e_model_ms`、`makespan_ms`、`itl_ms_{p95,max}`、`ttft_ms_p95` 与吞吐上的收益。
 
+**CUDA Graph（整步 Decode 图捕获）受控对比套件（交替维度 `interleave=(cuda_graph,)`）**：
+17. **`eager-vs-cuda-graph-decode-scaling`**：在相同 `paged-kv-cache(block_size=16)`、`flash` attention backend、`continuous-batching` 与 `max_running_requests=8` 下，跨并发数（`1 / 2 / 4 / 8`，均精确命中 cudagraph batch size）× 上下文长度（`128 / 512 / 2048`，固定输出 33 Token = 1 Prefill + 32 Decode）扫描，奇偶交替对比 eager 与 `cuda-graph` 的 `mean_decode_step_ms`、`mean_decode_host_submit_ms`、`itl_ms_p50`、`prefill_ms_p50`（验证 Prefill 未入图）、`makespan_ms`（呈现 Prefill 稀释效应）、吞吐与峰值显存，并自动记录各档 `cudagraph_capture_profile`（见 [CUDA Graph](../architecture/cuda-graph.md)）。
+18. **`eager-vs-cuda-graph-serving`**：面向动态连续批处理与 Ragged Batch 混批的真实服务化场景，同时覆盖 `prefill-first` 与 `ragged-batch(token_budget=256)` 两种组批策略，在 `dynamic_padded_decode`（错峰变长到达、活跃并发穿越非桶批大小以检验 padded decode 与 batch slot 复用）与 `long_prefill_dilution`（在途 Decode 插入长 Prompt，量化 Prefill / MIXED 步保持 eager 的稀释程度）下交替对比 eager 与 `cuda-graph`。
+
 > [!NOTE]
 > 与 lockstep 一致：套件的 `warmup` / `repeats` 取自 YAML 的 `execution`，命令行 `--warmup` / `--repeats` 仅在显式传入时覆盖。
 
@@ -261,8 +265,8 @@ mini-infra bench sweep --engine scheduler \
   --tag v0.5.0 \
   --suite dense-vs-paged-block-size
 
-# 4. 自定义交替轮换维度（可选: workload_id, caching_method, batching_method, flags, max_running_requests, block_size,
-#    num_blocks, prefix_caching, batching_policy, token_budget, attention_backend）
+# 4. 自定义交替轮换维度（可选: workload_id, caching_method, batching_method, max_running_requests, block_size,
+#    num_blocks, prefix_caching, batching_policy, token_budget, attention_backend, cuda_graph）
 mini-infra bench sweep --engine scheduler \
   --tag v0.5.0 \
   --suite dense-vs-paged-block-size \

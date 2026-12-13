@@ -9,7 +9,7 @@ class ProfilerConfig:
     """统一的 PyTorch Profiler 采集配置（声明式，与引擎与脚本解耦）。
 
     trace_dir:                  可选 Trace 导出目录（为 None 时仅内存剖析、不落盘 *.pt.trace.json）
-    delay_steps:                步级模式下跳过的前置步数（默认 0，立即启动；对齐 vLLM delay_iterations）
+    delay_steps:                步级模式下跳过的前置步数（默认 0，立即启动）
     max_steps:                  步级模式下最多采集的步数（None 表示不限，直到显式 stop()）
     record_shapes:              是否记录每个算子的输入张量形状
     profile_memory:             是否记录 GPU 显存分配与释放轨迹

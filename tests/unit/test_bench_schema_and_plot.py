@@ -365,6 +365,7 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
                 "block_size": 16,
                 "num_blocks": 100,
                 "attention_backend": "flash",
+                "cuda_graph": True,
             },
             "metric_path": "schedule_metrics.makespan_ms",
             "metric_name": "makespan",
@@ -394,6 +395,8 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
     assert comp.metric_name == "makespan"
     assert comp.candidate_key.block_size == 16
     assert comp.candidate_key.attention_backend == "flash"
+    assert comp.candidate_key.cuda_graph is True
+    assert comp.baseline_key.cuda_graph is False
 
     wide_df = records_to_wide_df([rec])
     assert "workload_id" in wide_df.columns

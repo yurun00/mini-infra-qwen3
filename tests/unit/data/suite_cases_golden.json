@@ -6499,6 +6499,1557 @@
           ]
         }
       ]
+    },
+    "eager-vs-cuda-graph-decode-scaling": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 8,
+      "interleave": [
+        "cuda_graph"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "schedule_metrics.mean_decode_step_ms",
+            "kind": "speedup",
+            "name": "decode-step"
+          },
+          {
+            "path": "schedule_metrics.mean_decode_host_submit_ms",
+            "kind": "reduction",
+            "name": "decode-host-submit"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p50",
+            "kind": "speedup",
+            "name": "ITL-p50"
+          },
+          {
+            "path": "schedule_metrics.prefill_ms_p50",
+            "kind": "speedup",
+            "name": "prefill-p50"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          },
+          {
+            "path": "memory.peak_allocated_mb",
+            "kind": "reduction",
+            "name": "peak-mem"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "cuda_graph": "False"
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "b1_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b1_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b1_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b1_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b1_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b1_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b2_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "0d53034ca2d4e2b7",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b2_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "0d53034ca2d4e2b7",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b2_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "f0c199a2cd9467db",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b2_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "f0c199a2cd9467db",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b2_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b2_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b4_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "0d53034ca2d4e2b7",
+              128,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b4_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "0d53034ca2d4e2b7",
+              128,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b4_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "f0c199a2cd9467db",
+              512,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "a1910378745310a4",
+              512,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b4_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "f0c199a2cd9467db",
+              512,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "a1910378745310a4",
+              512,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b4_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "60c0e29abc58d3f0",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "084996bf2f327ce4",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b4_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "60c0e29abc58d3f0",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "084996bf2f327ce4",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b8_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "0d53034ca2d4e2b7",
+              128,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              33,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              33,
+              0.0
+            ],
+            [
+              5,
+              "872496a079fba990",
+              128,
+              33,
+              0.0
+            ],
+            [
+              6,
+              "5290c37516fe8234",
+              128,
+              33,
+              0.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b8_p128_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "0d53034ca2d4e2b7",
+              128,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "1aa183206fe5ae35",
+              128,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "f020681b828afe5b",
+              128,
+              33,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              33,
+              0.0
+            ],
+            [
+              5,
+              "872496a079fba990",
+              128,
+              33,
+              0.0
+            ],
+            [
+              6,
+              "5290c37516fe8234",
+              128,
+              33,
+              0.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b8_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "f0c199a2cd9467db",
+              512,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "a1910378745310a4",
+              512,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              33,
+              0.0
+            ],
+            [
+              4,
+              "6dcb4d17fecc23b2",
+              512,
+              33,
+              0.0
+            ],
+            [
+              5,
+              "1f2d44a721aa4300",
+              512,
+              33,
+              0.0
+            ],
+            [
+              6,
+              "5f2443d8b3a78489",
+              512,
+              33,
+              0.0
+            ],
+            [
+              7,
+              "2b3cfa3a0cfcddb4",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b8_p512_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "f6b1a91c5acf2d8a",
+              512,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "f0c199a2cd9467db",
+              512,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "a1910378745310a4",
+              512,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              33,
+              0.0
+            ],
+            [
+              4,
+              "6dcb4d17fecc23b2",
+              512,
+              33,
+              0.0
+            ],
+            [
+              5,
+              "1f2d44a721aa4300",
+              512,
+              33,
+              0.0
+            ],
+            [
+              6,
+              "5f2443d8b3a78489",
+              512,
+              33,
+              0.0
+            ],
+            [
+              7,
+              "2b3cfa3a0cfcddb4",
+              512,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b8_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "60c0e29abc58d3f0",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "084996bf2f327ce4",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              6,
+              "9d442ed1957e4f9c",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              7,
+              "50f77ffd0cfa129e",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "b8_p2048_o33",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "c2f6f22f939fe0a9",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              1,
+              "70d873f3db4945ff",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              2,
+              "60c0e29abc58d3f0",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              3,
+              "084996bf2f327ce4",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              6,
+              "9d442ed1957e4f9c",
+              2048,
+              33,
+              0.0
+            ],
+            [
+              7,
+              "50f77ffd0cfa129e",
+              2048,
+              33,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
+    "eager-vs-cuda-graph-serving": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 8,
+      "interleave": [
+        "cuda_graph"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "schedule_metrics.mean_decode_step_ms",
+            "kind": "speedup",
+            "name": "decode-step"
+          },
+          {
+            "path": "schedule_metrics.mean_decode_host_submit_ms",
+            "kind": "reduction",
+            "name": "decode-host-submit"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p50",
+            "kind": "speedup",
+            "name": "ITL-p50"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p95",
+            "kind": "speedup",
+            "name": "ITL-p95"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          },
+          {
+            "path": "memory.peak_allocated_mb",
+            "kind": "reduction",
+            "name": "peak-mem"
+          }
+        ],
+        "group_by": [
+          "workload_id",
+          "batching_policy"
+        ],
+        "baseline": {
+          "cuda_graph": "False"
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        }
+      ]
     }
   },
   "vocab_size": 1000

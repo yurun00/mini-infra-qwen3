@@ -63,6 +63,7 @@ class CaseDimension(str, Enum):
     BATCHING_POLICY = "batching_policy"
     TOKEN_BUDGET = "token_budget"
     ATTENTION_BACKEND = "attention_backend"
+    CUDA_GRAPH = "cuda_graph"
     # TODO: 后续引入正交调度维度时在此平铺扩展（严禁塞入 BATCHING_POLICY）：
     # QUEUE_POLICY = "queue_policy"        # "fcfs" | "priority" | "srtf"
     # PREEMPTION_MODE = "preemption_mode"  # "recompute" | "swap"
@@ -116,6 +117,7 @@ class CaseKey:
     batching_policy: BatchingPolicyKind = PrefillFirstConfig.kind
     token_budget: int | None = None
     attention_backend: AttentionBackendKind = "eager"
+    cuda_graph: bool = False
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -134,6 +136,7 @@ class CaseKey:
                 token_budget=self.token_budget,
             ),
             attention_backend=self.attention_backend,
+            is_cudagraph_enabled=self.cuda_graph,
         )
 
     @property
@@ -180,6 +183,8 @@ class CaseKey:
             parts.append(f"budget={self.token_budget}")
         if not self._is_default_attention_backend:
             parts.append(f"attn={self.attention_backend}")
+        if self.cuda_graph:
+            parts.append("cuda_graph=enabled")
         return "/".join(parts)
 
     @property
@@ -209,6 +214,8 @@ class CaseKey:
             parts.append(self.batching_policy)
         if not self._is_default_attention_backend:
             parts.append(f"{self.attention_backend}-attention")
+        if self.cuda_graph:
+            parts.append("cuda-graph")
         return "+".join(
             "".join(w[0] for w in part.replace("_", "-").split("-") if w)
             for part in parts
@@ -257,6 +264,8 @@ class CaseKey:
             data["token_budget"] = self.token_budget
         if not self._is_default_attention_backend:
             data["attention_backend"] = self.attention_backend
+        if self.cuda_graph:
+            data["cuda_graph"] = True
         return data
 
     @classmethod
@@ -287,6 +296,7 @@ class CaseKey:
                 if data.get("attention_backend") is not None
                 else "eager"
             ),
+            cuda_graph=bool(data.get("cuda_graph", False)),
         )
 
 
@@ -400,6 +410,7 @@ class BenchmarkCase:
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
+    is_cudagraph_enabled: bool = False
     suite_name: str | None = None
     engine: Literal["scheduler", "lockstep"] = "scheduler"
 
@@ -423,6 +434,7 @@ class BenchmarkCase:
             batching_method=self.batching_method,
             scheduler_config=self.scheduler_config,
             attention_backend=self.attention_backend,
+            is_cudagraph_enabled=self.is_cudagraph_enabled,
         )
 
     @property
@@ -449,6 +461,7 @@ class BenchmarkCase:
             batching_policy=policy.kind,
             token_budget=budget.token_budget if budget is not None else None,
             attention_backend=self.attention_backend,
+            cuda_graph=self.is_cudagraph_enabled,
         )
 
     def format_summary(self) -> str:

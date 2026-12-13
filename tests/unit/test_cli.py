@@ -243,3 +243,86 @@ def test_cli_unknown_command():
     parser = build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["unknown"])
+
+
+def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
+    """验证 bench sweep / scheduler case / release 的 cuda-graph CLI 参数解析与命令装配。"""
+    from mini_infra.cli.commands.bench.release import _plan_release_steps
+
+    ret = main(
+        [
+            "bench",
+            "sweep",
+            "--engine",
+            "scheduler",
+            "--tag",
+            "dev",
+            "--dry-run",
+            "--suite",
+            "eager-vs-cuda-graph-decode-scaling",
+        ]
+    )
+    assert ret == 0
+    captured = capsys.readouterr().out
+    assert "=== [Dry Run] Suite: eager-vs-cuda-graph-decode-scaling ===" in captured
+    assert "cuda-graph" in captured
+
+    parser = build_parser()
+    case_args = parser.parse_args(
+        [
+            "bench",
+            "scheduler",
+            "case",
+            "--tag",
+            "dev",
+            "--caching-method",
+            "paged-kv-cache",
+            "--attention-backend",
+            "flash",
+            "--cuda-graph",
+            "enabled",
+        ]
+    )
+    assert case_args.cuda_graph == "enabled"
+
+    rel_args = parser.parse_args(
+        [
+            "bench",
+            "release",
+            "--engine",
+            "scheduler",
+            "--tag",
+            "v0.12.0",
+            "--release-feature",
+            "cuda graph",
+            "--caching-method",
+            "paged-kv-cache",
+            "--attention-backend",
+            "flash",
+            "--cuda-graph",
+            "enabled",
+            "--scales",
+            "small",
+            "--skip-regression",
+        ]
+    )
+    steps = _plan_release_steps(rel_args)
+    assert "--cuda-graph" in steps[0].cmd
+    assert steps[0].cmd[steps[0].cmd.index("--cuda-graph") + 1] == "enabled"
+
+    bad_lockstep_args = parser.parse_args(
+        [
+            "bench",
+            "release",
+            "--engine",
+            "lockstep",
+            "--tag",
+            "v0.12.0",
+            "--release-feature",
+            "cuda graph",
+            "--cuda-graph",
+            "enabled",
+        ]
+    )
+    with pytest.raises(ValueError, match="lockstep 引擎不支持 --cuda-graph enabled"):
+        _plan_release_steps(bad_lockstep_args)
