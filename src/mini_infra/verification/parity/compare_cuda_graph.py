@@ -72,6 +72,7 @@ class DecodeParityCase:
     is_finite: bool
     max_decode_logit_error: float
     max_decode_kv_error: float
+    max_decode_kv_rel_error: float
     is_pool_isolated: bool
     is_padding_rows_trimmed: bool
     is_inactive_batch_slots_isolated: bool
@@ -90,13 +91,13 @@ class DecodeParityCase:
         return (
             self.is_tokens_matched
             and self.max_decode_logit_error <= logits_atol
-            and self.max_decode_kv_error <= logits_atol
+            and self.max_decode_kv_rel_error <= logits_atol
         )
 
     def format_summary(self) -> str:
         return (
             "[%s | decode %d->%d, %d步] Token 一致: %s, Logits 最大误差: %.8f, "
-            "KV 最大误差: %.8f, physical block pool 隔离: %s, "
+            "KV 最大误差: %.8f (rel: %.8f), physical block pool 隔离: %s, "
             "padding row 截断: %s, 非活跃 batch slot 隔离: %s"
             % (
                 self.attention_backend,
@@ -106,6 +107,7 @@ class DecodeParityCase:
                 self.is_tokens_matched,
                 self.max_decode_logit_error,
                 self.max_decode_kv_error,
+                self.max_decode_kv_rel_error,
                 self.is_pool_isolated,
                 self.is_padding_rows_trimmed,
                 self.is_inactive_batch_slots_isolated,
@@ -218,6 +220,7 @@ def _compare_padded_decode_cudagraph_off_vs_on(
         is_finite=pairwise_runner.is_logits_finite and report.is_kv_finite,
         max_decode_logit_error=max(pairwise_runner.decode_step_logit_errors, default=0.0),
         max_decode_kv_error=report.max_kv_error,
+        max_decode_kv_rel_error=report.max_kv_rel_error,
         is_pool_isolated=report.is_pool_isolated,
         is_padding_rows_trimmed=report.is_padding_rows_trimmed,
         is_inactive_batch_slots_isolated=report.is_inactive_batch_slots_isolated,
@@ -330,6 +333,7 @@ def run_compare_cuda_graph(
         "tokens_match": all(c.is_tokens_matched for c in all_cases),
         "max_decode_logit_error": decode_case.max_decode_logit_error,
         "max_decode_kv_error": decode_case.max_decode_kv_error,
+        "max_decode_kv_rel_error": decode_case.max_decode_kv_rel_error,
         "max_first_token_logit_error": scheduler_case.max_first_token_logit_error,
         "is_passed_float32": all(c.is_passed("float32", logits_atol) for c in all_cases),
         "is_passed_low_precision": all(

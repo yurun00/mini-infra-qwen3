@@ -18,10 +18,17 @@ from mini_infra.worker import CUDAGraphCaptureProfile, PagedRunner, SeqInput
 
 
 class KVAndIsolationReport(NamedTuple):
-    """PairwisePagedRunner 终态 KV 精度、padding row 截断与显存/batch slot 隔离检查汇总。"""
+    """PairwisePagedRunner 终态 KV 精度、padding row 截断与显存/batch slot 隔离检查汇总。
+
+    max_kv_error:     逐元素最大绝对误差 |ref - cand|；
+    max_kv_rel_error: 按参考幅值下界 1.0 归一化的最大误差 |ref - cand| / max(|ref|, 1.0)
+                      （|ref| <= 1 退化为绝对误差，高幅值 K/V 按相对误差判定，避免深层大权重 k_norm 放大
+                      M=3 vs M=4 float32 GEMM 累加微差导致误报）。
+    """
 
     is_kv_finite: bool
     max_kv_error: float
+    max_kv_rel_error: float
     is_pool_isolated: bool
     is_padding_rows_trimmed: bool
     is_inactive_batch_slots_isolated: bool
@@ -178,6 +185,7 @@ class PairwisePagedRunner:
         graph_pools = self.graph_runner._require_block_cache().kv_pools
         is_kv_finite = True
         max_kv_error = 0.0
+        max_kv_rel_error = 0.0
         is_pool_isolated = True
         for ref_layer, cand_layer in zip(baseline_pools, graph_pools):
             for ref_pool, cand_pool in zip(ref_layer, cand_layer):
@@ -192,11 +200,16 @@ class PairwisePagedRunner:
                 unwritten_slots = ~ref_slots.any(dim=(1, 2))
                 if bool(cand_slots[unwritten_slots].any().item()):
                     is_pool_isolated = False
-                slot_error = (ref_slots.float() - cand_slots.float()).abs().max().item()
+                ref_fp32 = ref_slots.float()
+                abs_diff = (ref_fp32 - cand_slots.float()).abs()
+                slot_error = abs_diff.max().item()
+                slot_rel_error = (abs_diff / ref_fp32.abs().clamp(min=1.0)).max().item()
                 max_kv_error = max(max_kv_error, slot_error)
+                max_kv_rel_error = max(max_kv_rel_error, slot_rel_error)
         return KVAndIsolationReport(
             is_kv_finite=is_kv_finite,
             max_kv_error=max_kv_error,
+            max_kv_rel_error=max_kv_rel_error,
             is_pool_isolated=is_pool_isolated,
             is_padding_rows_trimmed=self.is_padding_rows_trimmed,
             is_inactive_batch_slots_isolated=self._are_never_used_batch_slots_zero(),

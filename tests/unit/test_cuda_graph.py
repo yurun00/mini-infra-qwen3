@@ -618,6 +618,7 @@ def test_pairwise_runner_check_kv_and_isolation(
     clean = pairwise_runner.check_kv_and_isolation()
     assert clean.is_kv_finite
     assert clean.max_kv_error <= 1e-5
+    assert clean.max_kv_rel_error <= 1e-5
     assert clean.is_pool_isolated
     assert clean.is_padding_rows_trimmed
     assert clean.is_inactive_batch_slots_isolated
@@ -692,6 +693,7 @@ def test_parity_case_pass_predicates():
         is_finite=True,
         max_decode_logit_error=1e-6,
         max_decode_kv_error=1e-6,
+        max_decode_kv_rel_error=1e-6,
         is_pool_isolated=True,
         is_padding_rows_trimmed=True,
         is_inactive_batch_slots_isolated=True,
@@ -699,8 +701,23 @@ def test_parity_case_pass_predicates():
     )
     assert decode_ok.is_passed("float32", 1e-4)
     assert decode_ok.is_passed("bfloat16", 1e-4)
-    # float32 拒绝 KV 误差超标；bfloat16 容忍数值误差但仍拒绝非有限、padding row 泄漏或隔离破坏
-    kv_drift = DecodeParityCase(**{**decode_ok.__dict__, "max_decode_kv_error": 1e-3})
+    # 高幅值 Key 下纯绝对误差略超 1e-4 但归一化相对误差 <= 1e-4 应通过；归一化相对误差超标应拒绝
+    high_mag_ok = DecodeParityCase(
+        **{
+            **decode_ok.__dict__,
+            "max_decode_kv_error": 1.5e-4,
+            "max_decode_kv_rel_error": 5e-5,
+        }
+    )
+    assert high_mag_ok.is_passed("float32", 1e-4)
+    # float32 拒绝 KV 归一化误差超标；bfloat16 容忍数值误差但仍拒绝非有限、padding row 泄漏或隔离破坏
+    kv_drift = DecodeParityCase(
+        **{
+            **decode_ok.__dict__,
+            "max_decode_kv_error": 1e-3,
+            "max_decode_kv_rel_error": 1e-3,
+        }
+    )
     assert not kv_drift.is_passed("float32", 1e-4)
     assert kv_drift.is_passed("bfloat16", 1e-4)
     pool_leak = DecodeParityCase(**{**decode_ok.__dict__, "is_pool_isolated": False})
