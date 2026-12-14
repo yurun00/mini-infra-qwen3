@@ -317,6 +317,11 @@ def _format_scheduler_guidance(
 
 
 def _resolve_itl_spike_advice(engine_config: str) -> str:
+    if "ragged-batch" in engine_config and "cuda-graph" in engine_config:
+        return (
+            "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，或演进至 "
+            "**Piecewise CUDA Graph** 捕获混批步的非 Attention 算子。"
+        )
     if "ragged-batch" in engine_config:
         return (
             "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，并结合 **CUDA Graph** "

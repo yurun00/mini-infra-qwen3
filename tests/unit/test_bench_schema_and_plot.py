@@ -552,6 +552,16 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert "CUDA Graph" in ragged_guidance
     assert "Ragged Batch" in ragged_guidance
 
+    cudagraph_dict = _make_single_case_scheduler_dict(
+        "v0.12.0",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+ragged-batch(token_budget=512)+flash-attention+cuda-graph",
+        900.0,
+        14.0,
+    )
+    cudagraph_dict["release_feature"] = "cuda graph"
+    cudagraph_guidance = generate_optimization_guidance(cudagraph_dict)
+    assert "Piecewise CUDA Graph" in cudagraph_guidance
+
 
 def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
     tmp_path: Path,

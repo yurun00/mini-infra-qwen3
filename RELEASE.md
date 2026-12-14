@@ -147,6 +147,18 @@ mini-infra bench release \
   --batching-policy ragged-batch \
   --token-budget 512 \
   --attention-backend flash
+
+# 10) 若为 CUDA Graph（整步 Decode 图捕获）特性（如 v0.12.0 CUDA Graph）：
+mini-infra bench release \
+  --engine scheduler \
+  --tag "v0.12.0" \
+  --release-feature "cuda graph" \
+  --caching-method paged-kv-cache \
+  --prefix-caching enabled \
+  --batching-policy ragged-batch \
+  --token-budget 512 \
+  --attention-backend flash \
+  --cuda-graph enabled
 ```
 
 > 💡 **支持 `--dry-run` 预览**：在无 GPU 环境或执行前可附加 `--dry-run` 参数查看完整的子命令展开与预期生成的全部产物清单。
