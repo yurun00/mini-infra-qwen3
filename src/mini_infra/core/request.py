@@ -51,29 +51,60 @@ class Request:
 
 @dataclass
 class RequestState:
-    """请求在调度过程中的可变运行态（batch slot、已生成 Token 与关键时间戳）。"""
+    """请求在调度过程中的可变运行态（batch slot、统一逻辑 Token 序列与关键时间戳）。"""
 
     request: Request
     status: RequestStatus = RequestStatus.WAITING
-    generated: list[int] = field(default_factory=list)
+    all_token_ids: list[int] = field(
+        init=False
+    )  # 统一逻辑 Token 序列（Prompt [:prompt_len] + 已确认生成 Token [prompt_len:]，抢占时不清空）
     batch_slot_idx: int | None = None
-    cache_length: int = 0  # 已调度写入 KV Cache 的 Token 数：Prefill 按 chunk 推进（至 prompt_len），Decode 逐步 +1
-    prefix_cache_hit_tokens: int = (
-        0  # 入场时 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
+    cache_length: int = (
+        0  # 已调度写入 KV Cache 的 Token 数：Prefill / 重算按区间推进，Decode 逐步 +1
     )
+    prefix_cache_hit_tokens: int = (
+        0  # 首次入场时 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
+    )
+    num_preemptions: int = 0
+    num_recomputed_tokens: int = 0
     admitted_ms: float | None = None
     first_token_ms: float | None = None
     completion_ms: float | None = None
     token_times_ms: list[float] = field(default_factory=list)
     finish_reason: str = "max_tokens"  # "stop"（命中 EOS）或 "max_tokens"（达到预算上限）
 
+    def __post_init__(self) -> None:
+        self.all_token_ids = list(self.request.token_ids)
+
+    @property
+    def num_tokens(self) -> int:
+        """当前逻辑序列总长度（Prompt + 已生成 Token）。"""
+        return len(self.all_token_ids)
+
+    @property
+    def num_output_tokens(self) -> int:
+        """当前已生成的输出 Token 数。"""
+        return len(self.all_token_ids) - self.request.prompt_len
+
+    @property
+    def output_token_ids(self) -> list[int]:
+        """当前已生成的输出 Token 副本（Prompt 之后的后缀）。"""
+        return self.all_token_ids[self.request.prompt_len :]
+
     @property
     def is_prefilling(self) -> bool:
-        """已入场（占用 batch slot）但 Prompt 尚未全部写入 KV Cache：处于 chunked prefill 中间态。"""
-        return (
-            self.status is RequestStatus.RUNNING
-            and self.cache_length < self.request.prompt_len
+        """已入场但仍处于 Prefill / 抢占重算阶段（Prompt 未写满，或重算剩余未缓存 Token > 1）。"""
+        return self.status is RequestStatus.RUNNING and (
+            self.cache_length < self.request.prompt_len
+            or self.cache_length < self.num_tokens - 1
         )
+
+    def mark_preempted(self) -> None:
+        """将请求标记为被抢占（recompute）：释放槽位与 KV 进度并退回等待态，保留已生成 Token 与历史时间戳。"""
+        self.status = RequestStatus.WAITING
+        self.batch_slot_idx = None
+        self.cache_length = 0
+        self.num_preemptions += 1
 
     def append_token(
         self,
@@ -83,7 +114,7 @@ class RequestState:
         stop_on_eos: bool = True,
     ) -> bool:
         """追加一个生成的 Token 并记录时间戳；若触发结束条件（EOS 或预算耗尽）则记录完成元数据并返回 True。"""
-        self.generated.append(token_id)
+        self.all_token_ids.append(token_id)
         self.token_times_ms.append(timestamp_ms)
         if self.first_token_ms is None:
             self.first_token_ms = timestamp_ms
@@ -91,7 +122,7 @@ class RequestState:
         reached_eos = (
             stop_on_eos and eos_token_id is not None and token_id == eos_token_id
         )
-        if reached_eos or len(self.generated) >= self.request.max_new_tokens:
+        if reached_eos or self.num_output_tokens >= self.request.max_new_tokens:
             self.completion_ms = timestamp_ms
             self.finish_reason = "stop" if reached_eos else "max_tokens"
             return True
@@ -101,9 +132,9 @@ class RequestState:
         """导出为不可变的单请求序列输出 SequenceOutput。"""
         return SequenceOutput(
             request_idx=self.request.request_idx,
-            token_ids=list(self.generated),
+            token_ids=self.output_token_ids,
             prompt_len=self.request.prompt_len,
-            output_len=len(self.generated),
+            output_len=self.num_output_tokens,
             finish_reason=self.finish_reason,
             completion_step=completion_step,
             prefix_cache_hit_tokens=self.prefix_cache_hit_tokens,
@@ -118,7 +149,7 @@ class RequestState:
             admitted_ms=_require(self.admitted_ms, "admitted_ms", request_idx),
             first_token_ms=_require(self.first_token_ms, "first_token_ms", request_idx),
             completion_ms=_require(self.completion_ms, "completion_ms", request_idx),
-            num_output_tokens=len(self.generated),
+            num_output_tokens=self.num_output_tokens,
             token_times_ms=tuple(self.token_times_ms),
         )
 

@@ -147,7 +147,7 @@ def run_dense_scheduler(
                 else:
                     scheduled_requests = list(output.scheduled_requests)
                     batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
-                    last_tokens = [s.generated[-1] for s in scheduled_requests]
+                    last_tokens = [s.all_token_ids[-1] for s in scheduled_requests]
                     positions = [s.cache_length for s in scheduled_requests]
                     synchronize(device)
                     prepare_start = time.perf_counter()

@@ -105,7 +105,8 @@ def test_num_admissible_is_fcfs_prefix_bounded_by_free_blocks():
         prompt_lens: list[int], prefilling: Sequence[RequestState] = ()
     ) -> int:
         return manager.num_admissible(
-            [_request(i, n) for i, n in enumerate(prompt_lens)], prefilling
+            [RequestState(_request(i, n)) for i, n in enumerate(prompt_lens)],
+            prefilling,
         )
 
     assert num_admissible([8, 4, 4]) == 3  # 2 + 1 + 1
@@ -117,6 +118,14 @@ def test_num_admissible_is_fcfs_prefix_bounded_by_free_blocks():
         _request(99, 12), status=RequestStatus.RUNNING, cache_length=4
     )
     assert num_admissible([8, 8], [in_flight]) == 1
+
+    # 被抢占后等待重算的请求（Prompt 4 + 已生成 8 = 12 Token = 3 块）与新请求（8 Token = 2 块）恰好填满 5 块
+    preempted = RequestState(Request(10, (1, 2, 3, 4), 16))
+    for tok in range(5, 13):
+        preempted.append_token(tok, float(tok))
+    preempted.mark_preempted()
+    assert manager.num_admissible([preempted, RequestState(_request(11, 8))], ()) == 2
+    assert manager.num_admissible([preempted, RequestState(_request(11, 12))], ()) == 1
 
 
 def test_infer_num_blocks_in_pool_sums_the_longest_concurrent_requests():
@@ -170,17 +179,19 @@ def test_null_kv_cache_manager_contract():
     assert isinstance(null_mgr, NullKVCacheManager) and isinstance(
         null_mgr, BaseKVCacheManager
     )
-    requests = [_request(0, 100), _request(1, 200)]
+    states = [RequestState(_request(0, 100)), RequestState(_request(1, 200))]
     in_flight = [
         RequestState(_request(99, 64), status=RequestStatus.RUNNING, cache_length=8)
     ]
-    assert null_mgr.num_admissible(requests, in_flight) == 2
-    assert null_mgr.num_computed_tokens(requests[0]) == 0
-    assert null_mgr.allocate_computed_blocks(requests[0]) == EMPTY_COMPUTED_BLOCKS
-    assert null_mgr.allocate_computed_blocks(requests[0]) == ComputedBlocks((), 0)
+    assert null_mgr.num_admissible(states, in_flight) == 2
+    assert null_mgr.num_computed_tokens(states[0]) == 0
+    assert null_mgr.allocate_computed_blocks(states[0]) == EMPTY_COMPUTED_BLOCKS
+    assert null_mgr.allocate_computed_blocks(states[0]) == ComputedBlocks((), 0)
     assert null_mgr.allocate_slots(0, 1000) == ()
     assert not hasattr(null_mgr, "block_table")
-    assert null_mgr.cache_blocks(RequestState(requests[0], cache_length=100)) is None
+    assert (
+        null_mgr.cache_blocks(RequestState(states[0].request, cache_length=100)) is None
+    )
     assert null_mgr.free(0) is None
     assert (
         IterationScheduler(

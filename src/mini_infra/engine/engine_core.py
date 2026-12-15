@@ -165,7 +165,7 @@ class EngineCore:
             seq_inputs.append(
                 SeqInput(
                     batch_slot_idx=s.batch_slot_idx,
-                    token_ids=(s.generated[-1],),
+                    token_ids=(s.all_token_ids[-1],),
                     start_pos=s.cache_length,
                     should_sample=True,
                 )

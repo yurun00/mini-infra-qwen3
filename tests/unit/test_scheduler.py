@@ -78,6 +78,48 @@ def test_request_rejects_invalid_fields(kwargs):
         Request(**kwargs)
 
 
+def test_request_state_unified_tokens_is_prefilling_and_mark_preempted():
+    state = RequestState(
+        Request(0, (10, 11, 12), max_new_tokens=5, arrival_ms=1.0),
+        status=RequestStatus.RUNNING,
+        batch_slot_idx=2,
+        admitted_ms=2.0,
+    )
+    assert state.all_token_ids == [10, 11, 12]
+    assert state.num_tokens == 3 and state.num_output_tokens == 0
+    assert state.output_token_ids == [] and state.is_prefilling
+
+    # 写满 Prompt 并产出首 Token：进入 Decode（cache_length == num_tokens - 1）
+    state.cache_length = 3
+    assert not state.append_token(20, timestamp_ms=5.0)
+    assert state.all_token_ids == [10, 11, 12, 20]
+    assert state.num_tokens == 4 and state.num_output_tokens == 1
+    assert state.output_token_ids == [20] and not state.is_prefilling
+
+    # 再 Decode 一步
+    state.cache_length = 4
+    assert not state.append_token(21, timestamp_ms=7.0)
+    assert state.all_token_ids == [10, 11, 12, 20, 21]
+    assert not state.is_prefilling
+
+    # 抢占（recompute）：释放槽位与 KV 进度，保留 all_token_ids 与历史时间戳
+    state.mark_preempted()
+    assert state.status is RequestStatus.WAITING
+    assert state.batch_slot_idx is None and state.cache_length == 0
+    assert state.num_preemptions == 1
+    assert state.all_token_ids == [10, 11, 12, 20, 21]
+    assert state.admitted_ms == 2.0 and state.first_token_ms == 5.0
+    assert state.token_times_ms == [5.0, 7.0]
+
+    # 重新入场重算：即便 cache_length >= prompt_len，只要未达 num_tokens - 1 仍为 is_prefilling
+    state.status = RequestStatus.RUNNING
+    state.batch_slot_idx = 0
+    state.cache_length = 3
+    assert state.is_prefilling
+    state.cache_length = 4  # 仅剩末位 1 Token（等价于 1-token Decode）
+    assert not state.is_prefilling
+
+
 def test_make_requests_broadcasts_budget_and_defaults_arrival():
     requests = make_requests([[1, 2], [3]], 5)
     assert [
@@ -664,7 +706,7 @@ def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefi
     )  # chunk 处理完前 cache_length 不推进
     assert scheduler.commit_step(out, [], 1.0) == []
     assert states[0].cache_length == 2 and states[0].is_prefilling
-    assert states[0].generated == [] and states[0].first_token_ms is None
+    assert states[0].output_token_ids == [] and states[0].first_token_ms is None
     assert scheduler.running_queue.prefilling_requests == (states[0],)
     assert scheduler.running_queue.decoding_requests == ()
 
@@ -675,7 +717,7 @@ def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefi
     scheduler.commit_step(last, [9], 3.0, eos_token_id=None, stop_on_eos=False)
     assert (
         not states[0].is_prefilling
-        and states[0].generated == [9]
+        and states[0].output_token_ids == [9]
         and states[0].first_token_ms == 3.0
     )
     assert (

@@ -338,13 +338,13 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     state = RequestState(
         request=Request(request_idx=0, token_ids=tuple(range(8)), max_new_tokens=3),
         status=RequestStatus.FINISHED,
-        generated=[10, 11, 12],
         admitted_ms=0.0,
         first_token_ms=50.0,
         completion_ms=74.0,
         token_times_ms=[50.0, 60.0, 74.0],
         finish_reason="max_tokens",
     )
+    state.all_token_ids.extend([10, 11, 12])
     summary_with_decode = summarize_schedule(
         BatchingMethod.CONTINUOUS, [state], events, 1, 0.0, 0.0
     )

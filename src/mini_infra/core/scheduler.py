@@ -393,7 +393,7 @@ class IterationScheduler:
             # 先为全部新入场请求引用 prefix cache 命中块，再统一追加新块（含同步 Decode 与 Prefill chunk）：
             # 新块分配可能从 free block queue 队首淘汰空闲 cached block，先引用可保证已规划的命中不被淘汰
             for state in admitted:
-                computed = self.kv_cache_manager.allocate_computed_blocks(state.request)
+                computed = self.kv_cache_manager.allocate_computed_blocks(state)
                 state.prefix_cache_hit_tokens = computed.num_tokens
                 state.cache_length = computed.num_tokens
                 if computed.block_ids:
@@ -471,7 +471,7 @@ class IterationScheduler:
         """请求本步 Prefill 区间的起点：在途请求为已写入 KV Cache 的 Token 数；新请求为 prefix cache 命中 Token 数。"""
         if state.status is RequestStatus.RUNNING:
             return state.cache_length
-        return self.kv_cache_manager.num_computed_tokens(state.request)
+        return self.kv_cache_manager.num_computed_tokens(state)
 
     def _admission_candidates(
         self,
@@ -490,7 +490,7 @@ class IterationScheduler:
             : self.running_queue.num_free_batch_slots
         ]
         num_admissible = self.kv_cache_manager.num_admissible(
-            [s.request for s in candidates],
+            candidates,
             prefilling_states=prefilling_states,
             decoding_states=decoding_states,
         )
