@@ -1020,3 +1020,15 @@ def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
     assert tight.first_token_logits is not None and roomy.first_token_logits is not None
     for got, ref in zip(tight.first_token_logits, roomy.first_token_logits):
         assert torch.allclose(got, ref, atol=1e-5)
+    # ScheduleEvent / ScheduleMetrics 抢占与重算统计自洽
+    assert tight.schedule_metrics.num_preemptions > 0
+    assert tight.schedule_metrics.num_preemptions == sum(
+        len(e.preempted_request_ids) for e in tight.events
+    )
+    assert tight.schedule_metrics.num_recomputed_tokens == sum(
+        e.num_recomputed_tokens for e in tight.events
+    )
+    if not is_prefix_caching_enabled:
+        assert tight.schedule_metrics.num_recomputed_tokens > 0
+    assert roomy.schedule_metrics.num_preemptions == 0
+    assert roomy.schedule_metrics.num_recomputed_tokens == 0

@@ -397,6 +397,8 @@ def test_compute_comparisons():
             host_submit_ms=dist(32.0),
             mean_decode_host_submit_ms=dist(0.3),
             num_computed_prompt_tokens=dist(1024.0),
+            num_preemptions=dist(0.0),
+            num_recomputed_tokens=dist(0.0),
         )
         key = CaseKey(
             workload_id=wid,

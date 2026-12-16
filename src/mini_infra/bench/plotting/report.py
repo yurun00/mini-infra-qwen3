@@ -295,6 +295,17 @@ def _format_scheduler_guidance(
             f"最长 Prefill 步 `{sched.max_prefill_step_ms.median:.2f} ms`（在途 Decode 的阻塞上界）。"
         )
 
+    if sched.num_preemptions is not None and sched.num_preemptions.median > 0:
+        recomputed = (
+            sched.num_recomputed_tokens.median
+            if sched.num_recomputed_tokens is not None
+            else 0.0
+        )
+        lines.append(
+            f"- 🔹 **抢占驱逐（recompute）**：共 `{sched.num_preemptions.median:.0f}` 次，"
+            f"重算 Token `{recomputed:.0f}` 个。"
+        )
+
     if itl_max > itl_p50 * 1.4:
         lines.append(
             "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："

@@ -326,6 +326,11 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
             "平均 Decode 单步耗时: %.2f ms（Host 提交: %.3f ms）"
             % (sm.mean_decode_step_ms, sm.mean_decode_host_submit_ms)
         )
+    if sm.num_preemptions > 0:
+        print(
+            "抢占驱逐（recompute）: %d 次，重算 Token 数: %d"
+            % (sm.num_preemptions, sm.num_recomputed_tokens)
+        )
     print("Cache 管理耗时占比: %.2f%%" % (sm.cache_management_fraction * 100))
     info = result.batch_info
     if info is not None and info.running_capacity_utilization is not None:

@@ -324,6 +324,8 @@ class EngineCore:
                         num_prefill_chunks=output.num_prefill_chunks,
                         num_prefill_tokens=output.num_prefill_tokens,
                         host_submit_ms=step_exec.host_submit_ms,
+                        preempted_request_ids=output.preempted_request_ids,
+                        num_recomputed_tokens=output.num_recomputed_tokens,
                     )
                 )
 
