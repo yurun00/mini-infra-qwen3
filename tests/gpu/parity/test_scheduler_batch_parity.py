@@ -31,6 +31,7 @@ from mini_infra.model import (
     load_model,
     resolve_model_directory,
 )
+from mini_infra.verification.numerics import FLOAT32_LOGITS_ATOL, logits_abs_error
 
 pytestmark = pytest.mark.gpu
 
@@ -384,4 +385,99 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
             )
             assert sum(s.prefix_cache_hit_tokens for s in result.sequences) > 0, (
                 f"no prefix cache hit: {label}"
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
+def test_recompute_preemption_gpu_parity() -> None:
+    """真实权重 float32：紧缺 physical block 池强迫触发 recompute 抢占（覆盖 prefix caching 与 cuda graph）。"""
+    model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
+    tokenizer = Qwen3Tokenizer(model_dir)
+    model = load_model(model_dir, device="cuda", dtype=torch.float32)
+    model.eval()
+
+    prompts = [
+        "请简要说明为什么 PagedAttention 可以显著减少 KV Cache 显存碎片。",
+        "什么是迭代级连续批处理（Continuous Batching）？请用两句话解释。",
+        "为什么在显存受限时需要通过 recompute 抢占来保证推理引擎不 OOM？",
+        "简述前缀缓存（Prefix Caching）在多轮对话中的作用。",
+    ]
+    prompt_tokens = [tokenizer.encode(p) for p in prompts]
+    budgets = [18, 18, 18, 18]
+    requests = make_requests(
+        prompt_tokens, budgets, arrival_times_ms=[0.0, 0.0, 0.0, 1.0]
+    )
+    eos_token_id = tokenizer.eos_token_id or -1
+    block_size = 16
+
+    # 单请求最大峰值块数（含 +1 保证单请求放得下，但 3 并发总需求远超该池容量 -> 必触发多次抢占）
+    max_single_req_blocks = max(
+        (req.prompt_len + req.max_new_tokens - 1 + block_size - 1) // block_size
+        for req in requests
+    )
+    tight_num_blocks = 1 + max_single_req_blocks + 2
+
+    roomy_ref = run_scheduler(
+        EngineConfig(
+            PagedCacheConfig(block_size=block_size),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=3, batching_policy=RaggedBatchConfig(64)
+            ),
+            attention_backend="flash",
+        ),
+        model,
+        requests,
+        eos_token_id=eos_token_id,
+        stop_on_eos=False,
+        should_capture_first_token_logits=True,
+    )
+    assert roomy_ref.schedule_metrics.num_preemptions == 0
+    assert roomy_ref.first_token_logits is not None
+    expected_tokens = [s.token_ids for s in roomy_ref.sequences]
+
+    for is_prefix_caching_enabled, is_cudagraph_enabled in (
+        (False, False),
+        (True, False),
+        (True, True),
+    ):
+        tight = run_scheduler(
+            EngineConfig(
+                PagedCacheConfig(
+                    block_size=block_size,
+                    num_blocks=tight_num_blocks,
+                    is_prefix_caching_enabled=is_prefix_caching_enabled,
+                ),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=3, batching_policy=RaggedBatchConfig(64)
+                ),
+                attention_backend="flash",
+                is_cudagraph_enabled=is_cudagraph_enabled,
+            ),
+            model,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+        )
+        label = (
+            f"prefix_caching={is_prefix_caching_enabled}, "
+            f"cuda_graph={is_cudagraph_enabled}"
+        )
+        assert [s.token_ids for s in tight.sequences] == expected_tokens, (
+            f"recompute preemption token mismatch: {label}"
+        )
+        assert tight.schedule_metrics.num_preemptions > 0, (
+            f"expected recompute preemption: {label}"
+        )
+        assert sorted(i for e in tight.events for i in e.admitted_request_ids) == list(
+            range(len(requests))
+        )
+        assert tight.first_token_logits is not None
+        for got, ref in zip(tight.first_token_logits, roomy_ref.first_token_logits):
+            max_err, _ = logits_abs_error(ref, got)
+            assert max_err <= FLOAT32_LOGITS_ATOL, (
+                f"first_token_logits diverged under preemption ({label}): "
+                f"max_err={max_err:.3e} > {FLOAT32_LOGITS_ATOL:.1e}"
             )

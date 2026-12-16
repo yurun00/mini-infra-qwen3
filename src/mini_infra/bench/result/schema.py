@@ -179,6 +179,9 @@ class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
     # Host 侧前向/采样提交耗时（不含同步等待 GPU 完成）：早于 host_submit_ms 拆分的历史记录缺省为 None（不回填）
     host_submit_ms: DistributionStatsRecord | None = None
     mean_decode_host_submit_ms: DistributionStatsRecord | None = None
+    # recompute 抢占与重算 Token 数：早于 recompute-preemption 的历史记录无此字段，缺省为 None（不回填）
+    num_preemptions: DistributionStatsRecord | None = None
+    num_recomputed_tokens: DistributionStatsRecord | None = None
 
 
 # ============================================================================

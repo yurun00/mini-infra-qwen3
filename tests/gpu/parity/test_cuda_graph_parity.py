@@ -324,7 +324,7 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
             # Prefill (5 tokens -> 2 blocks) + 1 步预热 Decode (pos=5，仍落在第 2 块)
             out = runner.execute_model(
                 [SeqInput(0, [1, 2, 3, 4, 5], start_pos=0)],
-                new_blocks_by_slot=[(0, (1, 2))],
+                new_blocks_by_batch_slot=[(0, (1, 2))],
             )
             out = runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
             synchronize(device)

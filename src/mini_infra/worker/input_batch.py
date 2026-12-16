@@ -256,10 +256,10 @@ class InputBatch:
         self._gathered_batch_slots = []
 
     def _append_blocks(
-        self, new_blocks_by_slot: Sequence[tuple[int, Sequence[int]]]
+        self, new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]]
     ) -> None:
         """按增量 diff 向指定 batch_slot_idx 原地追加新分配的 physical_block_id 并登记脏槽位。"""
-        for batch_slot_idx, new_block_ids in new_blocks_by_slot:
+        for batch_slot_idx, new_block_ids in new_blocks_by_batch_slot:
             self._validate_batch_slot_idx(batch_slot_idx)
             if not new_block_ids:
                 continue
@@ -352,12 +352,12 @@ class InputBatch:
         self,
         seq_inputs: Sequence[SeqInput],
         *,
-        new_blocks_by_slot: Sequence[tuple[int, Sequence[int]]] = (),
+        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
         retired_batch_slots: Sequence[int] = (),
     ) -> ModelInputs:
         """按本步 seq_inputs 组装静态 GPU 输入视图（零同步、零新张量分配）。
 
-        - _slot_block_tables：按 batch_slot_idx 永久定址，仅同步 new_blocks_by_slot 脏槽位（退场与稳态零 H2D）；
+        - _slot_block_tables：按 batch_slot_idx 永久定址，仅同步 new_blocks_by_batch_slot 脏槽位（退场与稳态零 H2D）；
         - block_tables_gpu：仅当本步序列槽位元组或槽位块表变动时，经设备端 index_select 原地汇聚至静态缓冲；
         - 一维步级向量：原地覆写 pinned CPU arena 并单次合并异步 H2D 至固定基址 GPU 缓冲；
         - uniform decode 且 num_seqs <= 最大 cudagraph batch size 时，同一次 H2D 内补齐伪序列并返回
@@ -373,8 +373,8 @@ class InputBatch:
 
         if retired_batch_slots:
             self.retire_slots(retired_batch_slots)
-        if new_blocks_by_slot:
-            self._append_blocks(new_blocks_by_slot)
+        if new_blocks_by_batch_slot:
+            self._append_blocks(new_blocks_by_batch_slot)
 
         block_size = self.block_size
         seen_slots: list[bool] = [False] * self.max_num_reqs

@@ -262,25 +262,23 @@ class BaseKVCacheManager(abc.ABC):
     @abc.abstractmethod
     def num_admissible(
         self,
-        requests: Sequence[Request],
+        candidate_states: Sequence[RequestState],
         prefilling_states: Sequence[RequestState],
-        decoding_states: Sequence[RequestState] = (),
     ) -> int:
-        """按 FCFS 次序返回 requests 中逻辑块容量可接纳的最长前缀长度。
+        """按 FCFS 次序返回 states 中逻辑块容量可接纳的最长前缀长度。
 
-        prefilling_states 为需预留后续 Prompt 块的在途请求；decoding_states 为同一步将参与 Decode
-        且可能跨块边界追加 1 块的在途请求（ragged-batch 混批场景）。
+        prefilling_states 为需预留后续未计算块的在途请求。
         """
         ...
 
     @abc.abstractmethod
-    def num_computed_tokens(self, request: Request) -> int:
-        """新请求入场前可复用的已缓存 Prompt Token 数。"""
+    def num_computed_tokens(self, state: RequestState) -> int:
+        """请求入场（含抢占重算）前可复用的已缓存 Token 数。"""
         ...
 
     @abc.abstractmethod
-    def allocate_computed_blocks(self, request: Request) -> ComputedBlocks:
-        """新请求入场时引用已缓存块并建立初始映射，返回命中的块元组与命中 Token 数。"""
+    def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
+        """请求入场（含抢占重算）时引用已缓存块并建立初始映射，返回命中的块元组与命中 Token 数。"""
         ...
 
     @abc.abstractmethod
@@ -347,17 +345,17 @@ class KVCacheManager(BaseKVCacheManager):
         """Test-only：返回请求当前的 Block Table（逻辑块号 -> 物理块号），仅供单测与等价性核验只读使用。"""
         return self._block_tables[request_idx]
 
-    def _get_computed_blocks(self, request: Request) -> list[int]:
-        """prefix cache 对请求 Prompt 的最长前缀命中（computed blocks 的 physical_block_id 列表；只读，不改引用计数）。
+    def _get_computed_blocks(self, state: RequestState) -> list[int]:
+        """prefix cache 对请求逻辑序列（all_token_ids）的最长前缀命中（只读，不改引用计数）。
 
-        最多命中 (prompt_len - 1) // block_size 个整块：至少保留 1 个 Prompt Token 参与前向以产出首 Token logits。
+        最多命中 (state.num_tokens - 1) // block_size 个整块：至少保留末位 1 个 Token 参与前向以产出下一个 Token。
         """
         if not self.is_prefix_caching_enabled:
             return []
-        max_num_blocks = (request.prompt_len - 1) // self.block_size
+        max_num_blocks = (state.num_tokens - 1) // self.block_size
         computed_block_ids: list[int] = []
         for block_hash in self._block_hashes(
-            request.request_idx, request.token_ids, max_num_blocks
+            state.request.request_idx, state.all_token_ids, max_num_blocks
         ):
             block_id = self.block_pool.get_cached_block(block_hash)
             if block_id is None:
@@ -365,38 +363,35 @@ class KVCacheManager(BaseKVCacheManager):
             computed_block_ids.append(block_id)
         return computed_block_ids
 
-    def num_computed_tokens(self, request: Request) -> int:
-        """请求入场时 prefix cache 可命中的 Token 数（恒为 block_size 的整数倍）。"""
-        return len(self._get_computed_blocks(request)) * self.block_size
+    def num_computed_tokens(self, state: RequestState) -> int:
+        """请求入场（含抢占重算）时 prefix cache 可命中的 Token 数（恒为 block_size 的整数倍）。"""
+        return len(self._get_computed_blocks(state)) * self.block_size
 
     def num_admissible(
         self,
-        requests: Sequence[Request],
+        candidate_states: Sequence[RequestState],
         prefilling_states: Sequence[RequestState],
-        decoding_states: Sequence[RequestState] = (),
     ) -> int:
-        """按 FCFS 次序，扣除在途 chunked prefill 预留块与同步 Decode 跨块增长后的空闲块最多能为前多少个请求容纳 Prompt。
+        """按 FCFS 次序，扣除在途未写满请求预留块后的空闲块最多能容纳前多少个请求。
 
-        prefilling_states：已入场但 Prompt 尚未写满的 chunked prefill 请求，先行预留其尚需追加的 Prompt 块数，
+        prefilling_states：已入场但尚有未写满区间的在途请求（含 chunked prefill 与重算），先行预留其尚需追加的块数，
         保证后续 chunk 的块分配不会被新入场请求抢占而卡死。
-        decoding_states：同一步将参与 Decode 的在途请求，扣除其跨块边界（cache_length % block_size == 0）
-        本步需立即追加的 1 块，防止混批接纳新请求挤占同步 Decode 的新块。
         prefix cache 命中的块无需新分配；但其中引用计数为 0 的空闲 cached block 被引用后会离开 free block queue，
         同样消耗空闲额度（同批多个请求命中同一块只计一次）。
         """
         num_reserved_blocks = sum(
-            num_blocks_for_tokens(s.request.prompt_len, self.block_size)
-            - num_blocks_for_tokens(s.cache_length, self.block_size)
+            max(
+                0,
+                num_blocks_for_tokens(s.num_tokens, self.block_size)
+                - len(self._block_tables[s.request.request_idx]),
+            )
             for s in prefilling_states
         )
-        num_decode_new_blocks = sum(
-            1 for s in decoding_states if s.cache_length % self.block_size == 0
-        )
-        budget = self.num_free_blocks - num_reserved_blocks - num_decode_new_blocks
+        budget = self.num_free_blocks - num_reserved_blocks
         touched_block_ids: set[int] = set()
         admissible = 0
-        for request in requests:
-            computed_block_ids = self._get_computed_blocks(request)
+        for state in candidate_states:
+            computed_block_ids = self._get_computed_blocks(state)
             num_evictable_computed_blocks = sum(
                 1
                 for block_id in computed_block_ids
@@ -404,7 +399,7 @@ class KVCacheManager(BaseKVCacheManager):
                 and block_id not in touched_block_ids
             )
             need = (
-                num_blocks_for_tokens(request.prompt_len, self.block_size)
+                num_blocks_for_tokens(state.num_tokens, self.block_size)
                 - len(computed_block_ids)
                 + num_evictable_computed_blocks
             )
@@ -415,21 +410,21 @@ class KVCacheManager(BaseKVCacheManager):
             admissible += 1
         return admissible
 
-    def allocate_computed_blocks(self, request: Request) -> ComputedBlocks:
-        """新请求入场：以 prefix cache 命中的 computed blocks 作为 block table 前缀并引用之，返回命中结果。
+    def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
+        """请求入场（含抢占重算）：以 prefix cache 命中的 computed blocks 作为 block table 前缀并引用之。
 
         同一步的多个新请求须先全部调用本方法、再统一 allocate_slots：新块分配可能从队首淘汰空闲 cached block，
-        先引用可保证同批后续请求已规划的命中不被淘汰。
+        先引用可保证同批后续请求已规划的命中不被淘汰；仅首次入场（num_preemptions == 0）计入 Prompt 命中统计。
         """
-        computed_block_ids = self._get_computed_blocks(request)
+        computed_block_ids = self._get_computed_blocks(state)
         self.block_pool.touch(computed_block_ids)
-        request_idx = request.request_idx
+        request_idx = state.request.request_idx
         num_computed_tokens = len(computed_block_ids) * self.block_size
         self._block_tables[request_idx] = computed_block_ids
         self._num_tokens_by_request_idx[request_idx] = num_computed_tokens
         self._num_cached_blocks_by_request_idx[request_idx] = len(computed_block_ids)
-        if self.is_prefix_caching_enabled:
-            self.stats.prefix_cache_prompt_tokens += request.prompt_len
+        if self.is_prefix_caching_enabled and state.num_preemptions == 0:
+            self.stats.prefix_cache_prompt_tokens += state.request.prompt_len
             self.stats.prefix_cache_hit_tokens += num_computed_tokens
         return ComputedBlocks(tuple(computed_block_ids), num_computed_tokens)
 
@@ -455,25 +450,20 @@ class KVCacheManager(BaseKVCacheManager):
     def cache_blocks(self, state: RequestState) -> None:
         """本步 K/V 落盘后把请求前 state.cache_length 个 Token 中新写满的块登记为 cached block。
 
-        Prefill 区间内的 Token 全部取自 Prompt；Decode 仅在恰好写满一个块时拼接 Prompt 与生成 Token。
-        必须在本步前向与 K/V 落盘完成后调用：Prefill 的历史 K/V 在前向前读取，提前登记会让同批请求命中尚未写入的块。
-        未启用 prefix caching 时无操作。
+        直接切片 state.all_token_ids 增量哈希 [num_cached_blocks, cache_length // block_size)，
+        无需整序列拼接，且跨块跳步推进时也能完整登记全部满块。
+        必须在本步前向与 K/V 落盘完成后调用；未启用 prefix caching 时无操作。
         """
         if not self.is_prefix_caching_enabled:
             return
-        num_computed_tokens = state.cache_length
-        if num_computed_tokens <= state.request.prompt_len:
-            token_ids: Sequence[int] = state.request.token_ids
-        elif num_computed_tokens % self.block_size == 0:
-            token_ids = (*state.request.token_ids, *state.generated)
-        else:
-            return
-        num_full_blocks = num_computed_tokens // self.block_size
+        num_full_blocks = state.cache_length // self.block_size
         request_idx = state.request.request_idx
         num_cached_blocks = self._num_cached_blocks_by_request_idx.get(request_idx, 0)
         if num_full_blocks <= num_cached_blocks:
             return
-        block_hashes = self._block_hashes(request_idx, token_ids, num_full_blocks)
+        block_hashes = self._block_hashes(
+            request_idx, state.all_token_ids, num_full_blocks
+        )
         block_table = self._block_tables[request_idx]
         for block_idx in range(num_cached_blocks, num_full_blocks):
             self.block_pool.cache(block_table[block_idx], block_hashes[block_idx])

@@ -354,6 +354,12 @@ class ScheduleEvent:
     host_submit_ms: float = (
         0.0  # 模型前向 + 采样的 Host 侧提交耗时（CUDA 下不含末尾 synchronize 等待时间）
     )
+    preempted_request_ids: tuple[
+        int, ...
+    ] = ()  # 本步因 physical block 耗尽被驱逐（recompute）的 request_idx
+    num_recomputed_tokens: int = (
+        0  # 本步因抢占恢复而重算的真实 Token 数（不含 prefix cache 命中跳过部分）
+    )
 
 
 def _serialize_metric(val: Any) -> Any:
@@ -453,6 +459,10 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     mean_decode_host_submit_ms: (
         _MetricT  # 纯 Decode 步的平均单步 Host 提交耗时；无纯 Decode 步时为 0.0
     )
+    num_preemptions: _MetricT  # 全过程因 physical block 耗尽触发 recompute 抢占的总次数
+    num_recomputed_tokens: (
+        _MetricT  # 全过程因抢占恢复而重算的真实 Token 总数（不含 prefix cache 命中）
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -482,6 +492,8 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             "mean_decode_host_submit_ms": _serialize_metric(
                 self.mean_decode_host_submit_ms
             ),
+            "num_preemptions": _serialize_metric(self.num_preemptions),
+            "num_recomputed_tokens": _serialize_metric(self.num_recomputed_tokens),
         }
 
 
@@ -670,6 +682,8 @@ def summarize_schedule(
             if decode_events
             else 0.0
         ),
+        num_preemptions=sum(len(e.preempted_request_ids) for e in events),
+        num_recomputed_tokens=sum(e.num_recomputed_tokens for e in events),
     )
     trace = GenerationTrace(
         step_latencies_ms=[event.step_ms for event in events],

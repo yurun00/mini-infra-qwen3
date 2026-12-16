@@ -64,7 +64,7 @@ class _StepExecution(NamedTuple):
     live_kv_cache_bytes: int
     kv_cache_pool_bytes: int
     accessed_kv_cache_tokens: int
-    first_token_logits: list[torch.Tensor] | None = None
+    first_token_logits: list[tuple[int, torch.Tensor]] | None = None
 
 
 class EngineCore:
@@ -152,43 +152,33 @@ class EngineCore:
         *,
         should_capture_first_token_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput 的增量 diff（退场槽位 + 新增块），经 PagedRunner 有状态 InputBatch 执行。
+        """消费单步 SchedulerOutput 的统一 scheduled_items 与增量 diff，经 PagedRunner 有状态 InputBatch 执行。
 
-        支持纯 PREFILL、纯 DECODE 与 ragged-batch 的 P+D 混批（MIXED）：Decode 请求排列在前、
-        Prefill chunk 排列在后，与 SchedulerOutput.scheduled_requests 及 commit_step 次序严格一致。
+        支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 的 P+D 混批（MIXED）：前导 Decode 项在前、
+        Prefill / Chunk / 重算项在后，与 SchedulerOutput.scheduled_items 及 commit_step 次序严格一致。
         """
-        decode_requests = output.decode_requests
-        prefill_chunks = output.prefill_chunks
         seq_inputs: list[SeqInput] = []
-        for s in decode_requests:
-            assert s.batch_slot_idx is not None
+        accessed_kv_cache_tokens = 0
+        has_first_token_completion = False
+        for item in output.scheduled_items:
+            state = item.state
+            assert state.batch_slot_idx is not None
             seq_inputs.append(
                 SeqInput(
-                    batch_slot_idx=s.batch_slot_idx,
-                    token_ids=(s.generated[-1],),
-                    start_pos=s.cache_length,
-                    should_sample=True,
+                    batch_slot_idx=state.batch_slot_idx,
+                    token_ids=state.all_token_ids[item.start : item.end],
+                    start_pos=item.start,
+                    should_sample=item.should_sample,
                 )
             )
-        for c in prefill_chunks:
-            assert c.state.batch_slot_idx is not None
-            seq_inputs.append(
-                SeqInput(
-                    batch_slot_idx=c.state.batch_slot_idx,
-                    token_ids=c.state.request.token_ids[c.start : c.end],
-                    start_pos=c.start,
-                    should_sample=c.is_last,
-                )
-            )
-        accessed_kv_cache_tokens = sum(s.cache_length + 1 for s in decode_requests) + sum(
-            c.start for c in prefill_chunks
-        )
-        has_completed_prefill = any(c.is_last for c in prefill_chunks)
-        should_capture = should_capture_first_token_logits and has_completed_prefill
+            accessed_kv_cache_tokens += item.start
+            if item.should_sample and state.first_token_ms is None:
+                has_first_token_completion = True
+        should_capture = should_capture_first_token_logits and has_first_token_completion
 
         step_out = self.runner.execute_model(
             seq_inputs,
-            new_blocks_by_slot=output.new_blocks_by_slot,
+            new_blocks_by_batch_slot=output.new_blocks_by_batch_slot,
             retired_batch_slots=output.retired_batch_slots,
             should_capture_logits=should_capture,
         )
@@ -198,13 +188,18 @@ class EngineCore:
             self.snapshot_tracker.record_stage("02_paged_mixed_step", dump=False)
         else:
             self.snapshot_tracker.record_stage("02_paged_prefill_step")
-        # captured_logits 与 seq_inputs 中 should_sample=True 的项一一对应：前 len(decode_requests) 项为 Decode，
-        # 其后各行依次对应 is_last=True 的 prefill chunk 的首 Token logits。
-        first_token_logits = (
-            list(step_out.captured_logits[len(decode_requests) :])
-            if step_out.captured_logits is not None
-            else None
-        )
+        # captured_logits 与 scheduled_items 中 should_sample=True 的项一一对应：
+        # 仅对首次完成 Prefill（first_token_ms 尚未记录）的请求采集首 Token Logits，重算完成不覆写。
+        first_token_logits: list[tuple[int, torch.Tensor]] | None = None
+        if step_out.captured_logits is not None:
+            sampled_items = (
+                item for item in output.scheduled_items if item.should_sample
+            )
+            first_token_logits = [
+                (item.state.request.request_idx, req_logits)
+                for item, req_logits in zip(sampled_items, step_out.captured_logits)
+                if item.state.first_token_ms is None
+            ]
         return _StepExecution(
             next_tokens=step_out.next_tokens,
             model_ms=step_out.model_ms,
@@ -282,23 +277,11 @@ class EngineCore:
                     should_capture_first_token_logits=should_capture_first_token_logits,
                 )
                 self.profiler.step()
-                admitted_request_ids = tuple(
-                    c.state.request.request_idx
-                    for c in output.prefill_chunks
-                    if c.is_first
-                )
                 if (
                     first_token_logits_by_request_idx is not None
                     and step_exec.first_token_logits is not None
                 ):
-                    completed_prefill_ids = (
-                        c.state.request.request_idx
-                        for c in output.prefill_chunks
-                        if c.is_last
-                    )
-                    for request_idx, req_logits in zip(
-                        completed_prefill_ids, step_exec.first_token_logits
-                    ):
+                    for request_idx, req_logits in step_exec.first_token_logits:
                         first_token_logits_by_request_idx[request_idx] = req_logits
 
                 # 4. 推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、逻辑块与 batch slot 释放）
@@ -321,7 +304,7 @@ class EngineCore:
                 events.append(
                     ScheduleEvent(
                         phase=output.phase,
-                        admitted_request_ids=admitted_request_ids,
+                        admitted_request_ids=output.admitted_request_ids,
                         finished_request_ids=tuple(
                             s.request.request_idx for s in finished
                         ),
@@ -338,9 +321,11 @@ class EngineCore:
                         cache_realign_moved_bytes=0,
                         accessed_kv_cache_tokens=step_exec.accessed_kv_cache_tokens,
                         is_oversize_prefill=output.is_oversize_prefill,
-                        num_prefill_chunks=len(output.prefill_chunks),
+                        num_prefill_chunks=output.num_prefill_chunks,
                         num_prefill_tokens=output.num_prefill_tokens,
                         host_submit_ms=step_exec.host_submit_ms,
+                        preempted_request_ids=output.preempted_request_ids,
+                        num_recomputed_tokens=output.num_recomputed_tokens,
                     )
                 )
 

@@ -4,7 +4,7 @@
 - 内部私有持有 physical block pool（PagedBlockCache）与有状态 InputBatch（预分配 CPU pinned memory +
   固定地址 GPU 静态 buffer），彻底消除每步动态构造 GPU Tensor 与全量重传 block_tables；
 - 只认整数物理索引（batch_slot_idx / physical_block_id）与裸张量，仅消费 Scheduler 下发的增量 diff
-  （new_blocks_by_slot / retired_batch_slots），不感知 request_idx 或请求状态机；
+  （new_blocks_by_batch_slot / retired_batch_slots），不感知 request_idx 或请求状态机；
 - 所有单步输入张量恒定切片自固定基址的静态 GPU 缓冲；启用 cuda graph 时由 capture_model() 按 cudagraph batch size
   录制整步 Decode 前向，execute_model 对 padded decode 步重放图、其余步 eager 执行。
 """
@@ -231,14 +231,14 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self,
         seq_inputs: Sequence[SeqInput],
         *,
-        new_blocks_by_slot: Sequence[tuple[int, Sequence[int]]] = (),
+        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
         retired_batch_slots: Sequence[int] = (),
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
         """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与按需采样。
 
         同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len == 1）；
-        仅 block_tables 按 retired_batch_slots / new_blocks_by_slot 做跨步增量同步，其余步级一维输入
+        仅 block_tables 按 retired_batch_slots / new_blocks_by_batch_slot 做跨步增量同步，其余步级一维输入
         按 seq_inputs 原地覆写静态缓冲并异步 H2D；prepare_ms 覆盖输入准备 + H2D，model_ms 覆盖前向与采样。
         padded decode 步（is_cudagraph_batch）重放对应 CUDA Graph 并截取前 len(seq_inputs) 行 Logits 采样。
         """
@@ -246,7 +246,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         prepare_start = time.perf_counter()
         step_inputs = self.input_batch.prepare_step(
             seq_inputs,
-            new_blocks_by_slot=new_blocks_by_slot,
+            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
         )
         synchronize(self.device)

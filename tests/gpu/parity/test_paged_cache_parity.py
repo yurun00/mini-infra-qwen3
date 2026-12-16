@@ -172,7 +172,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
                 SeqInput(0, prompt_0, 0, should_sample=True),
                 SeqInput(2, prompt_2[:split_2], 0, should_sample=False),
             ],
-            new_blocks_by_slot=[
+            new_blocks_by_batch_slot=[
                 (0, warmup_blks_0),
                 (2, warmup_blks_2),
             ],
@@ -196,7 +196,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
                     should_sample=True,
                 ),
             ],
-            new_blocks_by_slot=[
+            new_blocks_by_batch_slot=[
                 (slot_idx, blks) for slot_idx, blks in step2_new_blocks if blks
             ],
             should_capture_logits=True,

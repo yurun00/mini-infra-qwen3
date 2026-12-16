@@ -36,14 +36,16 @@ from mini_infra.entrypoints import GenerationOptions, generate
 
 def _prefill(manager: KVCacheManager, request: Request) -> list[int]:
     """模拟一次入场 + 整段 Prompt Prefill + K/V 落盘后登记 cached block，返回 block table。"""
-    computed = manager.allocate_computed_blocks(request)
+    state = RequestState(request)
+    computed = manager.allocate_computed_blocks(state)
     assert (
         manager.allocate_slots(
             request.request_idx, request.prompt_len - computed.num_tokens
         )
         is not None
     )
-    manager.cache_blocks(RequestState(request, cache_length=request.prompt_len))
+    state.cache_length = request.prompt_len
+    manager.cache_blocks(state)
     return manager.block_table(request.request_idx)
 
 
@@ -65,24 +67,31 @@ def test_hash_block_tokens_chains_parent_and_compares_token_ids():
 def test_get_computed_blocks_matches_longest_full_block_prefix_and_keeps_last_token():
     manager = KVCacheManager(block_size=4, num_blocks=8, is_prefix_caching_enabled=True)
     owner = Request(0, tuple(range(1, 11)), 4)  # 10 Token：2 个满块 + 1 个半块
-    assert manager._get_computed_blocks(owner) == []
+    assert manager._get_computed_blocks(RequestState(owner)) == []
     assert _prefill(manager, owner) == [1, 2, 3]
     assert manager.block_pool.num_cached_blocks == 2  # 半块不登记
 
-    shares_two_blocks = Request(1, (*range(1, 9), 50, 51, 52), 4)
+    shares_two_blocks = RequestState(Request(1, (*range(1, 9), 50, 51, 52), 4))
     assert manager._get_computed_blocks(shares_two_blocks) == [1, 2]
     assert manager.num_computed_tokens(shares_two_blocks) == 8
     # Prompt 恰为 2 个满块：最多命中 (8 - 1) // 4 = 1 块，保留最后一个 Token 前向计算首 Token logits
-    assert manager._get_computed_blocks(Request(2, tuple(range(1, 9)), 4)) == [1]
+    assert manager._get_computed_blocks(
+        RequestState(Request(2, tuple(range(1, 9)), 4))
+    ) == [1]
     # 首块不同则整条链断开；第二块不同只命中首块
-    assert manager._get_computed_blocks(Request(3, (99, *range(2, 11)), 4)) == []
-    assert manager._get_computed_blocks(Request(4, (1, 2, 3, 4, 9, 9, 9, 9, 1), 4)) == [1]
+    assert (
+        manager._get_computed_blocks(RequestState(Request(3, (99, *range(2, 11)), 4)))
+        == []
+    )
+    assert manager._get_computed_blocks(
+        RequestState(Request(4, (1, 2, 3, 4, 9, 9, 9, 9, 1), 4))
+    ) == [1]
 
 
 def test_computed_blocks_are_shared_by_reference_count_and_survive_owner_release():
     manager = KVCacheManager(block_size=4, num_blocks=8, is_prefix_caching_enabled=True)
     _prefill(manager, Request(0, tuple(range(1, 11)), 4))
-    sharer = Request(1, (*range(1, 9), 50, 51, 52), 4)
+    sharer = RequestState(Request(1, (*range(1, 9), 50, 51, 52), 4))
 
     assert manager.allocate_computed_blocks(sharer) == ComputedBlocks((1, 2), 8)
     assert manager.block_table(1) == [1, 2]
@@ -105,7 +114,9 @@ def test_computed_blocks_are_shared_by_reference_count_and_survive_owner_release
     assert manager.num_used_blocks == 0
     # 引用计数归零后 cached block 保留 block hash（惰性淘汰），仍可被后续请求命中
     assert manager.block_pool.num_cached_blocks == 2
-    assert manager._get_computed_blocks(Request(2, (*range(1, 9), 7), 1)) == [
+    assert manager._get_computed_blocks(
+        RequestState(Request(2, (*range(1, 9), 7), 1))
+    ) == [
         1,
         2,
     ]
@@ -118,9 +129,9 @@ def test_lazy_eviction_reuses_lru_free_blocks_and_evicts_tail_blocks_first():
     assert _prefill(manager, Request(0, (1, 2, 3, 4, 5), 1)) == [1, 2, 3]
     manager.free(0)  # 逆序释放：free block queue 次序为 3, 2, 1
 
-    assert manager.allocate_computed_blocks(Request(1, (7, 8, 9), 1)) == ComputedBlocks(
-        (), 0
-    )
+    assert manager.allocate_computed_blocks(
+        RequestState(Request(1, (7, 8, 9), 1))
+    ) == ComputedBlocks((), 0)
     assert manager.allocate_slots(1, 3) == (
         3,
         2,
@@ -129,28 +140,31 @@ def test_lazy_eviction_reuses_lru_free_blocks_and_evicts_tail_blocks_first():
     assert manager.stats.prefix_cache_block_eviction_count == 1
     assert manager.block_pool.num_cached_blocks == 1
     # 根块 1 仍保留：前缀 (1, 2) 命中，第二块已被淘汰
-    assert manager._get_computed_blocks(Request(2, (1, 2, 3, 4, 6), 1)) == [1]
+    assert manager._get_computed_blocks(RequestState(Request(2, (1, 2, 3, 4, 6), 1))) == [
+        1
+    ]
 
 
 def test_num_admissible_charges_free_cached_hits_once():
     manager = KVCacheManager(
-        block_size=2, num_blocks=5, is_prefix_caching_enabled=True
-    )  # 4 个可分配块
+        block_size=2, num_blocks=6, is_prefix_caching_enabled=True
+    )  # 5 个可分配块
     _prefill(manager, Request(0, (1, 2, 3, 4, 5), 1))
-    manager.free(0)  # 4 块全空闲，其中块 1、2 为 cached block
-    first = Request(
-        1, (1, 2, 3, 4, 9), 1
+    manager.free(0)  # 5 块全空闲，其中块 1、2 为 cached block（位于队尾）
+    first = RequestState(
+        Request(1, (1, 2, 3, 4, 9), 1)
     )  # 命中 [1, 2]：新块 1 + 引用 2 个空闲 cached block = 3
-    second = Request(
-        2, (1, 2, 3, 4, 8), 1
-    )  # 同样命中 [1, 2]，但已被 first 计费：只需新块 1
-    third = Request(3, (7, 7, 7), 1)  # 需 2 块
+    second = RequestState(
+        Request(2, (1, 2, 3, 4, 8), 1)
+    )  # 同样命中 [1, 2]，但已被 first 计费：只需新块 1（若重复计费则 3 + 3 > 5 会失败）
+    third = RequestState(Request(3, (7, 7, 7), 1))  # 需 2 块（剩余 1 块放不下）
 
     assert manager.num_admissible([first, second, third], ()) == 2
-    # 在途请求（Prompt 3 Token = 2 块，已写 2 Token = 1 块）预留 1 块，剩余预算只够 first
+    # 在途请求（Prompt 3 Token = 2 块，已分配 2 Token = 1 个冷块，剩余 4 空闲块）预留 1 块，剩余预算 4 - 1 = 3 块只够 first
     in_flight = RequestState(
         Request(99, (7, 7, 7), 1), status=RequestStatus.RUNNING, cache_length=2
     )
+    assert manager.allocate_slots(99, 2) is not None
     assert manager.num_admissible([first, second], [in_flight]) == 1
 
 
@@ -160,11 +174,48 @@ def test_disabled_manager_never_hits_or_caches():
     _prefill(manager, request)
     manager.free(0)
     assert manager.block_pool.num_cached_blocks == 0
-    assert manager._get_computed_blocks(Request(1, (1, 2, 3, 4, 5), 1)) == []
+    assert (
+        manager._get_computed_blocks(RequestState(Request(1, (1, 2, 3, 4, 5), 1))) == []
+    )
     assert (
         manager.stats.prefix_cache_prompt_tokens,
         manager.stats.prefix_cache_hit_tokens,
     ) == (0, 0)
+
+
+def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
+    manager = KVCacheManager(block_size=4, num_blocks=8, is_prefix_caching_enabled=True)
+    state = RequestState(
+        Request(0, (1, 2, 3), 8),
+        status=RequestStatus.RUNNING,
+        batch_slot_idx=0,
+        admitted_ms=1.0,
+    )
+    assert manager.allocate_computed_blocks(state) == ComputedBlocks((), 0)
+    assert manager.allocate_slots(0, 9) == (1, 2, 3)
+    for tok in (4, 5, 6, 7, 8, 9, 10):
+        state.append_token(tok, float(tok))
+    # 模拟重算推进跳过块边界（cache_length 从 0 跳至 9，非 block_size 整数倍）：前 2 个满块仍须全部登记
+    state.cache_length = 9
+    manager.cache_blocks(state)
+    assert manager.block_pool.num_cached_blocks == 2
+    assert (
+        manager.stats.prefix_cache_prompt_tokens,
+        manager.stats.prefix_cache_hit_tokens,
+    ) == (3, 0)
+
+    # 抢占释放后重新入场：all_token_ids 长度为 10，可命中包含已生成 Token 在内的前 2 块（8 Token），
+    # 且重算入场不重复累加初始 Prompt 命中统计
+    manager.free(0)
+    state.mark_preempted()
+    assert state.num_preemptions == 1 and state.cache_length == 0
+    assert state.admitted_ms == 1.0 and state.first_token_ms == 4.0
+    assert manager.num_computed_tokens(state) == 8
+    assert manager.allocate_computed_blocks(state) == ComputedBlocks((1, 2), 8)
+    assert (
+        manager.stats.prefix_cache_prompt_tokens,
+        manager.stats.prefix_cache_hit_tokens,
+    ) == (3, 0)
 
 
 def test_prefix_caching_config_requires_paged_kv_cache():

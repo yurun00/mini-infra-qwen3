@@ -178,7 +178,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     assert (
         batch.prepare_step(
             [SeqInput(0, [1], 3), SeqInput(1, [2], 1)],
-            new_blocks_by_slot=[(0, [1]), (1, [2])],
+            new_blocks_by_batch_slot=[(0, [1]), (1, [2])],
         ).raw_attn_metadata.num_decode_seqs
         == 2
     )
@@ -195,7 +195,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
                 SeqInput(1, [2, 3, 4], 0),
                 SeqInput(2, [5], 1),
             ],
-            new_blocks_by_slot=[(2, [3])],
+            new_blocks_by_batch_slot=[(2, [3])],
         ).raw_attn_metadata.num_decode_seqs
         == 1
     )
@@ -220,7 +220,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     ]
     mixed_inputs = batch.prepare_step(
         seq_inputs,
-        new_blocks_by_slot=[
+        new_blocks_by_batch_slot=[
             (0, [2, 5]),
             (1, [1]),
             (2, [3, 6]),
@@ -287,7 +287,7 @@ def test_model_and_dense_wrapper_reject_mismatched_backend():
     runner.initialize_input_batch(max_blocks_per_req=2)
     step_inputs = runner.input_batch.prepare_step(
         [SeqInput(0, [1, 2, 3], 0)],
-        new_blocks_by_slot=[(0, [1])],
+        new_blocks_by_batch_slot=[(0, [1])],
     )
     paged_meta = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
     # 主干 forward 拒绝非 AttentionBackend、非一维 input_ids 及层数不匹配的 kv_pools。

@@ -332,6 +332,12 @@ class SchedulerCaseResult:
             mean_decode_host_submit_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.mean_decode_host_submit_ms for r in runs]
             ),
+            num_preemptions=DistributionStats.from_samples(
+                [r.schedule_metrics.num_preemptions for r in runs]
+            ),
+            num_recomputed_tokens=DistributionStats.from_samples(
+                [r.schedule_metrics.num_recomputed_tokens for r in runs]
+            ),
         )
 
         batch_infos = [r.batch_info for r in runs if r.batch_info is not None]

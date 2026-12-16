@@ -65,6 +65,8 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "host_submit_ms",
     "mean_decode_host_submit_ms",
     "num_computed_prompt_tokens",
+    "num_preemptions",
+    "num_recomputed_tokens",
 )
 
 _PACKING_PROMOTED_KEYS: tuple[str, ...] = (

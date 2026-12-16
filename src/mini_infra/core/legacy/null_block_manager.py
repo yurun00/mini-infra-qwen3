@@ -7,7 +7,7 @@ from mini_infra.core.block_manager import (
     BaseKVCacheManager,
     ComputedBlocks,
 )
-from mini_infra.core.request import Request, RequestState
+from mini_infra.core.request import RequestState
 
 
 class NullKVCacheManager(BaseKVCacheManager):
@@ -17,16 +17,15 @@ class NullKVCacheManager(BaseKVCacheManager):
 
     def num_admissible(
         self,
-        requests: Sequence[Request],
+        states: Sequence[RequestState],
         prefilling_states: Sequence[RequestState],
-        decoding_states: Sequence[RequestState] = (),
     ) -> int:
-        return len(requests)
+        return len(states)
 
-    def num_computed_tokens(self, request: Request) -> int:
+    def num_computed_tokens(self, state: RequestState) -> int:
         return 0
 
-    def allocate_computed_blocks(self, request: Request) -> ComputedBlocks:
+    def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
         return EMPTY_COMPUTED_BLOCKS
 
     def allocate_slots(
