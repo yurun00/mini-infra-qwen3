@@ -175,8 +175,8 @@ def run_dense_scheduler(
                     live_kv_cache_bytes = dense_slot_cache.total_bytes
                     kv_cache_pool_bytes = dense_slot_cache.total_bytes
                     moved_bytes = 0
-                    accessed_kv_cache_tokens = (
-                        dense_slot_cache.capacity * dense_slot_cache.length
+                    accessed_kv_cache_tokens = dense_slot_cache.capacity * (
+                        dense_slot_cache.length - 1
                     )
 
                 profiler.step()

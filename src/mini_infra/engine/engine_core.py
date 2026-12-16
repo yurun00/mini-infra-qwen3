@@ -160,26 +160,18 @@ class EngineCore:
         seq_inputs: list[SeqInput] = []
         accessed_kv_cache_tokens = 0
         has_first_token_completion = False
-        for idx, item in enumerate(output.scheduled_items):
+        for item in output.scheduled_items:
             state = item.state
             assert state.batch_slot_idx is not None
-            # 高频 Decode 热路径零切片分配：单 Token 直接构造单元素元组。
-            token_ids: Sequence[int] = (
-                (state.all_token_ids[item.start],)
-                if item.num_scheduled_tokens == 1
-                else state.all_token_ids[item.start : item.end]
-            )
             seq_inputs.append(
                 SeqInput(
                     batch_slot_idx=state.batch_slot_idx,
-                    token_ids=token_ids,
+                    token_ids=state.all_token_ids[item.start : item.end],
                     start_pos=item.start,
                     should_sample=item.should_sample,
                 )
             )
-            accessed_kv_cache_tokens += (
-                item.end if idx < output.num_decode_items else item.start
-            )
+            accessed_kv_cache_tokens += item.start
             if item.should_sample and state.first_token_ms is None:
                 has_first_token_completion = True
         should_capture = should_capture_first_token_logits and has_first_token_completion
