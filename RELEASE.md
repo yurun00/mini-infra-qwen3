@@ -159,6 +159,18 @@ mini-infra bench release \
   --token-budget 512 \
   --attention-backend flash \
   --cuda-graph enabled
+
+# 11) 若为 Recompute Preemption（抢占驱逐与重算恢复）特性（如 v0.13.0 Recompute Preemption）：
+mini-infra bench release \
+  --engine scheduler \
+  --tag "v0.13.0" \
+  --release-feature "recompute preemption" \
+  --caching-method paged-kv-cache \
+  --prefix-caching enabled \
+  --batching-policy ragged-batch \
+  --token-budget 512 \
+  --attention-backend flash \
+  --cuda-graph enabled
 ```
 
 > 💡 **支持 `--dry-run` 预览**：在无 GPU 环境或执行前可附加 `--dry-run` 参数查看完整的子命令展开与预期生成的全部产物清单。
