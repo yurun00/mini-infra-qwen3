@@ -95,15 +95,15 @@ def run_dense_scheduler(
 
                 num_active_requests = len(scheduler.running_queue)
                 if output.phase is SchedulePhase.PREFILL:
-                    chunks = output.prefill_chunks
-                    scheduled_requests = [c.state for c in chunks]
+                    items = output.scheduled_items
+                    scheduled_requests = [item.state for item in items]
                     prefill_out = runner.run_prefill_step(
                         [s.request.token_ids for s in scheduled_requests],
                         should_capture_logits=should_capture_first_token_logits,
                     )
                     snapshot_tracker.record_stage("02_dense_prefill_forward_done")
                     batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
-                    cache_lengths = [c.end for c in chunks]
+                    cache_lengths = [item.end for item in items]
                     if is_continuous:
                         synchronize(device)
                         cache_start = time.perf_counter()
@@ -127,7 +127,9 @@ def run_dense_scheduler(
                     if first_token_logits_by_request_idx is not None:
                         assert prefill_out.last_logits is not None
                         completed_prefill_ids = (
-                            c.state.request.request_idx for c in chunks if c.is_last
+                            item.state.request.request_idx
+                            for item in items
+                            if item.should_sample
                         )
                         for request_idx, req_logits in zip(
                             completed_prefill_ids, prefill_out.last_logits.unbind(0)
@@ -141,11 +143,8 @@ def run_dense_scheduler(
                     live_kv_cache_bytes = dense_slot_cache.total_bytes
                     kv_cache_pool_bytes = dense_slot_cache.total_bytes
                     accessed_kv_cache_tokens = 0
-                    admitted_request_ids = tuple(
-                        c.state.request.request_idx for c in chunks if c.is_first
-                    )
                 else:
-                    scheduled_requests = list(output.scheduled_requests)
+                    scheduled_requests = [item.state for item in output.scheduled_items]
                     batch_slot_indices = [s.batch_slot_idx for s in scheduled_requests]
                     last_tokens = [s.all_token_ids[-1] for s in scheduled_requests]
                     positions = [s.cache_length for s in scheduled_requests]
@@ -179,7 +178,6 @@ def run_dense_scheduler(
                     accessed_kv_cache_tokens = (
                         dense_slot_cache.capacity * dense_slot_cache.length
                     )
-                    admitted_request_ids = ()
 
                 profiler.step()
 
@@ -202,7 +200,7 @@ def run_dense_scheduler(
                 events.append(
                     ScheduleEvent(
                         phase=output.phase,
-                        admitted_request_ids=admitted_request_ids,
+                        admitted_request_ids=output.admitted_request_ids,
                         finished_request_ids=tuple(
                             s.request.request_idx for s in finished
                         ),
@@ -219,7 +217,7 @@ def run_dense_scheduler(
                         cache_realign_moved_bytes=moved_bytes,
                         accessed_kv_cache_tokens=accessed_kv_cache_tokens,
                         is_oversize_prefill=output.is_oversize_prefill,
-                        num_prefill_chunks=len(output.prefill_chunks),
+                        num_prefill_chunks=output.num_prefill_chunks,
                         num_prefill_tokens=output.num_prefill_tokens,
                         host_submit_ms=host_submit_ms,
                     )

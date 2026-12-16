@@ -123,12 +123,12 @@ def _allocate_step_inputs(
 ) -> tuple[list[SeqInput], list[tuple[int, tuple[int, ...]]]]:
     """为本步各槽位的新 Token 序列分配逻辑块，并组装 SeqInput 与块增量。"""
     seq_inputs: list[SeqInput] = []
-    new_blocks_by_slot: list[tuple[int, tuple[int, ...]]] = []
+    new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
     for batch_slot_idx, token_ids in enumerate(token_seqs):
         allocated = manager.allocate_slots(batch_slot_idx, len(token_ids))
         assert allocated is not None
         if allocated:
-            new_blocks_by_slot.append((batch_slot_idx, allocated))
+            new_blocks_by_batch_slot.append((batch_slot_idx, allocated))
         seq_inputs.append(
             SeqInput(
                 batch_slot_idx,
@@ -137,7 +137,7 @@ def _allocate_step_inputs(
                 should_sample=True,
             )
         )
-    return seq_inputs, new_blocks_by_slot
+    return seq_inputs, new_blocks_by_batch_slot
 
 
 @torch.inference_mode()
@@ -181,7 +181,7 @@ def profile_single_decode_step(
     # 1. Prefill 步（不纳入 Profiler）
     prefill_inputs, prefill_new_blocks = _allocate_step_inputs(manager, prompts, 0)
     last_tokens = runner.execute_model(
-        prefill_inputs, new_blocks_by_slot=prefill_new_blocks
+        prefill_inputs, new_blocks_by_batch_slot=prefill_new_blocks
     ).next_tokens
     position = prompt_length
 
@@ -191,7 +191,7 @@ def profile_single_decode_step(
             manager, [(token_id,) for token_id in last_tokens], position
         )
         last_tokens = runner.execute_model(
-            warmup_inputs, new_blocks_by_slot=warmup_new_blocks
+            warmup_inputs, new_blocks_by_batch_slot=warmup_new_blocks
         ).next_tokens
         position += 1
 
@@ -210,7 +210,7 @@ def profile_single_decode_step(
 
     synchronize(device)
     with profile_scope(device=device, config=prof_config) as profiler:
-        runner.execute_model(profile_inputs, new_blocks_by_slot=profile_new_blocks)
+        runner.execute_model(profile_inputs, new_blocks_by_batch_slot=profile_new_blocks)
         synchronize(device)
 
     launch_profile = profiler.get_launch_profile(top_cpu=top_cpu)

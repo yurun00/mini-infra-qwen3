@@ -19,7 +19,6 @@ class NullKVCacheManager(BaseKVCacheManager):
         self,
         states: Sequence[RequestState],
         prefilling_states: Sequence[RequestState],
-        decoding_states: Sequence[RequestState] = (),
     ) -> int:
         return len(states)
 

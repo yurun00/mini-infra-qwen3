@@ -147,23 +147,24 @@ def test_lazy_eviction_reuses_lru_free_blocks_and_evicts_tail_blocks_first():
 
 def test_num_admissible_charges_free_cached_hits_once():
     manager = KVCacheManager(
-        block_size=2, num_blocks=5, is_prefix_caching_enabled=True
-    )  # 4 个可分配块
+        block_size=2, num_blocks=6, is_prefix_caching_enabled=True
+    )  # 5 个可分配块
     _prefill(manager, Request(0, (1, 2, 3, 4, 5), 1))
-    manager.free(0)  # 4 块全空闲，其中块 1、2 为 cached block
+    manager.free(0)  # 5 块全空闲，其中块 1、2 为 cached block（位于队尾）
     first = RequestState(
         Request(1, (1, 2, 3, 4, 9), 1)
     )  # 命中 [1, 2]：新块 1 + 引用 2 个空闲 cached block = 3
     second = RequestState(
         Request(2, (1, 2, 3, 4, 8), 1)
-    )  # 同样命中 [1, 2]，但已被 first 计费：只需新块 1
-    third = RequestState(Request(3, (7, 7, 7), 1))  # 需 2 块
+    )  # 同样命中 [1, 2]，但已被 first 计费：只需新块 1（若重复计费则 3 + 3 > 5 会失败）
+    third = RequestState(Request(3, (7, 7, 7), 1))  # 需 2 块（剩余 1 块放不下）
 
     assert manager.num_admissible([first, second, third], ()) == 2
-    # 在途请求（Prompt 3 Token = 2 块，已写 2 Token = 1 块）预留 1 块，剩余预算只够 first
+    # 在途请求（Prompt 3 Token = 2 块，已分配 2 Token = 1 个冷块，剩余 4 空闲块）预留 1 块，剩余预算 4 - 1 = 3 块只够 first
     in_flight = RequestState(
         Request(99, (7, 7, 7), 1), status=RequestStatus.RUNNING, cache_length=2
     )
+    assert manager.allocate_slots(99, 2) is not None
     assert manager.num_admissible([first, second], [in_flight]) == 1
 
 

@@ -360,13 +360,17 @@ def test_pool_that_cannot_hold_one_request_is_rejected(model):
         run_paged(model, requests, 1, block_size=4, num_blocks=4)
 
 
-def test_concurrent_growth_exhaustion_fails_loudly(model):
-    """Prompt 刚好能入场、但并发增长耗尽 physical block pool：显式报错（未实现抢占），而不是静默产出错误结果。"""
+def test_concurrent_growth_exhaustion_preempts_and_matches_serial(model):
+    """Prompt 刚好能入场、但并发增长耗尽 physical block pool：触发 recompute 抢占并产出与串行一致的结果。"""
+    prompts = make_prompts([4, 4])
+    budgets = [6, 6]
     requests = make_requests(
-        make_prompts([4, 4]), [6, 6]
-    )  # 块大小 4：Prompt 各 1 块，增长至 9 Token 需 3 块
-    with pytest.raises(RuntimeError, match="物理块已耗尽"):
-        run_paged(model, requests, 2, block_size=4, num_blocks=5)
+        prompts, budgets
+    )  # 块大小 4：Prompt 各 1 块，峰值各需 3 块；仅给 4 个可分配块（num_blocks=5）必触发抢占
+    result = run_paged(model, requests, 2, block_size=4, num_blocks=5)
+    assert [s.token_ids for s in result.sequences] == serial_outputs(
+        model, prompts, budgets
+    )
 
 
 def test_paged_scheduling_rejects_none_batching(model):
@@ -931,3 +935,88 @@ def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(mo
         )
     with pytest.raises(ValueError, match="不能小于 max_running_requests"):
         run_paged(model, requests, 8, block_size=4, token_budget=4, ragged=True)
+
+
+# ---------------------------------------------------------------------------
+# recompute Preemption 端到端测试（受限 num_blocks 下与串行输出及首 Token Logits 严格对齐）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        PrefillFirstConfig(),
+        TokenBudgetConfig(16),
+        ChunkedPrefillConfig(8),
+        RaggedBatchConfig(8),
+    ],
+)
+@pytest.mark.parametrize("is_prefix_caching_enabled", [False, True])
+def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
+    model, policy, is_prefix_caching_enabled
+):
+    """紧缺 physical block 池强迫触发多次 recompute：各策略与 prefix caching 组合下输出与首字 Logits 逐位一致。"""
+    import torch
+
+    prompts = make_prompts([8, 8, 8, 8])
+    budgets = [
+        8,
+        8,
+        8,
+        8,
+    ]  # 单请求峰值 15 Token = 4 块；3 并发需 12 块，仅给 7 个可分配块（num_blocks=8）必触发抢占
+    requests = make_requests(prompts, budgets, [0.0, 0.0, 0.0, 0.0001])
+
+    tight = run_scheduler(
+        EngineConfig(
+            PagedCacheConfig(
+                block_size=4,
+                num_blocks=8,
+                is_prefix_caching_enabled=is_prefix_caching_enabled,
+            ),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=3, batching_policy=policy
+            ),
+        ),
+        model,
+        requests,
+        -1,
+        stop_on_eos=False,
+        should_capture_first_token_logits=True,
+    )
+    roomy = run_scheduler(
+        EngineConfig(
+            PagedCacheConfig(
+                block_size=4,
+                is_prefix_caching_enabled=is_prefix_caching_enabled,
+            ),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=3, batching_policy=policy
+            ),
+        ),
+        model,
+        requests,
+        -1,
+        stop_on_eos=False,
+        should_capture_first_token_logits=True,
+    )
+
+    assert [s.token_ids for s in tight.sequences] == serial_outputs(
+        model, prompts, budgets
+    )
+    assert [s.token_ids for s in tight.sequences] == [
+        s.token_ids for s in roomy.sequences
+    ]
+    # 每条请求仅首次入场记入 admitted_request_ids，重算不重复计数
+    assert sorted(i for e in tight.events for i in e.admitted_request_ids) == list(
+        range(len(requests))
+    )
+    assert sorted(i for e in tight.events for i in e.finished_request_ids) == list(
+        range(len(requests))
+    )
+    # 抢占重算完成时不得覆写首 Token Logits
+    assert tight.first_token_logits is not None and roomy.first_token_logits is not None
+    for got, ref in zip(tight.first_token_logits, roomy.first_token_logits):
+        assert torch.allclose(got, ref, atol=1e-5)

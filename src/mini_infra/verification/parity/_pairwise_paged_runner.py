@@ -130,13 +130,13 @@ class PairwisePagedRunner:
 
         baseline_out = self.baseline_runner.execute_model(
             seq_inputs,
-            new_blocks_by_slot=new_blocks,
+            new_blocks_by_batch_slot=new_blocks,
             retired_batch_slots=retired_batch_slots,
             should_capture_logits=True,
         )
         graph_out = self.graph_runner.execute_model(
             seq_inputs,
-            new_blocks_by_slot=new_blocks,
+            new_blocks_by_batch_slot=new_blocks,
             retired_batch_slots=retired_batch_slots,
             should_capture_logits=True,
         )

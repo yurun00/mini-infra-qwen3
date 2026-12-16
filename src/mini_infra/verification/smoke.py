@@ -419,7 +419,7 @@ def check_paged_kv_cache(model):
     assert manager.num_used_blocks * block_size == 8
     runner.execute_model(
         [SeqInput(0, prompt_0, 0)],
-        new_blocks_by_slot=[(0, old_block_ids)],
+        new_blocks_by_batch_slot=[(0, old_block_ids)],
     )
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
@@ -469,7 +469,7 @@ def check_paged_kv_cache(model):
     )
     runner.execute_model(
         [SeqInput(0, short_prompt, 0)],
-        new_blocks_by_slot=[(0, reused_blocks)],
+        new_blocks_by_batch_slot=[(0, reused_blocks)],
         retired_batch_slots=[0],
     )
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):

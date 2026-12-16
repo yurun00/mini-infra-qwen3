@@ -15,9 +15,10 @@ def _require(value: float | None, name: str, request_idx: int) -> float:
 
 
 class RequestStatus(str, Enum):
-    """请求生命周期状态。"""
+    """请求生命周期状态（对齐 vLLM V1：WAITING / PREEMPTED / RUNNING / FINISHED）。"""
 
     WAITING = "waiting"
+    PREEMPTED = "preempted"
     RUNNING = "running"
     FINISHED = "finished"
 
@@ -62,6 +63,9 @@ class RequestState:
     cache_length: int = (
         0  # 已调度写入 KV Cache 的 Token 数：Prefill / 重算按区间推进，Decode 逐步 +1
     )
+    max_computed_tokens: int = (
+        0  # 历史已写入 KV Cache 的最高水位（抢占时不归零，用于精确界定重算重叠区间）
+    )
     prefix_cache_hit_tokens: int = (
         0  # 首次入场时 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
     )
@@ -100,8 +104,8 @@ class RequestState:
         )
 
     def mark_preempted(self) -> None:
-        """将请求标记为被抢占（recompute）：释放槽位与 KV 进度并退回等待态，保留已生成 Token 与历史时间戳。"""
-        self.status = RequestStatus.WAITING
+        """将请求标记为被抢占（recompute）：释放槽位与 KV 进度并置为 PREEMPTED，保留已生成 Token 与历史时间戳。"""
+        self.status = RequestStatus.PREEMPTED
         self.batch_slot_idx = None
         self.cache_length = 0
         self.num_preemptions += 1

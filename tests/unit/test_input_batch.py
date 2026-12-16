@@ -60,7 +60,7 @@ def test_input_batch_preserves_static_gpu_addresses_and_skips_redundant_block_ta
             SeqInput(0, list(range(10, 19)), start_pos=0),
             SeqInput(1, [20, 21], start_pos=0),
         ],
-        new_blocks_by_slot=[(0, [2, 5, 8]), (1, [3])],
+        new_blocks_by_batch_slot=[(0, [2, 5, 8]), (1, [3])],
     )
     assert_static_ptrs(step_0)
     assert batch.num_block_table_syncs == 1
@@ -92,7 +92,7 @@ def test_input_batch_preserves_static_gpu_addresses_and_skips_redundant_block_ta
     assert batch.num_block_table_gathers == 1
     step_2 = batch.prepare_step(
         [SeqInput(0, [34], start_pos=11), SeqInput(1, [35], start_pos=4)],
-        new_blocks_by_slot=[(1, [9])],
+        new_blocks_by_batch_slot=[(1, [9])],
     )
     assert_static_ptrs(step_2)
     assert batch.num_block_table_syncs == 2
@@ -108,7 +108,7 @@ def test_input_batch_preserves_static_gpu_addresses_and_skips_redundant_block_ta
             SeqInput(0, [40, 41], start_pos=0),
             SeqInput(1, [36], start_pos=5),
         ],
-        new_blocks_by_slot=[(0, [12])],
+        new_blocks_by_batch_slot=[(0, [12])],
         retired_batch_slots=[0],
     )
     assert_static_ptrs(step_3)
@@ -125,7 +125,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     """验证常驻槽位表 + GPU gather（方案 C）核心收益：
     1. 队首或任意中间请求退场时，在途请求常驻槽位不变 -> 0 次块表 H2D 拷贝（仅设备端 1 次 index_select）；
     2. P/D 相位交替策略下（子集 PREFILL 切回全量 DECODE），在途槽位块表无需重新 H2D 上卡；
-    3. 稀疏非相邻槽位跨块追加时（含乱序 new_blocks_by_slot）精确走稀疏 1D H2D 切片。
+    3. 稀疏非相邻槽位跨块追加时（含乱序 new_blocks_by_batch_slot）精确走稀疏 1D H2D 切片。
     """
     batch = InputBatch(
         max_num_reqs=8,
@@ -138,7 +138,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     # 7 个并发请求入场（slot 0..6）
     batch.prepare_step(
         [SeqInput(slot_idx, [10 + slot_idx], start_pos=0) for slot_idx in range(7)],
-        new_blocks_by_slot=[(slot_idx, [slot_idx + 1]) for slot_idx in range(7)],
+        new_blocks_by_batch_slot=[(slot_idx, [slot_idx + 1]) for slot_idx in range(7)],
     )
     assert batch.num_block_table_syncs == 1
     assert batch.num_block_table_slot_writes == 7
@@ -171,7 +171,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     # 2) P/D 相位交替：单独对新入场 slot 7 跑子集 PREFILL，随后下一步切回 slot 1..7 全量 DECODE
     sub_prefill = batch.prepare_step(
         [SeqInput(7, [80, 81], start_pos=0)],
-        new_blocks_by_slot=[(7, [8])],
+        new_blocks_by_batch_slot=[(7, [8])],
     )
     assert sub_prefill.raw_attn_metadata.block_tables.tolist() == [[8]]
     assert batch.num_block_table_syncs == 2
@@ -208,7 +208,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
             ],
             SeqInput(6, [56], start_pos=4),
         ],
-        new_blocks_by_slot=[(6, [15]), (1, [14])],
+        new_blocks_by_batch_slot=[(6, [15]), (1, [14])],
     )
     assert batch.num_block_table_syncs == 3
     assert batch.num_block_table_slot_writes == 8 + 2
@@ -234,7 +234,7 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
     )
     chunk_step = batch.prepare_step(
         [SeqInput(1, [7, 8], start_pos=0, should_sample=False)],
-        new_blocks_by_slot=[(1, [2])],
+        new_blocks_by_batch_slot=[(1, [2])],
     )
     assert chunk_step.input_ids.tolist() == [7, 8]
     assert chunk_step.position_ids.tolist() == [0, 1]
@@ -255,12 +255,12 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
     with pytest.raises(ValueError, match="max_blocks_per_req"):
         batch.prepare_step(
             [SeqInput(1, [9], start_pos=2)],
-            new_blocks_by_slot=[(1, [3, 4, 5, 6])],
+            new_blocks_by_batch_slot=[(1, [3, 4, 5, 6])],
         )
 
 
 def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
-    """验证 IterationScheduler 仅按增量下发 new_blocks_by_slot 与 retired_batch_slots（含 prefix caching 命中块）。"""
+    """验证 IterationScheduler 仅按增量下发 new_blocks_by_batch_slot 与 retired_batch_slots（含 prefix caching 命中块）。"""
     manager = KVCacheManager(block_size=4, num_blocks=16, is_prefix_caching_enabled=True)
     scheduler = IterationScheduler(
         SchedulerConfig(
@@ -286,15 +286,15 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     out_0 = scheduler.schedule(clock_ms)
     assert out_0 is not None
     assert out_0.retired_batch_slots == ()
-    assert out_0.new_blocks_by_slot == ((0, (1, 2)), (1, (3,)))
+    assert out_0.new_blocks_by_batch_slot == ((0, (1, 2)), (1, (3,)))
     finished_0 = scheduler.commit_step(out_0, [50, 60], clock_ms=1.0)
     assert [s.request.request_idx for s in finished_0] == [1]
 
-    # 步 1（t=1.0，Req 2 尚未到达）：仅 Req 0 做 Decode（pos=5 位于第 2 块内）-> new_blocks_by_slot 为空，上报 slot 1 退场！
+    # 步 1（t=1.0，Req 2 尚未到达）：仅 Req 0 做 Decode（pos=5 位于第 2 块内）-> new_blocks_by_batch_slot 为空，上报 slot 1 退场！
     out_1 = scheduler.schedule(clock_ms=1.0)
     assert out_1 is not None
     assert out_1.retired_batch_slots == (1,)
-    assert out_1.new_blocks_by_slot == ()
+    assert out_1.new_blocks_by_batch_slot == ()
     scheduler.commit_step(out_1, [51], clock_ms=2.0)
 
     # 步 2（t=10.0，Req 2 到达并复用 slot 1，命中块 1 + FIFO 取冷块 4）：Req 0 仍未跨块，仅下发 slot 1 的 (1, 4)！
@@ -302,7 +302,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     out_2 = scheduler.schedule(clock_ms=10.0)
     assert out_2 is not None
     assert out_2.retired_batch_slots == ()
-    assert out_2.new_blocks_by_slot == ((1, (1, 4)),)
+    assert out_2.new_blocks_by_batch_slot == ((1, (1, 4)),)
     finished_2 = scheduler.commit_step(out_2, [52, 70], clock_ms=11.0)
     assert [s.request.request_idx for s in finished_2] == [0, 2]
     assert scheduler.flush_retired_slots() == (0, 1)

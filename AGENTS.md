@@ -83,7 +83,7 @@
 | sampler | `worker/sampler.py` 的 `greedy_sample` | data plane 设备端贪心采样算子：只吃 logits 张量、吐 token 张量，不感知请求状态与计时 |
 | history mask | `DenseSlotCache.history_mask` | 标记各 batch slot 内历史 token 有效位置（右对齐）的布尔掩码 |
 | scheduler | `ArrivalQueue` / `WaitingQueue` / `RunningQueue` / `IterationScheduler` / `run_scheduler` | 调度器概念词统一小写；`Lockstep` 因对应 `LockstepState` / `LockstepRunner` 类保留大写 |
-| scheduler output | `SchedulerOutput` | 单步迭代调度的决策产出：承载本步阶段（`phase`）、被选中请求快照（`scheduled_requests`）、本步计费 Token 数（`num_scheduled_tokens`）、prefill chunk 列表（`prefill_chunks`）、oversize prefill 标记（`is_oversize_prefill`）及面向持久化 `InputBatch` 的稀疏块表增量（`new_blocks_by_slot` / `retired_batch_slots`） |
+| scheduler output | `SchedulerOutput` | 单步迭代调度的决策产出：承载本步阶段（`phase`）、被选中请求快照（`scheduled_requests`）、本步计费 Token 数（`num_scheduled_tokens`）、prefill chunk 列表（`prefill_chunks`）、oversize prefill 标记（`is_oversize_prefill`）及面向持久化 `InputBatch` 的稀疏块表增量（`new_blocks_by_batch_slot` / `retired_batch_slots`） |
 | batching policy | `BatchingPolicy` / `BatchingPolicyKind`（`prefill-first` / `token-budget` / `chunked-prefill` / `ragged-batch`） | `SchedulerConfig.batching_policy` 单步组批策略 |
 | token budget | `TokenBudgetConfig.token_budget` / `ChunkedPrefillConfig.token_budget` / `RaggedBatchConfig.token_budget` | 单步允许的 Token 上限，须不小于 `max_running_requests`；`token-budget` 为 padded 软预算（oversize prefill），`chunked-prefill` 为 padded 硬预算，`ragged-batch` 为零 Padding 真实 Token 硬预算（先保障在途 Decode，剩余预算贪心混批 prefill chunk） |
 | ragged batch | `RaggedBatchConfig` / `SchedulePhase.MIXED` / `IterationScheduler._decide_ragged` | 统一 Token-Budget 混批范式：解除 P/D 相位互斥，将全部在途 Decode（1 Token/请求）与 FCFS 贪心切分的 prefill chunk 拼入同一紧凑 `[num_tokens]` 前向步执行 |

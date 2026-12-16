@@ -61,7 +61,7 @@ def compare_paged_prompt(
     runner.initialize_kv_cache(num_blocks)
     prefill_out = runner.execute_model(
         [SeqInput(0, token_ids, 0)],
-        new_blocks_by_slot=[(0, prefill_blocks)],
+        new_blocks_by_batch_slot=[(0, prefill_blocks)],
         should_capture_logits=True,
     )
     assert prefill_out.captured_logits is not None
@@ -86,7 +86,7 @@ def compare_paged_prompt(
 
         decode_out = runner.execute_model(
             [SeqInput(0, (next_token,), position)],
-            new_blocks_by_slot=[(0, delta_blocks)] if delta_blocks else (),
+            new_blocks_by_batch_slot=[(0, delta_blocks)] if delta_blocks else (),
             should_capture_logits=True,
         )
         assert decode_out.captured_logits is not None

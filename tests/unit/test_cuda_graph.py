@@ -105,7 +105,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
             SeqInput(1, [6, 7], start_pos=0),
             SeqInput(2, [8, 9, 10], start_pos=0),
         ],
-        new_blocks_by_slot=[(0, [3, 7]), (1, [2]), (2, [5])],
+        new_blocks_by_batch_slot=[(0, [3, 7]), (1, [2]), (2, [5])],
     )
 
     decode = batch.prepare_step(
@@ -149,7 +149,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
     exact = batch.prepare_step(
         [SeqInput(0, [14], start_pos=6), SeqInput(2, [15], start_pos=4)],
         retired_batch_slots=[1],
-        new_blocks_by_slot=[(2, [6])],
+        new_blocks_by_batch_slot=[(2, [6])],
     )
     assert exact.is_cudagraph_batch
     assert exact.input_ids.tolist() == [14, 15]
@@ -164,7 +164,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
     batch = _make_batch(cudagraph_batch_sizes=(1, 2))
     batch.prepare_step(
         [SeqInput(0, [1, 2], start_pos=0), SeqInput(1, [3], start_pos=0)],
-        new_blocks_by_slot=[(0, [1]), (1, [2]), (2, [3])],
+        new_blocks_by_batch_slot=[(0, [1]), (1, [2]), (2, [3])],
     )
 
     mixed = batch.prepare_step(
@@ -193,7 +193,9 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
     assert oversize.input_ids.tolist() == [9, 10, 11]
 
     disabled = _make_batch(cudagraph_batch_sizes=())
-    disabled.prepare_step([SeqInput(0, [1], start_pos=0)], new_blocks_by_slot=[(0, [1])])
+    disabled.prepare_step(
+        [SeqInput(0, [1], start_pos=0)], new_blocks_by_batch_slot=[(0, [1])]
+    )
     step = disabled.prepare_step([SeqInput(0, [2], start_pos=1)])
     assert not step.is_cudagraph_batch
     assert tuple(step.raw_attn_metadata.block_tables.shape) == (1, 1)
