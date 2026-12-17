@@ -253,9 +253,9 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
         graph_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
 
         partial_inputs = [
-            SeqInput(0, [10], start_pos=3, should_sample=True),
-            SeqInput(1, [11], start_pos=2, should_sample=False),
-            SeqInput(2, [12], start_pos=1, should_sample=True),
+            SeqInput(0, [10], start_pos=3, num_sampled_tokens=1),
+            SeqInput(1, [11], start_pos=2, num_sampled_tokens=0),
+            SeqInput(2, [12], start_pos=1, num_sampled_tokens=1),
         ]
         eager_out = eager_runner.execute_model(partial_inputs, should_capture_logits=True)
         graph_out = graph_runner.execute_model(partial_inputs, should_capture_logits=True)
@@ -268,9 +268,9 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
         )
 
         none_sampled_inputs = [
-            SeqInput(0, [13], start_pos=4, should_sample=False),
-            SeqInput(1, [14], start_pos=3, should_sample=False),
-            SeqInput(2, [15], start_pos=2, should_sample=False),
+            SeqInput(0, [13], start_pos=4, num_sampled_tokens=0),
+            SeqInput(1, [14], start_pos=3, num_sampled_tokens=0),
+            SeqInput(2, [15], start_pos=2, num_sampled_tokens=0),
         ]
         none_out = graph_runner.execute_model(
             none_sampled_inputs, should_capture_logits=True

@@ -134,7 +134,6 @@ def _allocate_step_inputs(
                 batch_slot_idx,
                 token_ids,
                 start_pos=start_pos,
-                should_sample=True,
             )
         )
     return seq_inputs, new_blocks_by_batch_slot

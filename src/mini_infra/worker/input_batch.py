@@ -35,18 +35,20 @@ _COALESCED_TOKEN_ARENA_THRESHOLD = 4096
 
 
 class SeqInput(NamedTuple):
-    """单步变长执行中单个序列的增量物理输入描述（Prefill / Chunked Prefill / Decode / 混批通用）。
+    """单步变长执行中单个序列的增量物理输入描述（Prefill / Chunked Prefill / Decode / Verify 通用）。
 
-    batch_slot_idx: 该活跃请求在 InputBatch 中独占的常驻并发位索引（0 <= batch_slot_idx < max_num_reqs）
-    token_ids:      本步送入前向的真实新 Token 序列（无 Padding，长度 >= 1；Decode 为单元素）
-    start_pos:      首 Token 的逻辑位置（前序历史已写入 physical block pool；Decode 即 cache_length）
-    should_sample:  是否在末位 Token 处计算 lm_head 并采样（中间 prefill chunk 为 False）
+    batch_slot_idx:     该活跃请求在 InputBatch 中独占的常驻并发位索引（0 <= batch_slot_idx < max_num_reqs）
+    token_ids:          本步送入前向的真实新 Token 序列（无 Padding，长度 >= 1；Decode 为单元素）
+    start_pos:          首 Token 的逻辑位置（前序历史已写入 physical block pool；Decode 即 cache_length）
+    num_sampled_tokens: 从本序列末位向前连续计算 lm_head 的位置数（0 <= num_sampled_tokens <= len(token_ids)）：
+                        0 = 中间 prefill chunk 不采样；1 = 常规 Prefill 尾块 / Decode（默认）；
+                        k + 1 = Speculative Decoding 验证步取末尾全部待校验位置
     """
 
     batch_slot_idx: int
     token_ids: Sequence[int]
     start_pos: int
-    should_sample: bool = True
+    num_sampled_tokens: int = 1
 
 
 class ModelInputs(NamedTuple):
@@ -119,7 +121,8 @@ class InputBatch:
             max_num_reqs:       最大并发请求数上限（即 batch_slot_idx 的容量空间 [0, max_num_reqs)，
                                 对应 max_running_requests），决定序列级缓冲及二维块表首维的预分配行数。
             max_num_tokens:     单步前向允许送入的最大展平有效 Token 总数（硬预算策略下为 token_budget，
-                                否则为物理池总容量），决定 input_ids / positions / slot_mapping 的预分配长度。
+                                否则为物理池总容量），决定 input_ids / positions / slot_mapping /
+                                logits_indices 的预分配长度。
             max_blocks_per_req: 单个请求最多可持有的 logical block 数量上限（由 Engine 按负载最长请求下发），
                                 决定二维块表第二维（列宽与固定行 stride）的静态容量，亦即 padded decode
                                 满宽 block table 的列数。
@@ -152,18 +155,18 @@ class InputBatch:
         self.is_non_blocking = device.type == "cuda"
 
         # 合并一维元数据静态 Arena：
-        # [ batch_slots (M) | query_start_loc (M+1) | context_lens (M) | logits_indices (M)
-        #   | input_ids (T) | positions (T) | slot_mapping (T) ]
-        # 内部 gather 索引置首、6 个前向绑定视图连续置后；logits_indices 位于序列级末尾，即使 num_sampled == 0，
-        # 前缀 [:_logits_offset] 亦完整覆盖 batch_slots / query_start_loc / context_lens。
+        # [ batch_slots (M) | query_start_loc (M+1) | context_lens (M)
+        #   | input_ids (T) | positions (T) | slot_mapping (T) | logits_indices (T) ]
+        # 序列级（3*M + 1）置首、Token 级（4*T）连续置后；logits_indices 扩容至 T 以支持单序列多位采样
+        # （如 Speculative Decoding 验证步），且置于末尾使 num_sampled == 0 时合并 DMA 可直接截断跳过。
         self._batch_slot_offset = 0
         self._qsl_offset = max_num_reqs
         self._ctx_offset = 2 * max_num_reqs + 1
-        self._logits_offset = 3 * max_num_reqs + 1
-        self._input_offset = 4 * max_num_reqs + 1
+        self._input_offset = 3 * max_num_reqs + 1
         self._pos_offset = self._input_offset + max_num_tokens
         self._slot_mapping_offset = self._pos_offset + max_num_tokens
-        arena_size = self._slot_mapping_offset + max_num_tokens
+        self._logits_offset = self._slot_mapping_offset + max_num_tokens
+        arena_size = self._logits_offset + max_num_tokens
 
         # 底层 Host/Device 成对缓冲与内部设备端 gather 索引视图。
         self._meta_arena = _CpuGpuBuffer((arena_size,), device)
@@ -176,11 +179,11 @@ class InputBatch:
 
         # 供模型前向与后续 CUDA Graph capture / replay 绑定的固定基址 GPU 静态缓冲。
         self.query_start_loc_gpu = gpu_arena[self._qsl_offset : self._ctx_offset]
-        self.context_lens_gpu = gpu_arena[self._ctx_offset : self._logits_offset]
-        self.logits_indices_gpu = gpu_arena[self._logits_offset : self._input_offset]
+        self.context_lens_gpu = gpu_arena[self._ctx_offset : self._input_offset]
         self.input_ids_gpu = gpu_arena[self._input_offset : self._pos_offset]
         self.positions_gpu = gpu_arena[self._pos_offset : self._slot_mapping_offset]
-        self.slot_mapping_gpu = gpu_arena[self._slot_mapping_offset : arena_size]
+        self.slot_mapping_gpu = gpu_arena[self._slot_mapping_offset : self._logits_offset]
+        self.logits_indices_gpu = gpu_arena[self._logits_offset : arena_size]
         self.block_tables_gpu = torch.zeros(
             (max_num_reqs, max_blocks_per_req), dtype=torch.long, device=device
         )
@@ -392,7 +395,7 @@ class InputBatch:
         num_decode_seqs = 0
         is_leading_decode = True
 
-        for batch_slot_idx, token_ids, start_pos, should_sample in seq_inputs:
+        for batch_slot_idx, token_ids, start_pos, num_sampled_tokens in seq_inputs:
             self._validate_batch_slot_idx(batch_slot_idx)
             if seen_slots[batch_slot_idx]:
                 raise ValueError(f"同一单步中 batch_slot_idx={batch_slot_idx} 重复出现")
@@ -400,6 +403,10 @@ class InputBatch:
             query_len = len(token_ids)
             if query_len < 1 or start_pos < 0:
                 raise ValueError("每个序列的 token_ids 必须非空且 start_pos >= 0")
+            if num_sampled_tokens < 0 or num_sampled_tokens > query_len:
+                raise ValueError(
+                    f"num_sampled_tokens={num_sampled_tokens} 必须落在 [0, {query_len}] 内"
+                )
             slot_blocks = self._blocks_by_slot[batch_slot_idx]
             num_slot_blocks = len(slot_blocks)
             end_pos = start_pos + query_len
@@ -437,8 +444,10 @@ class InputBatch:
 
             query_start_loc.append(end_loc := query_start_loc[-1] + query_len)
             context_lens.append(end_pos)
-            if should_sample:
+            if num_sampled_tokens == 1:
                 logits_indices.append(end_loc - 1)
+            elif num_sampled_tokens > 1:
+                logits_indices.extend(range(end_loc - num_sampled_tokens, end_loc))
 
         num_tokens = len(flat_input_ids)
         if num_tokens > self.max_num_tokens:
@@ -456,15 +465,15 @@ class InputBatch:
         )
         arena_view[self._qsl_offset : self._qsl_offset + num_seqs + 1] = query_start_loc
         arena_view[self._ctx_offset : self._ctx_offset + num_seqs] = context_lens
-        if num_sampled > 0:
-            arena_view[self._logits_offset : self._logits_offset + num_sampled] = (
-                logits_indices
-            )
         arena_view[self._input_offset : self._input_offset + num_tokens] = flat_input_ids
         arena_view[self._pos_offset : self._pos_offset + num_tokens] = flat_positions
         arena_view[self._slot_mapping_offset : self._slot_mapping_offset + num_tokens] = (
             flat_slot_mapping
         )
+        if num_sampled > 0:
+            arena_view[self._logits_offset : self._logits_offset + num_sampled] = (
+                logits_indices
+            )
 
         # 当前对纯单 Token 步（每序列 q_len == 1）启用整步骨干 cuda graph（lm_head 在图外按真实
         # logits_indices 计算，与 num_sampled 彻底解耦）；Prefill / MIXED 步保持 eager。
@@ -480,7 +489,7 @@ class InputBatch:
                 self._write_pad_decode(num_seqs, padded_num_seqs)
             num_tokens = padded_num_seqs
 
-        self._copy_meta_arena_to_device(num_tokens, num_sampled)
+        self._copy_meta_arena_to_device(padded_num_seqs, num_tokens, num_sampled)
 
         if has_slot_update or step_batch_slots != self._gathered_batch_slots:
             torch.index_select(
@@ -521,7 +530,7 @@ class InputBatch:
                 f"num_seqs={num_seqs} 不在 cudagraph_batch_sizes={self.cudagraph_batch_sizes} 中"
             )
         self._write_pad_decode(0, num_seqs)
-        self._copy_meta_arena_to_device(num_seqs, 0)
+        self._copy_meta_arena_to_device(num_seqs, num_seqs, 0)
         return self._build_cudagraph_decode_inputs(num_seqs, 0)
 
     def _write_pad_decode(self, num_seqs: int, padded_num_seqs: int) -> None:
@@ -546,10 +555,13 @@ class InputBatch:
             + padded_num_seqs
         ] = self._pad_slots[:num_pad]
 
-    def _copy_meta_arena_to_device(self, num_tokens: int, num_sampled: int) -> None:
+    def _copy_meta_arena_to_device(
+        self, num_seqs: int, num_tokens: int, num_sampled: int
+    ) -> None:
         """将 Host arena 中本步有效前缀异步 H2D 至固定基址 GPU arena。
 
-        常规容量下单次合并 DMA；超大池稀疏 Decode 下分段异步拷贝避免无效带宽消耗。
+        常规容量下单次合并 DMA（num_sampled == 0 时截断跳过末尾 logits_indices 区间）；
+        超大池稀疏 Decode 下分段异步拷贝避免无效带宽消耗。
         """
         cpu_arena = self._meta_arena.cpu
         gpu_arena = self._meta_arena.gpu
@@ -557,12 +569,16 @@ class InputBatch:
             self.max_num_tokens <= _COALESCED_TOKEN_ARENA_THRESHOLD
             or num_tokens * 4 >= self.max_num_tokens
         ):
-            copy_end = self._slot_mapping_offset + num_tokens
+            copy_end = (
+                self._logits_offset + num_sampled
+                if num_sampled > 0
+                else self._slot_mapping_offset + num_tokens
+            )
             gpu_arena[:copy_end].copy_(
                 cpu_arena[:copy_end], non_blocking=self.is_non_blocking
             )
         else:
-            seq_end = self._logits_offset + num_sampled
+            seq_end = self._ctx_offset + num_seqs
             gpu_arena[:seq_end].copy_(
                 cpu_arena[:seq_end], non_blocking=self.is_non_blocking
             )
@@ -580,6 +596,11 @@ class InputBatch:
                 ],
                 non_blocking=self.is_non_blocking,
             )
+            if num_sampled > 0:
+                self.logits_indices_gpu[:num_sampled].copy_(
+                    cpu_arena[self._logits_offset : self._logits_offset + num_sampled],
+                    non_blocking=self.is_non_blocking,
+                )
 
     def _build_cudagraph_decode_inputs(
         self, padded_num_seqs: int, num_sampled: int

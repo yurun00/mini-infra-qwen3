@@ -178,7 +178,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
     unsampled = batch.prepare_step(
         [
             SeqInput(0, [7], start_pos=3),
-            SeqInput(1, [8], start_pos=3, should_sample=False),
+            SeqInput(1, [8], start_pos=3, num_sampled_tokens=0),
         ]
     )
     assert unsampled.is_cudagraph_batch
@@ -236,7 +236,7 @@ def test_input_batch_static_buffer_bytes_counts_backing_buffers_without_views():
     不重复统计共享切片视图。"""
     max_num_reqs, max_num_tokens, max_blocks_per_req = 4, 32, 5
     batch = _make_batch()
-    arena_elems = 4 * max_num_reqs + 1 + 3 * max_num_tokens
+    arena_elems = 3 * max_num_reqs + 1 + 4 * max_num_tokens
     block_table_elems = max_num_reqs * max_blocks_per_req
     expected_bytes = (arena_elems + 2 * block_table_elems) * torch.long.itemsize
     assert batch.static_buffer_bytes == expected_bytes
@@ -619,9 +619,9 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
 
         # 3 -> 4 padded decode，但仅 slot 0 与 slot 2 采样（slot 1 为不采样单 Token chunk）
         partial_inputs = [
-            SeqInput(0, [10], start_pos=3, should_sample=True),
-            SeqInput(1, [11], start_pos=2, should_sample=False),
-            SeqInput(2, [12], start_pos=1, should_sample=True),
+            SeqInput(0, [10], start_pos=3, num_sampled_tokens=1),
+            SeqInput(1, [11], start_pos=2, num_sampled_tokens=0),
+            SeqInput(2, [12], start_pos=1, num_sampled_tokens=1),
         ]
         eager_out = eager_runner.execute_model(partial_inputs, should_capture_logits=True)
         graph_out = graph_runner.execute_model(partial_inputs, should_capture_logits=True)
@@ -635,9 +635,9 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
 
         # 全不采样单 Token 步同样走骨干图，图外返回空 logits 与空 next_tokens
         none_sampled_inputs = [
-            SeqInput(0, [13], start_pos=4, should_sample=False),
-            SeqInput(1, [14], start_pos=3, should_sample=False),
-            SeqInput(2, [15], start_pos=2, should_sample=False),
+            SeqInput(0, [13], start_pos=4, num_sampled_tokens=0),
+            SeqInput(1, [14], start_pos=3, num_sampled_tokens=0),
+            SeqInput(2, [15], start_pos=2, num_sampled_tokens=0),
         ]
         none_out = graph_runner.execute_model(
             none_sampled_inputs, should_capture_logits=True

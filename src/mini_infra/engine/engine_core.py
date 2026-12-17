@@ -168,7 +168,7 @@ class EngineCore:
                     batch_slot_idx=state.batch_slot_idx,
                     token_ids=state.all_token_ids[item.start : item.end],
                     start_pos=item.start,
-                    should_sample=item.should_sample,
+                    num_sampled_tokens=1 if item.should_sample else 0,
                 )
             )
             accessed_kv_cache_tokens += item.start

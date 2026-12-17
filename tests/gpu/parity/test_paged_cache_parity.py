@@ -169,8 +169,8 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
         assert warmup_blks_0 is not None and warmup_blks_2 is not None
         warmup_out = runner.execute_model(
             [
-                SeqInput(0, prompt_0, 0, should_sample=True),
-                SeqInput(2, prompt_2[:split_2], 0, should_sample=False),
+                SeqInput(0, prompt_0, 0, num_sampled_tokens=1),
+                SeqInput(2, prompt_2[:split_2], 0, num_sampled_tokens=0),
             ],
             new_blocks_by_batch_slot=[
                 (0, warmup_blks_0),
@@ -187,13 +187,13 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
         step2_new_blocks = [(0, delta_0), (1, delta_1), (2, delta_2)]
         mixed_out = runner.execute_model(
             [
-                SeqInput(0, (tok_0,), len(prompt_0), should_sample=True),
-                SeqInput(1, prompt_1[:split_1], 0, should_sample=False),
+                SeqInput(0, (tok_0,), len(prompt_0), num_sampled_tokens=1),
+                SeqInput(1, prompt_1[:split_1], 0, num_sampled_tokens=0),
                 SeqInput(
                     2,
                     prompt_2[split_2:],
                     split_2,
-                    should_sample=True,
+                    num_sampled_tokens=1,
                 ),
             ],
             new_blocks_by_batch_slot=[

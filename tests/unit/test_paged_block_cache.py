@@ -332,7 +332,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
         [(j * 5 + 3) % 80 + 1 for j in range(11)],
         [(j * 7 + 2) % 80 + 1 for j in range(6)],
     ]
-    # 第 1 轮全是中间 chunk（should_sample 全 False -> next_tokens 为空，完全跳过 lm_head）
+    # 第 1 轮全是中间 chunk（num_sampled_tokens 全 0 -> next_tokens 为空，完全跳过 lm_head）
     rounds = [[(0, 0, 5), (1, 0, 2)], [(0, 5, 8), (1, 2, 6)], [(0, 8, 11)]]
     manager = KVCacheManager(block_size, num_blocks=64)
     runner = make_paged_runner(model, num_blocks=64, block_size=block_size)
@@ -354,7 +354,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
                     request_idx,
                     prompts[request_idx][start:end],
                     start,
-                    should_sample=is_last,
+                    num_sampled_tokens=1 if is_last else 0,
                 )
                 for (request_idx, start, end), is_last in zip(chunks, is_last_flags)
             ]
@@ -461,9 +461,9 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
         assert blks_0 is not None and blks_2 is not None and blks_3 is not None
         warmup_out = runner.execute_model(
             [
-                SeqInput(0, prompt_0, 0, should_sample=True),
-                SeqInput(2, prompt_2[:3], 0, should_sample=False),
-                SeqInput(3, prompt_3, 0, should_sample=True),
+                SeqInput(0, prompt_0, 0, num_sampled_tokens=1),
+                SeqInput(2, prompt_2[:3], 0, num_sampled_tokens=0),
+                SeqInput(3, prompt_3, 0, num_sampled_tokens=1),
             ],
             new_blocks_by_batch_slot=[(0, blks_0), (2, blks_2), (3, blks_3)],
         )
@@ -477,10 +477,10 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
             if allocated:
                 delta_1.append((idx, allocated))
         mixed_1_inputs = [
-            SeqInput(0, (tok_0,), len(prompt_0), should_sample=True),
-            SeqInput(1, prompt_1[:4], 0, should_sample=False),
-            SeqInput(2, prompt_2[3:], 3, should_sample=True),
-            SeqInput(3, (tok_3,), len(prompt_3), should_sample=True),
+            SeqInput(0, (tok_0,), len(prompt_0), num_sampled_tokens=1),
+            SeqInput(1, prompt_1[:4], 0, num_sampled_tokens=0),
+            SeqInput(2, prompt_2[3:], 3, num_sampled_tokens=1),
+            SeqInput(3, (tok_3,), len(prompt_3), num_sampled_tokens=1),
         ]
         packed_1 = runner.input_batch.prepare_step(
             mixed_1_inputs,
@@ -523,10 +523,10 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
                 delta_2.append((idx, allocated))
         mixed_2_out = runner.execute_model(
             [
-                SeqInput(0, (tok_0_step2,), len(prompt_0) + 1, should_sample=True),
-                SeqInput(1, prompt_1[4:], 4, should_sample=True),
-                SeqInput(2, (tok_2,), len(prompt_2), should_sample=True),
-                SeqInput(3, (tok_3_step2,), len(prompt_3) + 1, should_sample=True),
+                SeqInput(0, (tok_0_step2,), len(prompt_0) + 1, num_sampled_tokens=1),
+                SeqInput(1, prompt_1[4:], 4, num_sampled_tokens=1),
+                SeqInput(2, (tok_2,), len(prompt_2), num_sampled_tokens=1),
+                SeqInput(3, (tok_3_step2,), len(prompt_3) + 1, num_sampled_tokens=1),
             ],
             new_blocks_by_batch_slot=delta_2,
             should_capture_logits=True,
@@ -582,6 +582,78 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
             )
             torch.testing.assert_close(key, ref_k[0], atol=1e-5, rtol=0)
             torch.testing.assert_close(value, ref_v[0], atol=1e-5, rtol=0)
+
+
+def test_multi_logit_sampling_matches_dense_reference_per_position(model):
+    """同批混跑 num_sampled_tokens = 0 / 1 / k+1（模拟 Speculative Verify），逐位 Logits 与独立 Dense 等价。"""
+    block_size = 4
+    prompt_0 = [3, 5, 7, 9, 11]
+    verify_tokens_0 = [
+        13,
+        17,
+        19,
+        23,
+    ]  # 模拟 1 个已接受 Token + 3 个 draft Token，4 位全采样
+    prompt_1 = [29, 31, 37, 41]  # 中间 chunk，不采样
+    prompt_2 = [43, 47, 53, 59, 61]  # 仅采样末尾 2 位
+    prompt_3 = [67, 71]  # 常规单点采样（1 位）
+
+    manager = KVCacheManager(block_size, num_blocks=32)
+    runner = PagedRunner(model, block_size)
+    # 故意收紧 max_num_reqs=4，使本步 num_sampled = 4 + 0 + 2 + 1 = 7 > max_num_reqs
+    runner.initialize_input_batch(max_blocks_per_req=8, max_num_reqs=4, max_num_tokens=32)
+    runner.initialize_kv_cache(num_blocks=32)
+
+    with torch.inference_mode():
+        prefill_blks_0 = manager.allocate_slots(0, len(prompt_0))
+        assert prefill_blks_0 is not None
+        runner.execute_model(
+            [SeqInput(0, prompt_0, 0, num_sampled_tokens=1)],
+            new_blocks_by_batch_slot=[(0, prefill_blks_0)],
+        )
+
+        delta_blocks: list[tuple[int, tuple[int, ...]]] = []
+        for slot_idx, count in (
+            (0, len(verify_tokens_0)),
+            (1, len(prompt_1)),
+            (2, len(prompt_2)),
+            (3, len(prompt_3)),
+        ):
+            allocated = manager.allocate_slots(slot_idx, count)
+            assert allocated is not None
+            if allocated:
+                delta_blocks.append((slot_idx, allocated))
+
+        step_out = runner.execute_model(
+            [
+                SeqInput(0, verify_tokens_0, len(prompt_0), num_sampled_tokens=4),
+                SeqInput(1, prompt_1, 0, num_sampled_tokens=0),
+                SeqInput(2, prompt_2, 0, num_sampled_tokens=2),
+                SeqInput(3, prompt_3, 0, num_sampled_tokens=1),
+            ],
+            new_blocks_by_batch_slot=delta_blocks,
+            should_capture_logits=True,
+        )
+        assert step_out.captured_logits is not None
+        assert step_out.captured_logits.shape == (7, model.config.vocab_size)
+
+        ref_0_logits, _ = dense_eager_forward(
+            model, torch.tensor([prompt_0 + verify_tokens_0])
+        )
+        ref_2_logits, _ = dense_eager_forward(model, torch.tensor([prompt_2]))
+        ref_3_logits, _ = dense_eager_forward(model, torch.tensor([prompt_3]))
+        expected_logits = torch.cat(
+            (
+                ref_0_logits[0, len(prompt_0) :],  # 4 个验证位
+                ref_2_logits[0, -2:],  # 末尾 2 位
+                ref_3_logits[0, -1:],  # 末位 1 位
+            ),
+            dim=0,
+        )
+        torch.testing.assert_close(
+            step_out.captured_logits, expected_logits, atol=1e-4, rtol=0
+        )
+        assert step_out.next_tokens == expected_logits.argmax(dim=-1).tolist()
 
 
 def test_runtime_outside_worker_never_touches_paged_block_cache():

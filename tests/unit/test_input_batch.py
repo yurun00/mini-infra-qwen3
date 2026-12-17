@@ -222,9 +222,35 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     ]
 
 
+def test_input_batch_multi_logit_sampling_exceeds_max_num_reqs_and_guards():
+    """验证单序列多位采样（num_sampled > max_num_reqs）、静态基址守恒与合法性边界守卫。"""
+    batch = InputBatch(
+        max_num_reqs=2,
+        max_num_tokens=16,
+        max_blocks_per_req=4,
+        block_size=4,
+        device=CPU,
+    )
+    verify_step = batch.prepare_step(
+        [
+            SeqInput(0, [10, 11, 12, 13, 14], start_pos=0, num_sampled_tokens=5),
+            SeqInput(1, [20, 21, 22, 23], start_pos=0, num_sampled_tokens=3),
+        ],
+        new_blocks_by_batch_slot=[(0, [1, 2]), (1, [3])],
+    )
+    # 5 + 3 = 8 > max_num_reqs (2)，按时间正序取各序列尾部连续位置且基址保持静态
+    assert verify_step.logits_indices.tolist() == [0, 1, 2, 3, 4, 6, 7, 8]
+    assert verify_step.logits_indices.data_ptr() == batch.logits_indices_gpu.data_ptr()
+
+    with pytest.raises(ValueError, match="num_sampled_tokens"):
+        batch.prepare_step([SeqInput(0, [15], start_pos=5, num_sampled_tokens=-1)])
+    with pytest.raises(ValueError, match="num_sampled_tokens"):
+        batch.prepare_step([SeqInput(0, [15, 16], start_pos=5, num_sampled_tokens=3)])
+
+
 def test_input_batch_large_arena_segmented_copy_and_validation_guards():
-    """覆盖超大 max_num_tokens 分段异步拷贝分支（含 should_sample=False）与越界保护。"""
-    # max_num_tokens=4097 > 4096 触发稀疏小步分段拷贝路径；should_sample=False 验证 num_sampled=0 仍正确拷贝槽位号
+    """覆盖超大 max_num_tokens 分段异步拷贝分支（num_sampled=0/1/多位）与越界保护。"""
+    # max_num_tokens=4097 > 4096 触发稀疏小步分段拷贝路径
     batch = InputBatch(
         max_num_reqs=2,
         max_num_tokens=4097,
@@ -233,7 +259,7 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
         device=CPU,
     )
     chunk_step = batch.prepare_step(
-        [SeqInput(1, [7, 8], start_pos=0, should_sample=False)],
+        [SeqInput(1, [7, 8], start_pos=0, num_sampled_tokens=0)],
         new_blocks_by_batch_slot=[(1, [2])],
     )
     assert chunk_step.input_ids.tolist() == [7, 8]
@@ -242,9 +268,25 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
     assert chunk_step.raw_attn_metadata.block_tables.tolist() == [[2]]
     assert chunk_step.logits_indices.tolist() == []
 
+    # 稀疏分段拷贝下覆盖单点采样（num_sampled=1）与多位采样（num_sampled=5 > max_num_reqs）
+    single_step = batch.prepare_step(
+        [SeqInput(1, [9], start_pos=2, num_sampled_tokens=1)]
+    )
+    assert single_step.logits_indices.tolist() == [0]
+
+    multi_step = batch.prepare_step(
+        [
+            SeqInput(0, [1, 2, 3], start_pos=0, num_sampled_tokens=3),
+            SeqInput(1, [10, 11], start_pos=3, num_sampled_tokens=2),
+        ],
+        new_blocks_by_batch_slot=[(0, [3]), (1, [4])],
+    )
+    assert multi_step.logits_indices.tolist() == [0, 1, 2, 3, 4]
+    assert multi_step.raw_attn_metadata.context_lens.tolist() == [3, 5]
+
     # 未追加新块即访问越界位置必须立即抛出 RuntimeError
     with pytest.raises(RuntimeError, match="不足以覆盖位置区间"):
-        batch.prepare_step([SeqInput(1, [9], start_pos=4)])
+        batch.prepare_step([SeqInput(1, [9], start_pos=8)])
 
     with pytest.raises(ValueError, match="batch_slot_idx"):
         batch.prepare_step([SeqInput(5, [1], start_pos=0)])
@@ -255,7 +297,7 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
     with pytest.raises(ValueError, match="max_blocks_per_req"):
         batch.prepare_step(
             [SeqInput(1, [9], start_pos=2)],
-            new_blocks_by_batch_slot=[(1, [3, 4, 5, 6])],
+            new_blocks_by_batch_slot=[(1, [5, 6, 7])],
         )
 
 
