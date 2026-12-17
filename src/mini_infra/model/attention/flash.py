@@ -60,18 +60,16 @@ if triton is not None:
         stride_oh,
         block_size,
         softmax_scale_log2,
-        NUM_HEADS: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         INPUT_PRECISION: tl.constexpr,
     ):
-        """Paged Varlen FlashAttention Kernel（覆盖 Full Prefill / Chunked Prefill / 混批）。"""
+        """Paged Varlen FlashAttention Kernel（Grid: (num_q_blocks, num_heads, num_seqs)；覆盖 Full / Chunked Prefill / 混批）。"""
         query_block_idx = tl.program_id(0)
-        seq_head_idx = tl.program_id(1)
-        seq_idx = seq_head_idx // NUM_HEADS
-        head_idx = seq_head_idx % NUM_HEADS
+        head_idx = tl.program_id(1)
+        seq_idx = tl.program_id(2)
         # 原生 GQA：同组 Query head 共享同一个 KV head。
         kv_head_idx = head_idx // NUM_KV_GROUPS
 
@@ -599,7 +597,7 @@ def paged_flash_attention_forward(
         block_m, block_n, num_warps, num_stages = _select_varlen_block_sizes(
             max_query_len, query.dtype
         )
-        grid = (triton.cdiv(max_query_len, block_m), num_prefill_seqs * num_heads)
+        grid = (triton.cdiv(max_query_len, block_m), num_heads, num_prefill_seqs)
         _paged_flash_varlen_kernel[grid](
             query,
             key_pool,
@@ -618,7 +616,6 @@ def paged_flash_attention_forward(
             output.stride(1),
             block_size,
             scale_log2,
-            NUM_HEADS=num_heads,
             NUM_KV_GROUPS=num_kv_groups,
             HEAD_DIM=head_dim,
             BLOCK_M=block_m,
