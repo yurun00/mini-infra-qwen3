@@ -5,7 +5,13 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from mini_infra.device import PendingStepLatencies, StepTimer, synchronize
+from mini_infra.device import (
+    PendingStepLatencies,
+    StagedStepTimer,
+    StepTimer,
+    StepTimings,
+    synchronize,
+)
 
 
 def test_synchronize_cpu():
@@ -49,6 +55,62 @@ def test_step_timer_cuda_mock():
         assert mock_start.record.called
         assert mock_end.record.called
         assert mock_sync.call_count == 2
+
+
+def test_staged_step_timer_cpu():
+    timer = StagedStepTimer(torch.device("cpu"))
+    timer.start_prepare()
+    time.sleep(0.003)
+    timer.start_model()
+    time.sleep(0.004)
+    timings = timer.finish()
+
+    assert isinstance(timings, StepTimings)
+    assert timings.prepare_ms > 0.0
+    assert timings.model_ms > 0.0
+    assert timings.host_submit_ms == timings.model_ms
+
+
+def test_staged_step_timer_cuda_mock():
+    cuda_device = torch.device("cuda:0")
+    prep_start = MagicMock()
+    model_start = MagicMock()
+    model_end = MagicMock()
+    prep_start.elapsed_time.side_effect = [0.25, 0.15]
+    model_start.elapsed_time.side_effect = [7.5, 8.0]
+
+    def fake_sync(_device):
+        # 模拟步尾同步等待，验证 host_submit_ms 严格在 synchronize() 之前结算。
+        time.sleep(0.015)
+
+    with (
+        patch("torch.cuda.synchronize", side_effect=fake_sync) as mock_sync,
+        patch(
+            "torch.cuda.Event", side_effect=[prep_start, model_start, model_end]
+        ) as mock_event,
+    ):
+        timer = StagedStepTimer(cuda_device)
+        assert mock_event.call_count == 3
+
+        # 连续跑 2 步：复用同一组 3 个 Event，且每步仅步尾同步 1 次
+        for expected_prepare_ms, expected_model_ms in ((0.25, 7.5), (0.15, 8.0)):
+            sync_before = mock_sync.call_count
+            timer.start_prepare()
+            timer.start_model()
+            assert mock_sync.call_count == sync_before
+            time.sleep(0.002)
+            timings = timer.finish()
+            assert mock_sync.call_count == sync_before + 1
+            assert timings.prepare_ms == expected_prepare_ms
+            assert timings.model_ms == expected_model_ms
+            assert 1.0 <= timings.host_submit_ms < 12.0
+
+        assert mock_event.call_count == 3
+        assert prep_start.record.call_count == 2
+        assert model_start.record.call_count == 2
+        assert model_end.record.call_count == 2
+        prep_start.elapsed_time.assert_called_with(model_start)
+        model_start.elapsed_time.assert_called_with(model_end)
 
 
 def test_pending_step_latencies_cpu():

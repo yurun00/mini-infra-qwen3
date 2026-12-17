@@ -16,7 +16,7 @@ from typing import NamedTuple
 
 import torch
 
-from mini_infra.device import StepTimer, synchronize
+from mini_infra.device import StagedStepTimer, synchronize
 from mini_infra.model.attention import (
     AttentionBackend,
     AttentionBackendKind,
@@ -87,6 +87,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self._block_cache: PagedBlockCache | None = None
         self._input_batch: InputBatch | None = None
         self._cudagraph_wrapper: CUDAGraphWrapper | None = None
+        self._step_timer = StagedStepTimer(self.device)
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> AttentionBackend:
         return get_attn_backend(kind)
@@ -264,24 +265,21 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         lm_head 与采样。padded decode 步（is_cudagraph_batch）重放骨干 CUDA Graph，随后在图外仅对真实
         待采样位执行 compute_logits 与 greedy_sample。
         """
-        synchronize(self.device)
-        prepare_start = time.perf_counter()
+        self._step_timer.start_prepare()
         step_inputs = self.input_batch.prepare_step(
             seq_inputs,
             new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
         )
-        synchronize(self.device)
-        prepare_ms = (time.perf_counter() - prepare_start) * 1000.0
-
-        with StepTimer(self.device) as timer:
-            if step_inputs.is_cudagraph_batch:
-                # [padded_num_seqs, hidden_size] 图内静态骨干输出 -> 图外仅对真实待采样行计算 lm_head
-                hidden_states = self._require_cudagraph_wrapper()(step_inputs)
-            else:
-                hidden_states = self._run_backbone(step_inputs)
-            logits = self._compute_logits(hidden_states, step_inputs, len(seq_inputs))
-            next_token, sampled_logits = greedy_sample(logits)
+        self._step_timer.start_model()
+        if step_inputs.is_cudagraph_batch:
+            # [padded_num_seqs, hidden_size] 图内静态骨干输出 -> 图外仅对真实待采样行计算 lm_head
+            hidden_states = self._require_cudagraph_wrapper()(step_inputs)
+        else:
+            hidden_states = self._run_backbone(step_inputs)
+        logits = self._compute_logits(hidden_states, step_inputs, len(seq_inputs))
+        next_token, sampled_logits = greedy_sample(logits)
+        timings = self._step_timer.finish()
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
             if should_capture_logits
@@ -289,9 +287,9 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         )
         return PagedStepOutput(
             next_tokens=next_token.squeeze(-1).tolist(),
-            model_ms=timer.elapsed_ms,
-            prepare_ms=prepare_ms,
-            host_submit_ms=timer.host_submit_ms,
+            model_ms=timings.model_ms,
+            prepare_ms=timings.prepare_ms,
+            host_submit_ms=timings.host_submit_ms,
             captured_logits=captured_logits,
         )
 
