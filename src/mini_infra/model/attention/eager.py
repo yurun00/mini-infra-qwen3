@@ -16,6 +16,7 @@ from mini_infra.model.attention.backend import (
     AttentionMetadataBuilder,
     PagedKVPool,
     RawAttentionMetadata,
+    write_kv_to_paged_pool,
 )
 
 
@@ -180,18 +181,22 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
     def forward(
         self,
         query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         kv_pool: PagedKVPool,
         attn_metadata: EagerAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
-        """按 block_tables 取块还原各请求历史 K/V 并分流执行 GQA Attention，返回 o_proj 前的隐藏表示。
+        """按 slot_mapping 就地写池、按 block_tables 还原历史 K/V 并分流执行 GQA Attention。
 
-        query:         [num_tokens, num_heads, head_dim], model_dtype, contiguous
+        query:         [num_tokens, num_heads, head_dim],    model_dtype, contiguous
+        key / value:   [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
         kv_pool:       (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
-                       model_dtype, contiguous（本步新 K/V 已就地写入）
+                       model_dtype, contiguous（就地写入本步新 K/V）
         attn_metadata: EagerAttentionMetadata（builder 预计算的分流 attn_bias 与变长行映射）
-        Returns:       [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns:       [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
+        write_kv_to_paged_pool(key, value, kv_pool, attn_metadata.slot_mapping)
         num_tokens, num_heads, head_dim = query.shape
         out_dim = num_heads * head_dim
         key_pool, value_pool = kv_pool

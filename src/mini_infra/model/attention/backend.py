@@ -1,8 +1,8 @@
 """现代主干 Attention backend 抽象（AttentionBackend / AttentionMetadata / AttentionMetadataBuilder）。
 
-Attention 核心计算（QK^T -> mask -> softmax -> PV）与 Q/K/V 投影、RoPE 解耦为单泛型无状态协议
+Attention 核心计算（KV 写池 + QK^T -> mask -> softmax -> PV）与 Q/K/V 投影、RoPE 解耦为单泛型无状态协议
 （RawAttentionMetadata -> AttentionMetadataBuilder.build() -> backend 专属 AttentionMetadata），
-消费一维扁平 varlen Query（[num_tokens, H, D]）与逐层 physical block pool，统一覆盖 Full Prefill、
+消费一维扁平 varlen Q/K/V 与逐层 physical block pool，统一覆盖 Full Prefill、
 Chunked Prefill、Decode 与 ragged-batch P+D 混批：
 - eager：在 builder.build() 中预计算加性 attn_bias，显式物化 Score / Probability 矩阵的纯 PyTorch 参考实现；
 - flash：持有扁平分页寻址元数据，在 Triton Kernel 内分块 Online Softmax / Split-KV 归约，零中间 Score 物化。
@@ -56,12 +56,37 @@ class RawAttentionMetadata(NamedTuple):
     num_decode_seqs: int
 
 
+def write_kv_to_paged_pool(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_pool: PagedKVPool,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """将本步新 Token 的 K/V 就地散写入本层 physical block pool（全程 contiguous，零隐式拷贝）。
+
+    key / value:  [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+    kv_pool:      (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
+                  model_dtype，contiguous，就地更新
+    slot_mapping: [num_tokens], long, contiguous
+    """
+    num_tokens = key.shape[0]
+    if tuple(slot_mapping.shape) != (num_tokens,):
+        raise ValueError(
+            "slot_mapping 应为 %s，实际为 %s" % ((num_tokens,), tuple(slot_mapping.shape))
+        )
+    key_pool, value_pool = kv_pool
+    pool_shape = (-1, key.shape[1], key.shape[2])
+    # view -> [num_blocks * block_size, num_kv_heads, head_dim], model_dtype, contiguous
+    key_pool.view(pool_shape).index_copy_(0, slot_mapping, key)
+    value_pool.view(pool_shape).index_copy_(0, slot_mapping, value)
+
+
 @dataclass(frozen=True)
 class AttentionMetadata:
-    """现代主干 backend 专属 attention metadata 基类（模型入口入参，由 AttentionMetadataBuilder 构建）。
+    """现代主干 backend 专属 attention metadata 基类（模型入口透传，由 AttentionMetadataBuilder 构建）。
 
-    slot_mapping: [num_tokens], long, contiguous；模型层按其将本步新 K/V 就地写入 physical block pool，
-                  是模型入口唯一直接读取的字段，其余字段仅由配对 backend 的 forward 消费。
+    slot_mapping: [num_tokens], long, contiguous；由配对 AttentionBackend.forward 消费，
+                  将本步新 K/V 就地写入 physical block pool（模型层不直接读取任何 metadata 字段）。
     """
 
     slot_mapping: torch.Tensor
@@ -88,7 +113,7 @@ class AttentionMetadataBuilder(abc.ABC, Generic[AttentionMetadataT]):
 
 
 class AttentionBackend(abc.ABC, Generic[AttentionMetadataT]):
-    """现代主干无状态 attention backend 基类：消费扁平变长 Query 与 physical block pool。"""
+    """现代主干无状态 attention backend 基类：消费扁平变长 Q/K/V 与 physical block pool。"""
 
     kind: ClassVar[AttentionBackendKind]
 
@@ -101,16 +126,19 @@ class AttentionBackend(abc.ABC, Generic[AttentionMetadataT]):
     def forward(
         self,
         query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         kv_pool: PagedKVPool,
         attn_metadata: AttentionMetadataT,
         scaling: float,
     ) -> torch.Tensor:
-        """直接基于 physical block pool 执行扁平变长 GQA Attention（覆盖 Prefill / Chunk / Decode / 混批）。
+        """按 slot_mapping 就地写池并基于 physical block pool 执行扁平变长 GQA Attention（覆盖 Prefill / Chunk / Decode / 混批）。
 
-        query:   [num_tokens, num_heads, head_dim], model_dtype, contiguous
-        kv_pool: (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
-                 model_dtype, contiguous（调用前本步新 K/V 已按 slot_mapping 就地写入）
-        Returns: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        query:       [num_tokens, num_heads, head_dim],    model_dtype, contiguous
+        key / value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+        kv_pool:     (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
+                     model_dtype, contiguous（本方法内就地写入本步新 K/V）
+        Returns:     [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
 
 
@@ -124,4 +152,5 @@ __all__ = [
     "PagedKVPool",
     "RawAttentionMetadata",
     "parse_attention_backend_kind",
+    "write_kv_to_paged_pool",
 ]

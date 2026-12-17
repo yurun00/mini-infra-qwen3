@@ -362,6 +362,15 @@ def _run_paged_kernel_cases(
             device=device,
             generator=generator,
         )
+        key, value = (
+            torch.randn(
+                (num_tokens, num_kv_heads, head_dim),
+                dtype=dtype,
+                device=device,
+                generator=generator,
+            )
+            for _ in range(2)
+        )
         key_pool, value_pool = (
             torch.randn(
                 (total_blocks, case.block_size, num_kv_heads, head_dim),
@@ -375,6 +384,20 @@ def _run_paged_kernel_cases(
         key_pool[0].zero_()
         value_pool[0].zero_()
 
+        slot_indices: list[int] = []
+        for seq_idx, (q_len, ctx_len) in enumerate(
+            zip(case.query_lens, case.context_lens)
+        ):
+            start_pos = ctx_len - q_len
+            seq_blocks = table_rows[seq_idx]
+            for offset in range(q_len):
+                pos = start_pos + offset
+                slot_indices.append(
+                    seq_blocks[pos // case.block_size] * case.block_size
+                    + pos % case.block_size
+                )
+
+        slot_mapping = torch.tensor(slot_indices, dtype=torch.long, device=device)
         query_start_loc = torch.tensor(
             list(accumulate(case.query_lens, initial=0)),
             dtype=torch.long,
@@ -383,9 +406,8 @@ def _run_paged_kernel_cases(
         block_tables = torch.tensor(table_rows, dtype=torch.long, device=device)
         context_lens = torch.tensor(case.context_lens, dtype=torch.long, device=device)
 
-        # Kernel 级对比只读 physical block pool，不写池：slot_mapping 仅满足 metadata 契约。
         raw_attn_metadata = RawAttentionMetadata(
-            slot_mapping=torch.zeros(num_tokens, dtype=torch.long, device=device),
+            slot_mapping=slot_mapping,
             query_start_loc=query_start_loc,
             block_tables=block_tables,
             context_lens=context_lens,
@@ -394,7 +416,12 @@ def _run_paged_kernel_cases(
         )
         reference = eager.forward(
             query.float(),
-            (key_pool.float(), value_pool.float()),
+            key.float(),
+            value.float(),
+            (
+                key_pool.to(dtype=torch.float32, copy=True),
+                value_pool.to(dtype=torch.float32, copy=True),
+            ),
             eager.get_builder_cls()(case.block_size, torch.float32).build(
                 raw_attn_metadata
             ),
@@ -402,7 +429,9 @@ def _run_paged_kernel_cases(
         )
         candidate = flash.forward(
             query,
-            (key_pool, value_pool),
+            key,
+            value,
+            (key_pool.clone(), value_pool.clone()),
             flash.get_builder_cls()(case.block_size, dtype).build(raw_attn_metadata),
             scaling,
         )

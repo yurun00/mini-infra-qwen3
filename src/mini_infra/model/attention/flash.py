@@ -26,6 +26,7 @@ from mini_infra.model.attention.backend import (
     AttentionMetadataBuilder,
     PagedKVPool,
     RawAttentionMetadata,
+    write_kv_to_paged_pool,
 )
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -667,14 +668,21 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
     def forward(
         self,
         query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         kv_pool: PagedKVPool,
         attn_metadata: FlashAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
-        """query: [num_tokens, num_heads, head_dim]；kv_pool: (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]。
+        """按 slot_mapping 就地写池并执行 Triton Paged Varlen / Split-KV FlashAttention。
 
-        Returns: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        query:       [num_tokens, num_heads, head_dim],    model_dtype, contiguous
+        key / value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+        kv_pool:     (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
+                     model_dtype, contiguous（就地写入本步新 K/V）
+        Returns:     [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
+        write_kv_to_paged_pool(key, value, kv_pool, attn_metadata.slot_mapping)
         num_tokens = query.shape[0]
         key_pool, value_pool = kv_pool
         output = paged_flash_attention_forward(

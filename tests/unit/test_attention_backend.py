@@ -26,6 +26,7 @@ from mini_infra.model.attention import (
     EagerAttentionMetadataBuilder,
     RawAttentionMetadata,
 )
+from mini_infra.model.attention.backend import write_kv_to_paged_pool
 from mini_infra.model.legacy import (
     DENSE_EAGER_ATTENTION_BACKEND,
     DenseEagerAttentionMetadata,
@@ -206,8 +207,8 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     num_kv_heads = model.config.num_key_value_heads
     head_dim = model.config.head_dim
     scaling = head_dim**-0.5
-    key_pool = torch.randn((8, 4, num_kv_heads, head_dim), generator=generator)
-    value_pool = torch.randn((8, 4, num_kv_heads, head_dim), generator=generator)
+    key_pool = torch.randn((9, 4, num_kv_heads, head_dim), generator=generator)
+    value_pool = torch.randn((9, 4, num_kv_heads, head_dim), generator=generator)
     key_pool[0].zero_()
     value_pool[0].zero_()
 
@@ -225,20 +226,28 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
             (1, [1]),
             (2, [3, 6]),
             (3, [4, 7]),
-            (4, [7]),
+            (4, [8]),
         ],
     )
     assert mixed_inputs.raw_attn_metadata.num_decode_seqs == 2
     total_tokens = mixed_inputs.input_ids.shape[0]
     query = torch.randn((total_tokens, num_heads, head_dim), generator=generator)
+    key = torch.randn((total_tokens, num_kv_heads, head_dim), generator=generator)
+    value = torch.randn((total_tokens, num_kv_heads, head_dim), generator=generator)
 
+    mixed_key_pool = key_pool.clone()
+    mixed_value_pool = value_pool.clone()
     mixed_out = EAGER_ATTENTION_BACKEND.forward(
         query,
-        (key_pool, value_pool),
+        key,
+        value,
+        (mixed_key_pool, mixed_value_pool),
         runner.attn_metadata_builder.build(mixed_inputs.raw_attn_metadata),
         scaling,
     )
 
+    serial_key_pool = key_pool.clone()
+    serial_value_pool = value_pool.clone()
     offset = 0
     serial_slices = []
     for seq in seq_inputs:
@@ -246,7 +255,9 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
         single_inputs = batch.prepare_step([seq])
         single_out = EAGER_ATTENTION_BACKEND.forward(
             query[offset : offset + q_len],
-            (key_pool, value_pool),
+            key[offset : offset + q_len],
+            value[offset : offset + q_len],
+            (serial_key_pool, serial_value_pool),
             runner.attn_metadata_builder.build(single_inputs.raw_attn_metadata),
             scaling,
         )
@@ -256,6 +267,20 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     expected = torch.cat(serial_slices, dim=0)
     assert mixed_out.shape == expected.shape and mixed_out.is_contiguous()
     assert torch.allclose(mixed_out, expected, atol=1e-6)
+    assert torch.equal(mixed_key_pool, serial_key_pool)
+    assert torch.equal(mixed_value_pool, serial_value_pool)
+
+
+def test_write_kv_to_paged_pool_validates_slot_mapping_shape():
+    key = torch.randn((3, 2, 4))
+    value = torch.randn((3, 2, 4))
+    kv_pool = (torch.zeros((4, 4, 2, 4)), torch.zeros((4, 4, 2, 4)))
+    with pytest.raises(ValueError, match="slot_mapping"):
+        write_kv_to_paged_pool(key, value, kv_pool, torch.tensor([4, 5]))
+    write_kv_to_paged_pool(key, value, kv_pool, torch.tensor([4, 9, 14]))
+    assert torch.equal(kv_pool[0][1, 0], key[0])
+    assert torch.equal(kv_pool[0][2, 1], key[1])
+    assert torch.equal(kv_pool[1][3, 2], value[2])
 
 
 def test_model_and_dense_wrapper_reject_mismatched_backend():

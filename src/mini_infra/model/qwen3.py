@@ -27,7 +27,7 @@ from mini_infra.model.layers import (
 
 
 class Qwen3Attention(nn.Module):
-    """现代主干 Grouped Query Attention：层内按 slot_mapping 就地写池并委托 AttentionBackend 计算。"""
+    """现代主干 Grouped Query Attention：完成 QKV 投影与 RoPE 后委托 AttentionBackend 写池并计算。"""
 
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
@@ -80,26 +80,6 @@ class Qwen3Attention(nn.Module):
         )
         return query, key, value
 
-    def _write_kv_pool(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_pool: PagedKVPool,
-        slot_mapping: torch.Tensor,
-    ) -> None:
-        """将本步新 Token 的 K/V 就地散写入本层 physical block pool（全程 contiguous，零隐式拷贝）。
-
-        key / value:  [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
-        kv_pool:      (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
-                      model_dtype，contiguous，就地更新
-        slot_mapping: [num_tokens], long, contiguous
-        """
-        key_pool, value_pool = kv_pool
-        pool_shape = (-1, self.num_key_value_heads, self.head_dim)
-        # view -> [num_blocks * block_size, num_kv_heads, head_dim], model_dtype, contiguous
-        key_pool.view(pool_shape).index_copy_(0, slot_mapping, key)
-        value_pool.view(pool_shape).index_copy_(0, slot_mapping, value)
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -114,7 +94,7 @@ class Qwen3Attention(nn.Module):
         hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
         cosine / sine: [num_tokens, head_dim],    model_dtype, contiguous
         kv_pool:       本层 (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]
-        attn_metadata: backend 专属 AttentionMetadata（含 slot_mapping）
+        attn_metadata: backend 专属 AttentionMetadata（由配对 AttentionBackend 消费）
         attn_backend:  与 attn_metadata 配对的无状态 AttentionBackend
 
         Returns:
@@ -122,10 +102,9 @@ class Qwen3Attention(nn.Module):
         """
         query, key, value = self._project_qkv(hidden_states)
         query, key = apply_rotary_emb(query, key, cosine, sine)
-        self._write_kv_pool(key, value, kv_pool, attn_metadata.slot_mapping)
         # attn_backend.forward -> [num_tokens, num_heads * head_dim], model_dtype, contiguous
         attention_output = attn_backend.forward(
-            query, kv_pool, attn_metadata, self.scaling
+            query, key, value, kv_pool, attn_metadata, self.scaling
         )
         return self.o_proj(attention_output)
 
@@ -189,7 +168,6 @@ class Qwen3Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-        attn_metadata: AttentionMetadataT,
         attn_backend: AttentionBackend[AttentionMetadataT],
         kv_pools: Sequence[PagedKVPool],
     ) -> None:
@@ -204,11 +182,6 @@ class Qwen3Model(nn.Module):
                 "position_ids 应为 %s，实际为 %s"
                 % ((num_tokens,), tuple(position_ids.shape))
             )
-        if tuple(attn_metadata.slot_mapping.shape) != (num_tokens,):
-            raise ValueError(
-                "slot_mapping 应为 %s，实际为 %s"
-                % ((num_tokens,), tuple(attn_metadata.slot_mapping.shape))
-            )
         if len(kv_pools) != len(self.layers):
             raise ValueError("kv_pools 层数与模型层数不一致")
 
@@ -220,7 +193,7 @@ class Qwen3Model(nn.Module):
         attn_backend: AttentionBackend[AttentionMetadataT],
         kv_pools: Sequence[PagedKVPool],
     ) -> torch.Tensor:
-        """执行扁平变长主干网络前向（层内按 slot_mapping 就地写入 kv_pools），返回归一化隐藏状态。
+        """执行扁平变长主干网络前向（层内经 AttentionBackend 就地写入 kv_pools），返回归一化隐藏状态。
 
         input_ids:     [num_tokens], long, contiguous / 切片视图
         position_ids:  [num_tokens], long, contiguous / 切片视图
@@ -232,9 +205,7 @@ class Qwen3Model(nn.Module):
         Returns:
             hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
         """
-        self._validate_inputs(
-            input_ids, position_ids, attn_metadata, attn_backend, kv_pools
-        )
+        self._validate_inputs(input_ids, position_ids, attn_backend, kv_pools)
         # embed_tokens: [num_tokens] -> [num_tokens, hidden_size], model_dtype, contiguous
         hidden_states = self.embed_tokens(input_ids)
         # rotary_emb: [num_tokens] -> 各 [num_tokens, head_dim], model_dtype, contiguous
