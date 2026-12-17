@@ -238,30 +238,42 @@ class Qwen3ForCausalLM(nn.Module):
         attn_metadata: AttentionMetadataT,
         attn_backend: AttentionBackend[AttentionMetadataT],
         kv_pools: Sequence[PagedKVPool],
-        logits_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """执行因果语言模型前向（层内就地写池），返回目标位词表 Logits。
+        """执行主干网络前向（层内经 AttentionBackend 就地写池），返回末层归一化隐藏状态。
 
-        input_ids:      [num_tokens], long, contiguous / 切片视图
-        position_ids:   [num_tokens], long, contiguous / 切片视图
-        attn_metadata:  backend 专属 AttentionMetadata（由 AttentionMetadataBuilder 构建）
-        attn_backend:   与 attn_metadata 配对的 AttentionBackend
-        kv_pools:       逐层 (key_pool, value_pool)，
-                        各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype, contiguous
-        logits_indices: 可选 [num_sampled], long, contiguous；提供时仅对展平 Token 流中指定位置计算 lm_head
-                        （空张量时跳过 lm_head GEMM 返回 [0, vocab_size]）；为 None 时对全部位置计算。
+        input_ids:     [num_tokens], long, contiguous / 切片视图
+        position_ids:  [num_tokens], long, contiguous / 切片视图
+        attn_metadata: backend 专属 AttentionMetadata（由 AttentionMetadataBuilder 构建）
+        attn_backend:  与 attn_metadata 配对的 AttentionBackend
+        kv_pools:      逐层 (key_pool, value_pool)，
+                       各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype, contiguous
 
         Returns:
-            logits: 提供 logits_indices 时 [num_sampled, vocab_size]；
-                    logits_indices 为 None 时 [num_tokens, vocab_size]，model_dtype, contiguous
+            hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
         """
-        hidden_states = self.model(
+        return self.model(
             input_ids,
             position_ids=position_ids,
             attn_metadata=attn_metadata,
             attn_backend=attn_backend,
             kv_pools=kv_pools,
         )
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """按可选 logits_indices 筛选隐藏状态并经 lm_head 映射为词表 Logits。
+
+        hidden_states:  [num_tokens, hidden_size], model_dtype, contiguous（支持行切片视图）
+        logits_indices: 可选 [num_sampled], long, contiguous；提供时仅对指定位置计算 lm_head
+                        （空张量时返回 [0, vocab_size]）；为 None 时对全部行计算。
+
+        Returns:
+            logits: 提供 logits_indices 时 [num_sampled, vocab_size]；
+                    logits_indices 为 None 时 [num_tokens, vocab_size]，model_dtype, contiguous
+        """
         if logits_indices is not None:
             # index_select: [num_tokens, hidden_size] -> [num_sampled, hidden_size], model_dtype, contiguous
             hidden_states = hidden_states.index_select(0, logits_indices)

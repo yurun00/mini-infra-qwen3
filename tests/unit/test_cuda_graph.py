@@ -61,7 +61,8 @@ def _make_batch(cudagraph_batch_sizes: tuple[int, ...] = (1, 2, 4)) -> InputBatc
     )
 
 
-def _static_ptrs(step_in) -> tuple[int, ...]:
+def _backbone_static_ptrs(step_in) -> tuple[int, ...]:
+    """返回骨干 CUDA Graph 绑定的 6 个静态输入张量基址（不含图外消费的 logits_indices）。"""
     meta = step_in.raw_attn_metadata
     return (
         step_in.input_ids.data_ptr(),
@@ -70,7 +71,6 @@ def _static_ptrs(step_in) -> tuple[int, ...]:
         meta.query_start_loc.data_ptr(),
         meta.context_lens.data_ptr(),
         meta.block_tables.data_ptr(),
-        step_in.logits_indices.data_ptr(),
     )
 
 
@@ -123,7 +123,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
     assert meta.slot_mapping.tolist() == [7 * 4 + 1, 2 * 4 + 2, 5 * 4 + 3, 0]
     assert meta.query_start_loc.tolist() == [0, 1, 2, 3, 4]
     assert meta.context_lens.tolist() == [6, 3, 4, 1]
-    assert decode.logits_indices.tolist() == [0, 1, 2, 3]
+    assert decode.logits_indices.tolist() == [0, 1, 2]
     assert meta.max_query_len == 1
     assert meta.num_decode_seqs == 4
     # 满宽 block table：列数恒为 max_blocks_per_req，与本步真实最大块数（2）无关
@@ -136,14 +136,15 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
 
     dummy = batch.prepare_dummy_decode(4)
     assert dummy.is_cudagraph_batch
-    assert _static_ptrs(dummy) == _static_ptrs(decode)
+    assert _backbone_static_ptrs(dummy) == _backbone_static_ptrs(decode)
+    assert decode.logits_indices.data_ptr() == batch.logits_indices_gpu.data_ptr()
     assert dummy.raw_attn_metadata.block_tables.shape == meta.block_tables.shape
     assert dummy.raw_attn_metadata.block_tables.stride() == meta.block_tables.stride()
     assert dummy.input_ids.tolist() == [0, 0, 0, 0]
     assert dummy.raw_attn_metadata.slot_mapping.tolist() == [0, 0, 0, 0]
     assert dummy.raw_attn_metadata.context_lens.tolist() == [1, 1, 1, 1]
     assert dummy.raw_attn_metadata.query_start_loc.tolist() == [0, 1, 2, 3, 4]
-    assert dummy.logits_indices.tolist() == [0, 1, 2, 3]
+    assert dummy.logits_indices.tolist() == []
 
     # 恰为 cudagraph batch size 时无需伪序列，仍走 cudagraph 布局
     exact = batch.prepare_step(
@@ -160,7 +161,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
 
 
 def test_non_uniform_decode_steps_keep_compact_eager_layout():
-    """混批 / 不采样的单 Token chunk / 超出最大 cudagraph batch size / 未启用分桶时均不补齐。"""
+    """混批 / 超出最大 cudagraph batch size / 未启用分桶时回落 eager；单 Token 部分采样仍可走骨干图。"""
     batch = _make_batch(cudagraph_batch_sizes=(1, 2))
     batch.prepare_step(
         [SeqInput(0, [1, 2], start_pos=0), SeqInput(1, [3], start_pos=0)],
@@ -173,14 +174,16 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
     assert not mixed.is_cudagraph_batch
     assert tuple(mixed.raw_attn_metadata.block_tables.shape) == (2, 1)
 
+    # lm_head 在图外按 logits_indices 执行，故含不采样项的纯单 Token 步仍走骨干 cudagraph
     unsampled = batch.prepare_step(
         [
             SeqInput(0, [7], start_pos=3),
             SeqInput(1, [8], start_pos=3, should_sample=False),
         ]
     )
-    assert not unsampled.is_cudagraph_batch
+    assert unsampled.is_cudagraph_batch
     assert unsampled.logits_indices.tolist() == [0]
+    assert tuple(unsampled.raw_attn_metadata.block_tables.shape) == (2, 5)
 
     oversize = batch.prepare_step(
         [
@@ -589,6 +592,59 @@ def _enable_cpu_fake_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
+
+
+def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
+    diverse_model: torch.nn.Module,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 部分采样与全不采样步均重放图并精确匹配 eager。"""
+    _enable_cpu_fake_cudagraph(monkeypatch)
+    eager_runner = PagedRunner(diverse_model, block_size=4, is_cudagraph_enabled=False)
+    graph_runner = PagedRunner(diverse_model, block_size=4, is_cudagraph_enabled=True)
+    for runner in (eager_runner, graph_runner):
+        runner.initialize_input_batch(max_blocks_per_req=4, max_num_reqs=4)
+        runner.initialize_kv_cache(num_blocks=12)
+    graph_runner.capture_model()
+
+    with torch.inference_mode():
+        prefill_inputs = [
+            SeqInput(0, [1, 2, 3], start_pos=0),
+            SeqInput(1, [4, 5], start_pos=0),
+            SeqInput(2, [6], start_pos=0),
+        ]
+        init_blocks = [(0, [1, 2]), (1, [3, 4]), (2, [5, 6])]
+        eager_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
+        graph_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
+
+        # 3 -> 4 padded decode，但仅 slot 0 与 slot 2 采样（slot 1 为不采样单 Token chunk）
+        partial_inputs = [
+            SeqInput(0, [10], start_pos=3, should_sample=True),
+            SeqInput(1, [11], start_pos=2, should_sample=False),
+            SeqInput(2, [12], start_pos=1, should_sample=True),
+        ]
+        eager_out = eager_runner.execute_model(partial_inputs, should_capture_logits=True)
+        graph_out = graph_runner.execute_model(partial_inputs, should_capture_logits=True)
+        assert eager_out.captured_logits is not None
+        assert graph_out.captured_logits is not None
+        assert graph_out.captured_logits.shape == (2, diverse_model.config.vocab_size)
+        assert graph_out.next_tokens == eager_out.next_tokens
+        torch.testing.assert_close(
+            graph_out.captured_logits, eager_out.captured_logits, atol=1e-5, rtol=0
+        )
+
+        # 全不采样单 Token 步同样走骨干图，图外返回空 logits 与空 next_tokens
+        none_sampled_inputs = [
+            SeqInput(0, [13], start_pos=4, should_sample=False),
+            SeqInput(1, [14], start_pos=3, should_sample=False),
+            SeqInput(2, [15], start_pos=2, should_sample=False),
+        ]
+        none_out = graph_runner.execute_model(
+            none_sampled_inputs, should_capture_logits=True
+        )
+        assert none_out.next_tokens == []
+        assert none_out.captured_logits is not None
+        assert none_out.captured_logits.shape == (0, diverse_model.config.vocab_size)
 
 
 def test_pairwise_runner_check_kv_and_isolation(

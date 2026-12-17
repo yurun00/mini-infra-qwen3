@@ -1,6 +1,6 @@
 # CUDA Graph（整步 Decode 图捕获）
 
-`--cuda-graph enabled`（`EngineConfig.is_cudagraph_enabled`）启用整步 Decode CUDA Graph：引擎初始化时按 cudagraph batch size 录制整步 Decode 前向的 CUDA Graph，运行期 uniform decode 步补齐（padded decode）后重放，Prefill / MIXED 步保持 eager。仅支持 `paged-kv-cache` 且需 CUDA 设备；与 `batching_policy`、`attention_backend`、prefix caching 正交组合。
+`--cuda-graph enabled`（`EngineConfig.is_cudagraph_enabled`）启用整步 Decode 骨干 CUDA Graph：引擎初始化时按 cudagraph batch size 录制骨干前向（不含 `lm_head`）的 CUDA Graph，运行期纯单 Token 步补齐（padded decode）后重放骨干图，图外按真实 `logits_indices` 执行 `compute_logits` 与采样，Prefill / MIXED 步保持 eager。仅支持 `paged-kv-cache` 且需 CUDA 设备；与 `batching_policy`、`attention_backend`、prefix caching 正交组合。
 
 ## 一、为什么只捕获 Decode
 
@@ -17,18 +17,18 @@ flowchart TD
     B --> C["PagedRunner.initialize_kv_cache"]
     C --> D["PagedRunner.capture_model<br/>降序: prepare_dummy_decode(B) → 预热 → 录制"]
     E["execute_model(seq_inputs)"] --> F["InputBatch.prepare_step"]
-    F -->|"uniform decode 且 num_seqs ≤ max size"| G["padded decode<br/>is_cudagraph_batch=True"]
-    F -->|"其他（Prefill / MIXED / 不采样 chunk）"| H["紧凑布局<br/>eager _run_forward"]
-    G --> I["CUDAGraphWrapper(inputs).replay()"]
-    I --> J["logits[:num_seqs] → greedy_sample"]
+    F -->|"q_len == 1 且 num_seqs ≤ max size"| G["padded decode<br/>is_cudagraph_batch=True"]
+    F -->|"其他（Prefill / MIXED / 超上限）"| H["紧凑布局<br/>eager _run_backbone"]
+    G --> I["CUDAGraphWrapper(inputs).replay()<br/>hidden_states [B, H]"]
+    I --> J["图外 _compute_logits → greedy_sample"]
     H --> J
 ```
 
 | 组件 | 职责 |
 |---|---|
 | `compute_cudagraph_batch_sizes(max_num_reqs)`（`worker/cuda_graph.py`） | cudagraph batch size = `[1, 2, 4]` + 8 的倍数 + `max_num_reqs`，上限 512（更大的批次回落 eager） |
-| `InputBatch`（`worker/input_batch.py`） | `prepare_step` 判定 uniform decode（`max_query_len == 1` 且全部采样）后，在同一次合并 H2D 内补齐伪序列；`prepare_dummy_decode(B)` 为录制构造同布局输入；二者共用 `_build_cudagraph_decode_inputs`，保证录制与重放同形、同 stride、同基址 |
-| `CUDAGraphWrapper` / `weak_ref_tensor`（`worker/cuda_graph.py`） | 每个 batch size 一张 `torch.cuda.CUDAGraph`，共享 `graph_pool_handle()`；录制前 eager 预热 1 次（Triton JIT、cuBLAS workspace）；录制末尾通过 `weak_ref_tensor`（基于 `__cuda_array_interface__` 构造不持有 `StorageImpl` 引用计数的裸地址视图）让各桶输出 Logits 块立即归还 `self._pool` 空闲表跨桶重叠复用；不持有 runnable（仅 `capture(runnable, inputs)` 时传入），避免 Runner ↔ wrapper 引用环推迟显存释放 |
+| `InputBatch`（`worker/input_batch.py`） | `prepare_step` 判定纯单 Token 步（`max_query_len == 1` 且 `num_seqs ≤ max size`）后，在同一次合并 H2D 内补齐伪序列（`logits_indices` 仅保留真实待采样行，与 `num_sampled` 解耦）；`prepare_dummy_decode(B)` 为录制构造同布局输入；二者共用 `_build_cudagraph_decode_inputs`，保证录制与重放同形、同 stride、同基址 |
+| `CUDAGraphWrapper` / `weak_ref_tensor`（`worker/cuda_graph.py`） | 每个 batch size 一张 `torch.cuda.CUDAGraph`，共享 `graph_pool_handle()`；录制前 eager 预热 1 次（Triton JIT、cuBLAS workspace）；录制末尾通过 `weak_ref_tensor`（基于 `__cuda_array_interface__` 构造不持有 `StorageImpl` 引用计数的裸地址视图）让各桶骨干输出 `hidden_states` 立即归还 `self._pool` 空闲表跨桶重叠复用；不持有 runnable（仅 `capture(runnable, inputs)` 时传入），避免 Runner ↔ wrapper 引用环推迟显存释放 |
 | `PagedRunner.capture_model()` | 按 batch size **降序**先全部 eager 预热、再在同步后统一起止录制（最大图先占池，小图复用其中间激活显存），返回 `CUDAGraphCaptureProfile`（`captured_batch_sizes` / `capture_ms` / `capture_allocated_bytes` / `capture_reserved_bytes` / `static_buffer_bytes`）；`execute_model` 按 `ModelInputs.is_cudagraph_batch` 分派重放或 eager |
 | `EngineCore` / `run_scheduler` | `config.is_cudagraph_enabled` 为真时于初始化末尾调用 `capture_model()`、打 `01b_paged_cudagraph_captured` 显存阶段快照，并将 `CUDAGraphCaptureProfile` 透传至 `ScheduleResult.cudagraph_capture_profile`（录制耗时计入启动成本，不计入 `run()` 墙钟）；每步由 `StepTimer` 正交拆分设备执行耗时（`model_ms`）与纯 CPU 提交耗时（`host_submit_ms`，在末尾 `synchronize` 之前结算）并汇总为 `ScheduleMetrics.host_submit_ms` / `mean_decode_host_submit_ms`；对照入口可通过 `estimate_capture_break_even_decode_steps()` 与 `compute_host_submit_reduction()` 分别量化摊销 Decode 步数与 Host 提交耗时下降比例 |
 
@@ -36,10 +36,10 @@ flowchart TD
 
 图内固化的是**地址与形状**，读取的是**设备端内容**，因此：
 
-1. **输入**：`input_ids` / `positions` / `slot_mapping` / `query_start_loc` / `context_lens` / `logits_indices` 均为 `InputBatch` 固定基址 arena 的 `[:B]` 前缀切片；`block_tables` 为 `block_tables_gpu[:B]` **满宽**视图 `[B, max_blocks_per_req]`（eager 步仍按本步真实最大块数切片）。
+1. **输入**：`input_ids` / `positions` / `slot_mapping` / `query_start_loc` / `context_lens` 均为 `InputBatch` 固定基址 arena 的 `[:B]` 前缀切片；`block_tables` 为 `block_tables_gpu[:B]` **满宽**视图 `[B, max_blocks_per_req]`（eager 步仍按本步真实最大块数切片）；`logits_indices` 仅包含真实待采样位（供图外 `compute_logits` 消费，不进入骨干图）。
 2. **Host 侧决策冻结**：attention metadata builder 与 backend 中只依赖形状的 Python 分支（flash 的 Split-KV 切分数、eager 的 `attn_bias` 形状）在录制时按 `(B, max_blocks_per_req)` 固化；真正随步变化的上下文长度与块寻址全部经 `context_lens` / `block_tables` 由设备端读取，零 Host-Device 同步。因此 `eager` 与 `flash` 两种 backend 均可整图录制，无需额外能力声明。
 3. **`max_blocks_per_req` 收紧**：静态 block table 宽度决定图内 Attention 的访存上界。`run_scheduler` 按负载最长请求 `ceil((prompt_len + max_new_tokens - 1) / block_size)` 下发（此前为 `num_blocks - 1`，在 `max_running_requests` 较大时会放大数十倍）；单步 Token 上限仍为 token budget 或物理池容量，eager 路径语义不变。
-4. **输出（`weak_ref_tensor` 跨桶共享池区间）**：图内最终 Logits `[B, vocab_size]` 从共享私有池分配；录制末尾经 `weak_ref_tensor` 转为无分配器所有权的弱引用视图存入 `_outputs[B]`，原张量引用计数随即归零并将显存块归还至私有池空闲链表，从而避免多桶大词表输出显存按 $\sum B$ 累加（上限 512 桶时节省约 `4.7 GiB`）。重放时各桶的 `graph[B]` 与 `_outputs[B]` 仍成对指向该桶录制时固化的地址，每步重放后立即截取 `[:num_seqs]` 并在图外采样，下一次重放前消费完毕。
+4. **输出（`weak_ref_tensor` 跨桶共享池区间 + 图外 `lm_head`）**：图内骨干输出 `hidden_states` `[B, hidden_size]` 从共享私有池分配；录制末尾经 `weak_ref_tensor` 转为无分配器所有权的弱引用视图存入 `_outputs[B]`，原张量引用计数随即归零并将显存块归还至私有池空闲链表。重放时各桶的 `graph[B]` 与 `_outputs[B]` 仍成对指向该桶录制时固化的地址，图外由 `PagedRunner._compute_logits` 仅对真实待采样行执行 `lm_head`（满采样单 Token 步直接走 `hidden_states[:num_seqs]` 零拷贝快路径，省去伪序列词表 GEMM 与额外 `index_select`）。
 
 ## 四、padded decode 与请求隔离
 

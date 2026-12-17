@@ -1,15 +1,17 @@
-"""整步 Decode CUDA Graph 录制与重放（归属 ④ worker data plane）。
+"""整步 Decode 骨干 CUDA Graph 录制与重放（归属 ④ worker data plane）。
 
 设计取舍：
-- 分桶录制：按 cudagraph batch size（[1, 2, 4] + 8 的倍数 + max_num_reqs）各录一张图，运行期 uniform decode
-  步由 InputBatch 补齐（padded decode）至最近的 cudagraph batch size 后重放，Prefill / MIXED 步保持 eager；
+- 分桶录制：按 cudagraph batch size（[1, 2, 4] + 8 的倍数 + max_num_reqs）各录一张图，运行期单 Token
+  步由 InputBatch 补齐（padded decode）至最近的 cudagraph batch size 后重放骨干前向，图外再按真实
+  logits_indices 计算 lm_head 并采样；Prefill / MIXED 步保持 eager；
 - 整图（FULL）而非分段（PIECEWISE）：Decode 步 Attention 也纳入图内，配对 builder.build() 仅依赖静态形状与
   设备端张量，故 eager / flash 两种 attention backend 均可直接录制；
-- 共享显存池 + 降序录制 + weak_ref_tensor：所有图共用一个 graph pool，最大 batch size 先录，图输出经
-  weak_ref_tensor 脱钩 StorageImpl 引用计数后立即归还池内空闲表，使较小的图同时复用中间激活与输出 Logits 显存；
+- 共享显存池 + 降序录制 + weak_ref_tensor：所有图共用一个 graph pool，最大 batch size 先录，图输出
+  hidden_states 经 weak_ref_tensor 脱钩 StorageImpl 引用计数后立即归还池内空闲表，使较小的图同时复用
+  中间激活与输出显存；
 - 录制前 eager 预热：触发 Triton JIT 编译与 cuBLAS 句柄 / workspace 初始化，避免其混入录制区间；
-- 静态地址契约：图读取 InputBatch 静态 GPU buffer 切片、读写 physical block pool，输出 Logits 为图池弱引用视图，
-  重放后须在下一次重放前消费（每步先截取真实行再采样）。
+- 静态地址契约：图读取 InputBatch 静态 GPU buffer 切片、读写 physical block pool，输出 hidden_states 为
+  图池弱引用视图，重放后须在下一次重放前消费（图外仅对真实待采样行执行 compute_logits 与采样）。
 """
 
 from collections.abc import Callable
@@ -131,7 +133,7 @@ class CUDAGraphWrapper:
     ) -> None:
         """在共享 graph pool 内录制 runnable(inputs)（调用方须先完成预热，并按 batch size 降序、不重复地调用）。
 
-        runnable: ModelInputs -> [num_seqs, vocab_size] Logits（model_dtype）；inputs 须为 is_cudagraph_batch 布局，
+        runnable: ModelInputs -> [num_seqs, hidden_size] 隐藏状态（model_dtype）；inputs 须为 is_cudagraph_batch 布局，
                   图键为 inputs.input_ids.shape[0]。
         """
         batch_size = inputs.input_ids.shape[0]
@@ -144,9 +146,9 @@ class CUDAGraphWrapper:
         self._outputs[batch_size] = output
 
     def __call__(self, inputs: ModelInputs) -> torch.Tensor:
-        """重放与 inputs 批大小对应的图，返回图内静态输出（下一次重放前有效）。
+        """重放与 inputs 批大小对应的图，返回图内静态骨干输出（下一次重放前有效）。
 
-        Returns: [batch_size, vocab_size], model_dtype, contiguous（含右侧伪序列行）
+        Returns: [batch_size, hidden_size], model_dtype, contiguous（含右侧伪序列行）
         """
         batch_size = inputs.input_ids.shape[0]
         self._graphs[batch_size].replay()

@@ -207,6 +207,81 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
     assert report.is_inactive_batch_slots_isolated
 
 
+@pytest.mark.parametrize("attention_backend", ["eager", "flash"])
+def test_cudagraph_partial_sampled_single_token_step_matches_eager(
+    attention_backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 步含不采样序列时仍重放图并与 eager 数值一致。"""
+    device = torch.device("cuda")
+    model = _build_random_model(device)
+    eager_runner = PagedRunner(
+        model,
+        block_size=_BLOCK_SIZE,
+        attention_backend=attention_backend,
+        is_cudagraph_enabled=False,
+    )
+    graph_runner = PagedRunner(
+        model,
+        block_size=_BLOCK_SIZE,
+        attention_backend=attention_backend,
+        is_cudagraph_enabled=True,
+    )
+    for runner in (eager_runner, graph_runner):
+        runner.initialize_input_batch(
+            _MAX_BLOCKS_PER_REQ, max_num_reqs=4, max_num_tokens=64
+        )
+        runner.initialize_kv_cache(_NUM_BLOCKS)
+
+    replayed_batch_sizes: list[int] = []
+    original_call = CUDAGraphWrapper.__call__
+
+    def spy_call(self: CUDAGraphWrapper, inputs):  # type: ignore[no-untyped-def]
+        replayed_batch_sizes.append(inputs.input_ids.shape[0])
+        return original_call(self, inputs)
+
+    with torch.inference_mode():
+        graph_runner.capture_model()
+        monkeypatch.setattr(CUDAGraphWrapper, "__call__", spy_call)
+
+        prefill_inputs = [
+            SeqInput(0, [1, 2, 3], start_pos=0),
+            SeqInput(1, [4, 5], start_pos=0),
+            SeqInput(2, [6], start_pos=0),
+        ]
+        init_blocks = [(0, (1, 2)), (1, (3, 4)), (2, (5, 6))]
+        eager_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
+        graph_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
+
+        partial_inputs = [
+            SeqInput(0, [10], start_pos=3, should_sample=True),
+            SeqInput(1, [11], start_pos=2, should_sample=False),
+            SeqInput(2, [12], start_pos=1, should_sample=True),
+        ]
+        eager_out = eager_runner.execute_model(partial_inputs, should_capture_logits=True)
+        graph_out = graph_runner.execute_model(partial_inputs, should_capture_logits=True)
+        assert eager_out.captured_logits is not None
+        assert graph_out.captured_logits is not None
+        assert graph_out.captured_logits.shape == (2, model.config.vocab_size)
+        assert graph_out.next_tokens == eager_out.next_tokens
+        torch.testing.assert_close(
+            graph_out.captured_logits, eager_out.captured_logits, atol=1e-5, rtol=0
+        )
+
+        none_sampled_inputs = [
+            SeqInput(0, [13], start_pos=4, should_sample=False),
+            SeqInput(1, [14], start_pos=3, should_sample=False),
+            SeqInput(2, [15], start_pos=2, should_sample=False),
+        ]
+        none_out = graph_runner.execute_model(
+            none_sampled_inputs, should_capture_logits=True
+        )
+        assert none_out.next_tokens == []
+        assert none_out.captured_logits is not None
+        assert none_out.captured_logits.shape == (0, model.config.vocab_size)
+
+    assert replayed_batch_sizes == [4, 4]
+
+
 def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None:
     """weak_ref_tensor 不增加分配器活跃引用，使多桶 CUDA Graph 的大词表输出共享同一 graph pool 区间。"""
     device = torch.device("cuda")
@@ -303,7 +378,7 @@ def test_cuda_graph_engine_is_freed_by_refcount() -> None:
 
 def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
     """单步稳态 Decode 经 profile_scope(device=cuda) 剖析：eager 触发大量 kernel launch，
-    cuda-graph 触发恰好 1 次 cudaGraphLaunch 且普通 kernel launch 锐减（仅图外采样算子）。"""
+    cuda-graph 触发恰好 1 次 cudaGraphLaunch 且普通 kernel launch 锐减（仅图外 lm_head 与采样算子）。"""
     device = torch.device("cuda")
     model = _build_random_model(device)
     profiles = {}
