@@ -41,7 +41,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.worker import CUDA_GRAPH_MODES, parse_cudagraph_mode
+from mini_infra.worker import CudaGraphMode
 
 
 def _add_scheduler_case_args(
@@ -107,8 +107,8 @@ def _add_scheduler_case_args(
     )
     p.add_argument(
         "--cudagraph-mode",
-        choices=list(CUDA_GRAPH_MODES),
-        default="none",
+        choices=[m.value for m in CudaGraphMode],
+        default=CudaGraphMode.NONE.value,
         help="CUDA Graph 录制与重放模式：none / full-decode / piecewise / full-and-piecewise，"
         "非 none 仅支持 paged-kv-cache（默认: %(default)s）",
     )
@@ -195,7 +195,7 @@ def handle_case(args: argparse.Namespace) -> int:
     attention_backend = parse_attention_backend_kind(
         getattr(args, "attention_backend", "eager")
     )
-    cudagraph_mode = parse_cudagraph_mode(getattr(args, "cudagraph_mode", "none"))
+    cudagraph_mode = CudaGraphMode.from_str(getattr(args, "cudagraph_mode", None))
     target_config = EngineConfig(
         kv_cache_config,
         batching_method=method,

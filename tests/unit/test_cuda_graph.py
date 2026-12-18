@@ -46,15 +46,12 @@ from mini_infra.verification.parity.compare_cuda_graph import (
 )
 from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import (
-    CUDA_GRAPH_MODES,
     CudaGraphDispatcher,
+    CudaGraphMode,
     InputBatch,
     PagedRunner,
     SeqInput,
     compute_cudagraph_batch_sizes,
-    has_full_decode_cudagraph,
-    has_piecewise_cudagraph,
-    parse_cudagraph_mode,
 )
 from mini_infra.worker.cuda_graph import (
     _PiecewiseWorkspace,
@@ -83,10 +80,10 @@ def _prepare_dispatched(
     seq_inputs: list[SeqInput],
     **kwargs,
 ):
-    dispatch, padded = dispatcher.dispatch_seq_inputs(seq_inputs)
+    step_mode, padded = dispatcher.dispatch_seq_inputs(seq_inputs)
     return batch.prepare_step(
         seq_inputs,
-        cudagraph_dispatch=dispatch,
+        cudagraph_mode=step_mode,
         padded_num_tokens=padded,
         **kwargs,
     )
@@ -154,7 +151,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
         ],
     )
     meta = decode.raw_attn_metadata
-    assert decode.cudagraph_dispatch == "full"
+    assert decode.cudagraph_mode is CudaGraphMode.FULL_DECODE
     assert decode.num_actual_tokens == 3
     assert decode.input_ids.tolist() == [11, 12, 13, 0]
     assert decode.position_ids.tolist() == [5, 2, 3, 0]
@@ -174,7 +171,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
     ]
 
     dummy = batch.prepare_dummy_decode(4)
-    assert dummy.cudagraph_dispatch == "full"
+    assert dummy.cudagraph_mode is CudaGraphMode.FULL_DECODE
     assert dummy.num_actual_tokens == 0
     assert _backbone_static_ptrs(dummy) == _backbone_static_ptrs(decode)
     assert decode.logits_indices.data_ptr() == batch.logits_indices_gpu.data_ptr()
@@ -194,7 +191,7 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
         retired_batch_slots=[1],
         new_blocks_by_batch_slot=[(2, [6])],
     )
-    assert exact.cudagraph_dispatch == "full"
+    assert exact.cudagraph_mode is CudaGraphMode.FULL_DECODE
     assert exact.num_actual_tokens == 2
     assert exact.input_ids.tolist() == [14, 15]
     assert exact.raw_attn_metadata.block_tables.tolist() == [
@@ -220,7 +217,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
         dispatcher,
         [SeqInput(0, [4], start_pos=2), SeqInput(1, [5, 6], start_pos=1)],
     )
-    assert mixed.cudagraph_dispatch == "eager"
+    assert mixed.cudagraph_mode is CudaGraphMode.NONE
     assert mixed.num_actual_tokens == 3
     assert tuple(mixed.raw_attn_metadata.block_tables.shape) == (2, 1)
 
@@ -233,7 +230,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
             SeqInput(1, [8], start_pos=3, num_sampled_tokens=0),
         ],
     )
-    assert unsampled.cudagraph_dispatch == "full"
+    assert unsampled.cudagraph_mode is CudaGraphMode.FULL_DECODE
     assert unsampled.num_actual_tokens == 2
     assert unsampled.logits_indices.tolist() == [0]
     assert tuple(unsampled.raw_attn_metadata.block_tables.shape) == (2, 5)
@@ -247,7 +244,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
             SeqInput(2, [11], start_pos=0),
         ],
     )
-    assert oversize.cudagraph_dispatch == "eager"
+    assert oversize.cudagraph_mode is CudaGraphMode.NONE
     assert oversize.num_actual_tokens == 3
     assert oversize.input_ids.tolist() == [9, 10, 11]
 
@@ -262,7 +259,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
     step = _prepare_dispatched(
         disabled, disabled_dispatcher, [SeqInput(0, [2], start_pos=1)]
     )
-    assert step.cudagraph_dispatch == "eager"
+    assert step.cudagraph_mode is CudaGraphMode.NONE
     assert tuple(step.raw_attn_metadata.block_tables.shape) == (1, 1)
 
 
@@ -1096,23 +1093,35 @@ def test_run_compare_cuda_graph_end_to_end_on_cpu(
 
 
 def test_cudagraph_mode_and_predicates():
-    assert CUDA_GRAPH_MODES == ("none", "full-decode", "piecewise", "full-and-piecewise")
+    assert tuple(CudaGraphMode) == (
+        CudaGraphMode.NONE,
+        CudaGraphMode.FULL_DECODE,
+        CudaGraphMode.PIECEWISE,
+        CudaGraphMode.FULL_AND_PIECEWISE,
+    )
+    assert tuple(m.value for m in CudaGraphMode) == (
+        "none",
+        "full-decode",
+        "piecewise",
+        "full-and-piecewise",
+    )
 
-    assert not has_full_decode_cudagraph("none")
-    assert has_full_decode_cudagraph("full-decode")
-    assert not has_full_decode_cudagraph("piecewise")
-    assert has_full_decode_cudagraph("full-and-piecewise")
+    assert not CudaGraphMode.NONE.has_full
+    assert CudaGraphMode.FULL_DECODE.has_full
+    assert not CudaGraphMode.PIECEWISE.has_full
+    assert CudaGraphMode.FULL_AND_PIECEWISE.has_full
 
-    assert not has_piecewise_cudagraph("none")
-    assert not has_piecewise_cudagraph("full-decode")
-    assert has_piecewise_cudagraph("piecewise")
-    assert has_piecewise_cudagraph("full-and-piecewise")
+    assert not CudaGraphMode.NONE.has_piecewise
+    assert not CudaGraphMode.FULL_DECODE.has_piecewise
+    assert CudaGraphMode.PIECEWISE.has_piecewise
+    assert CudaGraphMode.FULL_AND_PIECEWISE.has_piecewise
 
-    assert parse_cudagraph_mode(None) == "none"
-    for mode in CUDA_GRAPH_MODES:
-        assert parse_cudagraph_mode(mode) == mode
+    assert CudaGraphMode.from_str(None) is CudaGraphMode.NONE
+    for mode in CudaGraphMode:
+        assert CudaGraphMode.from_str(mode) is mode
+        assert CudaGraphMode.from_str(mode.value) is mode
     with pytest.raises(ValueError, match="未知 cudagraph mode"):
-        parse_cudagraph_mode("enabled")
+        CudaGraphMode.from_str("enabled")
 
 
 @pytest.mark.parametrize(
@@ -1165,6 +1174,50 @@ def test_dispatcher_piecewise_token_sizes_cap_and_guard():
         CudaGraphDispatcher.from_mode("piecewise", max_num_reqs=1, max_num_tokens=0)
 
 
+def test_dispatcher_flags_and_capture_plan():
+    """验证 CudaGraphDispatcher.has_full / has_piecewise 与统一降序 capture_plan。"""
+    none_d = CudaGraphDispatcher.from_mode(
+        CudaGraphMode.NONE, max_num_reqs=4, max_num_tokens=8
+    )
+    assert not none_d.has_full and not none_d.has_piecewise
+    assert none_d.capture_plan() == ()
+
+    full_d = CudaGraphDispatcher.from_mode(
+        CudaGraphMode.FULL_DECODE, max_num_reqs=4, max_num_tokens=8
+    )
+    assert full_d.has_full and not full_d.has_piecewise
+    assert full_d.capture_plan() == (
+        (CudaGraphMode.FULL_DECODE, 4),
+        (CudaGraphMode.FULL_DECODE, 2),
+        (CudaGraphMode.FULL_DECODE, 1),
+    )
+
+    pw_d = CudaGraphDispatcher.from_mode(
+        CudaGraphMode.PIECEWISE, max_num_reqs=4, max_num_tokens=8
+    )
+    assert not pw_d.has_full and pw_d.has_piecewise
+    assert pw_d.capture_plan() == (
+        (CudaGraphMode.PIECEWISE, 8),
+        (CudaGraphMode.PIECEWISE, 4),
+        (CudaGraphMode.PIECEWISE, 2),
+        (CudaGraphMode.PIECEWISE, 1),
+    )
+
+    both_d = CudaGraphDispatcher.from_mode(
+        CudaGraphMode.FULL_AND_PIECEWISE, max_num_reqs=4, max_num_tokens=8
+    )
+    assert both_d.has_full and both_d.has_piecewise
+    assert both_d.capture_plan() == (
+        (CudaGraphMode.PIECEWISE, 8),
+        (CudaGraphMode.PIECEWISE, 4),
+        (CudaGraphMode.FULL_DECODE, 4),
+        (CudaGraphMode.PIECEWISE, 2),
+        (CudaGraphMode.FULL_DECODE, 2),
+        (CudaGraphMode.PIECEWISE, 1),
+        (CudaGraphMode.FULL_DECODE, 1),
+    )
+
+
 def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
     """验证 CudaGraphDispatcher + InputBatch 的 full / piecewise / eager 三态分派、紧凑
     Attention 布局与静态基址一致。"""
@@ -1192,7 +1245,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
         dispatcher,
         [SeqInput(0, [5], start_pos=2), SeqInput(1, [6], start_pos=1)],
     )
-    assert full_step.cudagraph_dispatch == "full"
+    assert full_step.cudagraph_mode is CudaGraphMode.FULL_DECODE
     assert full_step.num_actual_tokens == 2
     assert tuple(full_step.raw_attn_metadata.block_tables.shape) == (2, 5)
 
@@ -1202,7 +1255,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
         dispatcher,
         [SeqInput(0, [7], start_pos=3), SeqInput(1, [8, 9, 10, 11], start_pos=0)],
     )
-    assert mixed_step.cudagraph_dispatch == "piecewise"
+    assert mixed_step.cudagraph_mode is CudaGraphMode.PIECEWISE
     assert mixed_step.num_actual_tokens == 5
     assert mixed_step.input_ids.tolist() == [7, 8, 9, 10, 11, 0, 0, 0]
     assert mixed_step.position_ids.tolist() == [3, 0, 1, 2, 3, 0, 0, 0]
@@ -1211,7 +1264,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
     assert mixed_step.logits_indices.tolist() == [0, 4]
 
     dummy_pw = batch.prepare_dummy_piecewise(8)
-    assert dummy_pw.cudagraph_dispatch == "piecewise"
+    assert dummy_pw.cudagraph_mode is CudaGraphMode.PIECEWISE
     assert dummy_pw.num_actual_tokens == 0
     assert dummy_pw.input_ids.shape == (8,)
     assert dummy_pw.input_ids.data_ptr() == mixed_step.input_ids.data_ptr()
@@ -1229,7 +1282,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
             SeqInput(2, [14], start_pos=1),
         ],
     )
-    assert decode_fallback_pw.cudagraph_dispatch == "piecewise"
+    assert decode_fallback_pw.cudagraph_mode is CudaGraphMode.PIECEWISE
     assert decode_fallback_pw.num_actual_tokens == 3
     assert decode_fallback_pw.input_ids.shape == (4,)
     assert decode_fallback_pw.raw_attn_metadata.slot_mapping.shape == (3,)
@@ -1241,7 +1294,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
         [SeqInput(0, list(range(1, 10)), start_pos=0)],
         new_blocks_by_batch_slot=[(0, [4, 5])],
     )
-    assert eager_step.cudagraph_dispatch == "eager"
+    assert eager_step.cudagraph_mode is CudaGraphMode.NONE
     assert eager_step.num_actual_tokens == 9
     assert eager_step.input_ids.shape == (9,)
 
@@ -1257,7 +1310,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
     pw_decode = _prepare_dispatched(
         pw_only, pw_dispatcher, [SeqInput(0, [3], start_pos=2)]
     )
-    assert pw_decode.cudagraph_dispatch == "piecewise"
+    assert pw_decode.cudagraph_mode is CudaGraphMode.PIECEWISE
     assert pw_decode.num_actual_tokens == 1
     assert tuple(pw_decode.raw_attn_metadata.block_tables.shape) == (1, 1)
 
@@ -1269,8 +1322,14 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
     with pytest.raises(ValueError, match="max_query_len"):
         batch.prepare_step(
             [SeqInput(0, [1, 2], start_pos=0)],
-            cudagraph_dispatch="full",
+            cudagraph_mode=CudaGraphMode.FULL_DECODE,
             padded_num_tokens=2,
+        )
+    with pytest.raises(ValueError, match="单步"):
+        batch.prepare_step(
+            [SeqInput(0, [1], start_pos=0)],
+            cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
+            padded_num_tokens=1,
         )
 
 
@@ -1391,7 +1450,7 @@ def test_cudagraph_capture_record_backward_compat_with_legacy_dict():
     assert record.piecewise is None
 
     pw_profile = CudaGraphCaptureProfile(
-        cudagraph_mode="piecewise",
+        cudagraph_mode=CudaGraphMode.PIECEWISE,
         capture_ms=123.4,
         capture_allocated_bytes=512,
         capture_reserved_bytes=2048,

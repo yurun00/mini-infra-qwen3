@@ -83,7 +83,7 @@ from mini_infra.engine import (
     validate_engine_config,
 )
 from mini_infra.model import ATTENTION_BACKEND_KINDS, parse_attention_backend_kind
-from mini_infra.worker import CUDA_GRAPH_MODES, parse_cudagraph_mode
+from mini_infra.worker import CudaGraphMode
 
 
 @dataclass(frozen=True)
@@ -328,7 +328,7 @@ def _add_release_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--cudagraph-mode",
-        choices=list(CUDA_GRAPH_MODES),
+        choices=[m.value for m in CudaGraphMode],
         default=None,
         help="覆盖 CUDA Graph 模式（默认: none，仅 scheduler + paged-kv-cache 生效）",
     )
@@ -393,7 +393,10 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             else loaded.default_engine_config.attention_backend
         )
         raw_cg = getattr(args, "cudagraph_mode", None)
-        if raw_cg is not None and parse_cudagraph_mode(raw_cg) != "none":
+        if (
+            raw_cg is not None
+            and CudaGraphMode.from_str(raw_cg) is not CudaGraphMode.NONE
+        ):
             raise ValueError(f"lockstep 引擎不支持 --cudagraph-mode {raw_cg}")
         config = EngineConfig(
             kv_cache_config, batching_method=bm, attention_backend=attn_backend
@@ -461,7 +464,7 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
         )
         raw_cg = getattr(args, "cudagraph_mode", None)
         cudagraph_mode = (
-            parse_cudagraph_mode(raw_cg)
+            CudaGraphMode.from_str(raw_cg)
             if raw_cg is not None
             else loaded.default_engine_config.cudagraph_mode
         )

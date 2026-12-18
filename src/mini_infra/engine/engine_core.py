@@ -84,7 +84,7 @@ class EngineCore:
         *,
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
-        cudagraph_mode: CudaGraphMode = "none",
+        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
         """num_blocks: physical block pool 大小（含 null block）；
@@ -148,7 +148,7 @@ class EngineCore:
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
-        if cudagraph_mode != "none":
+        if self.runner.cudagraph_mode is not CudaGraphMode.NONE:
             self.cudagraph_capture_profile = self.runner.capture_model()
             self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
 

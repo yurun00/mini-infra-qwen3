@@ -56,23 +56,23 @@ class PairwisePagedRunner:
         max_num_reqs: int,
         max_num_tokens: int,
         attention_backend: AttentionBackendKind,
-        cudagraph_mode: CudaGraphMode = "full-decode",
+        cudagraph_mode: CudaGraphMode = CudaGraphMode.FULL_DECODE,
     ) -> None:
         self.block_size = block_size
         self.max_num_reqs = max_num_reqs
-        self.cudagraph_mode = cudagraph_mode
+        self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
         self.manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
         self.baseline_runner = PagedRunner(
             model,
             block_size=block_size,
             attention_backend=attention_backend,
-            cudagraph_mode="none",
+            cudagraph_mode=CudaGraphMode.NONE,
         )
         self.graph_runner = PagedRunner(
             model,
             block_size=block_size,
             attention_backend=attention_backend,
-            cudagraph_mode=cudagraph_mode,
+            cudagraph_mode=self.cudagraph_mode,
         )
         for runner in (self.baseline_runner, self.graph_runner):
             runner.initialize_input_batch(

@@ -1,53 +1,66 @@
 """CUDA Graph 模式定义、分桶计算与运行期分派器（归属 ④ worker，纯 CPU 策略与查表）。
 
-本模块不依赖 torch.cuda 运行时，专注四值模式（CudaGraphMode）、单步分派结果
-（CudaGraphDispatch）、桶表生成与 O(1) 分派决策（CudaGraphDispatcher）；实际的 GPU
-录图、重放与显存池管理由 worker/cuda_graph.py 承担。
+本模块不依赖 torch.cuda 运行时，以单一 CudaGraphMode(str, Enum) 统一表达引擎配置模式与
+单步实际执行路径（NONE / FULL_DECODE / PIECEWISE），并由 CudaGraphDispatcher 统一生成
+录制计划与运行期 O(1) 分派；GPU 录图、重放与显存池管理由 worker/cuda_graph.py 承担。
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Literal
+from enum import Enum
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from mini_infra.worker.input_batch import SeqInput
-
-CudaGraphMode = Literal["none", "full-decode", "piecewise", "full-and-piecewise"]
-CUDA_GRAPH_MODES: tuple[CudaGraphMode, ...] = (
-    "none",
-    "full-decode",
-    "piecewise",
-    "full-and-piecewise",
-)
-CudaGraphDispatch = Literal["eager", "full", "piecewise"]
 
 # Full Decode 批大小上限与 Piecewise Token 上限：超出回落 eager，控制录制耗时与图显存。
 _MAX_CUDAGRAPH_BATCH_SIZE = 512
 _MAX_PIECEWISE_CUDAGRAPH_TOKENS = 1024
 
 
-def parse_cudagraph_mode(value: str | None) -> CudaGraphMode:
-    """将字符串解析为合法的 CudaGraphMode（None 视为默认的 none）。"""
-    if value is None or value == "none":
-        return "none"
-    if value == "full-decode":
-        return "full-decode"
-    if value == "piecewise":
-        return "piecewise"
-    if value == "full-and-piecewise":
-        return "full-and-piecewise"
-    raise ValueError(f"未知 cudagraph mode: {value}，可选: {list(CUDA_GRAPH_MODES)}")
+class CudaGraphMode(str, Enum):
+    """CUDA Graph 模式（兼具引擎配置与单步实际执行 / 录制路径两种语义）。
 
+    - NONE：关闭图捕获（单步走紧凑 eager）；
+    - FULL_DECODE：纯单 Token 步按 cudagraph batch size 补齐整图重放；
+    - PIECEWISE：按 cudagraph token size 分段录制 L+1 段非 Attention 图，层间紧凑
+      Attention；
+    - FULL_AND_PIECEWISE：仅作引擎配置——纯单 Token 步优先走 FULL_DECODE，其余步走
+      PIECEWISE。
+    """
 
-def has_full_decode_cudagraph(mode: CudaGraphMode) -> bool:
-    """该模式是否启用 Full Decode 整步 CUDA Graph。"""
-    return mode in ("full-decode", "full-and-piecewise")
+    NONE = "none"
+    FULL_DECODE = "full-decode"
+    PIECEWISE = "piecewise"
+    FULL_AND_PIECEWISE = "full-and-piecewise"
 
+    @property
+    def has_full(self) -> bool:
+        """该模式是否启用 Full Decode 整步 CUDA Graph。"""
+        return self in (CudaGraphMode.FULL_DECODE, CudaGraphMode.FULL_AND_PIECEWISE)
 
-def has_piecewise_cudagraph(mode: CudaGraphMode) -> bool:
-    """该模式是否启用 Piecewise 分段 CUDA Graph。"""
-    return mode in ("piecewise", "full-and-piecewise")
+    @property
+    def has_piecewise(self) -> bool:
+        """该模式是否启用 Piecewise 分段 CUDA Graph。"""
+        return self in (CudaGraphMode.PIECEWISE, CudaGraphMode.FULL_AND_PIECEWISE)
+
+    @classmethod
+    def from_str(cls, value: str | CudaGraphMode | None) -> CudaGraphMode:
+        """将字符串或 None 解析为合法的 CudaGraphMode（None 视为 NONE）。"""
+        if value is None:
+            return cls.NONE
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as err:
+            raise ValueError(
+                f"未知 cudagraph mode: {value}，可选: {[m.value for m in cls]}"
+            ) from err
+
+    def __str__(self) -> str:
+        return self.value
 
 
 def compute_cudagraph_batch_sizes(max_num_reqs: int) -> tuple[int, ...]:
@@ -119,10 +132,8 @@ class CudaGraphDispatcher:
 
     职责单一：
     - 校验并持有 Full Decode（batch_sizes）与 Piecewise（token_sizes）两类严格升序桶表；
-    - 预建 O(1) 查表，按单步 (num_seqs, num_actual_tokens, max_query_len) 决策执行路径
-      （"full" / "piecewise" / "eager"）与目标补齐长度 padded_num_tokens；
-    - 分派优先级：纯单 Token 步（max_query_len == 1）优先命中 Full Decode 整图；其余步在
-      最大 Piecewise 桶内命中 Piecewise 分段图；未启用或超限时回落 "eager"。
+    - 统一产出降序录制计划 capture_plan() 与运行期 O(1) 单步分派结果（NONE / FULL_DECODE /
+      PIECEWISE），确保录制集合与运行期可分派集合严格同源。
     """
 
     def __init__(
@@ -144,24 +155,49 @@ class CudaGraphDispatcher:
         self._batch_size_lookup = _build_size_lookup(self.batch_sizes)
         self._token_size_lookup = _build_size_lookup(self.token_sizes)
 
+    @property
+    def has_full(self) -> bool:
+        """是否启用了 Full Decode 整步 CUDA Graph。"""
+        return bool(self.batch_sizes)
+
+    @property
+    def has_piecewise(self) -> bool:
+        """是否启用了 Piecewise 分段 CUDA Graph。"""
+        return bool(self.token_sizes)
+
+    def capture_plan(self) -> tuple[tuple[CudaGraphMode, int], ...]:
+        """生成统一降序录制计划 ((mode, size), ...)，同尺寸先 PIECEWISE 后 FULL_DECODE。
+
+        使最大图最先在共享 graph pool 占位，小图充分复用其中间激活显存，并保证录制集合与
+        运行期可分派集合严格同源。
+        """
+        plan: list[tuple[CudaGraphMode, int]] = [
+            *((CudaGraphMode.PIECEWISE, size) for size in self.token_sizes),
+            *((CudaGraphMode.FULL_DECODE, size) for size in self.batch_sizes),
+        ]
+        plan.sort(
+            key=lambda item: (item[1], item[0] is CudaGraphMode.PIECEWISE),
+            reverse=True,
+        )
+        return tuple(plan)
+
     @classmethod
     def from_mode(
         cls,
-        cudagraph_mode: CudaGraphMode,
+        cudagraph_mode: CudaGraphMode | str,
         *,
         max_num_reqs: int,
         max_num_tokens: int,
     ) -> CudaGraphDispatcher:
         """按 cudagraph_mode 与并发 / Token 容量上限构建配对分派器。"""
+        mode = CudaGraphMode.from_str(cudagraph_mode)
         return cls(
             batch_sizes=(
-                compute_cudagraph_batch_sizes(max_num_reqs)
-                if has_full_decode_cudagraph(cudagraph_mode)
-                else ()
+                compute_cudagraph_batch_sizes(max_num_reqs) if mode.has_full else ()
             ),
             token_sizes=(
                 _compute_cudagraph_token_sizes(max_num_tokens)
-                if has_piecewise_cudagraph(cudagraph_mode)
+                if mode.has_piecewise
                 else ()
             ),
             max_num_reqs=max_num_reqs,
@@ -174,35 +210,36 @@ class CudaGraphDispatcher:
         num_seqs: int,
         num_actual_tokens: int,
         max_query_len: int,
-    ) -> tuple[CudaGraphDispatch, int | None]:
-        """按本步形态决定 CUDA Graph 分派模式与目标补齐长度。
+    ) -> tuple[CudaGraphMode, int | None]:
+        """按本步形态决定单步 CUDA Graph 执行模式与目标补齐长度。
 
         Returns:
-            (cudagraph_dispatch, padded_num_tokens):
-            - ("full", padded_num_seqs):      整步含 Attention 走 Full Decode 图重放；
-            - ("piecewise", padded_tokens):   非 Attention 骨干走 L+1 段 Piecewise 图，
+            (cudagraph_mode, padded_num_tokens):
+            - (FULL_DECODE, padded_num_seqs): 整步含 Attention 走 Full Decode 图重放；
+            - (PIECEWISE, padded_tokens):     非 Attention 骨干走 L+1 段 Piecewise 图，
                                               层间 Attention 保持真实紧凑长度图外执行；
-            - ("eager", None):                无需补齐，直接紧凑 eager 前向。
+            - (NONE, None):                   无需补齐，直接紧凑 eager 前向。
         """
-        # 优先 full：纯单 Token 步（max_query_len == 1）形状规整，Attention 可一起入图，
-        # 整步仅 1 次 cudaGraphLaunch，发射开销低于 Piecewise（L+1 段图 + L 次图外
+        # 优先 FULL_DECODE：纯单 Token 步（max_query_len == 1）形状规整，Attention 可一起
+        # 入图，整步仅 1 次 cudaGraphLaunch，发射开销低于 Piecewise（L+1 段图 + L 次图外
         # Attention）。
-        if max_query_len == 1 and num_seqs <= self.max_batch_size:
-            return "full", self._batch_size_lookup[num_seqs]
-        # 次选 piecewise：Prefill / MIXED（q_len > 1）或未启用 / 超出 full 桶时，
+        is_uniform_decode = max_query_len == 1
+        if self.has_full and is_uniform_decode and num_seqs <= self.max_batch_size:
+            return CudaGraphMode.FULL_DECODE, self._batch_size_lookup[num_seqs]
+        # 次选 PIECEWISE：Prefill / MIXED（q_len > 1）或未启用 / 超出 FULL_DECODE 桶时，
         # Attention 无法整图捕获，但非 Attention 骨干仍按 num_tokens 分段重放省发射。
-        if num_actual_tokens <= self.max_token_size:
-            return "piecewise", self._token_size_lookup[num_actual_tokens]
-        # 兜底 eager：未启用对应图模式，或大批量 Token 超桶上限（已偏 Compute-Bound，
-        # 继续录更大桶的显存与录制成本高于收益）。
-        return "eager", None
+        if self.has_piecewise and num_actual_tokens <= self.max_token_size:
+            return CudaGraphMode.PIECEWISE, self._token_size_lookup[num_actual_tokens]
+        # 兜底 NONE（eager）：未启用对应图模式，或大批量 Token 超桶上限（已偏 Compute-
+        # Bound，继续录更大桶的显存与录制成本高于收益）。
+        return CudaGraphMode.NONE, None
 
     def dispatch_seq_inputs(
         self, seq_inputs: Sequence[SeqInput]
-    ) -> tuple[CudaGraphDispatch, int | None]:
-        """直接基于单步 seq_inputs 判定分派模式与骨干补齐长度（未启用图时零遍历开销）。"""
-        if not seq_inputs or (self.max_batch_size == 0 and self.max_token_size == 0):
-            return "eager", None
+    ) -> tuple[CudaGraphMode, int | None]:
+        """直接基于单步 seq_inputs 判定执行模式与骨干补齐长度（未启用图时零遍历开销）。"""
+        if not seq_inputs or not (self.has_full or self.has_piecewise):
+            return CudaGraphMode.NONE, None
         num_actual_tokens = 0
         max_query_len = 0
         for _, token_ids, _, _ in seq_inputs:
@@ -218,12 +255,7 @@ class CudaGraphDispatcher:
 
 
 __all__ = [
-    "CUDA_GRAPH_MODES",
-    "CudaGraphDispatch",
     "CudaGraphDispatcher",
     "CudaGraphMode",
     "compute_cudagraph_batch_sizes",
-    "has_full_decode_cudagraph",
-    "has_piecewise_cudagraph",
-    "parse_cudagraph_mode",
 ]

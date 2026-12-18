@@ -40,12 +40,10 @@ from mini_infra.model import (
 )
 from mini_infra.profiling import LaunchProfile, ProfilerConfig, profile_scope
 from mini_infra.worker import (
-    CUDA_GRAPH_MODES,
     CudaGraphCaptureProfile,
     CudaGraphMode,
     PagedRunner,
     SeqInput,
-    parse_cudagraph_mode,
 )
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
@@ -100,8 +98,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cudagraph-modes",
         nargs="+",
-        choices=CUDA_GRAPH_MODES,
-        default=["none", "full-decode"],
+        choices=[m.value for m in CudaGraphMode],
+        default=[CudaGraphMode.NONE.value, CudaGraphMode.FULL_DECODE.value],
         help="要对比剖析的 CUDA Graph 模式列表（默认: none full-decode）",
     )
     parser.add_argument(
@@ -290,7 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tb_root = Path(args.tensorboard_dir) if args.tensorboard_dir else None
 
     cudagraph_modes: tuple[CudaGraphMode, ...] = tuple(
-        parse_cudagraph_mode(m) for m in args.cudagraph_modes
+        CudaGraphMode.from_str(m) for m in args.cudagraph_modes
     )
     results: list[dict[str, Any]] = []
     for cudagraph_mode in cudagraph_modes:

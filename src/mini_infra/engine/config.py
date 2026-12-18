@@ -38,7 +38,7 @@ class EngineConfig:
     batching_method: BatchingMethod = BatchingMethod.NONE
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
-    cudagraph_mode: CudaGraphMode = "none"
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
     def with_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> "EngineConfig":
         """返回指定 kv_cache_config 修改后的新 EngineConfig 实例。"""
@@ -102,7 +102,7 @@ class EngineConfig:
         if self.attention_backend != "eager":
             parts.append(f"{self.attention_backend}-attention")
         # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
-        if self.cudagraph_mode != "none":
+        if self.cudagraph_mode != CudaGraphMode.NONE:
             parts.append(f"cuda-graph({self.cudagraph_mode})")
         return "+".join(parts)
 
@@ -158,7 +158,7 @@ def validate_engine_config(config: EngineConfig) -> None:
         raise ValueError(
             f"{policy_kind} 组批策略仅支持 paged-kv-cache（chunk 的历史 K/V 取自 physical block pool）"
         )
-    if config.cudagraph_mode != "none" and not isinstance(
+    if config.cudagraph_mode != CudaGraphMode.NONE and not isinstance(
         config.kv_cache_config, PagedCacheConfig
     ):
         raise ValueError(

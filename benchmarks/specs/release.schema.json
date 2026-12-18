@@ -50,6 +50,17 @@
       "title": "ChunkedPrefillSpec",
       "type": "object"
     },
+    "CudaGraphMode": {
+      "description": "CUDA Graph 模式（兼具引擎配置与单步实际执行 / 录制路径两种语义）。\n\n- NONE：关闭图捕获（单步走紧凑 eager）；\n- FULL_DECODE：纯单 Token 步按 cudagraph batch size 补齐整图重放；\n- PIECEWISE：按 cudagraph token size 分段录制 L+1 段非 Attention 图，层间紧凑\n  Attention；\n- FULL_AND_PIECEWISE：仅作引擎配置——纯单 Token 步优先走 FULL_DECODE，其余步走\n  PIECEWISE。",
+      "enum": [
+        "none",
+        "full-decode",
+        "piecewise",
+        "full-and-piecewise"
+      ],
+      "title": "CudaGraphMode",
+      "type": "string"
+    },
     "DenseCacheSpec": {
       "additionalProperties": false,
       "description": "Dense KV Cache（预分配连续 batch slot）。",
@@ -381,15 +392,8 @@
           "type": "string"
         },
         "cudagraph_mode": {
-          "default": "none",
-          "enum": [
-            "none",
-            "full-decode",
-            "piecewise",
-            "full-and-piecewise"
-          ],
-          "title": "Cudagraph Mode",
-          "type": "string"
+          "$ref": "#/$defs/CudaGraphMode",
+          "default": "none"
         }
       },
       "required": [

@@ -111,7 +111,7 @@ class CudaGraphCaptureProfile:
     piecewise:               Piecewise 分段图专属画像（未启用 piecewise 时为 None）
     """
 
-    cudagraph_mode: CudaGraphMode = "full-decode"
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.FULL_DECODE
     captured_batch_sizes: tuple[int, ...] = ()
     capture_ms: float = 0.0
     capture_allocated_bytes: int = 0
@@ -121,7 +121,7 @@ class CudaGraphCaptureProfile:
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
-            "cudagraph_mode": self.cudagraph_mode,
+            "cudagraph_mode": CudaGraphMode.from_str(self.cudagraph_mode).value,
             "captured_batch_sizes": list(self.captured_batch_sizes),
             "capture_ms": self.capture_ms,
             "capture_allocated_bytes": self.capture_allocated_bytes,

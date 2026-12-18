@@ -31,7 +31,7 @@ class CaseSpec:
     caching_spec: CachingSpec
     scheduler_spec: SchedulerSpec
     attention_backend: AttentionBackendKind = "eager"
-    cudagraph_mode: CudaGraphMode = "none"
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
 
 def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:

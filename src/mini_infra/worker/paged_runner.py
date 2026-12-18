@@ -94,13 +94,14 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
         *,
-        cudagraph_mode: CudaGraphMode = "none",
+        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
     ):
         super().__init__(model, pad_token_id, attention_backend)
-        if cudagraph_mode != "none" and self.device.type != "cuda":
+        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
+        if resolved_mode is not CudaGraphMode.NONE and self.device.type != "cuda":
             raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {self.device}")
         self.block_size = block_size
-        self.cudagraph_mode: CudaGraphMode = cudagraph_mode
+        self.cudagraph_mode: CudaGraphMode = resolved_mode
         self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
             block_size, self.dtype
         )
@@ -251,19 +252,18 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         后统一起止计量纯录制耗时与显存增量；Piecewise 静态段间工作区在录制计时前预分配并
         单独计入 piecewise.workspace_bytes。
         """
-        if self.cudagraph_mode == "none":
+        if self.cudagraph_mode is CudaGraphMode.NONE:
             raise RuntimeError("未启用 cuda graph（cudagraph_mode='none'）")
-        batch_sizes = self.cudagraph_dispatcher.batch_sizes
-        token_sizes = self.cudagraph_dispatcher.token_sizes
+        dispatcher = self.cudagraph_dispatcher
         graph_pool = torch.cuda.graph_pool_handle()
 
-        full_wrapper = CudaGraphWrapper(pool=graph_pool) if batch_sizes else None
+        full_wrapper = CudaGraphWrapper(pool=graph_pool) if dispatcher.has_full else None
         piecewise_wrapper: PiecewiseCudaGraphWrapper | None = None
-        if token_sizes:
+        if dispatcher.has_piecewise:
             config = self.model.config  # type: ignore[attr-defined]
             backbone = self.model.model  # type: ignore[attr-defined]
             piecewise_wrapper = PiecewiseCudaGraphWrapper(
-                token_sizes[-1],
+                dispatcher.max_token_size,
                 num_layers=config.num_hidden_layers,
                 hidden_size=config.hidden_size,
                 num_heads=config.num_attention_heads,
@@ -277,19 +277,11 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
                 pool=graph_pool,
             )
 
-        # 按尺寸统一降序排列（同尺寸先 piecewise 后 full），使最大图最先在共享 graph
-        # pool 占位，小图充分复用其中间激活显存。
-        capture_plan: list[tuple[int, str]] = [
-            *((size, "piecewise") for size in token_sizes),
-            *((size, "full") for size in batch_sizes),
-        ]
-        capture_plan.sort(
-            key=lambda item: (item[0], item[1] == "piecewise"), reverse=True
-        )
+        capture_plan = dispatcher.capture_plan()
 
         with cudagraph_capture_stream(self.device):
-            for size, kind in capture_plan:
-                if kind == "piecewise":
+            for kind, size in capture_plan:
+                if kind is CudaGraphMode.PIECEWISE:
                     assert piecewise_wrapper is not None
                     piecewise_wrapper.warmup(
                         self.model, self.input_batch.prepare_dummy_piecewise(size)
@@ -304,8 +296,8 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             allocated_before = torch.cuda.memory_allocated(self.device)
             reserved_before = torch.cuda.memory_reserved(self.device)
             capture_start = time.perf_counter()
-            for size, kind in capture_plan:
-                if kind == "piecewise":
+            for kind, size in capture_plan:
+                if kind is CudaGraphMode.PIECEWISE:
                     assert piecewise_wrapper is not None
                     piecewise_wrapper.capture(
                         self.model, self.input_batch.prepare_dummy_piecewise(size)
@@ -328,14 +320,14 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self._piecewise_cudagraph_wrapper = piecewise_wrapper
         return CudaGraphCaptureProfile(
             cudagraph_mode=self.cudagraph_mode,
-            captured_batch_sizes=batch_sizes,
+            captured_batch_sizes=dispatcher.batch_sizes,
             capture_ms=capture_ms,
             capture_allocated_bytes=capture_allocated_bytes,
             capture_reserved_bytes=capture_reserved_bytes,
             static_buffer_bytes=self.input_batch.static_buffer_bytes,
             piecewise=(
                 PiecewiseCaptureProfile(
-                    captured_token_sizes=token_sizes,
+                    captured_token_sizes=dispatcher.token_sizes,
                     num_segments=piecewise_wrapper.num_segments,
                     workspace_bytes=piecewise_wrapper.workspace_bytes,
                 )
@@ -368,26 +360,26 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len ==
         1）；仅 block_tables 按 retired_batch_slots / new_blocks_by_batch_slot 做跨步增量
         同步，其余步级一维输入按 seq_inputs 原地覆写静态缓冲并异步 H2D；按
-        cudagraph_dispatch 分派至 Full Decode 整图、Piecewise 分段图（层间紧凑 Attention）
+        cudagraph_mode 分派至 Full Decode 整图、Piecewise 分段图（层间紧凑 Attention）
         或 eager，随后在图外仅对真实待采样位执行 compute_logits 与 greedy_sample。
         """
         self._step_timer.start_prepare()
-        cudagraph_dispatch, padded_num_tokens = (
-            self.cudagraph_dispatcher.dispatch_seq_inputs(seq_inputs)
+        step_mode, padded_num_tokens = self.cudagraph_dispatcher.dispatch_seq_inputs(
+            seq_inputs
         )
         step_inputs = self.input_batch.prepare_step(
             seq_inputs,
             new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
-            cudagraph_dispatch=cudagraph_dispatch,
+            cudagraph_mode=step_mode,
             padded_num_tokens=padded_num_tokens,
         )
         self._step_timer.start_model()
-        if step_inputs.cudagraph_dispatch == "full":
+        if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
             # [padded_num_seqs, hidden_size] 图内静态骨干输出 -> 图外仅对真实待采样行计算
             # lm_head
             hidden_states = self._require_cudagraph_wrapper()(step_inputs)
-        elif step_inputs.cudagraph_dispatch == "piecewise":
+        elif step_inputs.cudagraph_mode is CudaGraphMode.PIECEWISE:
             attn_metadata = self.attn_metadata_builder.build(
                 step_inputs.raw_attn_metadata
             )

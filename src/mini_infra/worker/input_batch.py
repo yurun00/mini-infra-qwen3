@@ -33,7 +33,7 @@ from typing import NamedTuple
 import torch
 
 from mini_infra.model.attention import RawAttentionMetadata
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphDispatch
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 # 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于
 # block table 右侧补齐。
@@ -74,27 +74,27 @@ class ModelInputs(NamedTuple):
     """单步 Paged 前向就绪的静态地址 GPU 张量切片视图（全部绑定自 InputBatch 预分配静态
     buffer）。
 
-    input_ids:          [backbone_num_tokens], long, contiguous（静态 input_ids_gpu 前缀切
+    input_ids:          [num_padded_tokens], long, contiguous（静态 input_ids_gpu 前缀切
                         片）
-    position_ids:       [backbone_num_tokens], long, contiguous（静态 positions_gpu 前缀切
+    position_ids:       [num_padded_tokens], long, contiguous（静态 positions_gpu 前缀切
                         片）
     raw_attn_metadata:  RawAttentionMetadata（全部张量字段均为静态 GPU buffer 前缀切片；
-                        piecewise 下保持在真实 [:num_actual_tokens] 紧凑布局，full 下补齐
-                        至 padded_num_seqs）
-    logits_indices:     [num_sampled],         long, contiguous（静态 logits_indices_gpu
+                        PIECEWISE 下保持在真实 [:num_actual_tokens] 紧凑布局，FULL_DECODE
+                        下补齐至 num_padded_seqs）
+    logits_indices:     [num_sampled],       long, contiguous（静态 logits_indices_gpu
                         前缀切片，仅含真实待采样位）
-    cudagraph_dispatch: 本步骨干分派模式："eager"（紧凑直跑）/ "full"（单 Token
-                        padded decode 整图）/ "piecewise"（按 cudagraph token size
-                        补齐 input_ids / position_ids，层间 Attention 仅算真实前缀）
-    num_actual_tokens:  本步真实有效 Token 总数（不含右侧补齐位；full 模式下等于真实并发
-                        请求数 num_seqs）
+    cudagraph_mode:     本步骨干执行模式：NONE（紧凑 eager）/ FULL_DECODE（单 Token
+                        padded decode 整图）/ PIECEWISE（按 cudagraph token size 补齐
+                        input_ids / position_ids，层间 Attention 仅算真实前缀）
+    num_actual_tokens:  本步真实有效 Token 总数（不含右侧补齐位；FULL_DECODE 模式下等于
+                        真实并发请求数 num_seqs）
     """
 
     input_ids: torch.Tensor
     position_ids: torch.Tensor
     raw_attn_metadata: RawAttentionMetadata
     logits_indices: torch.Tensor
-    cudagraph_dispatch: CudaGraphDispatch
+    cudagraph_mode: CudaGraphMode
     num_actual_tokens: int
 
 
@@ -136,11 +136,11 @@ class InputBatch:
        torch.index_select(..., out=...) 原地刷新，稳态 Decode 零 H2D、零额外 Kernel；
     4. 静态基址不变量：所有 *_gpu 属性及 prepare_step 返回的切片视图的基址 data_ptr() 终生
        恒定不变；
-    5. padded decode 不变量：cudagraph_dispatch == "full" 步中伪序列 [num_seqs,
+    5. padded decode 不变量：cudagraph_mode is FULL_DECODE 步中伪序列 [num_seqs,
        padded_num_seqs) 的 Token 恒为 (input_id=0, position=0, slot=_PAD_SLOT_ID,
        context_len=1)：只写 null block、只读各自 block table 行首个 slot（有限值），与
        真实序列互不可见；
-    6. piecewise padding 不变量：cudagraph_dispatch == "piecewise" 步仅将
+    6. piecewise padding 不变量：cudagraph_mode is PIECEWISE 步仅将
        [num_actual_tokens, padded_num_tokens) 的 input_ids / position_ids 补 0，
        raw_attn_metadata 保持真实紧凑布局，零 null block 写入、零 Padding Attention 计算。
     """
@@ -402,18 +402,18 @@ class InputBatch:
         *,
         new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
         retired_batch_slots: Sequence[int] = (),
-        cudagraph_dispatch: CudaGraphDispatch = "eager",
+        cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE,
         padded_num_tokens: int | None = None,
     ) -> ModelInputs:
-        """按本步 seq_inputs 与上层指定的 CUDA Graph 分派模式组装静态 GPU 输入视图（零同
+        """按本步 seq_inputs 与上层指定的 CUDA Graph 执行模式组装静态 GPU 输入视图（零同
         步、零新张量分配）。
 
         - _block_tables_by_batch_slot：按 batch_slot_idx 永久定址，仅同步脏槽位（退场与
           稳态零 H2D）；
         - block_tables_gpu：仅当序列槽位元组或块表变动时，经设备端 index_select 原地汇聚；
         - 一维步级向量：原地覆写 pinned CPU arena 并单次合并异步 H2D 至固定基址 GPU 缓冲；
-        - 按 cudagraph_dispatch 与 padded_num_tokens（由 CudaGraphDispatcher 决策）在同
-          一次 H2D 内完成 Full Decode 伪序列补齐或 Piecewise Token 零补齐，或保持 eager。
+        - 按 cudagraph_mode 与 padded_num_tokens（由 CudaGraphDispatcher 决策）在同一次
+          H2D 内完成 FULL_DECODE 伪序列补齐或 PIECEWISE Token 零补齐，或保持 NONE 紧凑。
         """
         if not seq_inputs:
             raise ValueError("seq_inputs 不能为空")
@@ -526,40 +526,46 @@ class InputBatch:
                 logits_indices
             )
 
-        # 按上层 CudaGraphDispatcher 给出的分派结果与目标尺寸补齐 Host arena：
-        # - full：补齐伪序列至 num_padded_seqs（Attention 与骨干均取满宽静态视图）；
-        # - piecewise：仅补齐 input_ids / positions 至 num_padded_tokens，slot_mapping 与
+        # 按上层 CudaGraphDispatcher 给出的执行模式与目标尺寸补齐 Host arena：
+        # - FULL_DECODE：补齐伪序列至 num_padded_seqs（Attention 与骨干均取满宽
+        #   静态视图）；
+        # - PIECEWISE：仅补齐 input_ids / positions 至 num_padded_tokens，slot_mapping 与
         #   Attention 元数据保持真实紧凑；
-        # - eager：零 Padding 紧凑布局。
+        # - NONE：零 Padding 紧凑布局。
+        step_mode = CudaGraphMode.from_str(cudagraph_mode)
         num_padded_seqs = num_seqs
         num_padded_tokens = num_actual_tokens
         num_slot_mapping_tokens = num_actual_tokens
-        if cudagraph_dispatch == "full":
+        if step_mode is CudaGraphMode.FULL_DECODE:
             num_padded_seqs = num_seqs if padded_num_tokens is None else padded_num_tokens
             if max_query_len != 1:
                 raise ValueError(
-                    f"full 分派要求 max_query_len == 1，实际为 {max_query_len}"
+                    f"FULL_DECODE 要求 max_query_len == 1，实际为 {max_query_len}"
                 )
             if not num_seqs <= num_padded_seqs <= self.max_num_reqs:
                 raise ValueError(
-                    f"full 分派目标 padded_num_tokens={num_padded_seqs} "
+                    f"FULL_DECODE 目标 padded_num_tokens={num_padded_seqs} "
                     f"必须落在 [{num_seqs}, {self.max_num_reqs}] 内"
                 )
             if num_padded_seqs > num_seqs:
                 self._pad_decode_inputs(num_seqs, num_padded_seqs)
             num_padded_tokens = num_padded_seqs
             num_slot_mapping_tokens = num_padded_seqs
-        elif cudagraph_dispatch == "piecewise":
+        elif step_mode is CudaGraphMode.PIECEWISE:
             num_padded_tokens = (
                 num_actual_tokens if padded_num_tokens is None else padded_num_tokens
             )
             if not num_actual_tokens <= num_padded_tokens <= self.max_num_tokens:
                 raise ValueError(
-                    f"piecewise 分派目标 padded_num_tokens={num_padded_tokens} "
+                    f"PIECEWISE 目标 padded_num_tokens={num_padded_tokens} "
                     f"必须落在 [{num_actual_tokens}, {self.max_num_tokens}] 内"
                 )
             if num_padded_tokens > num_actual_tokens:
                 self._pad_token_inputs(num_actual_tokens, num_padded_tokens)
+        elif step_mode is not CudaGraphMode.NONE:
+            raise ValueError(
+                f"单步执行模式仅支持 NONE / FULL_DECODE / PIECEWISE，实际为 {step_mode}"
+            )
 
         self._copy_meta_arena_to_device(
             num_padded_seqs, num_padded_tokens, num_slot_mapping_tokens, num_sampled
@@ -575,7 +581,7 @@ class InputBatch:
             self._gathered_batch_slots = step_batch_slots
             self.num_block_table_gathers += 1
 
-        if cudagraph_dispatch == "full":
+        if step_mode is CudaGraphMode.FULL_DECODE:
             return self._build_cudagraph_decode_inputs(
                 num_padded_seqs, num_actual_tokens, num_sampled
             )
@@ -593,7 +599,7 @@ class InputBatch:
                 num_decode_seqs=num_decode_seqs,
             ),
             logits_indices=self.logits_indices_gpu[:num_sampled],
-            cudagraph_dispatch=cudagraph_dispatch,
+            cudagraph_mode=step_mode,
             num_actual_tokens=num_actual_tokens,
         )
 
@@ -634,7 +640,7 @@ class InputBatch:
                 num_decode_seqs=0,
             ),
             logits_indices=self.logits_indices_gpu[:0],
-            cudagraph_dispatch="piecewise",
+            cudagraph_mode=CudaGraphMode.PIECEWISE,
             num_actual_tokens=0,
         )
 
@@ -755,13 +761,12 @@ class InputBatch:
                 num_decode_seqs=padded_num_seqs,
             ),
             logits_indices=self.logits_indices_gpu[:num_sampled],
-            cudagraph_dispatch="full",
+            cudagraph_mode=CudaGraphMode.FULL_DECODE,
             num_actual_tokens=num_actual_tokens,
         )
 
 
 __all__ = [
-    "CudaGraphDispatch",
     "InputBatch",
     "ModelInputs",
     "SeqInput",

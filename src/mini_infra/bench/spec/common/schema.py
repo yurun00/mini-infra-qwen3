@@ -464,7 +464,7 @@ class SystemSpec(_Strict):
     caching_spec: CachingSpec = DenseCacheSpec()
     scheduler_spec: SchedulerSpec = SchedulerSpec()
     attention_backend: AttentionBackendKind = "eager"
-    cudagraph_mode: CudaGraphMode = "none"
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
     @property
     def default_engine_config(self) -> EngineConfig:

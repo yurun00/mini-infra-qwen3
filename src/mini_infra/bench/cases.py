@@ -30,7 +30,7 @@ from mini_infra.core import (
 )
 from mini_infra.engine.config import BatchingMethod, EngineConfig
 from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode, parse_cudagraph_mode
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 DEFAULT_WARMUP = 3
 DEFAULT_REPEATS = 10
@@ -123,7 +123,7 @@ class CaseKey:
     batching_policy: BatchingPolicyKind = PrefillFirstConfig.kind
     token_budget: int | None = None
     attention_backend: AttentionBackendKind = "eager"
-    cudagraph_mode: CudaGraphMode = "none"
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -280,7 +280,7 @@ class CaseKey:
         if not self._is_default_attention_backend:
             data["attention_backend"] = self.attention_backend
         if not self._is_default_cudagraph_mode:
-            data["cudagraph_mode"] = self.cudagraph_mode
+            data["cudagraph_mode"] = CudaGraphMode.from_str(self.cudagraph_mode).value
         return data
 
     @classmethod
@@ -312,9 +312,9 @@ class CaseKey:
                 else "eager"
             ),
             cudagraph_mode=(
-                parse_cudagraph_mode(str(data["cudagraph_mode"]))
+                CudaGraphMode.from_str(str(data["cudagraph_mode"]))
                 if data.get("cudagraph_mode") is not None
-                else "none"
+                else CudaGraphMode.NONE
             ),
         )
 
@@ -432,7 +432,7 @@ class BenchmarkCase:
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
-    cudagraph_mode: CudaGraphMode = "none"
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     suite_name: str | None = None
     engine: Literal["scheduler", "lockstep"] = "scheduler"
 
