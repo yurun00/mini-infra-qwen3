@@ -1,14 +1,21 @@
 """GPU 测试：整步 Decode CUDA Graph（cuda-graph）与 eager 执行的数值等价性。
 
 包含：
-1. Runner 级（无需权重）：同一组 seq_inputs（teacher forcing）分别驱动 eager 与 cuda-graph 两个 PagedRunner，
-   覆盖补齐伪序列（3 -> 4、5 -> 6）、恰好命中 cudagraph batch size、跨块追加、batch slot 退场复用与
-   混批回落 eager，float32 下逐步 Logits 与逐层落盘 K/V 误差 <= 1e-5、Greedy Token 一致、未分配物理块
+1. Runner 级（无需权重）：同一组 seq_inputs（teacher forcing）分别驱动 eager 与 cuda-graph
+   两个 PagedRunner，
+   覆盖补齐伪序列（3 -> 4、5 -> 6）、恰好命中 cudagraph batch size、跨块追加、batch slot
+   退场复用与
+   混批回落 eager，float32 下逐步 Logits 与逐层落盘 K/V 误差 <= 1e-5、Greedy Token 一致、
+   未分配物理块
    与活跃末块未写尾部保持全零，并断言走图步确实发生重放；
-2. 图输出池复用：weak_ref_tensor 脱钩 StorageImpl 引用计数，多桶输出共享同一私有池物理区间而不按桶累加；
-3. 引擎生命周期：run_scheduler 返回后显存按引用计数立即释放（无 Runner <-> CUDA Graph 引用环）；
-4. 模型级（需权重）：mini-infra verify cuda-graph 在 flash backend 下校验逐步 Decode Logits、落盘 K/V、
-   physical block pool / 非活跃 batch slot 隔离，以及 ragged-batch 调度端到端 100% Token 一致。
+2. 图输出池复用：weak_ref_tensor 脱钩 StorageImpl 引用计数，多桶输出共享同一私有池物理区间
+   而不按桶累加；
+3. 引擎生命周期：run_scheduler 返回后显存按引用计数立即释放（无 Runner <-> CUDA Graph 引用
+   环）；
+4. 模型级（需权重）：mini-infra verify cuda-graph 在 flash backend 下校验逐步 Decode
+   Logits、落盘 K/V、
+   physical block pool / 非活跃 batch slot 隔离，以及 ragged-batch 调度端到端 100% Token
+   一致。
 
 运行：pytest tests/gpu/parity/test_cuda_graph_parity.py
 """
@@ -66,7 +73,8 @@ class _ReplayStep:
 
 
 def _build_random_model(device: torch.device) -> Qwen3ForCausalLM:
-    """输出依赖注意力历史的随机 tiny 模型（head_dim=16 满足 flash Kernel 约束，lm_head 解绑）。"""
+    """输出依赖注意力历史的随机 tiny 模型（head_dim=16 满足 flash Kernel 约束，lm_head 解
+    绑）。"""
     torch.manual_seed(0)
     config = Qwen3Config(
         vocab_size=128,
@@ -211,7 +219,8 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
 def test_cudagraph_partial_sampled_single_token_step_matches_eager(
     attention_backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 步含不采样序列时仍重放图并与 eager 数值一致。"""
+    """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 步含不采样序列时仍重放图并与
+    eager 数值一致。"""
     device = torch.device("cuda")
     model = _build_random_model(device)
     eager_runner = PagedRunner(
@@ -283,7 +292,8 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
 
 
 def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None:
-    """weak_ref_tensor 不增加分配器活跃引用，使多桶 CUDA Graph 的大词表输出共享同一 graph pool 区间。"""
+    """weak_ref_tensor 不增加分配器活跃引用，使多桶 CUDA Graph 的大词表输出共享同一 graph
+    pool 区间。"""
     device = torch.device("cuda")
     with pytest.raises(ValueError, match="连续"):
         weak_ref_tensor(torch.zeros((4, 8), device=device).t())
@@ -306,7 +316,8 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
         assert torch.cuda.memory_allocated() - alloc_before == expected.nbytes
         del expected, weak_view
 
-    # 11 个分桶 (sum(B)=295)，大词表输出 [B, 65536] bf16：若不复用输出块，常驻已分配显存将累加 ~36.9 MiB
+    # 11 个分桶 (sum(B)=295)，大词表输出 [B, 65536] bf16：若不复用输出块，常驻已分配显存将
+    # 累加 ~36.9 MiB
     vocab_size = 65536
     weight = torch.randn((32, vocab_size), device=device, dtype=torch.bfloat16)
     embed = torch.randn((16, 32), device=device, dtype=torch.bfloat16)
@@ -337,7 +348,8 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
         unshared_output_bytes = (
             sum(batch.cudagraph_batch_sizes) * vocab_size * weight.element_size()
         )
-        # 所有桶的 output 已在录制末尾释放回私有池，活跃已分配增量至多为捕获流 cuBLAS workspace（<< 未共享累加量）
+        # 所有桶的 output 已在录制末尾释放回私有池，活跃已分配增量至多为捕获流 cuBLAS
+        # workspace（<< 未共享累加量）
         assert alloc_after_capture - alloc_before_capture < unshared_output_bytes // 3
 
         for batch_size in (64, 40, 8, 1):
@@ -348,7 +360,8 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
 
 
 def test_cuda_graph_engine_is_freed_by_refcount() -> None:
-    """run_scheduler 返回后 EngineCore（physical block pool + graph pool）须立即按引用计数释放，
+    """run_scheduler 返回后 EngineCore（physical block pool + graph pool）须立即按引用计数
+    释放，
     不得依赖循环 GC（否则连续运行会累积旧引擎显存、虚高 peak_allocated_mb）。"""
     device = torch.device("cuda")
     model = _build_random_model(device)
@@ -378,7 +391,8 @@ def test_cuda_graph_engine_is_freed_by_refcount() -> None:
 
 def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
     """单步稳态 Decode 经 profile_scope(device=cuda) 剖析：eager 触发大量 kernel launch，
-    cuda-graph 触发恰好 1 次 cudaGraphLaunch 且普通 kernel launch 锐减（仅图外 lm_head 与采样算子）。"""
+    cuda-graph 触发恰好 1 次 cudaGraphLaunch 且普通 kernel launch 锐减（仅图外 lm_head 与
+    采样算子）。"""
     device = torch.device("cuda")
     model = _build_random_model(device)
     profiles = {}
@@ -421,7 +435,8 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
 
 
 def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
-    """CUDA 下 StepTimer 将 Host 提交耗时（host_submit_ms）与设备执行耗时（model_ms）正交拆解：
+    """CUDA 下 StepTimer 将 Host 提交耗时（host_submit_ms）与设备执行耗时（model_ms）正交
+    拆解：
     开启 cuda-graph 后纯 Decode 步平均 Host 提交耗时相对 eager 显著下降。"""
     device = torch.device("cuda")
     torch.manual_seed(0)

@@ -43,7 +43,8 @@ def _ensure_suite_correctness(
     configs: Sequence[EngineConfig],
     allow_mismatch: bool,
 ) -> dict[str, CorrectnessReport]:
-    """按需检查并缓存各 EngineConfig 的输出正确性；若存在不一致且未开启 allow_mismatch 则退出进程。"""
+    """按需检查并缓存各 EngineConfig 的输出正确性；若存在不一致且未开启 allow_mismatch 则
+    退出进程。"""
     for cfg in configs:
         if cfg not in ctx.correctness_cache:
             assert ctx.tokenizer is not None
@@ -147,7 +148,8 @@ def execute_scheduler_suite(
     suite: BenchmarkSuite,
     output_path: Path,
 ) -> SuiteRunSummary:
-    """在已准备好的环境中运行一个 scheduler suite：正确性检查 → 执行 → 对比 → 落盘 → 打印表格。"""
+    """在已准备好的环境中运行一个 scheduler suite：正确性检查 → 执行 → 对比 → 落盘 → 打印
+    表格。"""
     configs = suite.engine_configs()
     engine_config_label = ",".join(str(c) for c in configs)
     correctness = _ensure_suite_correctness(

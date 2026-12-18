@@ -1,6 +1,8 @@
-"""Paged KV Cache Continuous Batching 的端到端正确性测试（CPU，tiny 模型，float32，贪心解码）。
+"""Paged KV Cache Continuous Batching 的端到端正确性测试（CPU，tiny 模型，float32，贪心解
+码）。
 
-核心判据与 test_continuous.py 一致：每个请求的输出 Token 必须与该请求单独串行 generate 逐位一致，
+核心判据与 test_continuous.py 一致：每个请求的输出 Token 必须与该请求单独串行 generate 逐
+位一致，
 并与 Dense batch slot 路径逐位一致；此外校验 physical block pool 的生命周期不变量。
 """
 
@@ -208,11 +210,13 @@ def test_live_kv_bytes_track_used_blocks_and_stay_within_pool(model):
 
 
 def test_small_pool_gates_admission_and_still_matches_serial(model):
-    """physical block pool 小于「全并发」所需：入场受限于空闲块，请求排队等待块被归还，输出仍与串行一致。"""
+    """physical block pool 小于「全并发」所需：入场受限于空闲块，请求排队等待块被归还，输
+    出仍与串行一致。"""
     prompts = make_prompts([6, 6, 6])
     budgets = [3, 3, 3]
     requests = make_requests(prompts, budgets)
-    # 块大小 4：每个请求峰值 8 Token = 2 块；池 = 1 个 null block + 4 块，只够 2 个请求并发（并发上限 3）
+    # 块大小 4：每个请求峰值 8 Token = 2 块；池 = 1 个 null block + 4 块，只够 2 个请求并
+    # 发（并发上限 3）
     result = run_paged(model, requests, 3, block_size=4, num_blocks=5)
 
     assert [s.token_ids for s in result.sequences] == serial_outputs(
@@ -226,7 +230,8 @@ def test_small_pool_gates_admission_and_still_matches_serial(model):
 
 
 def test_paged_prefill_first_event_trajectories(model):
-    """锁定 Paged prefill-first 基线在混合预算、小块池准入限流与 EOS 提前退场下的完整事件轨迹。"""
+    """锁定 Paged prefill-first 基线在混合预算、小块池准入限流与 EOS 提前退场下的完整事件
+    轨迹。"""
 
     def event_trace(events):
         return [(e.phase, e.admitted_request_ids, e.finished_request_ids) for e in events]
@@ -326,10 +331,12 @@ def test_token_budget_outputs_match_serial(
 def test_token_budget_with_small_pool_matches_serial_and_reuses_blocks(
     model, assert_token_budget_invariants
 ):
-    """token budget 与 physical block pool 准入叠加：两者都是 FCFS 前缀截断，取交集后输出仍与串行一致。"""
+    """token budget 与 physical block pool 准入叠加：两者都是 FCFS 前缀截断，取交集后输出
+    仍与串行一致。"""
     prompts = make_prompts([6, 6, 6, 6])
     budgets = [3, 3, 3, 3]
-    # 块大小 4：每个请求峰值 8 Token = 2 块；池 = 1 个 null block + 4 块，只够 2 个请求并发（并发上限 3）
+    # 块大小 4：每个请求峰值 8 Token = 2 块；池 = 1 个 null block + 4 块，只够 2 个请求并
+    # 发（并发上限 3）
     result = run_paged(
         model,
         make_requests(prompts, budgets),
@@ -361,7 +368,8 @@ def test_pool_that_cannot_hold_one_request_is_rejected(model):
 
 
 def test_concurrent_growth_exhaustion_preempts_and_matches_serial(model):
-    """Prompt 刚好能入场、但并发增长耗尽 physical block pool：触发 recompute 抢占并产出与串行一致的结果。"""
+    """Prompt 刚好能入场、但并发增长耗尽 physical block pool：触发 recompute 抢占并产出与
+    串行一致的结果。"""
     prompts = make_prompts([4, 4])
     budgets = [6, 6]
     requests = make_requests(
@@ -389,7 +397,8 @@ def test_paged_scheduling_rejects_none_batching(model):
 
 
 def test_paged_fixed_batching_enforces_wave_barrier_and_matches_serial(model):
-    """Paged + FIXED 模式下：波次内短请求提前完成后不立即准入新请求，必须等整波排空才准入下一波。"""
+    """Paged + FIXED 模式下：波次内短请求提前完成后不立即准入新请求，必须等整波排空才准入
+    下一波。"""
     prompts = make_prompts([4, 6, 5])
     budgets = [2, 5, 3]
     requests = make_requests(prompts, budgets)
@@ -425,7 +434,8 @@ def test_paged_fixed_batching_enforces_wave_barrier_and_matches_serial(model):
     assert [s.token_ids for s in fixed_res.sequences] == [
         s.token_ids for s in cont_res.sequences
     ]
-    # 请求 0 在第 2 步完成，但请求 1 要到第 5 步才完成；FIXED 波次屏障下，请求 2 必须等请求 1 完成后才准入。
+    # 请求 0 在第 2 步完成，但请求 1 要到第 5 步才完成；FIXED 波次屏障下，请求 2 必须等请
+    # 求 1 完成后才准入。
     assert (
         fixed_res.request_metrics[2].admitted_ms
         >= fixed_res.request_metrics[1].completion_ms
@@ -476,7 +486,8 @@ def _assert_chunked_prefill_invariants(result, token_budget: int) -> None:
         assert event.num_scheduled_tokens <= token_budget
         assert not event.is_oversize_prefill
         assert event.physical_batch_size >= 1
-    # ② 仍有 Decode 请求时不连续两步 PREFILL（decode protection）：前一步后 RunningQueue 内有已进入 Decode 的请求
+    # ② 仍有 Decode 请求时不连续两步 PREFILL（decode protection）：前一步后 RunningQueue
+    # 内有已进入 Decode 的请求
     for prev, curr in zip(result.events, result.events[1:]):
         if prev.phase is SchedulePhase.PREFILL and curr.phase is SchedulePhase.PREFILL:
             assert prev.num_generated_tokens == len(prev.finished_request_ids)
@@ -537,7 +548,8 @@ def test_chunked_prefill_outputs_match_serial(model, case, block_size):
 
 @pytest.mark.parametrize("token_budget", [2, 3, 5, 7, 64])
 def test_chunked_prefill_matches_serial_across_budgets(model, token_budget):
-    """预算从「每请求每步 1 个 Token」到「整段 Prompt 一步写满」：输出始终与串行逐位一致。"""
+    """预算从「每请求每步 1 个 Token」到「整段 Prompt 一步写满」：输出始终与串行逐
+    位一致。"""
     prompts = make_prompts([13, 4, 9, 2, 16])
     budgets = [5, 7, 3, 6, 4]
     requests = make_requests(prompts, budgets, [0.0, 0.0, 0.0, 0.0001, 0.0002])
@@ -574,7 +586,8 @@ def test_chunked_prefill_with_large_budget_degenerates_to_whole_prompt_prefill(
 
 
 def test_chunked_prefill_long_prompt_does_not_block_in_flight_decode(model):
-    """长 Prompt 到达时被切成多个 chunk，与在途请求的 Decode 交织；全局最长 Prefill 步 token 数被硬预算约束。"""
+    """长 Prompt 到达时被切成多个 chunk，与在途请求的 Decode 交织；全局最长 Prefill 步
+    token 数被硬预算约束。"""
     prompts = make_prompts([4, 40])
     requests = make_requests(prompts, [20, 3], [0.0, 0.0001])
     token_budget = 8
@@ -598,9 +611,11 @@ def test_chunked_prefill_long_prompt_does_not_block_in_flight_decode(model):
     )  # 软预算下 oversize prefill 整段阻塞
     assert unchunked.schedule_metrics.num_oversize_prefill_steps == 1
     assert chunked.schedule_metrics.num_oversize_prefill_steps == 0
-    # 请求 0 的 1 个 chunk + 请求 1（40 Token）独占预算时每步 8 Token 的 40 / 8 = 5 个 chunk
+    # 请求 0 的 1 个 chunk + 请求 1（40 Token）独占预算时每步 8 Token 的 40 / 8 = 5 个
+    # chunk
     assert chunked.schedule_metrics.num_prefill_chunks == 1 + 40 // token_budget
-    # 在请求 1 的 Prefill 期间，请求 0 的 Decode 持续推进：存在夹在两个 PREFILL 之间的 DECODE
+    # 在请求 1 的 Prefill 期间，请求 0 的 Decode 持续推进：存在夹在两个 PREFILL 之间的
+    # DECODE
     phases = [e.phase for e in chunked.events]
     assert SchedulePhase.PREFILL in phases[phases.index(SchedulePhase.DECODE) :]
 
@@ -608,11 +623,13 @@ def test_chunked_prefill_long_prompt_does_not_block_in_flight_decode(model):
 def test_chunked_prefill_with_small_pool_reserves_blocks_and_matches_serial(
     model,
 ):
-    """块池只够 2 个请求并发：半截 Prefill 的块先行预留，不会因新请求抢块而卡死；释放后复用块，输出与串行一致。"""
+    """块池只够 2 个请求并发：半截 Prefill 的块先行预留，不会因新请求抢块而卡死；释放后复
+    用块，输出与串行一致。"""
     prompts = make_prompts([10, 10, 10, 10])
     budgets = [3, 3, 3, 3]
     requests = make_requests(prompts, budgets)
-    # 块大小 4：每个请求峰值 12 Token = 3 块；池 = 1 个 null block + 6 块，并发上限 4 但只够 2 个请求
+    # 块大小 4：每个请求峰值 12 Token = 3 块；池 = 1 个 null block + 6 块，并发上限 4 但只
+    # 够 2 个请求
     result = run_paged(
         model,
         requests,
@@ -762,7 +779,8 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model):
 
 
 def _assert_ragged_batch_invariants(result, token_budget: int) -> None:
-    """ragged-batch 核心不变量：硬预算、零 Padding 计费、零 oversize、首尾完备与指标自洽。"""
+    """ragged-batch 核心不变量：硬预算、零 Padding 计费、零 oversize、首尾完备与指
+    标自洽。"""
     prefill_bearing = [
         e
         for e in result.events
@@ -849,7 +867,8 @@ def test_ragged_batch_matches_serial_across_budgets(model, token_budget):
 
 
 def test_ragged_batch_co_schedules_long_prefill_with_decode_in_fewer_steps(model):
-    """长 Prompt 到达时直接与在途 Decode 在同一步 MIXED 混批执行，步数显著少于 P/D 相位交替的 chunked-prefill。"""
+    """长 Prompt 到达时直接与在途 Decode 在同一步 MIXED 混批执行，步数显著少于 P/D 相位交
+    替的 chunked-prefill。"""
     prompts = make_prompts([4, 40])
     requests = make_requests(prompts, [20, 3], [0.0, 0.0001])
     token_budget = 8
@@ -938,7 +957,8 @@ def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(mo
 
 
 # ---------------------------------------------------------------------------
-# recompute Preemption 端到端测试（受限 num_blocks 下与串行输出及首 Token Logits 严格对齐）
+# recompute Preemption 端到端测试（受限 num_blocks 下与串行输出及首 Token Logits 严格对
+# 齐）
 # ---------------------------------------------------------------------------
 
 
@@ -955,7 +975,8 @@ def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(mo
 def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
     model, policy, is_prefix_caching_enabled
 ):
-    """紧缺 physical block 池强迫触发多次 recompute：各策略与 prefix caching 组合下输出与首字 Logits 逐位一致。"""
+    """紧缺 physical block 池强迫触发多次 recompute：各策略与 prefix caching 组合下输出与
+    首字 Logits 逐位一致。"""
     import torch
 
     prompts = make_prompts([8, 8, 8, 8])

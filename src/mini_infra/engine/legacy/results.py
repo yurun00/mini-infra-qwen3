@@ -1,4 +1,5 @@
-"""② engine 层历史对照结果与指标容器（归属 ② engine 协调层）：承载 Lockstep 指标、结果及串行合并归约逻辑。"""
+"""② engine 层历史对照结果与指标容器（归属 ② engine 协调层）：承载 Lockstep 指标、结果及串
+行合并归约逻辑。"""
 
 import statistics
 from collections.abc import Callable, Sequence
@@ -29,7 +30,8 @@ def _serialize_metric(val: object) -> object:
 
 @dataclass(frozen=True)
 class LockstepMetrics(Generic[_MetricT]):
-    """齐步（Lockstep / 串行）专属的按步统计延迟指标（Step 0 Prefill TTFT 与 Decode TPOT）。"""
+    """齐步（Lockstep / 串行）专属的按步统计延迟指标（Step 0 Prefill TTFT 与 Decode
+    TPOT）。"""
 
     ttft_ms: _MetricT
     mean_tpot_ms: _MetricT
@@ -92,11 +94,13 @@ class SerialMergeOptions:
     """串行 LockstepResult 合并归约策略配置。自定义字段覆盖能力专供测试使用（Test-only）。
 
     支持双层配置：
-    - 域级默认归约：metrics（ExecutionMetrics）、lockstep_metrics（LockstepMetrics）、memory（MemoryProfile）。
+    - 域级默认归约：metrics（ExecutionMetrics）、lockstep_metrics（LockstepMetrics）、
+      memory（MemoryProfile）。
     - 细粒度字段覆盖：可针对特定字段覆盖所属域的默认归约函数。
     """
 
-    # infra-legacy: v0.1~v0.2 受控历史基准以逐请求 mean 记录串行 e2e_wall_ms / e2e_model_ms，保持基线可对照性
+    # infra-legacy: v0.1~v0.2 受控历史基准以逐请求 mean 记录串行 e2e_wall_ms /
+    # e2e_model_ms，保持基线可对照性
     metrics: MergeFunc = "mean"
     lockstep_metrics: MergeFunc = "mean"
     memory: MergeFunc = "max"

@@ -1,7 +1,9 @@
-"""GPU 测试：Triton FlashAttention backend 与 eager baseline 的 Kernel 级与真实模型级数值对齐。
+"""GPU 测试：Triton FlashAttention backend 与 eager baseline 的 Kernel 级与真实模型级数值
+对齐。
 
 包含：
-1. Kernel 级（无需权重）：float32 / bfloat16 下 Full Prefill、非整 Tile、Chunked Prefill、左 Padding Batch、Decode
+1. Kernel 级（无需权重）：float32 / bfloat16 下 Full Prefill、非整 Tile、Chunked Prefill、
+   左 Padding Batch、Decode
    与 MHA / 小 head_dim 形状，对照 float32 eager Reference；
 2. 模型级（需权重）：float32 下 Lockstep / Paged chunked-prefill 两条路径 eager 与 flash
    的 Greedy Token 100% 一致且 Logits 误差 <= 1e-4（直接调用 + CLI）。
@@ -146,7 +148,8 @@ def test_flash_kernel_rejects_invalid_inputs() -> None:
 
 
 def test_compare_flash_attention_model_direct() -> None:
-    """float32 真实权重：三条引擎路径（含 ragged-batch 混批分流）eager 与 flash 的 Token 完全一致且误差 <= 1e-4。"""
+    """float32 真实权重：三条引擎路径（含 ragged-batch 混批分流）eager 与 flash 的 Token
+    完全一致且误差 <= 1e-4。"""
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
     model = load_model(model_dir, device=torch.device("cuda"), dtype=torch.float32)

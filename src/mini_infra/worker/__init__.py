@@ -1,4 +1,5 @@
-"""GPU data plane 执行与物理显存池域（Worker）：主干承载 PagedRunner、持久化 InputBatch、physical block pool、Decode CUDA Graph 与设备端采样。"""
+"""GPU data plane 执行与物理显存池域（Worker）：主干承载 PagedRunner、持久化 InputBatch、
+physical block pool、Decode CUDA Graph 与设备端采样。"""
 
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.cuda_graph import (

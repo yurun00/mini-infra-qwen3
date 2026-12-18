@@ -1,7 +1,8 @@
 """现代主干推理引擎核心（EngineCore，归属 ② engine 协调层）。
 
 直接编排 Control Plane（KVCacheManager + IterationScheduler）与
-Data Plane（PagedRunner），驱动「外部到达 → 迭代调度 → 统一单步前向 → 状态回写与块回收」主循环，
+Data Plane（PagedRunner），驱动「外部到达 → 迭代调度 → 统一单步前向 → 状态回写与块回收」主
+循环，
 并管理显存基线、分阶段快照与性能指标聚合。
 
 本模块仅向 PagedRunner 下发 num_blocks 并持有其返回的纯元数据 PagedBlockPoolSpec，
@@ -68,7 +69,8 @@ class _StepExecution(NamedTuple):
 
 
 class EngineCore:
-    """Paged KV Cache 主干引擎核心：串联 IterationScheduler 与 PagedRunner 的统一编排器。"""
+    """Paged KV Cache 主干引擎核心：串联 IterationScheduler 与 PagedRunner 的统一编
+    排器。"""
 
     def __init__(
         self,
@@ -86,9 +88,11 @@ class EngineCore:
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
         """num_blocks: physical block pool 大小（含 null block）；
-        max_blocks_per_req: 单请求生命周期内最多持有的 logical block 数（<= num_blocks - 1），决定 InputBatch
+        max_blocks_per_req: 单请求生命周期内最多持有的 logical block 数（<= num_blocks -
+        1），决定 InputBatch
         block table 列宽，亦即 padded decode CUDA Graph 的静态 block table 宽度；
-        is_cudagraph_enabled: 是否在初始化末尾录制整步 Decode CUDA Graph（录制耗时不计入 run() 的墙钟）；
+        is_cudagraph_enabled: 是否在初始化末尾录制整步 Decode CUDA Graph（录制耗时不计入
+        run() 的墙钟）；
         profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开销；
         录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）。
         """
@@ -103,7 +107,8 @@ class EngineCore:
         reset_peak_memory(self.device)
         self.snapshot_tracker = MemorySnapshotTracker(device=self.device)
         self.snapshot_tracker.start()
-        # TODO(online-serving): 在线 Serving 常驻引擎下暴露 start_profile() / stop_profile() 透传给 self.profiler，
+        # TODO(online-serving): 在线 Serving 常驻引擎下暴露 start_profile() /
+        # stop_profile() 透传给 self.profiler，
         # 支持运行期按需动态启停剖析而无需重启引擎。
         self.profiler: BaseProfiler = create_profiler(
             profiler_config, device=self.device, model=model
@@ -127,7 +132,8 @@ class EngineCore:
             is_cudagraph_enabled=is_cudagraph_enabled,
         )
         policy = scheduler_config.batching_policy
-        # 硬预算策略下单步 Token 数不超过 token_budget；否则（整批 Prefill）上界为物理池总容量。
+        # 硬预算策略下单步 Token 数不超过 token_budget；否则（整批 Prefill）上界为物理池总
+        # 容量。
         max_step_tokens = (
             policy.token_budget
             if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
@@ -152,10 +158,13 @@ class EngineCore:
         *,
         should_capture_first_token_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput 的统一 scheduled_items 与增量 diff，经 PagedRunner 有状态 InputBatch 执行。
+        """消费单步 SchedulerOutput 的统一 scheduled_items 与增量 diff，经 PagedRunner 有
+        状态 InputBatch 执行。
 
-        支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 的 P+D 混批（MIXED）：前导 Decode 项在前、
-        Prefill / Chunk / 重算项在后，与 SchedulerOutput.scheduled_items 及 commit_step 次序严格一致。
+        支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 的 P+D 混批（MIXED）：前导
+        Decode 项在前、
+        Prefill / Chunk / 重算项在后，与 SchedulerOutput.scheduled_items 及 commit_step 次
+        序严格一致。
         """
         seq_inputs: list[SeqInput] = []
         accessed_kv_cache_tokens = 0
@@ -189,7 +198,8 @@ class EngineCore:
         else:
             self.snapshot_tracker.record_stage("02_paged_prefill_step")
         # captured_logits 与 scheduled_items 中 should_sample=True 的项一一对应：
-        # 仅对首次完成 Prefill（first_token_ms 尚未记录）的请求采集首 Token Logits，重算完成不覆写。
+        # 仅对首次完成 Prefill（first_token_ms 尚未记录）的请求采集首 Token Logits，重算完
+        # 成不覆写。
         first_token_logits: list[tuple[int, torch.Tensor]] | None = None
         if step_out.captured_logits is not None:
             sampled_items = (
@@ -284,7 +294,8 @@ class EngineCore:
                     for request_idx, req_logits in step_exec.first_token_logits:
                         first_token_logits_by_request_idx[request_idx] = req_logits
 
-                # 4. 推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、逻辑块与 batch slot 释放）
+                # 4. 推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、逻辑块与 batch
+                #    slot 释放）
                 step_ms = step_exec.model_ms + step_exec.cache_ms
                 clock_ms += step_ms
                 update_start = time.perf_counter()

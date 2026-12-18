@@ -30,7 +30,8 @@ from mini_infra.engine.results import ScheduleResult
 def _aggregate_request_metrics(
     samples: Sequence[RequestAggregatedMetrics[float]],
 ) -> RequestAggregatedMetrics[DistributionStats]:
-    """将多轮运行的 RequestAggregatedMetrics[float] 样本聚合为 DistributionStats（全量与具名组共用）。"""
+    """将多轮运行的 RequestAggregatedMetrics[float] 样本聚合为 DistributionStats（全量与具
+    名组共用）。"""
     return RequestAggregatedMetrics(
         request_count=samples[0].request_count,
         queue_ms_p50=DistributionStats.from_samples([s.queue_ms_p50 for s in samples]),
@@ -134,7 +135,8 @@ class SchedulerCaseResult:
         )
 
     def _format_token_budget_info(self) -> str:
-        """带 token_budget 的用例追加预算、最长连续 Prefill 步数、oversize prefill 次数与最长 Prefill 步耗时。"""
+        """带 token_budget 的用例追加预算、最长连续 Prefill 步数、oversize prefill 次数与
+        最长 Prefill 步耗时。"""
         if self.key.token_budget is None:
             return ""
         sm = self.schedule_metrics

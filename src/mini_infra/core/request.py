@@ -97,14 +97,16 @@ class RequestState:
 
     @property
     def is_prefilling(self) -> bool:
-        """已入场但仍处于 Prefill / 抢占重算阶段（Prompt 未写满，或重算剩余未缓存 Token > 1）。"""
+        """已入场但仍处于 Prefill / 抢占重算阶段（Prompt 未写满，或重算剩余未缓存 Token >
+        1）。"""
         return self.status is RequestStatus.RUNNING and (
             self.cache_length < self.request.prompt_len
             or self.cache_length < self.num_tokens - 1
         )
 
     def mark_preempted(self) -> None:
-        """将请求标记为被抢占（recompute）：释放槽位与 KV 进度并置为 PREEMPTED，保留已生成 Token 与历史时间戳。"""
+        """将请求标记为被抢占（recompute）：释放槽位与 KV 进度并置为 PREEMPTED，保留已生成
+        Token 与历史时间戳。"""
         self.status = RequestStatus.PREEMPTED
         self.batch_slot_idx = None
         self.cache_length = 0
@@ -117,7 +119,8 @@ class RequestState:
         eos_token_id: int | None = None,
         stop_on_eos: bool = True,
     ) -> bool:
-        """追加一个生成的 Token 并记录时间戳；若触发结束条件（EOS 或预算耗尽）则记录完成元数据并返回 True。"""
+        """追加一个生成的 Token 并记录时间戳；若触发结束条件（EOS 或预算耗尽）则记录完成元
+        数据并返回 True。"""
         self.all_token_ids.append(token_id)
         self.token_times_ms.append(timestamp_ms)
         if self.first_token_ms is None:
@@ -163,7 +166,8 @@ def make_requests(
     max_new_tokens: int | Sequence[int],
     arrival_times_ms: Sequence[float] | None = None,
 ) -> list[Request]:
-    """把 Prompt 序列、输出预算与到达时间组装成 Request 列表（request_idx 按提交顺序编号）。"""
+    """把 Prompt 序列、输出预算与到达时间组装成 Request 列表（request_idx 按提交顺序编
+    号）。"""
     sequences = [tuple(int(t) for t in seq) for seq in token_sequences]
     budgets = (
         [max_new_tokens] * len(sequences)

@@ -1,6 +1,7 @@
 """Dense batch slot KV Cache：Continuous Batching 与固定批次的持久化批量 Cache。
 
-注意：本模块处于纯 GPU data plane，只认整数 batch slot 索引与裸张量，严禁 import RequestState 等 control plane 对象。
+注意：本模块处于纯 GPU data plane，只认整数 batch slot 索引与裸张量，严禁 import
+RequestState 等 control plane 对象。
 """
 
 from collections.abc import Sequence
@@ -11,10 +12,12 @@ from mini_infra.model.legacy import PastKeyValue
 
 
 class DenseSlotCache:
-    """持有 [capacity, kv_heads, length, head_dim] 形状的逐层历史键值张量与对应的 history mask（history_mask）。
+    """持有 [capacity, kv_heads, length, head_dim] 形状的逐层历史键值张量与对应的 history
+    mask（history_mask）。
 
     序列维采用“右对齐”布局：各 batch slot 真实历史位于序列维末尾，左侧为被 mask 的空位；
-    Decode 时模型把新 Token 的 Key/Value 拼在序列维最右侧后整体返回，由 commit_decode_step 写回容器。
+    Decode 时模型把新 Token 的 Key/Value 拼在序列维最右侧后整体返回，由 commit_decode_step
+    写回容器。
     """
 
     def __init__(self, capacity: int, device: torch.device):
@@ -58,16 +61,20 @@ class DenseSlotCache:
         cache_lengths: Sequence[int],
         present_key_values: Sequence[PastKeyValue],
     ) -> int:
-        """把一批新请求的 Prefill 键值写入指定 batch slot，必要时分配/左侧扩容（不 sync、不计时，计时由调用方负责）。
+        """把一批新请求的 Prefill 键值写入指定 batch slot，必要时分配/左侧扩容（不 sync、
+        不计时，计时由调用方负责）。
 
-        present_key_values: 逐层 (key, value) 均为 [B_admit, H_kv, L_prefill, D], model_dtype, contiguous；
-                            写入后本池 key/value 为 [capacity, H_kv, target_length, D], model_dtype, contiguous，
+        present_key_values: 逐层 (key, value) 均为 [B_admit, H_kv, L_prefill, D],
+        model_dtype, contiguous；
+                            写入后本池 key/value 为 [capacity, H_kv, target_length, D],
+                            model_dtype, contiguous，
                             history_mask 为 [capacity, target_length], bool, contiguous。
 
         Args:
             batch_slot_indices: 本次入场请求绑定的 batch slot 索引列表。
             cache_lengths: 各入场请求的 Prefill 缓存长度（Token 数）。
-            present_key_values: 左 Padding Prefill 产生的逐层键值，各行真实 Token 位于序列维末尾 cache_length 个位置。
+            present_key_values: 左 Padding Prefill 产生的逐层键值，各行真实 Token 位于序列
+            维末尾 cache_length 个位置。
 
         Returns:
             本次因左侧扩容搬移的历史 KV 字节数（首次分配或无需扩容时为 0）。
@@ -105,10 +112,13 @@ class DenseSlotCache:
         cache_lengths: Sequence[int],
         present_key_values: Sequence[PastKeyValue],
     ) -> None:
-        """零拷贝接管当前波次左 Padding Prefill 产生的键值（Fixed Batching 路径），搬移耗时恒为 0。
+        """零拷贝接管当前波次左 Padding Prefill 产生的键值（Fixed Batching 路径），搬移耗
+        时恒为 0。
 
-        与 absorb_prefill 的拷贝语义相对：不分配、不复制，直接引用传入张量，仅按波次大小重置 capacity
-        并重建 history_mask（[capacity, L_prefill], bool, contiguous）。接管后调用方应释放其引用，由本类独占持有。
+        与 absorb_prefill 的拷贝语义相对：不分配、不复制，直接引用传入张量，仅按波次大小重
+        置 capacity
+        并重建 history_mask（[capacity, L_prefill], bool, contiguous）。接管后调用方应释放
+        其引用，由本类独占持有。
         """
         self.capacity = len(batch_slot_indices)
         self._kv_layers = list(present_key_values)
@@ -124,10 +134,12 @@ class DenseSlotCache:
         attention_mask: torch.Tensor,
         present_key_values: Sequence[PastKeyValue],
     ) -> None:
-        """Decode 单步后，把模型返回的 present_key_values 写回批量 Cache，并将本步 Mask 记为新的 history mask。
+        """Decode 单步后，把模型返回的 present_key_values 写回批量 Cache，并将本步 Mask 记
+        为新的 history mask。
 
         attention_mask:     [capacity, L_new], bool, contiguous
-        present_key_values: 逐层 (key, value) 均为 [capacity, H_kv, L_new, D], model_dtype, contiguous
+        present_key_values: 逐层 (key, value) 均为 [capacity, H_kv, L_new, D],
+        model_dtype, contiguous
         """
         self._kv_layers = list(present_key_values)
         self.history_mask = attention_mask

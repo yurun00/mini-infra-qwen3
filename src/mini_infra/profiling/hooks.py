@@ -6,7 +6,8 @@ from typing import Any
 import torch
 from torch.utils.hooks import RemovableHandle
 
-# 默认 module 级 scope：类名 -> 类别。最外层的 scope 吸收子模块（如 attention 内的 q/k norm 与投影）。
+# 默认 module 级 scope：类名 -> 类别。最外层的 scope 吸收子模块（如 attention 内的 q/k
+# norm 与投影）。
 MODULE_SCOPES: dict[str, str] = {
     "Qwen3Attention": "attention_block",
     "DenseQwen3Attention": "attention_block",
@@ -25,9 +26,11 @@ def install_scope_hooks(
     scope_by_class_name: Mapping[str, str] | None = None,
     scope_by_module_name: Mapping[str, str] | None = None,
 ) -> list[RemovableHandle]:
-    """给关键模块挂 record_function 范围，使 profiler 能把耗时归到 attention/mlp/norm/lm_head 等模块。
+    """给关键模块挂 record_function 范围，使 profiler 能把耗时归到
+    attention/mlp/norm/lm_head 等模块。
 
-    支持通过 scope_by_class_name / scope_by_module_name 覆盖默认映射，避免底层 profiling 写死单一模型结构。
+    支持通过 scope_by_class_name / scope_by_module_name 覆盖默认映射，避免底层 profiling
+    写死单一模型结构。
     """
     from torch.profiler import record_function
 

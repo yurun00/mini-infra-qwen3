@@ -1,4 +1,5 @@
-"""bench.spec：YAML suite 声明的加载、校验、展开，以及与旧手写 suite 的 parity 快照对照（纯 CPU）。"""
+"""bench.spec：YAML suite 声明的加载、校验、展开，以及与旧手写 suite 的 parity 快照对照
+（纯 CPU）。"""
 
 import hashlib
 import json
@@ -151,7 +152,8 @@ def test_suite_info_is_json_serializable_and_hash_is_stable():
     }
 
 
-# --------------------------------------------------------------------------- 合成 YAML 的行为测试
+# --------------------------------------------------------------------------- 合成 YAML 的
+# 行为测试
 
 _SCHEDULER_BASE = """
 name: demo
@@ -402,7 +404,8 @@ def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
     ]
     suite = BenchmarkSuite.from_spec(loaded)
     assert [c.key.token_budget for c in suite.cases] == [None, 64, None, 64]
-    # 基线 system 未声明 batching_policy 时默认 prefill-first，既有 suite 的 engine_config 字符串不变
+    # 基线 system 未声明 batching_policy 时默认 prefill-first，既有 suite 的 engine_config
+    # 字符串不变
     default_suite = BenchmarkSuite.from_spec(
         load_suite_spec(_write(tmp_path, _SCHEDULER_BASE))
     )
@@ -410,7 +413,8 @@ def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
         "dense-kv-cache+continuous-batching+mrr=4"
     ]
 
-    # 基线 system.scheduler_spec 声明了 batching_policy 时，仅扫描 max_running_requests 的 sweep 项也会继承该策略
+    # 基线 system.scheduler_spec 声明了 batching_policy 时，仅扫描 max_running_requests 的
+    # sweep 项也会继承该策略
     inherit_policy_text = (
         _SCHEDULER_BASE.replace(
             "  scheduler_spec:\n    max_running_requests: 4\n",
@@ -426,7 +430,8 @@ def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
         SchedulerConfig(max_running_requests=8, batching_policy=TokenBudgetConfig(64)),
     ]
 
-    # 基线 system.caching_spec 为 paged-kv-cache(block_size=32) 时，sweep 中同类变体自动继承未指定的 block_size
+    # 基线 system.caching_spec 为 paged-kv-cache(block_size=32) 时，sweep 中同类变体自动继
+    # 承未指定的 block_size
     inherit_cache_text = (
         _SCHEDULER_BASE.replace(
             "  caching_spec: dense-kv-cache\n",
@@ -457,14 +462,16 @@ def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
             "      - {batching_policy: {kind: token-budget, token_budget: 64}}\n",
             "continuous-batching",
         ),
-        # token_budget 不得小于任一生效的 max_running_requests（含继承自 system.scheduler_spec 的 4）
+        # token_budget 不得小于任一生效的 max_running_requests（含继承自
+        # system.scheduler_spec 的 4）
         (
             "sweep:\n  system:\n"
             "    scheduler_spec:\n"
             "      - {batching_policy: {kind: token-budget, token_budget: 2}}\n",
             "不能小于",
         ),
-        # token_budget 不得小于 sweep.system.scheduler_spec 显式覆盖的 max_running_requests
+        # token_budget 不得小于 sweep.system.scheduler_spec 显式覆盖的
+        # max_running_requests
         (
             "sweep:\n  system:\n"
             "    scheduler_spec:\n"
@@ -484,7 +491,8 @@ def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
             "sweep:\n  system:\n    scheduler_spec: [{batching_policy: budgeted}]\n",
             "does not match any of the expected tags",
         ),
-        # chunked-prefill 除要求 continuous-batching 外，还要求生效的 caching_spec 全部为 paged-kv-cache
+        # chunked-prefill 除要求 continuous-batching 外，还要求生效的 caching_spec 全部为
+        # paged-kv-cache
         (
             "sweep:\n  system:\n    scheduler_spec:\n"
             "      - {batching_policy: {kind: chunked-prefill, token_budget: 64}}\n",
@@ -889,7 +897,8 @@ def test_system_spec_engine_mode_discriminated_union():
 
 
 def test_suite_and_release_cuda_graph_validation():
-    """验证 cuda_graph 在 SuiteSpec / ReleaseSpec / Comparison 中的合法性校验与跨字段拒绝。"""
+    """验证 cuda_graph 在 SuiteSpec / ReleaseSpec / Comparison 中的合法性校验与跨字段拒
+    绝。"""
     from mini_infra.bench.comparison import Comparison
     from mini_infra.bench.spec import ReleaseSpec, SuiteSpec
     from mini_infra.bench.spec.suite.schema import ComparisonSpec

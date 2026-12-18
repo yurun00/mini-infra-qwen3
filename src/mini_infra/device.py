@@ -31,15 +31,18 @@ class StepTimer:
 
     with 块退出后立即结算两个正交指标：
     - elapsed_ms:     设备执行耗时（CUDA 下为 start_event -> end_event；CPU 下为墙钟耗时）
-    - host_submit_ms: Host 侧提交耗时（退出时在末尾 synchronize 之前结算；CPU 下等于 elapsed_ms）
+    - host_submit_ms: Host 侧提交耗时（退出时在末尾 synchronize 之前结算；CPU 下等于
+      elapsed_ms）
 
     CUDA 计时时序：
         进入: synchronize -> start_event.record() -> 记录 CPU 起点
         退出: 结算 host_submit_ms -> end_event.record() -> synchronize -> 结算 elapsed_ms
 
     host_submit_ms 解读边界：
-    - 准确：稳态且未顶满 CUDA 异步命令队列（如 CUDA Graph replay、overhead-bound Decode）；
-    - 含额外阻塞：冷启动（Triton JIT / 首次 cudaMalloc）、开启 Profiler / CUDA_LAUNCH_BLOCKING，
+    - 准确：稳态且未顶满 CUDA 异步命令队列（如 CUDA Graph replay、overhead-bound
+      Decode）；
+    - 含额外阻塞：冷启动（Triton JIT / 首次 cudaMalloc）、开启 Profiler /
+      CUDA_LAUNCH_BLOCKING，
       或 GPU-bound 长步提交数超过驱动异步队列深度触发反压。
     """
 
@@ -86,12 +89,15 @@ class StepTimings(NamedTuple):
 
 
 class StagedStepTimer:
-    """可复用的单步双阶段计时器：以链式 CUDA Event 正交拆解 prepare_ms 与 model_ms，每步仅步尾同步 1 次。
+    """可复用的单步双阶段计时器：以链式 CUDA Event 正交拆解 prepare_ms 与 model_ms，每步仅
+    步尾同步 1 次。
 
-    CUDA 计时时序（3 个 Event 在构造期预分配并跨步复用，零 cudaEventCreate / cudaEventDestroy 抖动）：
+    CUDA 计时时序（3 个 Event 在构造期预分配并跨步复用，零 cudaEventCreate /
+    cudaEventDestroy 抖动）：
         start_prepare(): prepare_start_event.record()
         start_model():   model_start_event.record() + 记录 CPU 发射起点（不阻塞 CPU）
-        finish():        结算 host_submit_ms -> model_end_event.record() -> synchronize(device)
+        finish():        结算 host_submit_ms -> model_end_event.record() ->
+        synchronize(device)
                          -> prepare_ms = elapsed(prepare_start, model_start)
                          -> model_ms   = elapsed(model_start, model_end)
     非 CUDA 下退化为两段 perf_counter 墙钟耗时，host_submit_ms == model_ms。
@@ -156,10 +162,12 @@ class StagedStepTimer:
 
 
 class PendingStepLatencies:
-    """跨步延迟异步收集器：在循环中通过 measure_step() 连续打点，循环结束后调用 settle() 一次性结算。
+    """跨步延迟异步收集器：在循环中通过 measure_step() 连续打点，循环结束后调用 settle()
+    一次性结算。
 
     用于齐步自回归（Lockstep）等追求纯吞吐的执行循环。
-    CUDA 下记录 Event 对并在 settle() 一次性同步结算，避免在每步 Decode 中间同步破坏 kernel 发射流水线；
+    CUDA 下记录 Event 对并在 settle() 一次性同步结算，避免在每步 Decode 中间同步破坏
+    kernel 发射流水线；
     非 CUDA 下内部记录 CPU 墙钟。对外彻底屏蔽硬件差异，严禁底层 Event 跨层泄漏。
     """
 

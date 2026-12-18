@@ -47,8 +47,10 @@ class GenerationTrace:
 class PagedCacheProfile:
     """Paged KV Cache 专属 physical block pool 画像（含 prefix caching 统计）。
 
-    prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次数；
-    prefix_cache_prompt_tokens / prefix_cache_hit_tokens：参与 prefix cache 匹配的 Prompt Token 总数与命中 Token 数
+    prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次
+    数；
+    prefix_cache_prompt_tokens / prefix_cache_hit_tokens：参与 prefix cache 匹配的 Prompt
+    Token 总数与命中 Token 数
     （未启用 prefix caching 时恒为 0）。
     """
 
@@ -89,7 +91,8 @@ class PagedCacheProfile:
 
 @dataclass(frozen=True)
 class KVCacheProfile:
-    """KV Cache 画像：活跃/池容量、扩容搬移、带宽访问，及 Paged 专属 physical block pool 明细。"""
+    """KV Cache 画像：活跃/池容量、扩容搬移、带宽访问，及 Paged 专属 physical block pool
+    明细。"""
 
     peak_live_kv_cache_mb: float = 0.0
     peak_kv_cache_pool_mb: float = 0.0
@@ -165,7 +168,8 @@ def build_memory_profile(
 def summarize_repeated_paged_cache_profiles(
     paged: Sequence[PagedCacheProfile],
 ) -> PagedCacheProfile | None:
-    """汇总同一 Case 多轮重复运行的 Paged physical block pool 画像：固定配置保持一致，峰值取 max，计数取 sum。"""
+    """汇总同一 Case 多轮重复运行的 Paged physical block pool 画像：固定配置保持一致，峰值
+    取 max，计数取 sum。"""
     if not paged:
         return None
     first = paged[0]
@@ -217,7 +221,8 @@ def summarize_repeated_kv_cache_profiles(
 def summarize_repeated_cudagraph_capture_profiles(
     profiles: Sequence[CudaGraphCaptureProfile],
 ) -> CudaGraphCaptureProfile | None:
-    """汇总同一 Case 多轮重复运行的 CUDA Graph 录制画像：固定配置保持一致，耗时取均值，显存增量取 max。"""
+    """汇总同一 Case 多轮重复运行的 CUDA Graph 录制画像：固定配置保持一致，耗时取均值，显
+    存增量取 max。"""
     if not profiles:
         return None
     first = profiles[0]
@@ -240,7 +245,8 @@ def summarize_repeated_cudagraph_capture_profiles(
 
 @dataclass(frozen=True)
 class BatchScheduleInfo(Generic[_MetricT]):
-    """批处理打包（Padding 效率）与 slot_utilization 明细（支持标量 float 或统计分布 DistributionStats）。"""
+    """批处理打包（Padding 效率）与 slot_utilization 明细（支持标量 float 或统计分布
+    DistributionStats）。"""
 
     padding_efficiency: _MetricT
     slot_utilization: _MetricT
@@ -296,7 +302,8 @@ def compute_execution_metrics(
 ) -> ExecutionMetrics[float]:
     """计算跨引擎共享的吞吐率、耗时与 GPU 利用率标量指标。
 
-    busy_ms 缺省时取 e2e_model_ms（Lockstep 路径）；Scheduler 路径传入含 Cache 搬移耗时的 busy_ms。
+    busy_ms 缺省时取 e2e_model_ms（Lockstep 路径）；Scheduler 路径传入含 Cache 搬移耗时的
+    busy_ms。
     """
     denom_ms = e2e_model_ms if busy_ms is None else busy_ms
     throughput_tok_s = num_output_tokens * 1000.0 / denom_ms if denom_ms > 0 else 0.0
@@ -368,7 +375,8 @@ def _serialize_metric(val: Any) -> Any:
 
 @dataclass(frozen=True)
 class RequestAggregatedMetrics(Generic[_MetricT]):
-    """请求级聚合指标：仅由一组请求的 RequestMetrics 与 SequenceOutput 决定（支持标量或 DistributionStats）。"""
+    """请求级聚合指标：仅由一组请求的 RequestMetrics 与 SequenceOutput 决定（支持标量或
+    DistributionStats）。"""
 
     request_count: int
     queue_ms_p50: _MetricT
@@ -512,7 +520,8 @@ def estimate_capture_break_even_decode_steps(
 ) -> float | None:
     """估算摊平 CUDA Graph 录制耗时所需的 Decode 步数：capture_ms / 每步节省时间。
 
-    仅当单步 Decode 存在正向加速（baseline_decode_step_ms > cudagraph_decode_step_ms）时返回浮点步数；
+    仅当单步 Decode 存在正向加速（baseline_decode_step_ms > cudagraph_decode_step_ms）时返
+    回浮点步数；
     无加速或退化时返回 None。
     """
     saved_per_step_ms = baseline_decode_step_ms - cudagraph_decode_step_ms
@@ -527,7 +536,8 @@ def compute_host_submit_reduction(
 ) -> float | None:
     """计算相对基线的 Host 提交耗时下降比例：(baseline - optimized) / baseline。
 
-    baseline_host_submit_ms <= 0 时返回 None；正值表示下降（如 0.99 表示下降 99%），负值表示回退。
+    baseline_host_submit_ms <= 0 时返回 None；正值表示下降（如 0.99 表示下降 99%），负值表
+    示回退。
     """
     if baseline_host_submit_ms <= 0.0:
         return None
@@ -550,7 +560,8 @@ def summarize_schedule(
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
 ) -> Any:
-    """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous 共用）。"""
+    """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous
+    共用）。"""
     from mini_infra.engine.results import ScheduleResult
 
     resolved_kv_config = (
@@ -604,7 +615,8 @@ def summarize_schedule(
 
     req_agg_metrics = compute_request_aggregated_metrics(requests, sequences)
     num_prompt_tokens = sum(state.request.prompt_len for state in states)
-    # 实际送入前向的有效 Prompt Token 数：prefix cache 命中部分不参与 Prefill 计算（未启用时等于 num_prompt_tokens）
+    # 实际送入前向的有效 Prompt Token 数：prefix cache 命中部分不参与 Prefill 计算（未启用
+    # 时等于 num_prompt_tokens）
     num_computed_prompt_tokens = int(req_agg_metrics.num_computed_prompt_tokens)
     num_padded_prompt_tokens = sum(
         e.num_prefill_tokens if e.num_prefill_tokens > 0 else e.num_scheduled_tokens

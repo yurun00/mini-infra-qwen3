@@ -2,14 +2,21 @@
 
 入口：mini-infra verify flash-attention。
 
-1. Kernel 级：以真实模型的 head 配置分别验证 Dense 与 Paged 两条算子通路，Reference 均为 float32 升维后的
+1. Kernel 级：以真实模型的 head 配置分别验证 Dense 与 Paged 两条算子通路，Reference 均为
+   float32 升维后的
    对应 eager backend（显式物化 Score，无 SDPA）：
-   - Dense 通路：K/V 取 transpose 视图覆盖非连续布局，覆盖 Full Prefill、非整 Tile 长度、Q < K 的 Chunked Prefill、
-     左 Padding Chunk Batch（含有效历史前缀 + 中间 Padding 空洞）、左 Padding Prefill Batch 与 Dense Decode，只比较有效 Query 行；
-   - Paged 通路：覆盖非连续物理块寻址下的 Varlen Prefill、异构 Chunked Prefill、小 block_size、
-     Split-KV / 大并发 Decode 以及 P+D 混批内部分流（前缀 Split-KV / GQA Decode + 后缀 Varlen Flash）。
-2. 模型级：同一模型、同一负载分别以 eager / flash backend 运行 Lockstep（dense-kv-cache + fixed-batching，
-   逐步 Logits）、Paged chunked-prefill 与 Paged ragged-batch（首 Token Logits），校验输出 Logits 有限性、
+   - Dense 通路：K/V 取 transpose 视图覆盖非连续布局，覆盖 Full Prefill、非整 Tile 长度、Q
+     < K 的 Chunked Prefill、
+     左 Padding Chunk Batch（含有效历史前缀 + 中间 Padding 空洞）、左 Padding Prefill
+     Batch 与 Dense Decode，只比较有效 Query 行；
+   - Paged 通路：覆盖非连续物理块寻址下的 Varlen Prefill、异构 Chunked Prefill、小
+     block_size、
+     Split-KV / 大并发 Decode 以及 P+D 混批内部分流（前缀 Split-KV / GQA Decode + 后缀
+     Varlen Flash）。
+2. 模型级：同一模型、同一负载分别以 eager / flash backend 运行 Lockstep（dense-kv-cache +
+   fixed-batching，
+   逐步 Logits）、Paged chunked-prefill 与 Paged ragged-batch（首 Token Logits），校验输出
+   Logits 有限性、
    Greedy Token 与 Logits 误差。
 """
 
@@ -63,7 +70,8 @@ DEFAULT_PROMPTS = [
     "Explain prefill and decode in one short sentence.",
 ]
 
-# Kernel 级输出最大绝对误差阈值（相对 float32 eager Reference；16 位阈值覆盖输出本身的舍入误差）
+# Kernel 级输出最大绝对误差阈值（相对 float32 eager Reference；16 位阈值覆盖输出本身的舍入
+# 误差）
 _KERNEL_ATOL_BY_DTYPE = {
     torch.float32: 1e-5,
     torch.bfloat16: 3e-2,
@@ -82,7 +90,8 @@ class _Unpadded(NamedTuple):
 
 
 class _LeftPad(NamedTuple):
-    """左侧连续 Padding 规格（Full Prefill / Dense Decode）：attention_mask = positions >= pad_lens。"""
+    """左侧连续 Padding 规格（Full Prefill / Dense Decode）：attention_mask = positions >=
+    pad_lens。"""
 
     pad_lens: tuple[int, ...]
 
@@ -152,7 +161,8 @@ _KERNEL_CASES: tuple[_KernelCase, ...] = (
     _KernelCase("full-prefill", 128, 128, _Unpadded(1)),
     _KernelCase("non-tile-full-prefill", 257, 257, _Unpadded(2)),
     _KernelCase("chunked-prefill", 64, 320, _Unpadded(2)),
-    # 同批覆盖：完整历史+完整 chunk、完整历史+当前 chunk 左 padding（对齐 compare_attention.py）、
+    # 同批覆盖：完整历史+完整 chunk、完整历史+当前 chunk 左 padding（对齐
+    # compare_attention.py）、
     # 部分历史尾空洞+chunk 左 padding、零历史新入场请求+chunk 左 padding。
     _KernelCase(
         "left-padded-chunk-batch",
@@ -167,7 +177,8 @@ _KERNEL_CASES: tuple[_KernelCase, ...] = (
 
 @dataclass(frozen=True)
 class _PagedKernelCase:
-    """单个 Paged Attention Kernel 对齐用例（覆盖 Varlen Prefill / 异构 Chunked Prefill / Split-KV Decode）。"""
+    """单个 Paged Attention Kernel 对齐用例（覆盖 Varlen Prefill / 异构 Chunked Prefill /
+    Split-KV Decode）。"""
 
     name: str
     query_lens: tuple[int, ...]
@@ -270,7 +281,8 @@ def _run_dense_kernel_cases(
             device=device,
             generator=generator,
         )
-        # key / value: [batch_size, kv_len, num_kv_heads, head_dim] -> transpose(1, 2) 非连续视图（同 Paged gather 布局）
+        # key / value: [batch_size, kv_len, num_kv_heads, head_dim] -> transpose(1, 2) 非
+        # 连续视图（同 Paged gather 布局）
         key, value = (
             torch.randn(
                 (batch_size, case.kv_len, num_kv_heads, head_dim),
@@ -300,7 +312,8 @@ def _run_dense_kernel_cases(
             flash.get_builder_cls()(dtype).build(raw_attn_metadata),
             scaling,
         )
-        # 只比较有效 Query 行：[batch_size, query_len, num_heads * head_dim] 中当前步有效行
+        # 只比较有效 Query 行：[batch_size, query_len, num_heads * head_dim] 中当前步有效
+        # 行
         is_query_valid = attention_mask[:, case.past_len :]
         difference = (candidate.float() - reference).abs()[is_query_valid]
         rows.append(
@@ -454,7 +467,8 @@ def _run_paged_kernel_cases(
 def run_kernel_cases(
     config: Qwen3Config, device: torch.device, dtype: torch.dtype
 ) -> list[dict[str, Any]]:
-    """逐用例比较 Dense 与 Paged flash backend 相对 float32 eager Reference 的输出误差。"""
+    """逐用例比较 Dense 与 Paged flash backend 相对 float32 eager Reference 的输出
+    误差。"""
     generator = torch.Generator(device=device).manual_seed(0)
     return [
         *_run_dense_kernel_cases(config, device, dtype, generator),
@@ -498,7 +512,8 @@ def run_compare_flash_attention_model(
     block_size: int = 16,
     max_running_requests: int = 4,
 ) -> list[dict[str, Any]]:
-    """同一负载分别以 eager / flash backend 运行三种引擎配置，返回逐配置的 Token 一致性与 Logits 误差。"""
+    """同一负载分别以 eager / flash backend 运行三种引擎配置，返回逐配置的 Token 一致性与
+    Logits 误差。"""
     scheduler_config = SchedulerConfig(max_running_requests=max_running_requests)
     first_token_options = GenerationOptions(
         eos_token_id=eos_token_id,
@@ -596,8 +611,10 @@ def execute_compare_flash_attention(
     """运行 eager 与 flash attention backend 对齐验证，返回退出码（0 成功，1 失败）。
 
     Kernel 级在任意 dtype 下均校验输出有限且最大误差 <= dtype 阈值；
-    模型级在 float32 下校验 Logits 有限、Greedy Token 100% 一致且逐步最大误差 <= logits_atol（默认 1e-4），
-    在 bfloat16 下校验捕获 Logits 全部有限且同输入的首 Token Logits 最大误差 <= logits_atol（默认 1.0）。
+    模型级在 float32 下校验 Logits 有限、Greedy Token 100% 一致且逐步最大误差 <=
+    logits_atol（默认 1e-4），
+    在 bfloat16 下校验捕获 Logits 全部有限且同输入的首 Token Logits 最大误差 <=
+    logits_atol（默认 1.0）。
     """
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens 必须大于 0")

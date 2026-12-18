@@ -1,4 +1,5 @@
-"""Suite 级跨用例基准指标对比规约（Comparison）与相对统计计算（ComparisonResult）（纯 CPU，无 PyTorch 依赖）。"""
+"""Suite 级跨用例基准指标对比规约（Comparison）与相对统计计算（ComparisonResult）（纯
+CPU，无 PyTorch 依赖）。"""
 
 from __future__ import annotations
 
@@ -135,7 +136,8 @@ class ComparisonResult:
 
     @property
     def _gain(self) -> float:
-        """(candidate - baseline) / baseline（针对越大越好的指标计算相对增益，如吞吐量）。"""
+        """(candidate - baseline) / baseline（针对越大越好的指标计算相对增益，如吞
+        吐量）。"""
         return (
             (self.candidate_value - self.baseline_value) / self.baseline_value
             if self.baseline_value > 0
@@ -144,7 +146,8 @@ class ComparisonResult:
 
     @property
     def _reduction(self) -> float:
-        """(baseline - candidate) / baseline（针对越小越好的指标计算相对削减比，如显存/Token）。"""
+        """(baseline - candidate) / baseline（针对越小越好的指标计算相对削减比，如显存
+        /Token）。"""
         return (
             (self.baseline_value - self.candidate_value) / self.baseline_value
             if self.baseline_value > 0
@@ -221,7 +224,8 @@ def compute_comparisons(
     case_results: Sequence[Any],
     comparison: Comparison,
 ) -> list[ComparisonResult]:
-    """根据 Comparison 将 case_results 分组，在每组中按 baseline 规则选出基线并计算指标对比。"""
+    """根据 Comparison 将 case_results 分组，在每组中按 baseline 规则选出基线并计算指标对
+    比。"""
     groups: dict[tuple[CaseDimensionValue, ...], list[Any]] = {}
     for r in case_results:
         g_key = r.key.project(comparison.group_by)

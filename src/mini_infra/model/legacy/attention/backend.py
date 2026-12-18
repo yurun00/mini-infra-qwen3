@@ -1,7 +1,9 @@
 """历史对照：Dense / No-Cache attention backend 协议（归属 ⑤ model/legacy）。
 
-与现代主干 AttentionBackend 同构（RawDenseAttentionMetadata -> DenseAttentionMetadataBuilder.build() ->
-backend 专属 DenseAttentionMetadata），消费 4D 矩形 Q/K/V，仅服务于 Dense / Lockstep 基线路径。
+与现代主干 AttentionBackend 同构（RawDenseAttentionMetadata ->
+DenseAttentionMetadataBuilder.build() ->
+backend 专属 DenseAttentionMetadata），消费 4D 矩形 Q/K/V，仅服务于 Dense / Lockstep 基线
+路径。
 """
 
 import abc
@@ -12,17 +14,20 @@ import torch
 
 from mini_infra.model.attention.backend import AttentionBackendKind
 
-# Dense / No-Cache 单层历史键值：(key, value)，各 [batch_size, num_kv_heads, kv_len, head_dim]
+# Dense / No-Cache 单层历史键值：(key, value)，各 [batch_size, num_kv_heads, kv_len,
+# head_dim]
 PastKeyValue = tuple[torch.Tensor, torch.Tensor]
 
 
 class RawDenseAttentionMetadata(NamedTuple):
-    """Dense / No-Cache 路径的 backend 无关可见性描述（DenseAttentionMetadataBuilder 的输入）。
+    """Dense / No-Cache 路径的 backend 无关可见性描述（DenseAttentionMetadataBuilder 的输
+    入）。
 
     attention_mask: [batch_size, past_len + query_len], bool, contiguous / 切片视图；
                     False 为 padding 位，Query 行 q 可见 Key 位 k 当且仅当
                     attention_mask[b, k] 且 k <= past_len + q
-    past_len:       历史 K/V 序列长度（Query 第 0 行的全局位置偏移；Prefill / No-Cache 为 0）
+    past_len:       历史 K/V 序列长度（Query 第 0 行的全局位置偏移；Prefill / No-Cache 为
+                    0）
     """
 
     attention_mask: torch.Tensor
@@ -31,7 +36,8 @@ class RawDenseAttentionMetadata(NamedTuple):
 
 @dataclass(frozen=True)
 class DenseAttentionMetadata:
-    """Dense backend 专属 attention metadata 基类（模型入口入参，由 DenseAttentionMetadataBuilder 构建）。
+    """Dense backend 专属 attention metadata 基类（模型入口入参，由
+    DenseAttentionMetadataBuilder 构建）。
 
     batch_size: 本步批大小（供模型入口校验与 input_ids 一致）
     kv_len:     历史 + 本步总序列长度 past_len + query_len（供模型入口校验掩码长度契约）
@@ -45,7 +51,8 @@ DenseMetadataT = TypeVar("DenseMetadataT", bound=DenseAttentionMetadata)
 
 
 class DenseAttentionMetadataBuilder(abc.ABC, Generic[DenseMetadataT]):
-    """按 backend 需要将 RawDenseAttentionMetadata 组装为专属 DenseAttentionMetadata（每步一次）。
+    """按 backend 需要将 RawDenseAttentionMetadata 组装为专属 DenseAttentionMetadata（每步
+    一次）。
 
     dtype: 模型计算 dtype（如 eager 加性 attn_bias 的 dtype）
     """
@@ -59,7 +66,8 @@ class DenseAttentionMetadataBuilder(abc.ABC, Generic[DenseMetadataT]):
 
 
 class DenseAttentionBackend(abc.ABC, Generic[DenseMetadataT]):
-    """Dense / No-Cache 无状态 attention backend 基类：专属 metadata 由配对 builder 每步构建一次，forward 每层一次。"""
+    """Dense / No-Cache 无状态 attention backend 基类：专属 metadata 由配对 builder 每步构
+    建一次，forward 每层一次。"""
 
     kind: ClassVar[AttentionBackendKind]
 
@@ -80,8 +88,10 @@ class DenseAttentionBackend(abc.ABC, Generic[DenseMetadataT]):
         """执行稠密 GQA Attention 核心计算，返回 o_proj 前的隐藏表示。
 
         query:       [batch_size, num_heads, query_len, head_dim], model_dtype, 末维连续
-        key / value: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, 末维连续（可为 transpose 视图）
-        Returns:     [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
+        key / value: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, 末维连续
+        （可为 transpose 视图）
+        Returns:     [batch_size, query_len, num_heads * head_dim], model_dtype,
+                     contiguous
         """
 
 

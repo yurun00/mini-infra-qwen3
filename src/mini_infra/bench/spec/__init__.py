@@ -1,7 +1,8 @@
 """Benchmark 声明式配置（YAML）：schema、加载、展开与生命周期。
 
 本模块划分为三大子域：
-    - `common/`：跨 spec 共享的基础模型（分布、Workload、Execution）、纯 CPU 展开与底层 YAML 解析
+    - `common/`：跨 spec 共享的基础模型（分布、Workload、Execution）、纯 CPU 展开与底层
+      YAML 解析
     - `suite/`：Suite 领域的声明（`SuiteSpec`）、语义守卫、笛卡尔积展开与套件发现加载
     - `release/`：Release 领域的声明（`ReleaseSpec`）、三档确定性负载展开与加载
 """

@@ -1,15 +1,20 @@
 """CLI 子命令：mini-infra bench release
 
 使用 `mini_infra.bench.spec.release` 加载的多规模伪随机真实 Traffic 工作负载
-（声明于 `benchmarks/specs/release/{lockstep,scheduler}.yaml`，含 small / medium / large 三档），
-根据输入的 `--engine`（lockstep / scheduler）、`--tag` 与 `--release-feature` 一键生成版本发布所需的全部基准评测产物：
-1. 多规模历史记录：`benchmarks/results/history/{lockstep,scheduler}/<commit>_<tag>.json`（含 small/medium/large 三档）
+（声明于 `benchmarks/specs/release/{lockstep,scheduler}.yaml`，含 small / medium / large
+三档），
+根据输入的 `--engine`（lockstep / scheduler）、`--tag` 与 `--release-feature` 一键生成版本
+发布所需的全部基准评测产物：
+1. 多规模历史记录：`benchmarks/results/history/{lockstep,scheduler}/<commit>_<tag>.json`
+   （含 small/medium/large 三档）
 2. 演进报告与剖析大图：
-   `benchmarks/reports/{lockstep,scheduler}/{SUMMARY.md, evolution_and_scaling.png, profiling_and_optimization.png}`
+   `benchmarks/reports/{lockstep,scheduler}/{SUMMARY.md, evolution_and_scaling.png,
+   profiling_and_optimization.png}`
 3. 零退化回归参考基线：`benchmarks/golden/reference.json`
 
 用法示例：
-    # 生成 Scheduler 固定批处理基准线 (baseline: Fixed Batching，仅 Mode 不同，其余 Workload 完全一致)
+    # 生成 Scheduler 固定批处理基准线 (baseline: Fixed Batching，仅 Mode 不同，其余
+    # Workload 完全一致)
     mini-infra bench release \
         --engine scheduler \
         --tag baseline \
@@ -359,7 +364,8 @@ def register_parser(
 
 
 def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
-    """根据解析后的参数生成有序的 _ReleaseStep 列表（仅替换 EngineConfig，其余 Workload 字段保持一致）。"""
+    """根据解析后的参数生成有序的 _ReleaseStep 列表（仅替换 EngineConfig，其余 Workload 字
+    段保持一致）。"""
     steps: list[_ReleaseStep] = []
     is_prefix_caching_enabled = getattr(args, "prefix_caching", "disabled") == "enabled"
     if getattr(args, "caching_method", None):

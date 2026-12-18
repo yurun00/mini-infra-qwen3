@@ -1,17 +1,25 @@
 """整步 Decode 骨干 CUDA Graph 录制与重放（归属 ④ worker data plane）。
 
 设计取舍：
-- 分桶录制：按 cudagraph batch size（[1, 2, 4] + 8 的倍数 + max_num_reqs）各录一张图，运行期单 Token
-  步由 InputBatch 补齐（padded decode）至最近的 cudagraph batch size 后重放骨干前向，图外再按真实
+- 分桶录制：按 cudagraph batch size（[1, 2, 4] + 8 的倍数 + max_num_reqs）各录一张图，运行
+  期单 Token
+  步由 InputBatch 补齐（padded decode）至最近的 cudagraph batch size 后重放骨干前向，图外
+  再按真实
   logits_indices 计算 lm_head 并采样；Prefill / MIXED 步保持 eager；
-- 整图（FULL）而非分段（PIECEWISE）：Decode 步 Attention 也纳入图内，配对 builder.build() 仅依赖静态形状与
+- 整图（FULL）而非分段（PIECEWISE）：Decode 步 Attention 也纳入图内，配对 builder.build()
+  仅依赖静态形状与
   设备端张量，故 eager / flash 两种 attention backend 均可直接录制；
-- 共享显存池 + 降序录制 + weak_ref_tensor：所有图共用一个 graph pool，最大 batch size 先录，图输出
-  hidden_states 经 weak_ref_tensor 脱钩 StorageImpl 引用计数后立即归还池内空闲表，使较小的图同时复用
+- 共享显存池 + 降序录制 + weak_ref_tensor：所有图共用一个 graph pool，最大 batch size 先
+  录，图输出
+  hidden_states 经 weak_ref_tensor 脱钩 StorageImpl 引用计数后立即归还池内空闲表，使较小的
+  图同时复用
   中间激活与输出显存；
-- 录制前 eager 预热：触发 Triton JIT 编译与 cuBLAS 句柄 / workspace 初始化，避免其混入录制区间；
-- 静态地址契约：图读取 InputBatch 静态 GPU buffer 切片、读写 physical block pool，输出 hidden_states 为
-  图池弱引用视图，重放后须在下一次重放前消费（图外仅对真实待采样行执行 compute_logits 与采样）。
+- 录制前 eager 预热：触发 Triton JIT 编译与 cuBLAS 句柄 / workspace 初始化，避免其混入录制
+  区间；
+- 静态地址契约：图读取 InputBatch 静态 GPU buffer 切片、读写 physical block pool，输出
+  hidden_states 为
+  图池弱引用视图，重放后须在下一次重放前消费（图外仅对真实待采样行执行 compute_logits 与采
+  样）。
 """
 
 from collections.abc import Callable
@@ -56,9 +64,11 @@ class CudaGraphCaptureProfile:
 
 
 def compute_cudagraph_batch_sizes(max_num_reqs: int) -> tuple[int, ...]:
-    """按并发上限生成严格升序的 cudagraph batch size：[1, 2, 4] + 8 的倍数，并补入上限本身。
+    """按并发上限生成严格升序的 cudagraph batch size：[1, 2, 4] + 8 的倍数，并补入上限本
+    身。
 
-    上限取 min(max_num_reqs, 512)，保证 max_num_reqs <= 512 时任意 uniform decode 批次都有可用的图。
+    上限取 min(max_num_reqs, 512)，保证 max_num_reqs <= 512 时任意 uniform decode 批次都有
+    可用的图。
     """
     if max_num_reqs < 1:
         raise ValueError("max_num_reqs 必须大于 0")
@@ -68,9 +78,11 @@ def compute_cudagraph_batch_sizes(max_num_reqs: int) -> tuple[int, ...]:
 
 
 class _CudaArrayView:
-    """供 torch.as_tensor 构造无分配器所有权（non-owning）GPU 张量的 __cuda_array_interface__ 桥接壳。
+    """供 torch.as_tensor 构造无分配器所有权（non-owning）GPU 张量的
+    __cuda_array_interface__ 桥接壳。
 
-    仅保存整数裸地址与字节数，不持有原 Tensor 引用，使原 StorageImpl 可独立归零并释放回 graph pool。
+    仅保存整数裸地址与字节数，不持有原 Tensor 引用，使原 StorageImpl 可独立归零并释放回
+    graph pool。
     """
 
     __slots__ = ("__cuda_array_interface__",)
@@ -87,12 +99,15 @@ class _CudaArrayView:
 def weak_ref_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """构造与 tensor 同地址但不持有其 StorageImpl 引用计数的弱引用视图。
 
-    通过 __cuda_array_interface__ 以 |u1 原始字节流包装裸指针再 view 回目标 dtype / shape，纯 Python + PyTorch
-    原生覆盖 bfloat16 等全部精度。原 tensor 销毁后显存块立即归还 CUDA Graph 私有池空闲表供后续图重叠复用；
+    通过 __cuda_array_interface__ 以 |u1 原始字节流包装裸指针再 view 回目标 dtype /
+    shape，纯 Python + PyTorch
+    原生覆盖 bfloat16 等全部精度。原 tensor 销毁后显存块立即归还 CUDA Graph 私有池空闲表供
+    后续图重叠复用；
     调用方须保证所属 graph pool 存活且在下一次任意图重放前消费完该视图。
 
     tensor:  [...,], 任意 dtype, cuda, contiguous
-    Returns: [...,], 同 dtype / device / data_ptr(), contiguous（不计入 CUDACachingAllocator 活跃引用）
+    Returns: [...,], 同 dtype / device / data_ptr(), contiguous（不计入
+    CUDACachingAllocator 活跃引用）
     """
     if not tensor.is_cuda:
         raise ValueError("weak_ref_tensor 仅支持 CUDA Tensor")
@@ -108,8 +123,10 @@ def weak_ref_tensor(tensor: torch.Tensor) -> torch.Tensor:
 class CudaGraphWrapper:
     """按 padded decode 批大小录制并重放整步前向的 CUDA Graph 集合（共享 graph pool）。
 
-    不持有 runnable：仅在 capture 时传入，避免「Runner -> wrapper -> Runner 绑定方法」引用环拖延
-    physical block pool 与 graph pool 的释放（否则须等循环 GC 才回收，虚高后续运行的峰值显存）。
+    不持有 runnable：仅在 capture 时传入，避免「Runner -> wrapper -> Runner 绑定方法」引用
+    环拖延
+    physical block pool 与 graph pool 的释放（否则须等循环 GC 才回收，虚高后续运行的峰值显
+    存）。
     """
 
     def __init__(self) -> None:
@@ -122,7 +139,8 @@ class CudaGraphWrapper:
         runnable: Callable[[ModelInputs], torch.Tensor],
         inputs: ModelInputs,
     ) -> None:
-        """在录制前对指定 inputs 执行 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace 初始化）。"""
+        """在录制前对指定 inputs 执行 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace
+        初始化）。"""
         for _ in range(_NUM_CUDAGRAPH_WARMUPS):
             runnable(inputs)
 
@@ -131,16 +149,19 @@ class CudaGraphWrapper:
         runnable: Callable[[ModelInputs], torch.Tensor],
         inputs: ModelInputs,
     ) -> None:
-        """在共享 graph pool 内录制 runnable(inputs)（调用方须先完成预热，并按 batch size 降序、不重复地调用）。
+        """在共享 graph pool 内录制 runnable(inputs)（调用方须先完成预热，并按 batch size
+        降序、不重复地调用）。
 
-        runnable: ModelInputs -> [num_seqs, hidden_size] 隐藏状态（model_dtype）；inputs 须为 is_cudagraph_batch 布局，
+        runnable: ModelInputs -> [num_seqs, hidden_size] 隐藏状态（model_dtype）；inputs
+        须为 is_cudagraph_batch 布局，
                   图键为 inputs.input_ids.shape[0]。
         """
         batch_size = inputs.input_ids.shape[0]
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self._pool):
-            # 脱钩原输出张量的 StorageImpl 引用计数，使其显存块在退出录制前归还 self._pool 供后续小图复用。
+            # 脱钩原输出张量的 StorageImpl 引用计数，使其显存块在退出录制前归还 self._pool
+            # 供后续小图复用。
             output = weak_ref_tensor(runnable(inputs))
         self._graphs[batch_size] = graph
         self._outputs[batch_size] = output

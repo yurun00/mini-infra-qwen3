@@ -1,4 +1,5 @@
-"""CPU 单元测试：prefix caching 关闭 / 开启的输出、首 Token Logits 误差与 Prefill 计算量对照。"""
+"""CPU 单元测试：prefix caching 关闭 / 开启的输出、首 Token Logits 误差与 Prefill 计算量对
+照。"""
 
 import json
 from unittest.mock import patch

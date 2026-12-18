@@ -29,13 +29,16 @@ def pad_output_tokens(
     request_idx: int | Sequence[int] | None = None,
     pad_token_id: int = 0,
 ) -> torch.Tensor:
-    """从 SequenceOutput 列表动态计算并返回对齐输出张量（GenerationResult 与 ScheduleResult 共用）。
+    """从 SequenceOutput 列表动态计算并返回对齐输出张量（GenerationResult 与
+    ScheduleResult 共用）。
 
     Args:
         sequences: 请求序列输出列表。
         request_idx: 单个请求 index (int)、请求 index 序列 (list/tuple) 或 None。
-            - 若传入单个 int：返回该请求的 1D 输出张量 [output_len]；若未找到引发 IndexError。
-            - 若传入 Sequence[int]：按指定顺序返回选定请求的 2D 对齐张量 [len(request_idx), max_output_len]。
+            - 若传入单个 int：返回该请求的 1D 输出张量 [output_len]；若未找到引发
+              IndexError。
+            - 若传入 Sequence[int]：按指定顺序返回选定请求的 2D 对齐张量
+              [len(request_idx), max_output_len]。
             - 若为 None（默认）：返回整个批次的 2D 对齐张量 [B, max_output_len]。
         pad_token_id: 填充 token ID，默认为 0。仅在 2D 对齐时生效。
     """
@@ -74,8 +77,10 @@ def pad_output_tokens(
 class GenerationResult:
     """所有文本生成模式的公共结果基类契约（仅承载跨引擎共享字段与 ExecutionMetrics）。
 
-    first_token_logits: 按 sequences 次序排列的逐请求首 Token Logits（[vocab_size], float32, cpu），
-    仅在 logits_capture 为 "first-token" / "all-steps"（或 run_scheduler 开启 should_capture_first_token_logits）时非空。
+    first_token_logits: 按 sequences 次序排列的逐请求首 Token Logits（[vocab_size],
+    float32, cpu），
+    仅在 logits_capture 为 "first-token" / "all-steps"（或 run_scheduler 开启
+    should_capture_first_token_logits）时非空。
     """
 
     sequences: list[SequenceOutput]
@@ -109,7 +114,8 @@ class GenerationResult:
 
 @dataclass(frozen=True)
 class ScheduleResult(GenerationResult):
-    """批调度运行的顶层不可变结果容器（继承公共 GenerationResult 并扩展非空调度专属字段）。"""
+    """批调度运行的顶层不可变结果容器（继承公共 GenerationResult 并扩展非空调度专属字
+    段）。"""
 
     schedule_metrics: ScheduleMetrics[float] = field(kw_only=True)
     events: list[ScheduleEvent] = field(kw_only=True)

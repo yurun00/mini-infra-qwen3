@@ -1,4 +1,5 @@
-"""静态 AST 架构守护单测：确保现代生产主干对 legacy 子包零反向依赖，且各层 legacy 严守五层单向依赖栈。"""
+"""静态 AST 架构守护单测：确保现代生产主干对 legacy 子包零反向依赖，且各层 legacy 严守五层
+单向依赖栈。"""
 
 import ast
 from pathlib import Path
@@ -103,7 +104,8 @@ def test_spine_never_imports_legacy():
 
 
 def test_main_packages_do_not_reexport_legacy_symbols():
-    """顶层包与各层主包（model / core / engine / worker）严禁在公开命名空间重导出 legacy 符号。"""
+    """顶层包与各层主包（model / core / engine / worker）严禁在公开命名空间重导出 legacy
+    符号。"""
     legacy_symbols = (
         set(mini_infra.model.legacy.__all__)
         | set(mini_infra.core.legacy.__all__)
@@ -185,7 +187,8 @@ def test_legacy_subpackages_respect_five_layer_stack():
 
 
 def test_dense_wrapper_shares_backbone_parameters_zero_copy():
-    """DenseQwen3ForCausalLM 与主干 Qwen3ForCausalLM 100% 共享底层参数存储（零额外显存拷贝）。"""
+    """DenseQwen3ForCausalLM 与主干 Qwen3ForCausalLM 100% 共享底层参数存储（零额外显存拷
+    贝）。"""
     from mini_infra.model.legacy import DenseQwen3ForCausalLM
     from mini_infra.verification.smoke import build_tiny_model
 

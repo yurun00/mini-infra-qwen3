@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-r"""用 PyTorch Profiler 对比单步稳态 Decode 在 eager 与 cuda-graph 下的 Host CUDA Runtime 提交事件数。
+r"""用 PyTorch Profiler 对比单步稳态 Decode 在 eager 与 cuda-graph 下的 Host CUDA Runtime
+提交事件数。
 
 复用 mini_infra.profiling（profile_scope + LaunchProfile）与主干 PagedRunner：
-- 关闭 module 级 scope hooks（model=None），避免 mi_scope::* 的 CPU 事件干扰 eager/cuda-graph 对照；
-- Prefill、capture_model() 与至少 1 步预热 Decode 均在 Profiler 之外完成，确保仅捕获单步稳态 Decode；
-- Profiler 本身会扰动延迟，本脚本只用于观察 cudaLaunchKernel / cuLaunchKernel / cudaGraphLaunch /
+- 关闭 module 级 scope hooks（model=None），避免 mi_scope::* 的 CPU 事件干扰
+  eager/cuda-graph 对照；
+- Prefill、capture_model() 与至少 1 步预热 Decode 均在 Profiler 之外完成，确保仅捕获单步稳
+  态 Decode；
+- Profiler 本身会扰动延迟，本脚本只用于观察 cudaLaunchKernel / cuLaunchKernel /
+  cudaGraphLaunch /
   cudaMemcpyAsync 等提交事件数量与 Trace 导出，性能结论以正式 benchmark 为准。
 
 典型运行命令：
@@ -151,7 +155,8 @@ def profile_single_decode_step(
     top_cpu: int = 20,
     tensorboard_dir: Path | None = None,
 ) -> tuple[LaunchProfile, CudaGraphCaptureProfile | None]:
-    """完成 Prefill、可选 capture_model() 与预热 Decode 后，仅对单步稳态 Decode 采集 LaunchProfile。"""
+    """完成 Prefill、可选 capture_model() 与预热 Decode 后，仅对单步稳态 Decode 采集
+    LaunchProfile。"""
     device = next(model.parameters()).device
     batch_size = len(prompts)
     prompt_length = len(prompts[0])

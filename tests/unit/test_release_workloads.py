@@ -1,4 +1,5 @@
-"""release 标准负载 YAML 与旧手写 `make_*_workload` 的 parity，以及 log_uniform / poisson 分布的确定性（纯 CPU）。"""
+"""release 标准负载 YAML 与旧手写 `make_*_workload` 的 parity，以及 log_uniform / poisson
+分布的确定性（纯 CPU）。"""
 
 import json
 import random
@@ -86,7 +87,8 @@ def test_release_seed_changes_workload():
 
 
 def test_release_workloads_pure_payload():
-    """验证 release_workloads 返回的 ResolvedWorkloadSpec 仅包含流量载荷，不含模式或执行参数。"""
+    """验证 release_workloads 返回的 ResolvedWorkloadSpec 仅包含流量载荷，不含模式或执行参
+    数。"""
     w = release_workloads("scheduler")["small"]
     assert not hasattr(w, "mode")
     assert not hasattr(w, "repeats")

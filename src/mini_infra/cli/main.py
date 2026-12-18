@@ -9,8 +9,10 @@
     mini-infra bench sweep --engine scheduler --suite A B [...]
     mini-infra bench check-regression [...]
     mini-infra verify smoke [...]
-    mini-infra verify transformers / cache / batch-lockstep / batch-scheduler / schedulers-token-budget [...]
-    mini-infra verify chunked-prefill / prefix-caching / paged-cache-logits / paged-cache-scheduler [...]
+    mini-infra verify transformers / cache / batch-lockstep / batch-scheduler /
+    schedulers-token-budget [...]
+    mini-infra verify chunked-prefill / prefix-caching / paged-cache-logits /
+    paged-cache-scheduler [...]
 """
 
 import argparse

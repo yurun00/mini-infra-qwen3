@@ -32,7 +32,8 @@ def run_suite(
     interleave: Sequence[CaseDimension] | None = None,
     on_step_progress: Callable[[int, int, PlannedRun], None] | None = None,
 ) -> list[SchedulerCaseResult]:
-    """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的 list[SchedulerCaseResult]。"""
+    """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的
+    list[SchedulerCaseResult]。"""
     warmup_val = warmup if warmup is not None else suite.warmup
     repeats_val = repeats if repeats is not None else suite.repeats
     interleave_dims = tuple(interleave) if interleave is not None else suite.interleave

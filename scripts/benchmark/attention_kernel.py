@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-r"""eager 与 flash attention backend 的独立进程长序列 Attention 微基准（对齐 https://github.com/SVDX-lab/miniinfra/tree/main/inference/ chapter_09 benchmark_attention.py）。
+r"""eager 与 flash attention backend 的独立进程长序列 Attention 微基准（对齐
+https://github.com/SVDX-lab/miniinfra/tree/main/inference/ chapter_09
+benchmark_attention.py）。
 
-每个 (长度, backend) 组合在独立子进程中运行，避免前一个 OOM 或 CUDA Caching Allocator 状态污染后续样本。
-输入创建与 Triton Kernel 首次 JIT 编译不计入延迟（warmup 吸收）。增量峰值显存为 Q/K/V、Mask 与一个预热输出
+每个 (长度, backend) 组合在独立子进程中运行，避免前一个 OOM 或 CUDA Caching Allocator 状态
+污染后续样本。
+输入创建与 Triton Kernel 首次 JIT 编译不计入延迟（warmup 吸收）。增量峰值显存为 Q/K/V、
+Mask 与一个预热输出
 已存在后，再执行一次 Attention 所增加的 max_memory_allocated。
 
-默认形状与 Qwen3-0.6B 单层 Attention 一致：num_heads=16、num_kv_heads=8（GQA）、head_dim=128、bfloat16、
-因果 Mask；eager 走真实 baseline 路径（含 GQA repeat_interleave 展开与加性 attn_bias 物化）。
+默认形状与 Qwen3-0.6B 单层 Attention 一致：num_heads=16、num_kv_heads=8（GQA）、
+head_dim=128、bfloat16、
+因果 Mask；eager 走真实 baseline 路径（含 GQA repeat_interleave 展开与加性 attn_bias 物
+化）。
 
 典型运行命令：
 
@@ -104,7 +110,8 @@ def run_case(args: argparse.Namespace) -> dict[str, Any]:
     row: dict[str, Any] = {"backend": args.backend, "length": kv_len}
     try:
         with torch.inference_mode():
-            # builder.build 计入单次 Attention 成本：eager 的 attn_bias 物化本身就是其显存开销的一部分
+            # builder.build 计入单次 Attention 成本：eager 的 attn_bias 物化本身就是其显存
+            # 开销的一部分
             for _ in range(args.warmup):
                 output = backend.forward(
                     query,

@@ -1,9 +1,13 @@
-"""历史对照：零拷贝共享 Qwen3ForCausalLM 权重的稠密（Dense / No-Cache）前向执行图（归属 ⑤ model/legacy）。
+"""历史对照：零拷贝共享 Qwen3ForCausalLM 权重的稠密（Dense / No-Cache）前向执行图（归属 ⑤
+model/legacy）。
 
 仅服务于 Lockstep / DenseSlotCache 历史基线对照与数值验证：
-- 通过直接引用主干 Qwen3ForCausalLM 的 Embedding / RMSNorm / Linear / Qwen3MLP 子模块实例，
-  实现 100% 零额外显存开销的单份权重共享，同时保留完整 nn.Module 层级供 PyTorch Profiler 探针追踪；
-- 消费矩形 [batch_size, query_len] 输入与只读 past_key_values，返回 (logits, present_key_values)。
+- 通过直接引用主干 Qwen3ForCausalLM 的 Embedding / RMSNorm / Linear / Qwen3MLP 子模块实
+  例，
+  实现 100% 零额外显存开销的单份权重共享，同时保留完整 nn.Module 层级供 PyTorch Profiler
+  探针追踪；
+- 消费矩形 [batch_size, query_len] 输入与只读 past_key_values，返回 (logits,
+  present_key_values)。
 """
 
 from collections.abc import Sequence
@@ -33,14 +37,18 @@ def _apply_dense_rotary_emb(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """在 4D [batch_size, num_*_heads, query_len, head_dim] 布局上施加 RoPE。
 
-    query:         [batch_size, num_heads, query_len, head_dim],    model_dtype, non-contiguous（transpose 视图）
-    key:           [batch_size, num_kv_heads, query_len, head_dim], model_dtype, non-contiguous（transpose 视图）
-    cosine / sine: [batch_size, query_len, head_dim],               model_dtype, contiguous
+    query:         [batch_size, num_heads, query_len, head_dim],    model_dtype,
+                   non-contiguous（transpose 视图）
+    key:           [batch_size, num_kv_heads, query_len, head_dim], model_dtype,
+                   non-contiguous（transpose 视图）
+    cosine / sine: [batch_size, query_len, head_dim],               model_dtype,
+    contiguous
 
     Returns:
         (rotated_query, rotated_key): 形状分别同 query / key，model_dtype，contiguous
     """
-    # unsqueeze(1): [batch_size, 1, query_len, head_dim]，逐元素乘加落地为 contiguous 张量。
+    # unsqueeze(1): [batch_size, 1, query_len, head_dim]，逐元素乘加落地为 contiguous 张
+    # 量。
     cosine = cosine.unsqueeze(1)
     sine = sine.unsqueeze(1)
     rotated_query = query * cosine + rotate_half(query) * sine
@@ -79,14 +87,18 @@ class DenseQwen3Attention(nn.Module):
 
         hidden_states:  [batch_size, query_len, hidden_size], model_dtype, contiguous
         cosine / sine:  [batch_size, query_len, head_dim],    model_dtype, contiguous
-        past_key_value: 可选 (past_key, past_value)，各 [batch_size, num_kv_heads, past_len, head_dim]
+        past_key_value: 可选 (past_key, past_value)，各 [batch_size, num_kv_heads,
+        past_len, head_dim]
 
         Returns:
-            attention_output:  [batch_size, query_len, hidden_size], model_dtype, contiguous
-            present_key_value: (key, value)，各 [batch_size, num_kv_heads, past_len + query_len, head_dim]
+            attention_output:  [batch_size, query_len, hidden_size], model_dtype,
+                               contiguous
+            present_key_value: (key, value)，各 [batch_size, num_kv_heads, past_len +
+            query_len, head_dim]
         """
         batch_size, query_len, _ = hidden_states.shape
-        # q_proj / k_proj / v_proj -> view: [batch_size, query_len, num_*_heads, head_dim], contiguous
+        # q_proj / k_proj / v_proj -> view: [batch_size, query_len, num_*_heads,
+        # head_dim], contiguous
         query = self.q_norm(
             self.q_proj(hidden_states).view(
                 batch_size, query_len, self.num_attention_heads, self.head_dim
@@ -110,11 +122,13 @@ class DenseQwen3Attention(nn.Module):
         value = value.transpose(1, 2)
         if past_key_value is not None:
             past_key, past_value = past_key_value
-            # cat(dim=2): [batch_size, num_kv_heads, past_len + query_len, head_dim], model_dtype, contiguous
+            # cat(dim=2): [batch_size, num_kv_heads, past_len + query_len, head_dim],
+            # model_dtype, contiguous
             key = torch.cat((past_key, key), dim=2)
             value = torch.cat((past_value, value), dim=2)
         present_key_value = (key, value)
-        # attn_backend.forward -> [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
+        # attn_backend.forward -> [batch_size, query_len, num_heads * head_dim],
+        # model_dtype, contiguous
         attention_output = attn_backend.forward(
             query, key, value, attn_metadata, self.scaling
         )
@@ -144,7 +158,8 @@ class DenseQwen3DecoderLayer(nn.Module):
 
         hidden_states: [batch_size, query_len, hidden_size], model_dtype, contiguous
         Returns:
-            hidden_states:     [batch_size, query_len, hidden_size], model_dtype, contiguous
+            hidden_states:     [batch_size, query_len, hidden_size], model_dtype,
+                               contiguous
             present_key_value: 当前层更新后的 PastKeyValue
         """
         attention_output, present_key_value = self.self_attn(
@@ -178,7 +193,8 @@ class DenseQwen3Model(nn.Module):
     def _validate_past_key_values(
         self, past_key_values: Sequence[PastKeyValue] | None, batch_size: int
     ) -> int:
-        """校验 Dense 历史键值的层数、Batch 维、KV 头数、head_dim 及各层长度一致，返回 past_len。"""
+        """校验 Dense 历史键值的层数、Batch 维、KV 头数、head_dim 及各层长度一致，返回
+        past_len。"""
         if past_key_values is None:
             return 0
         if len(past_key_values) != len(self.layers):
@@ -212,16 +228,21 @@ class DenseQwen3Model(nn.Module):
         position_ids: torch.Tensor | None = None,
         past_key_values: Sequence[PastKeyValue] | None = None,
     ) -> tuple[torch.Tensor, list[PastKeyValue]]:
-        """执行 Dense / No-Cache 主干前向，返回最终归一化隐藏状态与逐层 present_key_values。
+        """执行 Dense / No-Cache 主干前向，返回最终归一化隐藏状态与逐层
+        present_key_values。
 
         input_ids:       [batch_size, query_len], long, contiguous / 切片视图
-        attn_metadata:   backend 专属 DenseAttentionMetadata（由模型外 DenseAttentionMetadataBuilder 构建）
+        attn_metadata:   backend 专属 DenseAttentionMetadata（由模型外
+                         DenseAttentionMetadataBuilder 构建）
         attn_backend:    与 attn_metadata 配对的 DenseAttentionBackend
-        position_ids:    [batch_size, query_len], long, contiguous / 切片视图（None 时自动推导）
-        past_key_values: 可选逐层历史 (key, value)，各 [batch_size, num_kv_heads, past_len, head_dim]
+        position_ids:    [batch_size, query_len], long, contiguous / 切片视图（None 时自动
+                         推导）
+        past_key_values: 可选逐层历史 (key, value)，各 [batch_size, num_kv_heads,
+        past_len, head_dim]
 
         Returns:
-            hidden_states:      [batch_size, query_len, hidden_size], model_dtype, contiguous
+            hidden_states:      [batch_size, query_len, hidden_size], model_dtype,
+                                contiguous
             present_key_values: 长度为 num_hidden_layers 的 PastKeyValue 列表
         """
         if not isinstance(attn_backend, DenseAttentionBackend):
@@ -245,7 +266,8 @@ class DenseQwen3Model(nn.Module):
 
         if position_ids is None:
             position_ids = torch.arange(past_len, kv_len, device=device)
-            # unsqueeze(0).expand: [1, query_len] -> [batch_size, query_len], long, non-contiguous 广播视图
+            # unsqueeze(0).expand: [1, query_len] -> [batch_size, query_len], long,
+            # non-contiguous 广播视图
             position_ids = position_ids.unsqueeze(0).expand(batch_size, -1)
         if tuple(position_ids.shape) != (batch_size, query_len):
             raise ValueError(
@@ -293,11 +315,13 @@ class DenseQwen3ForCausalLM(nn.Module):
         position_ids: torch.Tensor | None = None,
         past_key_values: Sequence[PastKeyValue] | None = None,
     ) -> tuple[torch.Tensor, list[PastKeyValue]]:
-        """执行 Dense / No-Cache 因果语言模型前向，返回词表 Logits 与逐层 present_key_values。
+        """执行 Dense / No-Cache 因果语言模型前向，返回词表 Logits 与逐层
+        present_key_values。
 
         input_ids:       [batch_size, query_len], long, contiguous / 切片视图
         Returns:
-            logits:             [batch_size, query_len, vocab_size], model_dtype, contiguous
+            logits:             [batch_size, query_len, vocab_size], model_dtype,
+                                contiguous
             present_key_values: 长度为 num_hidden_layers 的 PastKeyValue 列表
         """
         hidden_states, present_key_values = self.model(
@@ -311,7 +335,8 @@ class DenseQwen3ForCausalLM(nn.Module):
 
 
 def ensure_dense_model(model: nn.Module) -> nn.Module:
-    """若传入标准主干 Qwen3ForCausalLM，则零拷贝包装为 DenseQwen3ForCausalLM；测试替身原样透传。"""
+    """若传入标准主干 Qwen3ForCausalLM，则零拷贝包装为 DenseQwen3ForCausalLM；测试替身原样
+    透传。"""
     if isinstance(model, Qwen3ForCausalLM):
         return DenseQwen3ForCausalLM(model).eval()
     return model

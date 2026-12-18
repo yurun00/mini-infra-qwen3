@@ -44,7 +44,8 @@ from mini_infra.model import (
 )
 from mini_infra.profiling import ProfilerConfig
 
-# 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可选的对比维度。
+# 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可
+# 选的对比维度。
 # 新增 EngineConfig 字段时只需在此登记并在 build_engine_config 中消费，对比能力自动获得。
 _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
     "--caching-method": {
@@ -188,7 +189,8 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
 
 
 def _parse_engine_arg_value(flag: str, raw: str) -> Any:
-    """按参数登记的 type / choices 解析对比取值；默认值为 None 的参数接受 none 表示不设置。"""
+    """按参数登记的 type / choices 解析对比取值；默认值为 None 的参数接受 none 表示不设
+    置。"""
     kwargs = _ENGINE_CONFIG_ARGS[flag]
     if raw == "none" and kwargs["default"] is None:
         return None
@@ -204,9 +206,11 @@ def _parse_engine_arg_value(flag: str, raw: str) -> Any:
 def resolve_compare_feature(
     args: argparse.Namespace,
 ) -> tuple[tuple[EngineConfig, EngineConfig], str]:
-    """解析 --compare-feature ARG VALUE1 VALUE2：ARG 分别取两个值、其余参数不变，合成两个 EngineConfig。
+    """解析 --compare-feature ARG VALUE1 VALUE2：ARG 分别取两个值、其余参数不变，合成两个
+    EngineConfig。
 
-    返回 ((config1, config2), 对比描述)。若两个取值在当前其余参数下合成出相同配置（如 dense-kv-cache 下
+    返回 ((config1, config2), 对比描述)。若两个取值在当前其余参数下合成出相同配置（如
+    dense-kv-cache 下
     对比 kv-block-size），说明该参数不生效，直接报错而非输出无意义的对照。
     """
     arg_name, raw1, raw2 = args.compare_feature
@@ -232,7 +236,8 @@ def resolve_compare_feature(
 
 
 def resolve_budgets(max_new_tokens: Sequence[int], num_prompts: int) -> int | list[int]:
-    """将 --max-new-tokens 归一化：1 个值广播为 int，与 prompts 等长则逐请求预算，否则报错。"""
+    """将 --max-new-tokens 归一化：1 个值广播为 int，与 prompts 等长则逐请求预算，否则报
+    错。"""
     budgets = list(max_new_tokens)
     if any(b < 1 for b in budgets):
         raise ValueError("--max-new-tokens 必须大于 0")
@@ -253,7 +258,8 @@ def shrink_budgets(budgets: int | list[int], limit: int) -> int | list[int]:
 
 
 def uses_scheduler(configs: Sequence[EngineConfig]) -> bool:
-    """只要任一配置使用 continuous batching 或 paged-kv-cache，所有结果都统一由 run_scheduler 产出（指标可比）。"""
+    """只要任一配置使用 continuous batching 或 paged-kv-cache，所有结果都统一由
+    run_scheduler 产出（指标可比）。"""
     return any(
         c.batching_method is BatchingMethod.CONTINUOUS
         or isinstance(c.kv_cache_config, PagedCacheConfig)
@@ -270,7 +276,8 @@ def run_config(
     options: GenerationOptions,
     via_scheduler: bool,
 ) -> GenerationResult:
-    """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用 generate。"""
+    """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用
+    generate。"""
     if via_scheduler:
         if isinstance(config.kv_cache_config, NoCacheConfig):
             raise ValueError(

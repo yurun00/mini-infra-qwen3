@@ -1,4 +1,5 @@
-"""GPU 测试：验证 Lockstep 齐步批处理在不同 Batch Size、排列、Padding 及共存请求下的请求隔离与数值对齐。
+"""GPU 测试：验证 Lockstep 齐步批处理在不同 Batch Size、排列、Padding 及共存请求下的请求隔
+离与数值对齐。
 
 需要 GPU 和已下载的权重；不满足时自动跳过。
 运行：pytest -m gpu

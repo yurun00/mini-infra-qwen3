@@ -46,7 +46,8 @@ def broadcast_case_lengths(
     max_new_tokens: Sequence[int],
     batch_size: int | None = None,
 ) -> tuple[int, int | tuple[int, ...], int | tuple[int, ...]]:
-    """根据 numpy 式广播规则，从输入参数解析出 (effective_batch_size, prompt_len, max_new_tokens)。"""
+    """根据 numpy 式广播规则，从输入参数解析出 (effective_batch_size, prompt_len,
+    max_new_tokens)。"""
     if not prompt_lens or any(p < 1 for p in prompt_lens):
         raise ValueError("prompt_lens 必须非空且每项大于 0")
     if not max_new_tokens or any(o < 2 for o in max_new_tokens):

@@ -1,4 +1,5 @@
-"""使用真实 Qwen3 权重比较 chunked-prefill（P/D 相位互斥）与 ragged-batch（统一 Token-Budget 混批）
+"""使用真实 Qwen3 权重比较 chunked-prefill（P/D 相位互斥）与 ragged-batch（统一
+Token-Budget 混批）
 的输出一致性、首 Token Logits 误差与调度轨迹。
 
 入口：mini-infra verify ragged-batch。
@@ -102,7 +103,8 @@ def run_compare_ragged_batch(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """比较 chunked-prefill 与 ragged-batch 的输出一致性、首 Token Logits 误差与调度轨迹。"""
+    """比较 chunked-prefill 与 ragged-batch 的输出一致性、首 Token Logits 误差与调
+    度轨迹。"""
     requests = make_requests(
         sequences,
         budgets,

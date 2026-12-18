@@ -109,7 +109,8 @@ def _check_single_case_constraint(
     rec: LockstepBenchmarkRecord | SchedulerBenchmarkRecord,
     source: str | Path,
 ) -> None:
-    """校验 results/history 约束：单 Case，或同版本同模式下按 small/medium/large 各存 1 个 Case。"""
+    """校验 results/history 约束：单 Case，或同版本同模式下按 small/medium/large 各存 1 个
+    Case。"""
     if not rec.cases:
         raise ValueError(f"基准记录 {source} 不包含任何 case (single-case 约束)。")
     if len(rec.cases) == 1:
@@ -164,7 +165,8 @@ def load_benchmark_record(
 def save_benchmark_record(
     output: Path, record: BaseModel, is_dirty: bool = False
 ) -> None:
-    """将评测结果保存至指定 JSON 文件路径（若同 tag 下按 scale 分步运行，自动按 small/medium/large 归并）。"""
+    """将评测结果保存至指定 JSON 文件路径（若同 tag 下按 scale 分步运行，自动按
+    small/medium/large 归并）。"""
     output.parent.mkdir(parents=True, exist_ok=True)
     payload = record.model_dump(mode="json", exclude_none=True)
     new_cases = payload.get("cases", [])

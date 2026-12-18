@@ -1,6 +1,7 @@
 """跨 spec 共享的基础 schema（Pydantic v2，纯 CPU）。
 
-定义长度/到达时间分布、单组/多组负载规范、执行参数与基础校验标量，供 suite 与 release 共同继承与引用。
+定义长度/到达时间分布、单组/多组负载规范、执行参数与基础校验标量，供 suite 与 release 共同
+继承与引用。
 """
 
 from typing import Annotated, Any, Literal
@@ -41,7 +42,8 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     def inherit_from(self, base: "_Strict") -> Any:
-        """若与 base 同类型，用 base 递归补齐当前实例未显式指定的字段；否则原样返回 self。"""
+        """若与 base 同类型，用 base 递归补齐当前实例未显式指定的字段；否则原样返回
+        self。"""
         if type(self) is not type(base):
             return self
         merged: dict[str, Any] = {}
@@ -82,7 +84,8 @@ class AlternatingLength(_Strict):
 
 
 class LadderLength(_Strict):
-    """阶梯稀疏分布 [max(floor, m//8), max(floor, m//4), max(floor, m//2), m]；要求组内 count == 4。"""
+    """阶梯稀疏分布 [max(floor, m//8), max(floor, m//4), max(floor, m//2), m]；要求组内
+    count == 4。"""
 
     kind: Literal["ladder"] = "ladder"
     max: PositiveInt
@@ -90,7 +93,8 @@ class LadderLength(_Strict):
 
 
 class LogUniformLength(_Strict):
-    """分层对数均匀分布（Stratified Log-Uniform）+ 随机打乱：短/中请求居多、长尾并存的偏态长度；需要 workload.seed。"""
+    """分层对数均匀分布（Stratified Log-Uniform）+ 随机打乱：短/中请求居多、长尾并存的偏态
+    长度；需要 workload.seed。"""
 
     kind: Literal["log_uniform"] = "log_uniform"
     min: PositiveInt
@@ -157,7 +161,8 @@ class IntervalArrival(_Strict):
 
 
 class PoissonArrival(_Strict):
-    """带初始突发的泊松过程：前 initial_burst 个请求在 0 ms，其后为指数间隔（夹在 [5, 3×均值] ms）；需要 seed。"""
+    """带初始突发的泊松过程：前 initial_burst 个请求在 0 ms，其后为指数间隔（夹在 [5, 3×均
+    值] ms）；需要 seed。"""
 
     kind: Literal["poisson"] = "poisson"
     initial_burst: PositiveInt
@@ -194,13 +199,15 @@ ArrivalSpec = Annotated[
 ]
 
 
-# --------------------------------------------------------------------------- 请求负载与执行
+# --------------------------------------------------------------------------- 请求负载与执
+# 行
 
 
 class GroupSpec(_Strict):
     """一组同构请求；多个组按声明顺序拼接成整体请求序列（request_idx 连续编号）。
 
-    可选 name 将该组对应的 [start, end) 请求切片注册为具名子集，产出 group_metrics.<name>.* 统计。
+    可选 name 将该组对应的 [start, end) 请求切片注册为具名子集，产出
+    group_metrics.<name>.* 统计。
     """
 
     name: GroupName | None = None
@@ -234,9 +241,12 @@ class GroupSpec(_Strict):
 class WorkloadSpec(_Strict):
     """插值之后的具体请求负载。
 
-    seed / seed_salt：随机分布（log_uniform / poisson）共用一个 `random.Random(seed * 1000 + seed_salt)`，
-    按「组顺序 → 每组 prompt_len → output_len → arrival_ms」依次抽样，因此结果由种子严格确定。
-    shared_prefix_len：全体请求 Prompt 共享的公共前缀 Token 数（prompt_len 含该前缀），用于 prefix caching 评测；默认 0 即各请求独立。
+    seed / seed_salt：随机分布（log_uniform / poisson）共用一个 `random.Random(seed * 1000
+    + seed_salt)`，
+    按「组顺序 → 每组 prompt_len → output_len → arrival_ms」依次抽样，因此结果由种子严格确
+    定。
+    shared_prefix_len：全体请求 Prompt 共享的公共前缀 Token 数（prompt_len 含该前缀），用
+    于 prefix caching 评测；默认 0 即各请求独立。
     """
 
     groups: Annotated[list[GroupSpec], Field(min_length=1)]
@@ -339,7 +349,8 @@ class DenseCacheSpec(_Strict):
 
 
 class PagedCacheSpec(_Strict):
-    """Paged KV Cache（physical block pool，按需动态分配；prefix_caching 开启跨请求复用 cached block）。"""
+    """Paged KV Cache（physical block pool，按需动态分配；prefix_caching 开启跨请求复用
+    cached block）。"""
 
     kind: Literal["paged-kv-cache"] = "paged-kv-cache"
     block_size: PositiveInt = PagedCacheConfig.block_size
@@ -380,7 +391,8 @@ class PrefillFirstSpec(_Strict):
 
 
 class TokenBudgetSpec(_Strict):
-    """token-budget 单步组批策略：padded prompt token 预算限制单次 Prefill，并启用 decode protection。"""
+    """token-budget 单步组批策略：padded prompt token 预算限制单次 Prefill，并启用 decode
+    protection。"""
 
     kind: Literal["token-budget"] = TokenBudgetConfig.kind
     token_budget: PositiveInt
@@ -391,7 +403,8 @@ class TokenBudgetSpec(_Strict):
 
 
 class ChunkedPrefillSpec(_Strict):
-    """chunked-prefill 单步组批策略：padded chunk token 硬预算切分长 Prompt，并启用 decode protection。"""
+    """chunked-prefill 单步组批策略：padded chunk token 硬预算切分长 Prompt，并启用 decode
+    protection。"""
 
     kind: Literal["chunked-prefill"] = ChunkedPrefillConfig.kind
     token_budget: PositiveInt
@@ -402,7 +415,8 @@ class ChunkedPrefillSpec(_Strict):
 
 
 class RaggedBatchSpec(_Strict):
-    """ragged-batch 单步组批策略：统一 Token-Budget 范式，真实 Token 硬预算混批 Decode 与 Prefill chunk。"""
+    """ragged-batch 单步组批策略：统一 Token-Budget 范式，真实 Token 硬预算混批 Decode 与
+    Prefill chunk。"""
 
     kind: Literal["ragged-batch"] = RaggedBatchConfig.kind
     token_budget: PositiveInt

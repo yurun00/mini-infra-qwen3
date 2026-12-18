@@ -1,4 +1,5 @@
-"""SuiteSpec 展开：sweep 笛卡尔积 / 显式场景 → 与引擎无关的 CaseSpec 列表（纯 CPU，不依赖 vocab 与 torch）。
+"""SuiteSpec 展开：sweep 笛卡尔积 / 显式场景 → 与引擎无关的 CaseSpec 列表（纯 CPU，不依赖
+vocab 与 torch）。
 
 展开顺序（与历史手写 suite 的 case 顺序严格一致）：
     workload sweep 点（外层） → batching_method → caching_spec → scheduler_spec
@@ -52,7 +53,8 @@ def _resolve_workload(spec: SuiteSpec, point: dict[str, Any]) -> ResolvedWorkloa
 
 
 def expand_workload(spec: SuiteSpec) -> list[ResolvedWorkloadSpec]:
-    """把 SuiteSpec 的 workload 模板按 sweep.workload 展开为 ResolvedWorkloadSpec 列表。"""
+    """把 SuiteSpec 的 workload 模板按 sweep.workload 展开为 ResolvedWorkloadSpec
+    列表。"""
     return [_resolve_workload(spec, point) for point in _expand_workload_points(spec)]
 
 
@@ -62,7 +64,8 @@ _SystemCase = tuple[
 
 
 def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
-    """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec, attention_backend, cuda_graph)。"""
+    """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec,
+    attention_backend, cuda_graph)。"""
     yield from itertools.product(
         spec.effective_sweep_batching_methods,
         spec.effective_sweep_caching_specs,

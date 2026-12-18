@@ -34,7 +34,8 @@ from mini_infra.profiling import OpLatencyBreakdown
 class LockstepCaseResult:
     """单评测用例（多轮 Repeats 聚合）的标准性能与资源分析结果。
 
-    直接组合共享 ExecutionMetrics[DistributionStats] 与专属 LockstepMetrics[DistributionStats]，
+    直接组合共享 ExecutionMetrics[DistributionStats] 与专属
+    LockstepMetrics[DistributionStats]，
     与 LockstepResult / SchedulerCaseResult 对称对齐。
     """
 
@@ -52,7 +53,8 @@ class LockstepCaseResult:
     seed: int | None = None
 
     def to_record_dict(self) -> dict[str, Any]:
-        """导出为标准评测记录字典格式（批处理打包与 slot_utilization 统一序列化至 'packing' 字段）。"""
+        """导出为标准评测记录字典格式（批处理打包与 slot_utilization 统一序列化至
+        'packing' 字段）。"""
         pl = collapse_uniform(self.workload.prompt_lens)
         mn = collapse_uniform(self.workload.output_budgets)
         rec: dict[str, Any] = {
@@ -134,7 +136,8 @@ class LockstepCaseResult:
         scale: str | None = None,
         seed: int | None = None,
     ) -> "LockstepCaseResult":
-        """将具有相同 CaseKey 与负载规格的多轮 LockstepResult 聚合为 LockstepCaseResult。"""
+        """将具有相同 CaseKey 与负载规格的多轮 LockstepResult 聚合为
+        LockstepCaseResult。"""
         if not runs:
             raise ValueError("runs 不能为空")
 

@@ -17,7 +17,8 @@ from mini_infra.model import load_model, resolve_model_directory
 
 @dataclass
 class BenchmarkExecutionContext:
-    """一次评测运行（单个 suite、单个 case 或 sweep 内多个 suite）共享的模型与环境信息。"""
+    """一次评测运行（单个 suite、单个 case 或 sweep 内多个 suite）共享的模型与环境
+    信息。"""
 
     model: torch.nn.Module
     tokenizer: Qwen3Tokenizer | None

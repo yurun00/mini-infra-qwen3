@@ -25,7 +25,8 @@ _PLACEHOLDER = re.compile(r"\$\{(\w+)\}")
 class ResolvedWorkloadSpec:
     """插值并展开后的具体请求负载规格（纯 CPU，不依赖 vocab 与 torch）。
 
-    持有确定性的逐请求流量序列（prompt_lens / output_budgets / arrival_ms）与全体共享的公共前缀长度。
+    持有确定性的逐请求流量序列（prompt_lens / output_budgets / arrival_ms）与全体共享的公
+    共前缀长度。
     """
 
     workload_id: str

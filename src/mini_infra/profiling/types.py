@@ -23,7 +23,8 @@ class OpLatencyBreakdown:
 
 @dataclass(frozen=True)
 class CudaRuntimeEvent:
-    """Host 侧 CUDA Runtime / Driver 提交与拷贝事件统计（如 cudaLaunchKernel / cuLaunchKernel / cudaGraphLaunch / cudaMemcpyAsync）。"""
+    """Host 侧 CUDA Runtime / Driver 提交与拷贝事件统计（如 cudaLaunchKernel /
+    cuLaunchKernel / cudaGraphLaunch / cudaMemcpyAsync）。"""
 
     name: str
     calls: int
@@ -59,12 +60,16 @@ class CpuEvent:
 class LaunchProfile:
     """单步或局部区间的 Host CUDA Runtime 提交事件剖析汇总。
 
-    cuda_runtime_events:           Host 侧 CUDA Runtime / Driver 提交与拷贝事件（launch / graph / memcpy）
+    cuda_runtime_events:           Host 侧 CUDA Runtime / Driver 提交与拷贝事件（launch /
+                                   graph / memcpy）
     top_cpu_events:                排除 mi_scope:: 后的 Top CPU 耗时事件
     raw_cuda_activity_event_count: Profiler 底层记录到的 CUDA Device Activity 事件总数
-    kernel_launch_calls:           Host 侧普通 Kernel 提交次数（cudaLaunchKernel* / cuLaunchKernel* 等，不含 Graph 重放）
-    graph_launch_calls:            Host 侧 CUDA Graph 重放提交次数（cudaGraphLaunch / cuGraphLaunch）
-    memcpy_calls:                  Host 侧 CUDA 内存拷贝提交次数（cudaMemcpy* / cuMemcpy*）
+    kernel_launch_calls:           Host 侧普通 Kernel 提交次数（cudaLaunchKernel* /
+                                   cuLaunchKernel* 等，不含 Graph 重放）
+    graph_launch_calls:            Host 侧 CUDA Graph 重放提交次数（cudaGraphLaunch /
+                                   cuGraphLaunch）
+    memcpy_calls:                  Host 侧 CUDA 内存拷贝提交次数（cudaMemcpy* /
+                                   cuMemcpy*）
     """
 
     cuda_runtime_events: tuple[CudaRuntimeEvent, ...]

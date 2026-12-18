@@ -1,8 +1,11 @@
-"""Eager attention backend：消费扁平变长 Query 与 physical block pool 的纯 PyTorch 参考实现。
+"""Eager attention backend：消费扁平变长 Query 与 physical block pool 的纯 PyTorch 参考实
+现。
 
 覆盖 Full Prefill、Chunked Prefill、Decode 与 P+D 混批：按 num_decode_seqs 将前导单 Token
-Decode 序列与后缀变长 Prefill 序列分流计算，避免混批下为 Decode 物化矩形 max_query_len Score 矩阵，
-全程零 Host-Device 同步，保障无 GPU / 无 Triton 环境下的纯 CPU 门禁与 float32 Parity Golden Reference。
+Decode 序列与后缀变长 Prefill 序列分流计算，避免混批下为 Decode 物化矩形 max_query_len
+Score 矩阵，
+全程零 Host-Device 同步，保障无 GPU / 无 Triton 环境下的纯 CPU 门禁与 float32 Parity
+Golden Reference。
 """
 
 from dataclasses import dataclass
@@ -23,7 +26,8 @@ from mini_infra.model.attention.backend import (
 def _repeat_key_value(kv_states: torch.Tensor, repeat_count: int) -> torch.Tensor:
     """把较少的 KV 头按 GQA 分组复制到与 Query 头数相同。
 
-    kv_states: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, contiguous / non-contiguous
+    kv_states: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, contiguous /
+    non-contiguous
     Returns:   [batch_size, num_heads, kv_len, head_dim],    model_dtype,
                repeat_count == 1 时保持原视图，否则 contiguous
     """
@@ -42,19 +46,23 @@ def eager_gqa_attention(
     """显式执行 GQA QK^T -> 加性 attn_bias -> float32 Softmax -> PV 的无状态纯张量计算。
 
     query:       [batch_size, num_heads, query_len, head_dim], model_dtype, 末维连续
-    key / value: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, 末维连续（contiguous / non-contiguous）
+    key / value: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, 末维连续
+    （contiguous / non-contiguous）
     attn_bias:   [batch_size, 1, query_len, kv_len],           model_dtype, contiguous
     Returns:     [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
     """
     batch_size, num_heads, query_len, _ = query.shape
 
-    # 只在真正计算 Attention 前按 GQA 组展开为 [batch_size, num_heads, kv_len, head_dim]，避免 Cache 存冗余副本。
+    # 只在真正计算 Attention 前按 GQA 组展开为 [batch_size, num_heads, kv_len, head_dim]，
+    # 避免 Cache 存冗余副本。
     num_kv_groups = num_heads // key.shape[1]
     attention_key = _repeat_key_value(key, num_kv_groups)
     attention_value = _repeat_key_value(value, num_kv_groups)
 
-    # transpose(2, 3): [batch_size, num_heads, head_dim, kv_len]（non-contiguous 视图，直接由 matmul 消费）
-    # -> attention_scores: [batch_size, num_heads, query_len, kv_len], model_dtype, contiguous
+    # transpose(2, 3): [batch_size, num_heads, head_dim, kv_len]（non-contiguous 视图，直
+    # 接由 matmul 消费）
+    # -> attention_scores: [batch_size, num_heads, query_len, kv_len], model_dtype,
+    # contiguous
     attention_scores = torch.matmul(query, attention_key.transpose(2, 3)) * scaling
     attention_scores = attention_scores + attn_bias
 
@@ -65,25 +73,34 @@ def eager_gqa_attention(
     attention_output = torch.matmul(attention_probs, attention_value)
 
     # transpose(1, 2): [batch_size, query_len, num_heads, head_dim]（non-contiguous）
-    # -> contiguous() -> view: [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
+    # -> contiguous() -> view: [batch_size, query_len, num_heads * head_dim], model_dtype,
+    # contiguous
     attention_output = attention_output.transpose(1, 2).contiguous()
     return attention_output.view(batch_size, query_len, -1)
 
 
 @dataclass(frozen=True)
 class EagerAttentionMetadata(AttentionMetadata):
-    """EagerAttentionBackend 单次前向跨层共享的专属 metadata（由 builder 在前向前一次性物化）。
+    """EagerAttentionBackend 单次前向跨层共享的专属 metadata（由 builder 在前向前一次性物
+    化）。
 
     按前导单 Token 序列数 num_decode_seqs 拆分为可选的 Decode 前缀与 Varlen 后缀：
-    slot_mapping:               [num_tokens],                                                  long, contiguous
-    block_tables:               [num_seqs, max_blocks],                                        long, contiguous
-    num_decode_seqs:            int；前导单 Token 序列数（0 <= num_decode_seqs <= num_seqs）
+    slot_mapping:               [num_tokens],
+                                long, contiguous
+    block_tables:               [num_seqs, max_blocks],
+                                long, contiguous
+    num_decode_seqs:            int；前导单 Token 序列数（0 <= num_decode_seqs <=
+                                num_seqs）
     max_prefill_query_len:      int；后缀变长区最大 Query 长度（纯 Decode 时为 0）
-    decode_attn_bias:           [num_decode_seqs, 1, 1, max_blocks * block_size] 或 None,      model_dtype, contiguous
-    prefill_attn_bias:          [num_prefill_seqs, 1, max_prefill_query_len, max_blocks * block_size] 或 None,
+    decode_attn_bias:           [num_decode_seqs, 1, 1, max_blocks * block_size] 或 None,
                                 model_dtype, contiguous
-    prefill_padded_row_indices: [num_prefill_tokens] 或 None,                                  long, contiguous；
-                                后缀扁平 Token -> 补齐 [num_prefill_seqs * max_prefill_query_len] 行号
+    prefill_attn_bias:          [num_prefill_seqs, 1, max_prefill_query_len, max_blocks *
+                                block_size] 或 None,
+                                model_dtype, contiguous
+    prefill_padded_row_indices: [num_prefill_tokens] 或 None,
+    long, contiguous；
+                                后缀扁平 Token -> 补齐 [num_prefill_seqs *
+                                max_prefill_query_len] 行号
     """
 
     block_tables: torch.Tensor
@@ -95,7 +112,8 @@ class EagerAttentionMetadata(AttentionMetadata):
 
 
 class EagerAttentionMetadataBuilder(AttentionMetadataBuilder[EagerAttentionMetadata]):
-    """按 Decode 前缀与 Varlen 后缀分别预计算加性 attn_bias 与行映射（零 Host-Device 同步）。"""
+    """按 Decode 前缀与 Varlen 后缀分别预计算加性 attn_bias 与行映射（零 Host-Device 同
+    步）。"""
 
     def build(self, raw_attn_metadata: RawAttentionMetadata) -> EagerAttentionMetadata:
         query_start_loc = raw_attn_metadata.query_start_loc
@@ -128,7 +146,8 @@ class EagerAttentionMetadataBuilder(AttentionMetadataBuilder[EagerAttentionMetad
         if num_prefill_seqs > 0:
             max_prefill_query_len = raw_attn_metadata.max_query_len
             num_prefill_tokens = raw_attn_metadata.slot_mapping.shape[0] - num_decode_seqs
-            # 扣除前导单 Token 偏移（num_decode_seqs 为 Python int，零 Host-Device 同步），还原后缀局部前缀和。
+            # 扣除前导单 Token 偏移（num_decode_seqs 为 Python int，零 Host-Device 同
+            # 步），还原后缀局部前缀和。
             q_starts = query_start_loc[num_decode_seqs:-1] - num_decode_seqs
             q_ends = query_start_loc[num_decode_seqs + 1 :] - num_decode_seqs
             q_lens = q_ends - q_starts
@@ -141,14 +160,17 @@ class EagerAttentionMetadataBuilder(AttentionMetadataBuilder[EagerAttentionMetad
                 seq_indices * max_prefill_query_len + local_q_offsets
             )
 
-            # 后缀序列 b 的第 q 个局部 Query 处于序列位置 (prefill_context_lens[b] - q_lens[b]) + q，
-            # 可见逻辑 Key 位置 k 满足 0 <= k <= query_seq_pos 且 k < prefill_context_lens[b]。
+            # 后缀序列 b 的第 q 个局部 Query 处于序列位置 (prefill_context_lens[b] -
+            # q_lens[b]) + q，
+            # 可见逻辑 Key 位置 k 满足 0 <= k <= query_seq_pos 且 k <
+            # prefill_context_lens[b]。
             prefill_context_lens = context_lens[num_decode_seqs:]
             local_q = torch.arange(max_prefill_query_len, device=device).unsqueeze(0)
             # query_seq_pos: [num_prefill_seqs, max_prefill_query_len], long, contiguous
             query_seq_pos = (prefill_context_lens - q_lens).unsqueeze(1) + local_q
             key_grid = key_positions.view(1, 1, max_history_len)
-            # prefill_allowed: [num_prefill_seqs, 1, max_prefill_query_len, max_history_len], bool, contiguous
+            # prefill_allowed: [num_prefill_seqs, 1, max_prefill_query_len,
+            # max_history_len], bool, contiguous
             prefill_allowed = (
                 (key_grid <= query_seq_pos.unsqueeze(2))
                 & (key_grid < prefill_context_lens.view(num_prefill_seqs, 1, 1))
@@ -170,7 +192,8 @@ class EagerAttentionMetadataBuilder(AttentionMetadataBuilder[EagerAttentionMetad
 
 
 class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
-    """按 block_tables 向量化 gather 历史块，并分流 Decode 前缀与 Varlen 后缀执行精确注意力。"""
+    """按 block_tables 向量化 gather 历史块，并分流 Decode 前缀与 Varlen 后缀执行精确注意
+    力。"""
 
     kind = "eager"
 
@@ -187,13 +210,16 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         attn_metadata: EagerAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
-        """按 slot_mapping 就地写池、按 block_tables 还原历史 K/V 并分流执行 GQA Attention。
+        """按 slot_mapping 就地写池、按 block_tables 还原历史 K/V 并分流执行 GQA
+        Attention。
 
         query:         [num_tokens, num_heads, head_dim],    model_dtype, contiguous
         key / value:   [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
-        kv_pool:       (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
+        kv_pool:       (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads,
+                       head_dim]，
                        model_dtype, contiguous（就地写入本步新 K/V）
-        attn_metadata: EagerAttentionMetadata（builder 预计算的分流 attn_bias 与变长行映射）
+        attn_metadata: EagerAttentionMetadata（builder 预计算的分流 attn_bias 与变长行映
+        射）
         Returns:       [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
         write_kv_to_paged_pool(key, value, kv_pool, attn_metadata.slot_mapping)
@@ -211,8 +237,10 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
             key_pool.shape[2],
             key_pool.shape[3],
         )
-        # key_pool[block_tables]: [num_seqs, max_blocks, block_size, num_kv_heads, head_dim], contiguous
-        # -> view -> transpose(1, 2): [num_seqs, num_kv_heads, max_history_len, head_dim], non-contiguous
+        # key_pool[block_tables]: [num_seqs, max_blocks, block_size, num_kv_heads,
+        # head_dim], contiguous
+        # -> view -> transpose(1, 2): [num_seqs, num_kv_heads, max_history_len, head_dim],
+        # non-contiguous
         history_key = (
             key_pool[attn_metadata.block_tables].view(history_shape).transpose(1, 2)
         )
@@ -223,7 +251,8 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         decode_out: torch.Tensor | None = None
         if num_decode_seqs > 0:
             assert attn_metadata.decode_attn_bias is not None
-            # query[:num_decode_seqs].unsqueeze(2): [num_decode_seqs, num_heads, 1, head_dim], contiguous
+            # query[:num_decode_seqs].unsqueeze(2): [num_decode_seqs, num_heads, 1,
+            # head_dim], contiguous
             decode_out = eager_gqa_attention(
                 query[:num_decode_seqs].unsqueeze(2),
                 history_key[:num_decode_seqs],
@@ -243,7 +272,8 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         padded_query.index_copy_(
             0, attn_metadata.prefill_padded_row_indices, query[num_decode_seqs:]
         )
-        # view -> transpose(1, 2): [num_prefill_seqs, num_heads, max_prefill_q, head_dim], non-contiguous
+        # view -> transpose(1, 2): [num_prefill_seqs, num_heads, max_prefill_q, head_dim],
+        # non-contiguous
         query_4d = padded_query.view(
             num_prefill_seqs, max_prefill_q, num_heads, head_dim
         ).transpose(1, 2)

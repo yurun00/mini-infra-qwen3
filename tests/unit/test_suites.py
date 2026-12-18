@@ -1,4 +1,5 @@
-"""lockstep 模式下 suites（YAML 声明 → BenchmarkSuite → BenchmarkCase）与 run_suite 接入的单元测试（CPU 可运行）。"""
+"""lockstep 模式下 suites（YAML 声明 → BenchmarkSuite → BenchmarkCase）与 run_suite 接入的
+单元测试（CPU 可运行）。"""
 
 import json
 from pathlib import Path
@@ -357,7 +358,8 @@ sweep:
         and res_uniform.packing.slot_utilization.mean == 1.0
     )
 
-    # variable: [max(2, 4//8), max(2, 4//4), max(2, 4//2), 4] = [2, 2, 2, 4]，slot utilization = 10 / 16
+    # variable: [max(2, 4//8), max(2, 4//4), max(2, 4//2), 4] = [2, 2, 2, 4]，slot
+    # utilization = 10 / 16
     assert res_variable.workload.prompt_lens == (4, 4, 4, 4)
     assert res_variable.workload.output_budgets == (2, 2, 2, 4)
     assert (
@@ -412,7 +414,8 @@ def test_benchmark_case_and_suite_unification(tmp_path):
         scheduler_config=SchedulerConfig(max_running_requests=3),
     )
 
-    # 1. lockstep 缺省 max_running_requests 保持 None，scheduler 自动推导为 num_total_requests
+    # 1. lockstep 缺省 max_running_requests 保持 None，scheduler 自动推导为
+    #    num_total_requests
     case = BenchmarkCase(
         profile=profile, batching_method=BatchingMethod.FIXED, engine="lockstep"
     )

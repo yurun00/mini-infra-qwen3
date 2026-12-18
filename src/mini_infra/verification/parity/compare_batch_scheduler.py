@@ -44,7 +44,8 @@ def run_compare_scheduler_batch(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """运行单请求隔离、固定批处理、连续批处理与 Paged KV Cache 连续批处理对比，返回比对统计结果字典。"""
+    """运行单请求隔离、固定批处理、连续批处理与 Paged KV Cache 连续批处理对比，返回比对统
+    计结果字典。"""
     requests = make_requests(sequences, budgets)
 
     # 1. 串行调度基准（serialized baseline，并发 batch slot 为 1）
@@ -147,7 +148,8 @@ def execute_compare_scheduler_batch(
     dtype: str = "float32",
     output: str | None = None,
 ) -> int:
-    """运行 Scheduler 批处理动态请求归属与输出一致性验证，返回退出码（0 成功，1 失败）。"""
+    """运行 Scheduler 批处理动态请求归属与输出一致性验证，返回退出码（0 成功，1 失
+    败）。"""
     if max_new_tokens < 2:
         raise ValueError("max_new_tokens 至少为 2")
     if max_running_requests < 1:

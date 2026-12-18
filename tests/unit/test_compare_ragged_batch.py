@@ -1,4 +1,5 @@
-"""CPU 单元测试：chunked-prefill 与 ragged-batch 输出、首 Token Logits 误差与混批轨迹比对。"""
+"""CPU 单元测试：chunked-prefill 与 ragged-batch 输出、首 Token Logits 误差与混批轨迹比
+对。"""
 
 import json
 from unittest.mock import patch
@@ -15,7 +16,8 @@ from mini_infra.verification.parity.compare_ragged_batch import (
 
 
 def test_run_compare_ragged_batch_on_cpu(diverse_model, tmp_path):
-    """在 CPU 上用 diverse_model 验证 chunked-prefill 与 ragged-batch 输出、首 Token Logits 误差与混批轨迹。"""
+    """在 CPU 上用 diverse_model 验证 chunked-prefill 与 ragged-batch 输出、首 Token
+    Logits 误差与混批轨迹。"""
     sequences = [
         [1, 2, 3, 4],
         [

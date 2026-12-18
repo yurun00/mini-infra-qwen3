@@ -1,4 +1,5 @@
-"""Paged KV Cache 逻辑块管理（FreeKVCacheBlockQueue / KVCacheManager）的单元测试（纯 CPU control plane，无 torch）。"""
+"""Paged KV Cache 逻辑块管理（FreeKVCacheBlockQueue / KVCacheManager）的单元测试（纯 CPU
+control plane，无 torch）。"""
 
 from collections.abc import Sequence
 
@@ -113,18 +114,21 @@ def test_num_admissible_is_fcfs_prefix_bounded_by_free_blocks():
     assert num_admissible([8, 12, 1]) == 2  # 2 + 3 恰好用尽 5 块，第三个放不下
     assert num_admissible([24, 4]) == 0  # 队首放不下则整体不入场（不越过队首，保持 FCFS）
     assert num_admissible([]) == 0
-    # 在途 chunked prefill 请求（Prompt 12 = 3 块，已分配 4 Token = 1 块，剩余 4 空闲块）预留 2 块，剩余预算 4 - 2 = 2 块
+    # 在途 chunked prefill 请求（Prompt 12 = 3 块，已分配 4 Token = 1 块，剩余 4 空闲块）
+    # 预留 2 块，剩余预算 4 - 2 = 2 块
     in_flight = RequestState(
         _request(99, 12), status=RequestStatus.RUNNING, cache_length=4
     )
     assert manager.allocate_slots(99, 4) is not None
     assert num_admissible([8, 8], [in_flight]) == 1
-    # 模拟单遍调度 Step B 已追加第 2 块但 cache_length 尚未 commit：不得重复扣减，剩余预算仍为 3 - 1 = 2 块
+    # 模拟单遍调度 Step B 已追加第 2 块但 cache_length 尚未 commit：不得重复扣减，剩余预算
+    # 仍为 3 - 1 = 2 块
     assert manager.allocate_slots(99, 4) is not None
     assert num_admissible([8, 8], [in_flight]) == 1
     manager.free(99)
 
-    # 被抢占后等待重算的请求（Prompt 4 + 已生成 8 = 12 Token = 3 块）与新请求（8 Token = 2 块）恰好填满 5 块
+    # 被抢占后等待重算的请求（Prompt 4 + 已生成 8 = 12 Token = 3 块）与新请求（8 Token = 2
+    # 块）恰好填满 5 块
     preempted = RequestState(Request(10, (1, 2, 3, 4), 16))
     for tok in range(5, 13):
         preempted.append_token(tok, float(tok))

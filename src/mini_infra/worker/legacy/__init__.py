@@ -1,4 +1,5 @@
-"""④ worker 层历史对照子包（纯 GPU data plane）：承载仅服务于 legacy 基线路径的执行器与物理缓存池。"""
+"""④ worker 层历史对照子包（纯 GPU data plane）：承载仅服务于 legacy 基线路径的执行器与物
+理缓存池。"""
 
 from mini_infra.worker.legacy.dense_slot_cache import DenseSlotCache
 from mini_infra.worker.legacy.lockstep_runner import (

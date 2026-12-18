@@ -1,4 +1,5 @@
-"""② engine 层历史对照子包（协调层）：承载 Lockstep 齐步主循环、Dense batch slot 调度循环与串行归约结果。"""
+"""② engine 层历史对照子包（协调层）：承载 Lockstep 齐步主循环、Dense batch slot 调度循环
+与串行归约结果。"""
 
 from mini_infra.engine.legacy.dense_scheduler_loop import run_dense_scheduler
 from mini_infra.engine.legacy.lockstep_loop import LockstepState, run_lockstep

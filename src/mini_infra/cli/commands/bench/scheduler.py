@@ -1,6 +1,7 @@
 """CLI 子命令：mini-infra bench scheduler case
 
-队列调度器（Scheduler）单用例评测执行入口。套件执行请使用 `mini-infra bench sweep --engine scheduler`。
+队列调度器（Scheduler）单用例评测执行入口。套件执行请使用 `mini-infra bench sweep --engine
+scheduler`。
 """
 
 import argparse

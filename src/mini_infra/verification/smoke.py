@@ -65,7 +65,8 @@ def dense_eager_forward(
     position_ids: torch.Tensor | None = None,
     past_key_values: Sequence[PastKeyValue] | None = None,
 ) -> tuple[torch.Tensor, list[PastKeyValue]]:
-    """无 Runner 验证/测试场景的 Dense eager 前向封装：在模型外构建专属 metadata 后调用 model(...)。"""
+    """无 Runner 验证/测试场景的 Dense eager 前向封装：在模型外构建专属 metadata 后调用
+    model(...)。"""
     past_len = 0 if not past_key_values else past_key_values[0][0].shape[2]
     if attention_mask is None:
         batch_size, query_len = input_ids.shape
@@ -111,7 +112,8 @@ def check_kv_cache_correctness(model):
     prompt = torch.tensor([[1, 2, 3]])
     config = model.config
 
-    # past_key_values=None 即 Prefill：Logits 与全量重算天然一致，同时产出可复用的历史键值。
+    # past_key_values=None 即 Prefill：Logits 与全量重算天然一致，同时产出可复用的历史键
+    # 值。
     with torch.inference_mode():
         baseline_logits, present = dense_eager_forward(model, prompt)
 
@@ -136,7 +138,8 @@ def check_kv_cache_correctness(model):
     assert actual_bytes == expected_bytes
     assert baseline_logits.shape == (1, 3, config.vocab_size)
 
-    # 单步 Decode 验证：把上一步的 present_key_values 经 past_key_values 喂回去即可增量追加。
+    # 单步 Decode 验证：把上一步的 present_key_values 经 past_key_values 喂回去即可增量追
+    # 加。
     next_input = torch.tensor([[4]])
     full_context = torch.cat((prompt, next_input), dim=1)
     with torch.inference_mode():
@@ -270,7 +273,8 @@ def check_fixed_batching(model):
 
 
 def check_continuous_batching(model):
-    """验证 Continuous Batching 动态加入退出、FCFS 队列调度与串行 baseline 输出完全一致。"""
+    """验证 Continuous Batching 动态加入退出、FCFS 队列调度与串行 baseline 输出完全
+    一致。"""
     sequences = [
         [3, 5, 7, 9],
         [11, 13],
@@ -292,7 +296,8 @@ def check_continuous_batching(model):
         s.token_ids for s in serial_gen.sequences
     ]
 
-    # 2. 队列调度引擎对比：固定批次 (Fixed, 容量 2)、连续批次 (Continuous, 容量 2) 与串行 (Serialized, 容量 1)
+    # 2. 队列调度引擎对比：固定批次 (Fixed, 容量 2)、连续批次 (Continuous, 容量 2) 与串行
+    #    (Serialized, 容量 1)
     requests = make_requests(sequences, budgets)
     fixed = run_scheduler(
         EngineConfig(
@@ -335,7 +340,8 @@ def check_continuous_batching(model):
         s.token_ids for s in serialized.sequences
     ]
 
-    # 3. 动态退场与 batch slot 插队轨迹 (Dynamic Admission Trace)：Req 0 完成后 Req 2 动态插队，随后 Req 3 插队
+    # 3. 动态退场与 batch slot 插队轨迹 (Dynamic Admission Trace)：Req 0 完成后 Req 2 动态
+    #    插队，随后 Req 3 插队
     prefill_admissions = [
         list(e.admitted_request_ids)
         for e in continuous.events
@@ -348,7 +354,8 @@ def check_continuous_batching(model):
     # 4. batch slot 有效利用率优势对比
     assert continuous.batch_info.slot_utilization > fixed.batch_info.slot_utilization
 
-    # 5. 请求时序指标逻辑自洽性校验 (queue_ms >= 0, prefill_ms >= 0, ttft_ms == queue_ms + prefill_ms, end_to_end_ms >= ttft_ms)
+    # 5. 请求时序指标逻辑自洽性校验 (queue_ms >= 0, prefill_ms >= 0, ttft_ms == queue_ms +
+    #    prefill_ms, end_to_end_ms >= ttft_ms)
     assert all(
         rm.queue_ms >= 0
         and rm.prefill_ms >= 0
@@ -398,7 +405,8 @@ def check_continuous_batching(model):
 
 
 def check_paged_kv_cache(model):
-    """验证 Paged KV Cache 的 physical block pool 跨界读写/释放复用与 Continuous Batching 端到端一致性。"""
+    """验证 Paged KV Cache 的 physical block pool 跨界读写/释放复用与 Continuous Batching
+    端到端一致性。"""
     device = torch.device("cpu")
     block_size = 4
     # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
@@ -407,7 +415,8 @@ def check_paged_kv_cache(model):
     runner.initialize_input_batch(max_blocks_per_req=3)
     runner.initialize_kv_cache(num_blocks=4)
 
-    # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical block）
+    # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical
+    #    block）
     prompt_0 = [3, 5, 7, 9, 11, 13]
     _, expected_layers = dense_eager_forward(
         model, torch.tensor([prompt_0], dtype=torch.long, device=device)
@@ -438,7 +447,8 @@ def check_paged_kv_cache(model):
         torch.testing.assert_close(gathered_k, exp_key, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(gathered_v, exp_val, atol=1e-5, rtol=1e-5)
 
-    # 2. Decode 单步追加寻址与就地写池（位置 6 -> 写入第 2 个 physical block 的 offset 2，未跨块返回 ()）
+    # 2. Decode 单步追加寻址与就地写池（位置 6 -> 写入第 2 个 physical block 的 offset 2，
+    #    未跨块返回 ()）
     assert manager.allocate_slots(0, 1) == ()
     assert len(manager.block_table(0)) == 2
     decode_seq = [SeqInput(0, (7,), 6)]
@@ -556,7 +566,8 @@ def _num_padded_prompt_tokens(events: Sequence[ScheduleEvent]) -> int:
 
 
 def check_token_budget_scheduling(model):
-    """验证 token-budget 调度：与 prefill-first 逐请求输出一致，Prefill burst 被预算拆分并由 decode protection 隔开。"""
+    """验证 token-budget 调度：与 prefill-first 逐请求输出一致，Prefill burst 被预算拆分并
+    由 decode protection 隔开。"""
     token_budget = 6
     sequences = [
         [3, 5, 7],
@@ -604,7 +615,8 @@ def check_token_budget_scheduling(model):
 
 
 def check_chunked_prefill_scheduling(model):
-    """验证 chunked-prefill 调度：长 Prompt 被硬预算切成多个 chunk，与 prefill-first 逐请求输出一致。"""
+    """验证 chunked-prefill 调度：长 Prompt 被硬预算切成多个 chunk，与 prefill-first 逐请
+    求输出一致。"""
     token_budget = 6
     sequences = [
         [3, 5, 7],
@@ -652,7 +664,8 @@ def check_chunked_prefill_scheduling(model):
 
 
 def check_ragged_batch_scheduling(model):
-    """验证 ragged-batch（统一 Token-Budget 混批）：P+D 同一步混批、零 Padding 计费与输出完全一致。"""
+    """验证 ragged-batch（统一 Token-Budget 混批）：P+D 同一步混批、零 Padding 计费与输出
+    完全一致。"""
     token_budget = 6
     sequences = [
         [3, 5, 7],
@@ -708,7 +721,8 @@ def check_ragged_batch_scheduling(model):
 
 
 def check_prefix_caching(model):
-    """单组 4 请求复合自检：冷启动、整块 Prompt 保留末块、受限池惰性 LRU 淘汰与根块存活重命中。"""
+    """单组 4 请求复合自检：冷启动、整块 Prompt 保留末块、受限池惰性 LRU 淘汰与根块存活重
+    命中。"""
     prefix = [3, 5, 7, 11, 13, 17, 19, 23]  # 2 个满块：A0=[3,5,7,11], A1=[13,17,19,23]
     requests = make_requests(
         [
@@ -731,7 +745,8 @@ def check_prefix_caching(model):
         [2, 2, 1, 1],
     )
     for policy in (PrefillFirstConfig(), ChunkedPrefillConfig(4)):
-        # num_blocks=5（1 个 null block + 4 个可分配块）：恰好逼出局部 LRU 淘汰且不耗尽活跃块
+        # num_blocks=5（1 个 null block + 4 个可分配块）：恰好逼出局部 LRU 淘汰且不耗尽活
+        # 跃块
         config = EngineConfig(
             PagedCacheConfig(block_size=4, num_blocks=5),
             batching_method=BatchingMethod.CONTINUOUS,

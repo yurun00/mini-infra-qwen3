@@ -1,7 +1,9 @@
-"""使用真实 Qwen3 权重比较 prefix caching 关闭 / 开启时的输出、首 Token Logits 与 Prefill 计算量。
+"""使用真实 Qwen3 权重比较 prefix caching 关闭 / 开启时的输出、首 Token Logits 与 Prefill
+计算量。
 
 入口：mini-infra verify prefix-caching。
-两条路径共用完全相同的调度配置（chunked-prefill、FCFS、硬 token budget 与 decode protection），唯一变量是
+两条路径共用完全相同的调度配置（chunked-prefill、FCFS、硬 token budget 与 decode
+protection），唯一变量是
 PagedCacheConfig.is_prefix_caching_enabled。
 """
 
@@ -41,7 +43,8 @@ from mini_infra.verification.parity._common import (
 # - Prompt 0：冷启动建立缓存 -> 命中 0；
 # - Prompt 1：与 Prompt 0 共享精确 288 Token（18 个整块对齐前缀） -> 命中 288；
 # - Prompt 2：与 Prompt 1 共享 290 Token（非块对齐前缀） -> 截断至整块命中 288；
-# - Prompt 3：首块（16 Token）不同、后续 17 个满块（[16:288]）与前序请求逐位相同 -> 链式 block hash 隔离命中 0，
+# - Prompt 3：首块（16 Token）不同、后续 17 个满块（[16:288]）与前序请求逐位相同 -> 链式
+#   block hash 隔离命中 0，
 #   并在紧凑池容量下触发空闲 cached block 的惰性 LRU 淘汰。
 _HEADER_A = "甲组背景（高并发多租户推理服务）：\n"
 _HEADER_B = "乙组背景（长文档多轮问答推理系统）：\n"
@@ -122,7 +125,8 @@ def run_compare_prefix_caching(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """比较 prefix caching 关闭 / 开启的逐请求输出、首 Token Logits 误差、命中 Token 数与 Prefill 计算量。"""
+    """比较 prefix caching 关闭 / 开启的逐请求输出、首 Token Logits 误差、命中 Token 数与
+    Prefill 计算量。"""
     requests = make_requests(sequences, budgets, arrival_times_ms=arrivals)
     disabled_config = EngineConfig(
         PagedCacheConfig(block_size=block_size),

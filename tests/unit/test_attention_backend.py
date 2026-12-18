@@ -1,6 +1,8 @@
-"""attention backend 抽象（Dense / Paged 对称协议、eager / flash 选择、EngineConfig 与 CLI 联动）的 CPU 单元测试。
+"""attention backend 抽象（Dense / Paged 对称协议、eager / flash 选择、EngineConfig 与 CLI
+联动）的 CPU 单元测试。
 
-flash backend 的 Triton Kernel 数值正确性需要 CUDA，见 tests/gpu/parity/test_flash_attention_parity.py。
+flash backend 的 Triton Kernel 数值正确性需要 CUDA，见
+tests/gpu/parity/test_flash_attention_parity.py。
 """
 
 import argparse
@@ -59,7 +61,8 @@ def test_get_dense_and_spine_eager_backends_are_distinct_singletons():
 
 
 def test_dense_eager_metadata_builder_causal_with_left_padding_and_past_len():
-    """Chunked Prefill 形态：历史 past_len=3、本步 query_len=2，第 1 行左 padding 2 个位置。"""
+    """Chunked Prefill 形态：历史 past_len=3、本步 query_len=2，第 1 行左 padding 2 个位
+    置。"""
     assert (
         DENSE_EAGER_ATTENTION_BACKEND.get_builder_cls()
         is DenseEagerAttentionMetadataBuilder
@@ -90,7 +93,8 @@ def test_dense_eager_metadata_builder_causal_with_left_padding_and_past_len():
 
 
 def test_eager_metadata_builder_decode_varlen_and_mixed_split():
-    """EagerAttentionMetadataBuilder 按 num_decode_seqs 预计算纯 Decode、纯 Varlen 与 P+D 混批分流偏置。"""
+    """EagerAttentionMetadataBuilder 按 num_decode_seqs 预计算纯 Decode、纯 Varlen 与 P+D
+    混批分流偏置。"""
     assert EAGER_ATTENTION_BACKEND.get_builder_cls() is EagerAttentionMetadataBuilder
     builder = EagerAttentionMetadataBuilder(block_size=4, dtype=torch.float32)
     decode_metadata = builder.build(
@@ -143,7 +147,8 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
     assert varlen_rows is not None
     assert varlen_rows.tolist() == [0, 1, 2]
 
-    # P+D 混批：前 2 条为 Decode（q_len=1），后 2 条为 Varlen（q_len=3, 1）；Decode 偏置保持 1 行，不膨胀为 3 行
+    # P+D 混批：前 2 条为 Decode（q_len=1），后 2 条为 Varlen（q_len=3, 1）；Decode 偏置保
+    # 持 1 行，不膨胀为 3 行
     mixed_metadata = builder.build(
         RawAttentionMetadata(
             slot_mapping=torch.tensor([5, 6, 8, 9, 10, 12]),
@@ -171,7 +176,8 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
 
 
 def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
-    """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立计算严格一致。"""
+    """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立
+    计算严格一致。"""
     model = build_tiny_model()
     runner = PagedRunner(model, block_size=4)
     runner.initialize_input_batch(max_blocks_per_req=7)
@@ -389,7 +395,8 @@ def test_cli_attention_backend_and_compare_feature():
 
 
 def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatch):
-    """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读 RuntimeError。"""
+    """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读
+    RuntimeError。"""
     from mini_infra.model.attention import flash
     from mini_infra.model.legacy.attention import dense_flash
 
@@ -421,7 +428,8 @@ def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatc
 
 
 def test_kernel_case_mask_specs_build_expected_geometries():
-    """验证 _MaskSpec 各变体（无 Padding / 左填充 / Chunk 中间空洞）构造的 attention_mask 几何。"""
+    """验证 _MaskSpec 各变体（无 Padding / 左填充 / Chunk 中间空洞）构造的 attention_mask
+    几何。"""
     from mini_infra.verification.parity.compare_flash_attention import (
         _ChunkSpans,
         _KernelCase,

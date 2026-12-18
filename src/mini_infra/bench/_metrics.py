@@ -1,4 +1,5 @@
-"""评测结果层内部共享指标聚合辅助（供 LockstepCaseResult 与 SchedulerCaseResult 复用）。"""
+"""评测结果层内部共享指标聚合辅助（供 LockstepCaseResult 与 SchedulerCaseResult 复
+用）。"""
 
 from collections.abc import Sequence
 

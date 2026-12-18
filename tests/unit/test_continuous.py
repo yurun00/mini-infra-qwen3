@@ -1,6 +1,7 @@
 """固定批次 baseline 与 Continuous Batching 的核心正确性测试（CPU，tiny 模型，贪心解码）。
 
-核心判据：无论调度策略如何，每个请求的输出 Token 必须与该请求单独串行 generate 的结果逐位一致。
+核心判据：无论调度策略如何，每个请求的输出 Token 必须与该请求单独串行 generate 的结果逐位
+一致。
 """
 
 import pytest
@@ -370,7 +371,8 @@ def test_prefill_first_event_trajectories(model):
         (SchedulePhase.DECODE, (), (3,)),
     ]
 
-    # 2. 错峰到达（t=0 先入场 0，步 0 后 1、2 均到达，按空余 batch slot 先入场 1，1 结束后再入场 2）
+    # 2. 错峰到达（t=0 先入场 0，步 0 后 1、2 均到达，按空余 batch slot 先入场 1，1 结束后
+    #    再入场 2）
     lengths, budgets, arrivals, capacity = CASES["longer_prompt_joins_late"]
     res_late = RUNNERS[BatchingMethod.CONTINUOUS](
         model,
@@ -476,7 +478,8 @@ def test_token_budget_eos_stops_request_and_matches_serial(
 
 
 def test_token_budget_event_trajectories(model):
-    """锁定 token-budget 在 Prefill burst 拆分、decode protection 与 batch slot 复用下的完整事件轨迹。"""
+    """锁定 token-budget 在 Prefill burst 拆分、decode protection 与 batch slot 复用下的完
+    整事件轨迹。"""
 
     def event_trace(events):
         return [
@@ -489,7 +492,8 @@ def test_token_budget_event_trajectories(model):
             for e in events
         ]
 
-    # 1. 同时到达的 6 个 3-token 请求：预算 6 每次只放 2 个，且每次 Prefill 后强制一步 Decode
+    # 1. 同时到达的 6 个 3-token 请求：预算 6 每次只放 2 个，且每次 Prefill 后强制一步
+    #    Decode
     burst = run_token_budget(
         model, make_requests(make_prompts([3] * 6), 4), 4, 6, stop_on_eos=False
     )
@@ -505,7 +509,8 @@ def test_token_budget_event_trajectories(model):
         (SchedulePhase.DECODE, (), (4, 5), 2),
     ]
 
-    # 2. 混合长度：[4, 9] 计 2 × 9 = 18 > 10，只入场队头；请求 4 在 Prefill 当步结束（RunningQueue 仍非空）
+    # 2. 混合长度：[4, 9] 计 2 × 9 = 18 > 10，只入场队头；请求 4 在 Prefill 当步结束
+    #    （RunningQueue 仍非空）
     lengths, budgets, arrivals, capacity = CASES["mixed_budgets"]
     mixed = run_token_budget(
         model,
@@ -532,7 +537,8 @@ def test_token_budget_event_trajectories(model):
 
 
 def test_token_budget_padding_efficiency_uses_scheduled_tokens(model):
-    """summarize_schedule 的 padded prompt token 数来自 PREFILL 事件的 num_scheduled_tokens。"""
+    """summarize_schedule 的 padded prompt token 数来自 PREFILL 事件的
+    num_scheduled_tokens。"""
     lengths, budgets, arrivals, capacity = CASES["mixed_budgets"]
     requests = make_requests(make_prompts(lengths), budgets, arrivals)
     prefill_first = RUNNERS[BatchingMethod.CONTINUOUS](

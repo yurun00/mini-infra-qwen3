@@ -1,8 +1,10 @@
 """CUDA Graph Runner 级双路同步步进比对器（PairwisePagedRunner）。
 
 供 compare_cuda_graph.py（真实权重 CLI 验证）与 tests/gpu/parity/test_cuda_graph_parity.py
-（tiny 模型全场景回归）共用：共享同一份 KVCacheManager 块分配，同步驱动关闭 / 开启 cuda-graph 的
-两个 PagedRunner，收集每步 Decode Logits 误差，并在终态直接整池比对双侧 physical block pool
+（tiny 模型全场景回归）共用：共享同一份 KVCacheManager 块分配，同步驱动关闭 / 开启
+cuda-graph 的
+两个 PagedRunner，收集每步 Decode Logits 误差，并在终态直接整池比对双侧 physical block
+pool
 （排除 padded decode 伪序列独占的 null block slot 0）与未使用 batch slot 隔离性。
 """
 
@@ -22,7 +24,8 @@ class KVAndIsolationReport(NamedTuple):
 
     max_kv_error:     逐元素最大绝对误差 |ref - cand|；
     max_kv_rel_error: 按参考幅值下界 1.0 归一化的最大误差 |ref - cand| / max(|ref|, 1.0)
-                      （|ref| <= 1 退化为绝对误差，高幅值 K/V 按相对误差判定，避免深层大权重 k_norm 放大
+                      （|ref| <= 1 退化为绝对误差，高幅值 K/V 按相对误差判定，避免深层大权
+                      重 k_norm 放大
                       M=3 vs M=4 float32 GEMM 累加微差导致误报）。
     """
 
@@ -35,7 +38,8 @@ class KVAndIsolationReport(NamedTuple):
 
 
 class PairwisePagedRunner:
-    """共享 KVCacheManager 块分配的双 PagedRunner（关闭 vs 开启 cuda-graph）同步步进比对器。"""
+    """共享 KVCacheManager 块分配的双 PagedRunner（关闭 vs 开启 cuda-graph）同步步进比对
+    器。"""
 
     def __init__(
         self,
@@ -92,7 +96,8 @@ class PairwisePagedRunner:
     def decode(
         self, batch_slots: Sequence[int], *, retired_batch_slots: Sequence[int] = ()
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """执行纯 Decode 步（可同时回收已退场 batch slot），返回 (baseline_logits, graph_logits)。"""
+        """执行纯 Decode 步（可同时回收已退场 batch slot），返回 (baseline_logits,
+        graph_logits)。"""
         return self.step(
             decode_batch_slots=batch_slots, retired_batch_slots=retired_batch_slots
         )
@@ -104,7 +109,8 @@ class PairwisePagedRunner:
         decode_batch_slots: Sequence[int] = (),
         retired_batch_slots: Sequence[int] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """执行单步（Decode 在前、Prefill 在后），以 baseline Token 做 teacher forcing 并返回双侧 Logits。"""
+        """执行单步（Decode 在前、Prefill 在后），以 baseline Token 做 teacher forcing 并
+        返回双侧 Logits。"""
         for batch_slot_idx in retired_batch_slots:
             self.manager.free(batch_slot_idx)
             del self.history_by_batch_slot[batch_slot_idx]
@@ -180,10 +186,13 @@ class PairwisePagedRunner:
         )
 
     def check_kv_and_isolation(self) -> KVAndIsolationReport:
-        """直接整池比对双侧 physical block pool（排除 padded decode 伪序列独占的 slot 0）。
+        """直接整池比对双侧 physical block pool（排除 padded decode 伪序列独占的 slot
+        0）。
 
-        因双侧共享同一 KVCacheManager 且输入完全同构，展平后 [1:] 同时覆盖活跃 Prompt/Decode、
-        退场复用块尾部、未分配块、活跃末块未写尾部及 null block 其余偏移（1..block_size-1）。
+        因双侧共享同一 KVCacheManager 且输入完全同构，展平后 [1:] 同时覆盖活跃
+        Prompt/Decode、
+        退场复用块尾部、未分配块、活跃末块未写尾部及 null block 其余偏移
+        （1..block_size-1）。
         """
         baseline_pools = self.baseline_runner._require_block_cache().kv_pools
         graph_pools = self.graph_runner._require_block_cache().kv_pools
@@ -193,14 +202,16 @@ class PairwisePagedRunner:
         is_pool_isolated = True
         for ref_layer, cand_layer in zip(baseline_pools, graph_pools):
             for ref_pool, cand_pool in zip(ref_layer, cand_layer):
-                # 整池含 slot 0 均须有限，防止 padded decode 伪序列向 null block 写入 NaN/Inf。
+                # 整池含 slot 0 均须有限，防止 padded decode 伪序列向 null block 写入
+                # NaN/Inf。
                 if not bool(torch.isfinite(cand_pool).all().item()):
                     is_kv_finite = False
                 num_kv_heads, head_dim = ref_pool.shape[2], ref_pool.shape[3]
                 # [num_blocks * block_size - 1, H_kv, D]：跳过 slot 0（block 0, offset 0）
                 ref_slots = ref_pool.view(-1, num_kv_heads, head_dim)[1:]
                 cand_slots = cand_pool.view(-1, num_kv_heads, head_dim)[1:]
-                # baseline 未写过的空白物理 slot 在 graph 侧也必须严格保持全零（低精度下同样硬校验）。
+                # baseline 未写过的空白物理 slot 在 graph 侧也必须严格保持全零（低精度下同
+                # 样硬校验）。
                 unwritten_slots = ~ref_slots.any(dim=(1, 2))
                 if bool(cand_slots[unwritten_slots].any().item()):
                     is_pool_isolated = False

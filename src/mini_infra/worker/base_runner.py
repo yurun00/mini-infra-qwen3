@@ -1,7 +1,9 @@
 """基础模型执行器（BaseModelRunner）：持有底层模型与硬件配置。
 
-只认裸张量与底层硬件配置（device / dtype / pad_token_id），对请求队列、生命周期与高阶批处理场景完全无感知。
-单步执行由各专职 Runner 在调用点显式组合：`with StepTimer(...)` 圈定计时区间，区间内直接调模型前向，
+只认裸张量与底层硬件配置（device / dtype / pad_token_id），对请求队列、生命周期与高阶批处
+理场景完全无感知。
+单步执行由各专职 Runner 在调用点显式组合：`with StepTimer(...)` 圈定计时区间，区间内直接调
+模型前向，
 再用 `greedy_sample(logits)` 采样。
 """
 
@@ -16,9 +18,11 @@ BackendT = TypeVar("BackendT")
 
 
 class BaseModelRunner(abc.ABC, Generic[BackendT]):
-    """基础模型执行器：持有底层模型、硬件配置与无状态 attention backend，不承载请求批次状态。
+    """基础模型执行器：持有底层模型、硬件配置与无状态 attention backend，不承载请求批次状
+    态。
 
-    构造时统一接收 attention_backend，经子类覆写的 _resolve_attn_backend 静态解析为具体实例。
+    构造时统一接收 attention_backend，经子类覆写的 _resolve_attn_backend 静态解析为具体实
+    例。
     """
 
     def __init__(
@@ -36,7 +40,8 @@ class BaseModelRunner(abc.ABC, Generic[BackendT]):
 
     @abc.abstractmethod
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> BackendT:
-        """按子类的 KV 存储形态将 AttentionBackendKind 解析为具体 attention backend 实例。"""
+        """按子类的 KV 存储形态将 AttentionBackendKind 解析为具体 attention backend
+        实例。"""
 
 
 __all__ = [

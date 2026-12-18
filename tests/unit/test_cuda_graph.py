@@ -1,4 +1,5 @@
-"""Decode CUDA Graph 的 CPU 侧单元测试：cudagraph batch size 分桶、InputBatch padded decode 布局与入口守卫。
+"""Decode CUDA Graph 的 CPU 侧单元测试：cudagraph batch size 分桶、InputBatch padded
+decode 布局与入口守卫。
 
 CUDA Graph 录制 / 重放本身需要 GPU，见 tests/gpu/parity/test_cuda_graph_parity.py。
 """
@@ -62,7 +63,8 @@ def _make_batch(cudagraph_batch_sizes: tuple[int, ...] = (1, 2, 4)) -> InputBatc
 
 
 def _backbone_static_ptrs(step_in) -> tuple[int, ...]:
-    """返回骨干 CUDA Graph 绑定的 6 个静态输入张量基址（不含图外消费的 logits_indices）。"""
+    """返回骨干 CUDA Graph 绑定的 6 个静态输入张量基址（不含图外消费的
+    logits_indices）。"""
     meta = step_in.raw_attn_metadata
     return (
         step_in.input_ids.data_ptr(),
@@ -96,7 +98,8 @@ def test_compute_cudagraph_batch_sizes_rejects_non_positive():
 
 
 def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
-    """3 条 Decode 补齐至 4：伪序列只写 null block slot 0，context_len=1，block table 满宽；
+    """3 条 Decode 补齐至 4：伪序列只写 null block slot 0，context_len=1，block table 满
+    宽；
     与 prepare_dummy_decode(4) 同形、同 stride、同基址（录制 / 重放地址一致）。"""
     batch = _make_batch()
     batch.prepare_step(
@@ -161,7 +164,8 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
 
 
 def test_non_uniform_decode_steps_keep_compact_eager_layout():
-    """混批 / 超出最大 cudagraph batch size / 未启用分桶时回落 eager；单 Token 部分采样仍可走骨干图。"""
+    """混批 / 超出最大 cudagraph batch size / 未启用分桶时回落 eager；单 Token 部分采样仍
+    可走骨干图。"""
     batch = _make_batch(cudagraph_batch_sizes=(1, 2))
     batch.prepare_step(
         [SeqInput(0, [1, 2], start_pos=0), SeqInput(1, [3], start_pos=0)],
@@ -232,7 +236,8 @@ def test_weak_ref_tensor_rejects_cpu_tensor():
 
 
 def test_input_batch_static_buffer_bytes_counts_backing_buffers_without_views():
-    """static_buffer_bytes 只计入底层 3 个独立静态缓冲（meta_arena / slot_block_tables / block_tables），
+    """static_buffer_bytes 只计入底层 3 个独立静态缓冲（meta_arena / slot_block_tables /
+    block_tables），
     不重复统计共享切片视图。"""
     max_num_reqs, max_num_tokens, max_blocks_per_req = 4, 32, 5
     batch = _make_batch()
@@ -374,9 +379,12 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     """在纯 CPU 下模拟 CUDA Graph 录制与显存统计，验证：
-    1. capture_model 先对全部 cudagraph batch size 降序 warmup，再统一起止计量 capture_ms / 显存增量；
-    2. EngineCore 在录制完成后打 01b_paged_cudagraph_captured 快照并将画像透传至 ScheduleResult；
-    3. SchedulerCaseResult.from_runs / to_record_dict / SchedulerCaseRecord 端到端往返无损；
+    1. capture_model 先对全部 cudagraph batch size 降序 warmup，再统一起止计量 capture_ms
+       / 显存增量；
+    2. EngineCore 在录制完成后打 01b_paged_cudagraph_captured 快照并将画像透传至
+       ScheduleResult；
+    3. SchedulerCaseResult.from_runs / to_record_dict / SchedulerCaseRecord 端到端往返无
+       损；
     4. CLI print_result 正确打印录制耗时与显存增量摘要。
     """
     call_log: list[tuple[str, int]] = []
@@ -554,7 +562,8 @@ def test_select_padded_decode_batch_sizes(
 
 
 def _enable_cpu_fake_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
-    """在 CPU 单测中放行 PagedRunner(is_cudagraph_enabled=True) 并以直接调用替身替代真实 CUDA Graph。"""
+    """在 CPU 单测中放行 PagedRunner(is_cudagraph_enabled=True) 并以直接调用替身替代真实
+    CUDA Graph。"""
     import mini_infra.worker.paged_runner as paged_runner_mod
 
     class _FakeCudaGraphWrapper:
@@ -598,7 +607,8 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
     diverse_model: torch.nn.Module,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 部分采样与全不采样步均重放图并精确匹配 eager。"""
+    """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 部分采样与全不采样步均重放图并
+    精确匹配 eager。"""
     _enable_cpu_fake_cudagraph(monkeypatch)
     eager_runner = PagedRunner(diverse_model, block_size=4, is_cudagraph_enabled=False)
     graph_runner = PagedRunner(diverse_model, block_size=4, is_cudagraph_enabled=True)
@@ -617,7 +627,8 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
         eager_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
         graph_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
 
-        # 3 -> 4 padded decode，但仅 slot 0 与 slot 2 采样（slot 1 为不采样单 Token chunk）
+        # 3 -> 4 padded decode，但仅 slot 0 与 slot 2 采样（slot 1 为不采样单 Token
+        # chunk）
         partial_inputs = [
             SeqInput(0, [10], start_pos=3, num_sampled_tokens=1),
             SeqInput(1, [11], start_pos=2, num_sampled_tokens=0),
@@ -651,9 +662,11 @@ def test_pairwise_runner_check_kv_and_isolation(
     diverse_model: torch.nn.Module,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """通过公开入口 PairwisePagedRunner.check_kv_and_isolation 验证 KV 误差与隔离校验不漏报、不误报。"""
+    """通过公开入口 PairwisePagedRunner.check_kv_and_isolation 验证 KV 误差与隔离校验不漏
+    报、不误报。"""
     _enable_cpu_fake_cudagraph(monkeypatch)
-    # block_size=4, num_blocks=6 (block 0 为 null block，空闲队 [1..5])；max_num_reqs=4 触发 3 -> 4 padded decode。
+    # block_size=4, num_blocks=6 (block 0 为 null block，空闲队 [1..5])；max_num_reqs=4 触
+    # 发 3 -> 4 padded decode。
     pairwise_runner = PairwisePagedRunner(
         diverse_model,
         block_size=4,
@@ -665,7 +678,8 @@ def test_pairwise_runner_check_kv_and_isolation(
     )
     pairwise_runner.capture()
     # Prefill 分配块 [1, 2, 3]，2 步 Decode 后：
-    # - slot 0: prompt 3 + decode 2 -> written_len=5，块 [1, 4]（末块 4 尾部 offset 1..3 未写）
+    # - slot 0: prompt 3 + decode 2 -> written_len=5，块 [1, 4]（末块 4 尾部 offset 1..3
+    #   未写）
     # - slot 1: prompt 1 + decode 2 -> written_len=3，块 [2]（末块 2 尾部 offset 3 未写）
     # - slot 2: prompt 2 + decode 2 -> written_len=4，块 [3]（写满）
     # - block 5 未分配（哨兵块）；slot 3 从未使用；block 0 offset 0 已被 3 -> 4 伪序列写入
@@ -685,7 +699,8 @@ def test_pairwise_runner_check_kv_and_isolation(
     slot_0_blocks = pairwise_runner.manager.block_table(0)  # (1, 4)
     sentinel_block_id = 5
 
-    # 1. 整池比对覆盖所有物理 slot（Prompt 区与 Decode 区扰动、以及 slot 0 的 NaN 均能捕获；slot 0 有限值放行）
+    # 1. 整池比对覆盖所有物理 slot（Prompt 区与 Decode 区扰动、以及 slot 0 的 NaN 均能捕
+    #    获；slot 0 有限值放行）
     orig_prompt_val = graph_pools[0][0][slot_0_blocks[0], 0, 0, 0].item()
     graph_pools[0][0][slot_0_blocks[0], 0, 0, 0] = orig_prompt_val + 0.5
     assert pairwise_runner.check_kv_and_isolation().max_kv_error == pytest.approx(
@@ -710,7 +725,8 @@ def test_pairwise_runner_check_kv_and_isolation(
     assert not pairwise_runner.check_kv_and_isolation().is_kv_finite
     graph_pools[0][0][0, 0, 0, 0] = orig_pad_val
 
-    # 2. 空白物理 slot 隔离：未分配哨兵块 / 活跃末块未写尾部 / null block 非 0 偏移越界写脏均判 False
+    # 2. 空白物理 slot 隔离：未分配哨兵块 / 活跃末块未写尾部 / null block 非 0 偏移越界写
+    #    脏均判 False
     for coords in (
         (0, 0, sentinel_block_id, 0),
         (1, 1, slot_0_blocks[-1], 2),
@@ -761,7 +777,8 @@ def test_parity_case_pass_predicates():
     )
     assert decode_ok.is_passed("float32", 1e-4)
     assert decode_ok.is_passed("bfloat16", 1e-4)
-    # 高幅值 Key 下纯绝对误差略超 1e-4 但归一化相对误差 <= 1e-4 应通过；归一化相对误差超标应拒绝
+    # 高幅值 Key 下纯绝对误差略超 1e-4 但归一化相对误差 <= 1e-4 应通过；归一化相对误差超标
+    # 应拒绝
     high_mag_ok = DecodeParityCase(
         **{
             **decode_ok.__dict__,
@@ -770,7 +787,8 @@ def test_parity_case_pass_predicates():
         }
     )
     assert high_mag_ok.is_passed("float32", 1e-4)
-    # float32 拒绝 KV 归一化误差超标；bfloat16 容忍数值误差但仍拒绝非有限、padding row 泄漏或隔离破坏
+    # float32 拒绝 KV 归一化误差超标；bfloat16 容忍数值误差但仍拒绝非有限、padding row 泄
+    # 漏或隔离破坏
     kv_drift = DecodeParityCase(
         **{
             **decode_ok.__dict__,
@@ -807,7 +825,8 @@ def test_run_compare_cuda_graph_end_to_end_on_cpu(
     diverse_model: torch.nn.Module,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """在纯 CPU 下端到端驱动 run_compare_cuda_graph（覆盖 PairwisePagedRunner 3 -> 4 + ragged-batch 调度集成）。"""
+    """在纯 CPU 下端到端驱动 run_compare_cuda_graph（覆盖 PairwisePagedRunner 3 -> 4 +
+    ragged-batch 调度集成）。"""
     _enable_cpu_fake_cudagraph(monkeypatch)
 
     sequences = [

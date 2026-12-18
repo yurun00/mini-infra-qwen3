@@ -579,7 +579,8 @@ def test_parse_args_scheduler_case_batching_policy():
 
 
 def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
-    """验证 handle_case 透传 TokenBudgetConfig，并在记录中写出 engine_config 后缀与步数类指标。"""
+    """验证 handle_case 透传 TokenBudgetConfig，并在记录中写出 engine_config 后缀与步数类
+    指标。"""
     import json
 
     import pytest
@@ -676,7 +677,8 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
 
 
 def test_run_scheduler_token_budget_suite_on_cpu(tmp_path):
-    """验证 scheduler_spec 扫描轴端到端：展开、执行、对比与 Record 校验（含 CaseKeyRecord 新字段）。"""
+    """验证 scheduler_spec 扫描轴端到端：展开、执行、对比与 Record 校验（含 CaseKeyRecord
+    新字段）。"""
     from mini_infra.bench.comparison import compute_comparisons
     from mini_infra.bench.result import validate_benchmark_record
 

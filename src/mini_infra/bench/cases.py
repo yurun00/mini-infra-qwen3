@@ -1,6 +1,8 @@
-"""评测用例层（case）类型：用例身份键、对比规范与 Scheduler 最小单用例配置（纯 CPU，无 PyTorch 依赖）。
+"""评测用例层（case）类型：用例身份键、对比规范与 Scheduler 最小单用例配置（纯 CPU，无
+PyTorch 依赖）。
 
-YAML suite 声明（bench.spec）与 Scheduler 执行层共同依赖本模块，故置于 bench 包顶层以避免包级循环 import。
+YAML suite 声明（bench.spec）与 Scheduler 执行层共同依赖本模块，故置于 bench 包顶层以避免
+包级循环 import。
 """
 
 from __future__ import annotations
@@ -95,10 +97,13 @@ class CaseDimension(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class CaseKey:
-    """用例全局唯一身份键：聚合 workload_id、caching_method、batching_method、max_running_requests 等全展平维度。
+    """用例全局唯一身份键：聚合 workload_id、caching_method、batching_method、
+    max_running_requests 等全展平维度。
 
-    嵌套配置按 kind + 专属字段展平（caching_method + block_size / num_blocks / prefix_caching、batching_policy + token_budget）；
-    新增维度取默认值时不进入 canonical_id / to_dict / 缩写名，保证既有用例身份与历史记录不变。
+    嵌套配置按 kind + 专属字段展平（caching_method + block_size / num_blocks /
+    prefix_caching、batching_policy + token_budget）；
+    新增维度取默认值时不进入 canonical_id / to_dict / 缩写名，保证既有用例身份与历史记录不
+    变。
 
     符合现代推理评测规范：
     1. 不可变哈希（frozen=True）且纯标量正交存储
@@ -158,7 +163,8 @@ class CaseKey:
         return tuple(self.value(d) for d in dims)
 
     def as_dimension_map(self) -> dict[CaseDimension, CaseDimensionValue]:
-        """导出完整的正交特征标签映射（类似于指标系统的 Label-Set）。专供测试使用（Test-only）。"""
+        """导出完整的正交特征标签映射（类似于指标系统的 Label-Set）。专供测试使用
+        （Test-only）。"""
         return {dim: self.value(dim) for dim in CaseDimension}
 
     @property
@@ -193,15 +199,18 @@ class CaseKey:
 
     @property
     def abbreviated_workload_id(self) -> str:
-        """提取 workload_id 各词前 3 个字符缩写，保留 '_' 分隔符（如 long_short_stress -> lon_sho_str）。"""
+        """提取 workload_id 各词前 3 个字符缩写，保留 '_' 分隔符（如 long_short_stress ->
+        lon_sho_str）。"""
         parts = [p for p in self.workload_id.replace("-", "_").split("_") if p]
         return "_".join(p if p.isdigit() else p[:3] for p in parts)
 
     @property
     def abbreviated_engine_config(self) -> str:
-        """提取策略名各维度各词首字母缩写，保留 '+' 分隔符（如 dense-kv-cache+continuous-batching -> dkc+cb）。
+        """提取策略名各维度各词首字母缩写，保留 '+' 分隔符（如
+        dense-kv-cache+continuous-batching -> dkc+cb）。
 
-        非默认组批策略追加在末尾（如 paged-kv-cache+continuous-batching+token-budget -> pkc+cb+tb）；
+        非默认组批策略追加在末尾（如 paged-kv-cache+continuous-batching+token-budget ->
+        pkc+cb+tb）；
         开启 prefix caching 时紧随缓存类型（如 pkc+pc+cb+cp）。
         """
         cache_label = "no-cache" if self.caching_method == "none" else self.caching_method
@@ -225,7 +234,8 @@ class CaseKey:
     def abbreviated_display_name(self) -> str:
         """提取用例键的缩写显示名。
 
-        如 [vol] | dkc+cb | mrr=16、[lss] | pkc+cb | mrr=16 | blk-sz=16 或 [pre_bur] | pkc+cb+tb | mrr=8 | budget=512。
+        如 [vol] | dkc+cb | mrr=16、[lss] | pkc+cb | mrr=16 | blk-sz=16 或 [pre_bur] |
+        pkc+cb+tb | mrr=8 | budget=512。
         """
         parts = [
             f"[{self.abbreviated_workload_id}]",
@@ -376,7 +386,8 @@ class WorkloadProfile:
         _check_workload_groups(self.groups, self.num_total_requests)
 
     def to_payload(self, vocab_size: int) -> tuple[Request, ...]:
-        """把数值画像按需装配为具体合成 Token 序列的 Request 载荷元组（即用即弃，函数局部变量）。"""
+        """把数值画像按需装配为具体合成 Token 序列的 Request 载荷元组（即用即弃，函数局部
+        变量）。"""
         from mini_infra.bench.synthetic import make_sequences
 
         return tuple(
@@ -391,7 +402,8 @@ class WorkloadProfile:
     def from_requests(
         cls, workload_id: str, requests: Sequence[Request]
     ) -> WorkloadProfile:
-        """从已有的 Request 序列反向提取 WorkloadProfile 数值画像。专供测试使用（Test-only）。"""
+        """从已有的 Request 序列反向提取 WorkloadProfile 数值画像。专供测试使用
+        （Test-only）。"""
         return cls(
             workload_id=workload_id,
             num_total_requests=len(requests),
@@ -403,7 +415,8 @@ class WorkloadProfile:
 
 @dataclass(frozen=True)
 class BenchmarkCase:
-    """全仓统一的评测最小单用例执行实体：包含输入负载与系统执行维度（纯 CPU，解耦具体词表与 Tensor）。"""
+    """全仓统一的评测最小单用例执行实体：包含输入负载与系统执行维度（纯 CPU，解耦具体词表
+    与 Tensor）。"""
 
     profile: WorkloadProfile
     batching_method: BatchingMethod = BatchingMethod.NONE

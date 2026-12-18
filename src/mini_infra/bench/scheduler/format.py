@@ -6,7 +6,8 @@ from mini_infra.bench.scheduler.results import SchedulerCaseResult
 
 
 def _abbreviate_suite_name(name: str) -> str:
-    """提取 suite name 各词前 3 个字符缩写，保留 '-' 分隔符（如 dense-vs-paged-throughput -> den-vs-pag-thr）。"""
+    """提取 suite name 各词前 3 个字符缩写，保留 '-' 分隔符（如 dense-vs-paged-throughput
+    -> den-vs-pag-thr）。"""
     if not name:
         return ""
     parts = [p for p in name.replace("_", "-").split("-") if p]

@@ -1,4 +1,5 @@
-"""单元测试：验证 bench/lockstep/results.py 中 LockstepCaseResult 强类型领域模型与功能。"""
+"""单元测试：验证 bench/lockstep/results.py 中 LockstepCaseResult 强类型领域模型与
+功能。"""
 
 from dataclasses import FrozenInstanceError
 

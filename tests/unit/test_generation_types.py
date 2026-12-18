@@ -3,8 +3,10 @@
 验证：
 1. 全面属性化（Dot-attribute Access）与不可变数据类（frozen dataclass）
 2. 彻底消除方括号字典访问与 __getattr__ 穿透
-3. 对称结果与指标分层（GenerationResult / LockstepResult / ScheduleResult, ExecutionMetrics / LockstepMetrics）
-4. 计算逻辑与容器分离纯函数（build_memory_profile, compute_execution_metrics, compute_lockstep_metrics 等）
+3. 对称结果与指标分层（GenerationResult / LockstepResult / ScheduleResult,
+   ExecutionMetrics / LockstepMetrics）
+4. 计算逻辑与容器分离纯函数（build_memory_profile, compute_execution_metrics,
+   compute_lockstep_metrics 等）
 """
 
 from dataclasses import FrozenInstanceError, is_dataclass
@@ -407,7 +409,8 @@ def test_merge_serial_generation_results():
 
 
 def test_merge_serial_generation_results_with_options():
-    """验证 merge_serial_generation_results 空序列校验及三域 SerialMergeOptions 合并正确性。"""
+    """验证 merge_serial_generation_results 空序列校验及三域 SerialMergeOptions 合并正确
+    性。"""
     with pytest.raises(ValueError, match="results 不能为空"):
         merge_serial_generation_results([])
 
@@ -501,7 +504,8 @@ def test_merge_serial_generation_results_with_options():
     assert merged_domains.memory.peak_allocated_mb == 150.0  # min(150, 180)
     assert merged_domains.memory.kv_cache.peak_live_kv_cache_mb == 10.0  # min(10, 20)
 
-    # 2. 字段级精确覆盖：metrics="sum", lockstep_metrics="max", 但 ttft_ms="min", peak_allocated_mb="mean"
+    # 2. 字段级精确覆盖：metrics="sum", lockstep_metrics="max", 但 ttft_ms="min",
+    #    peak_allocated_mb="mean"
     opt_field = SerialMergeOptions(
         metrics="sum",
         lockstep_metrics="max",
@@ -535,7 +539,8 @@ def test_merge_serial_generation_results_with_options():
 
 
 def test_padded_output_tokens_method():
-    """验证 padded_output_tokens 方法在单请求、多请求、默认及自定义 pad_token_id 场景下的正确性。"""
+    """验证 padded_output_tokens 方法在单请求、多请求、默认及自定义 pad_token_id 场景下的
+    正确性。"""
     # 1. 变长 sequences
     seqs = [
         SequenceOutput(
@@ -621,7 +626,8 @@ def test_padded_output_tokens_method():
 
 
 def test_generation_result_prompt_throughput_properties():
-    """验证 compute_execution_metrics 的 effective_prompt_tok_s 与 padded_prompt_tok_s 计算。"""
+    """验证 compute_execution_metrics 的 effective_prompt_tok_s 与 padded_prompt_tok_s 计
+    算。"""
     metrics = compute_execution_metrics(
         e2e_wall_ms=100.0,
         e2e_model_ms=60.0,
@@ -723,7 +729,8 @@ def test_generation_trace_enforces_cpu_tensors():
 
 
 def test_generate_captures_first_token_logits_across_all_modes(diverse_model):
-    """验证 GenerationOptions.logits_capture 在串行、Lockstep 与 Scheduler 路径下统一生效。"""
+    """验证 GenerationOptions.logits_capture 在串行、Lockstep 与 Scheduler 路径下统一生
+    效。"""
     from mini_infra import BatchingMethod, EngineConfig, GenerationOptions, generate
     from mini_infra.core import (
         ChunkedPrefillConfig,

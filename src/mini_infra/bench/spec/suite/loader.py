@@ -41,7 +41,8 @@ def load_suite_spec(
 ) -> LoadedSuiteSpec:
     """加载、校验并展开一份 suite YAML；非法负载在加载期暴露。
 
-    overrides（点分路径 → 值）作用于 extends 合并后的原始声明，`spec_sha256` 基于覆盖后的声明计算。
+    overrides（点分路径 → 值）作用于 extends 合并后的原始声明，`spec_sha256` 基于覆盖后的
+    声明计算。
     """
     raw = load_raw_spec(path)
     if overrides:
@@ -62,7 +63,8 @@ def load_suite_spec(
 def discover_suite_specs(
     engine: SuiteEngine, specs_dir: Path | None = None
 ) -> dict[str, Path]:
-    """发现 `<specs_dir>/<engine>/*.yaml`（不递归，因此 `_bases/` 中的继承基底不会被当作可运行 suite）。"""
+    """发现 `<specs_dir>/<engine>/*.yaml`（不递归，因此 `_bases/` 中的继承基底不会被当作可
+    运行 suite）。"""
     root = (specs_dir if specs_dir is not None else SPECS_DIR) / engine
     return {path.stem: path for path in sorted(root.glob("*.yaml"))}
 

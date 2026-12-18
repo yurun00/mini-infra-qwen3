@@ -1,9 +1,12 @@
-"""Release 标准负载的 YAML 声明（`benchmarks/specs/release/<engine>.yaml`）：三档确定性伪随机负载。
+"""Release 标准负载的 YAML 声明（`benchmarks/specs/release/<engine>.yaml`）：三档确定性伪
+随机负载。
 
 与 suite 不同，release 负载不通过 sweep 扫描，只声明：
-    default_seed / system / execution（warmup、repeats）/ scales（每档的 workload 与 seed_salt）/ checks
+    default_seed / system / execution（warmup、repeats）/ scales（每档的 workload 与
+    seed_salt）/ checks
 
-每档的随机分布共用 `random.Random(seed * 1000 + seed_salt)`（见 WorkloadSpec），`--seed` 只覆盖 seed。
+每档的随机分布共用 `random.Random(seed * 1000 + seed_salt)`（见 WorkloadSpec），`--seed`
+只覆盖 seed。
 """
 
 from typing import Annotated, Any, Literal
@@ -114,8 +117,10 @@ class ReleaseSpec(_Strict):
 def release_json_schema() -> dict[str, Any]:
     """导出供 IDE 补全用的 release 声明 JSON Schema（描述 YAML 文件形状）。
 
-    与内部模型的差异：允许 `extends`；`required` 置空（可由 extends 继承）；`scales` 展开为 small / medium / large
-    三个显式属性；每档 `workload` 含 ${var} 之外的随机分布等，只约束外形（单组字段含义见 `$defs.GroupSpec`，仅作参考）。
+    与内部模型的差异：允许 `extends`；`required` 置空（可由 extends 继承）；`scales` 展开
+    为 small / medium / large
+    三个显式属性；每档 `workload` 含 ${var} 之外的随机分布等，只约束外形（单组字段含义见
+    `$defs.GroupSpec`，仅作参考）。
     """
     schema = ReleaseSpec.model_json_schema()
     schema["title"] = "mini-infra release workload"

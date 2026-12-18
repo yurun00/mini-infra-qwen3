@@ -1,4 +1,5 @@
-"""bench.scheduler.suites（YAML 声明 → BenchmarkSuite → BenchmarkCase）与用例层类型的单元测试（CPU 可运行）。"""
+"""bench.scheduler.suites（YAML 声明 → BenchmarkSuite → BenchmarkCase）与用例层类型的单元
+测试（CPU 可运行）。"""
 
 import json
 
@@ -674,7 +675,8 @@ def test_chunked_prefill_builtin_suites_and_negative_controls():
 
 
 def test_chunked_prefill_suite_end_to_end_cpu(tmp_path, diverse_model):
-    """CPU 端到端运行 token-budget vs chunked-prefill 迷你套件，验证指标对比与记录落盘校验。"""
+    """CPU 端到端运行 token-budget vs chunked-prefill 迷你套件，验证指标对比与记录落盘校
+    验。"""
     from types import SimpleNamespace
 
     import torch
@@ -799,7 +801,8 @@ def test_prefix_caching_builtin_suite():
 
 
 def test_prefix_caching_suite_end_to_end_cpu(tmp_path, diverse_model):
-    """CPU 端到端运行具名 groups（cold / warm）共享前缀迷你套件，验证 group_metrics 聚合与记录落盘校验。"""
+    """CPU 端到端运行具名 groups（cold / warm）共享前缀迷你套件，验证 group_metrics 聚合与
+    记录落盘校验。"""
     from types import SimpleNamespace
 
     import pydantic
@@ -865,7 +868,8 @@ comparison:
         vocab_size=diverse_model.config.vocab_size,
     )
     disabled_res, enabled_res = results
-    # 3 × 18 Prompt Token；开启后 2 个 warm 请求各命中 16 Token（(18 - 1) // 4 = 4 个满块）
+    # 3 × 18 Prompt Token；开启后 2 个 warm 请求各命中 16 Token（(18 - 1) // 4 = 4 个满
+    # 块）
     assert disabled_res.schedule_metrics.num_computed_prompt_tokens.median == 54.0
     assert enabled_res.schedule_metrics.num_computed_prompt_tokens.median == 22.0
     assert enabled_res.group_metrics["cold"].num_computed_prompt_tokens.median == 18.0
@@ -918,7 +922,8 @@ comparison:
 
 
 def test_flash_attention_builtin_suite():
-    """验证 eager vs flash Chunked Prefill 端到端套件展开、用例身份键、奇偶交替排期与对比指标。"""
+    """验证 eager vs flash Chunked Prefill 端到端套件展开、用例身份键、奇偶交替排期与对比
+    指标。"""
     from mini_infra.bench.scheduler.plan import RunPhase, build_scheduler_run_plan
 
     suite = get_benchmark_suite("scheduler", "eager-vs-flash-chunked-prefill")
@@ -1093,7 +1098,8 @@ def test_ragged_batch_builtin_suite():
 
 
 def test_cuda_graph_decode_scaling_builtin_suite():
-    """验证 eager-vs-cuda-graph-decode-scaling 套件展开、CaseKey 序列化、奇偶交替排期与对比指标。"""
+    """验证 eager-vs-cuda-graph-decode-scaling 套件展开、CaseKey 序列化、奇偶交替排期与对
+    比指标。"""
     from mini_infra.bench.scheduler.plan import RunPhase, build_scheduler_run_plan
 
     suite = get_benchmark_suite("scheduler", "eager-vs-cuda-graph-decode-scaling")
@@ -1159,7 +1165,8 @@ def test_cuda_graph_decode_scaling_builtin_suite():
 
 
 def test_cuda_graph_serving_builtin_suite():
-    """验证 eager-vs-cuda-graph-serving 套件展开（prefill-first × ragged-batch × cuda_graph）与分组对比。"""
+    """验证 eager-vs-cuda-graph-serving 套件展开（prefill-first × ragged-batch ×
+    cuda_graph）与分组对比。"""
     from mini_infra.bench.scheduler.plan import build_scheduler_run_plan
 
     suite = get_benchmark_suite("scheduler", "eager-vs-cuda-graph-serving")

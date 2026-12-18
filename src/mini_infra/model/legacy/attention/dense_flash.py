@@ -1,6 +1,8 @@
-"""历史对照：Dense Flash attention backend（Triton 手写稠密 FlashAttention 前向 Kernel，inference-only）。
+"""历史对照：Dense Flash attention backend（Triton 手写稠密 FlashAttention 前向 Kernel，
+inference-only）。
 
-每个 program 负责一个 (batch, query head, BLOCK_M 个 Query 行) Tile，按 BLOCK_N 分块流式读取 K/V，
+每个 program 负责一个 (batch, query head, BLOCK_M 个 Query 行) Tile，按 BLOCK_N 分块流式读
+取 K/V，
 以 Online Softmax 维护每行的最大值 m、归一化和 l 与输出累加 acc（全部 float32）：
 
     m_new = max(m, rowmax(S_tile))
@@ -10,8 +12,10 @@
     acc   = alpha * acc + P @ V_tile
     O     = acc / l
 
-完整 Score / Probability 矩阵从不写入 GPU 全局显存：计算量仍为二次方，降低的是中间显存规模与全局显存读写量。
-直接寻址 physical block pool 的现代主干扁平变长 Kernel 见 mini_infra.model.attention.flash。
+完整 Score / Probability 矩阵从不写入 GPU 全局显存：计算量仍为二次方，降低的是中间显存规模
+与全局显存读写量。
+直接寻址 physical block pool 的现代主干扁平变长 Kernel 见
+mini_infra.model.attention.flash。
 """
 
 import math
@@ -86,10 +90,12 @@ if triton is not None:
 
         query_offsets = query_block_idx * BLOCK_M + tl.arange(0, BLOCK_M)
         dim_offsets = tl.arange(0, HEAD_DIM)
-        # is_query_in_bounds: [BLOCK_M], bool (int1)；标记本 Tile 内未超出 query_len 尾边界的行。
+        # is_query_in_bounds: [BLOCK_M], bool (int1)；标记本 Tile 内未超出 query_len 尾边
+        # 界的行。
         is_query_in_bounds = query_offsets < query_len
 
-        # query_tile: [BLOCK_M, HEAD_DIM], model_dtype；整个 Key 循环内常驻寄存器 / 共享内存。
+        # query_tile: [BLOCK_M, HEAD_DIM], model_dtype；整个 Key 循环内常驻寄存器 / 共享内
+        # 存。
         query_tile = tl.load(
             query
             + batch_idx * stride_qb
@@ -108,7 +114,8 @@ if triton is not None:
         value_base = value + batch_idx * stride_vb + kv_head_idx * stride_vh
         mask_base = attention_mask + batch_idx * stride_mask_b
 
-        # 因果 Tile 跳过：本 Tile 末行的全局位置为 past_len + (query_block_idx + 1) * BLOCK_M - 1，
+        # 因果 Tile 跳过：本 Tile 末行的全局位置为 past_len + (query_block_idx + 1) *
+        # BLOCK_M - 1，
         # 其后的 Key 分块对本 Tile 全部不可见，直接不读。
         key_end = tl.minimum(kv_len, past_len + (query_block_idx + 1) * BLOCK_M)
         for key_start in range(0, key_end, BLOCK_N):
@@ -117,7 +124,8 @@ if triton is not None:
             is_key_valid = tl.load(
                 mask_base + key_offsets, mask=is_key_in_bounds, other=0
             ).to(tl.int1)
-            # key_tile 以转置形态加载：[HEAD_DIM, BLOCK_N]，供 tl.dot(query_tile, key_tile) 直接得到 Score Tile。
+            # key_tile 以转置形态加载：[HEAD_DIM, BLOCK_N]，供 tl.dot(query_tile,
+            # key_tile) 直接得到 Score Tile。
             key_tile = tl.load(
                 key_base + key_offsets[None, :] * stride_kn + dim_offsets[:, None],
                 mask=is_key_in_bounds[None, :],
@@ -135,7 +143,8 @@ if triton is not None:
 
             new_row_max = tl.maximum(row_max, tl.max(scores, axis=1))
             # 某行至今全部被屏蔽（如左 padding 覆盖整个 Key 分块）时 new_row_max 为 -inf：
-            # 以 0 作指数基准，避免 (-inf) - (-inf) = NaN；此时 P 全为 0，alpha 作用于全零状态，结果不变。
+            # 以 0 作指数基准，避免 (-inf) - (-inf) = NaN；此时 P 全为 0，alpha 作用于全零
+            # 状态，结果不变。
             safe_row_max = tl.where(new_row_max == float("-inf"), 0.0, new_row_max)
             correction = tl.exp2(row_max - safe_row_max)
             probabilities = tl.exp2(scores - safe_row_max[:, None])
@@ -181,7 +190,8 @@ def _validate_inputs(
     attention_mask: torch.Tensor,
     past_len: int,
 ) -> None:
-    """稠密算子 API 边界的形状 / dtype / 布局校验（纯 Python 元数据检查，零 Host-Device 同步）。"""
+    """稠密算子 API 边界的形状 / dtype / 布局校验（纯 Python 元数据检查，零 Host-Device 同
+    步）。"""
     _require_triton()
     if not query.is_cuda:
         raise RuntimeError("FlashAttention backend 只支持 CUDA Tensor")
@@ -220,7 +230,8 @@ def _validate_inputs(
 def _select_block_sizes(query_len: int, dtype: torch.dtype) -> tuple[int, int, int, int]:
     """按 Query 长度与 dtype 选取 (BLOCK_M, BLOCK_N, num_warps, num_stages)。
 
-    Decode（query_len <= 16）用 tl.dot 允许的最小 BLOCK_M=16；float32 Tile 字节数翻倍，缩小 Tile 以控制共享内存。
+    Decode（query_len <= 16）用 tl.dot 允许的最小 BLOCK_M=16；float32 Tile 字节数翻倍，缩
+    小 Tile 以控制共享内存。
     """
     if query_len <= 16:
         return (16, 64, 4, 2) if dtype != torch.float32 else (16, 32, 4, 2)
@@ -239,15 +250,19 @@ def flash_attention_forward(
 ) -> torch.Tensor:
     """执行手写稠密 FlashAttention 前向。
 
-    query:          [batch_size, num_heads, query_len, head_dim],  model_dtype, 末维连续（任意 stride）
-    key / value:    [batch_size, num_kv_heads, kv_len, head_dim],  model_dtype, 末维连续（任意 stride，可为 transpose 视图）
+    query:          [batch_size, num_heads, query_len, head_dim],  model_dtype, 末维连续
+                    （任意 stride）
+    key / value:    [batch_size, num_kv_heads, kv_len, head_dim],  model_dtype, 末维连续
+                    （任意 stride，可为 transpose 视图）
     attention_mask: [batch_size, past_len + query_len],            bool, 末维连续
-    past_len:       历史 K/V 序列长度，即 Query 第 0 行在 Key 序列中的位置偏移（Query 行 q 只可见 k <= past_len + q）
+    past_len:       历史 K/V 序列长度，即 Query 第 0 行在 Key 序列中的位置偏移（Query 行 q
+                    只可见 k <= past_len + q）
     softmax_scale:  Score 缩放系数，None 时为 1 / sqrt(head_dim)
 
     Returns:
         output: [batch_size, num_heads, query_len, head_dim], model_dtype, non-contiguous
-                （底层为 contiguous 的 [batch_size, query_len, num_heads, head_dim] 缓冲的 transpose(1, 2) 视图；
+                （底层为 contiguous 的 [batch_size, query_len, num_heads, head_dim] 缓冲的
+                transpose(1, 2) 视图；
                 padding Query 行输出为 0）
     """
     _validate_inputs(query, key, value, attention_mask, past_len)
@@ -293,7 +308,8 @@ def flash_attention_forward(
         HEAD_DIM=head_dim,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        # float32 禁用 TF32，保证 float32 Parity 的 IEEE 精度；16 位输入走 Tensor Core 原生精度。
+        # float32 禁用 TF32，保证 float32 Parity 的 IEEE 精度；16 位输入走 Tensor Core 原
+        # 生精度。
         INPUT_PRECISION="ieee" if query.dtype == torch.float32 else "tf32",
         num_warps=num_warps,
         num_stages=num_stages,
@@ -304,7 +320,8 @@ def flash_attention_forward(
 
 @dataclass(frozen=True)
 class DenseFlashAttentionMetadata(DenseAttentionMetadata):
-    """DenseFlashAttentionBackend 单次前向跨层共享的专属 metadata（持有掩码与偏移，Kernel 内按 Tile 现算）。"""
+    """DenseFlashAttentionBackend 单次前向跨层共享的专属 metadata（持有掩码与偏移，Kernel
+    内按 Tile 现算）。"""
 
     attention_mask: torch.Tensor
     past_len: int
@@ -348,7 +365,8 @@ class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionMetada
         attn_metadata: DenseFlashAttentionMetadata,
         scaling: float,
     ) -> torch.Tensor:
-        """query: [batch_size, num_heads, query_len, head_dim]；key / value: [batch_size, num_kv_heads, kv_len, head_dim]。
+        """query: [batch_size, num_heads, query_len, head_dim]；key / value: [batch_size,
+        num_kv_heads, kv_len, head_dim]。
 
         Returns: [batch_size, query_len, num_heads * head_dim], model_dtype, contiguous
         """
@@ -361,7 +379,8 @@ class DenseFlashAttentionBackend(DenseAttentionBackend[DenseFlashAttentionMetada
             attn_metadata.past_len,
             softmax_scale=scaling,
         )
-        # transpose(1, 2) 还原为底层 contiguous 的 [batch_size, query_len, num_heads, head_dim]，
+        # transpose(1, 2) 还原为底层 contiguous 的 [batch_size, query_len, num_heads,
+        # head_dim]，
         # view 为 [batch_size, query_len, num_heads * head_dim]，零拷贝。
         return output.transpose(1, 2).view(batch_size, query_len, -1)
 

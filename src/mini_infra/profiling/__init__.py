@@ -1,4 +1,5 @@
-"""性能剖析域：声明式配置、统一 Profiler 生命周期抽象、Module Scope 钩子、算子分析与显存快照。"""
+"""性能剖析域：声明式配置、统一 Profiler 生命周期抽象、Module Scope 钩子、算子分析与显存快
+照。"""
 
 from mini_infra.profiling.analyzer import (
     KERNEL_CATEGORIES,
