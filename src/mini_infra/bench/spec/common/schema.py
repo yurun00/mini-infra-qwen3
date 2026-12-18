@@ -27,6 +27,7 @@ from mini_infra.core import (
 )
 from mini_infra.engine import BatchingMethod, EngineConfig
 from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 SuiteEngine = Literal["scheduler", "lockstep"]
 
@@ -463,7 +464,7 @@ class SystemSpec(_Strict):
     caching_spec: CachingSpec = DenseCacheSpec()
     scheduler_spec: SchedulerSpec = SchedulerSpec()
     attention_backend: AttentionBackendKind = "eager"
-    cuda_graph: Annotated[bool, Field(strict=True)] = False
+    cudagraph_mode: CudaGraphMode = "none"
 
     @property
     def default_engine_config(self) -> EngineConfig:
@@ -473,7 +474,7 @@ class SystemSpec(_Strict):
             batching_method=self.batching_method,
             scheduler_config=self.scheduler_spec.scheduler_config,
             attention_backend=self.attention_backend,
-            is_cudagraph_enabled=self.cuda_graph,
+            cudagraph_mode=self.cudagraph_mode,
         )
 
 

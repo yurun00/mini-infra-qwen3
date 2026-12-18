@@ -17,7 +17,10 @@ from mini_infra.core.types import (
 )
 from mini_infra.profiling import OpLatencyBreakdown
 from mini_infra.utils import percentile
-from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
+from mini_infra.worker.cuda_graph import (
+    CudaGraphCaptureProfile,
+    PiecewiseCaptureProfile,
+)
 
 _MetricT = TypeVar("_MetricT")
 
@@ -226,20 +229,33 @@ def summarize_repeated_cudagraph_capture_profiles(
     if not profiles:
         return None
     first = profiles[0]
+    first_static = (
+        first.cudagraph_mode,
+        first.captured_batch_sizes,
+        first.static_buffer_bytes,
+        first.piecewise,
+    )
     assert all(
-        (p.captured_batch_sizes, p.static_buffer_bytes)
-        == (first.captured_batch_sizes, first.static_buffer_bytes)
+        (
+            p.cudagraph_mode,
+            p.captured_batch_sizes,
+            p.static_buffer_bytes,
+            p.piecewise,
+        )
+        == first_static
         for p in profiles
     ), (
         "All CUDA Graph capture profiles must share identical static configuration "
-        "(captured_batch_sizes, static_buffer_bytes)"
+        "(cudagraph_mode, captured_batch_sizes, static_buffer_bytes, piecewise)"
     )
     return CudaGraphCaptureProfile(
+        cudagraph_mode=first.cudagraph_mode,
         captured_batch_sizes=first.captured_batch_sizes,
         capture_ms=sum(p.capture_ms for p in profiles) / len(profiles),
         capture_allocated_bytes=max(p.capture_allocated_bytes for p in profiles),
         capture_reserved_bytes=max(p.capture_reserved_bytes for p in profiles),
         static_buffer_bytes=first.static_buffer_bytes,
+        piecewise=first.piecewise,
     )
 
 
@@ -728,6 +744,7 @@ __all__ = [
     "KVCacheProfile",
     "MemoryProfile",
     "PagedCacheProfile",
+    "PiecewiseCaptureProfile",
     "RequestAggregatedMetrics",
     "ScheduleEvent",
     "ScheduleMetrics",

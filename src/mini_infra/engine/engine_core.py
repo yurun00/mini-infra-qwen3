@@ -49,7 +49,7 @@ from mini_infra.profiling import (
     ProfilerConfig,
     create_profiler,
 )
-from mini_infra.worker import PagedRunner, SeqInput
+from mini_infra.worker import CudaGraphMode, PagedRunner, SeqInput
 
 __all__ = ["EngineCore"]
 
@@ -84,15 +84,15 @@ class EngineCore:
         *,
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
-        is_cudagraph_enabled: bool = False,
+        cudagraph_mode: CudaGraphMode = "none",
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
         """num_blocks: physical block pool 大小（含 null block）；
         max_blocks_per_req: 单请求生命周期内最多持有的 logical block 数（<= num_blocks -
         1），决定 InputBatch
         block table 列宽，亦即 padded decode CUDA Graph 的静态 block table 宽度；
-        is_cudagraph_enabled: 是否在初始化末尾录制整步 Decode CUDA Graph（录制耗时不计入
-        run() 的墙钟）；
+        cudagraph_mode: CUDA Graph 录制与重放模式（none / full-decode / piecewise /
+        full-and-piecewise；非 none 时在初始化末尾录制，录制耗时不计入 run() 的墙钟）；
         profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开销；
         录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）。
         """
@@ -129,7 +129,7 @@ class EngineCore:
             paged_cache_config.block_size,
             pad_token_id,
             attention_backend,
-            is_cudagraph_enabled=is_cudagraph_enabled,
+            cudagraph_mode=cudagraph_mode,
         )
         policy = scheduler_config.batching_policy
         # 硬预算策略下单步 Token 数不超过 token_budget；否则（整批 Prefill）上界为物理池总
@@ -148,7 +148,7 @@ class EngineCore:
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
-        if is_cudagraph_enabled:
+        if cudagraph_mode != "none":
             self.cudagraph_capture_profile = self.runner.capture_model()
             self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
 

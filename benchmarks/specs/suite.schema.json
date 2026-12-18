@@ -23,7 +23,7 @@
         "batching_policy",
         "token_budget",
         "attention_backend",
-        "cuda_graph"
+        "cudagraph_mode"
       ],
       "title": "CaseDimension",
       "type": "string"
@@ -473,10 +473,16 @@
           "title": "Attention Backend",
           "type": "string"
         },
-        "cuda_graph": {
-          "default": false,
-          "title": "Cuda Graph",
-          "type": "boolean"
+        "cudagraph_mode": {
+          "default": "none",
+          "enum": [
+            "none",
+            "full-decode",
+            "piecewise",
+            "full-and-piecewise"
+          ],
+          "title": "Cudagraph Mode",
+          "type": "string"
         }
       },
       "required": [
@@ -576,11 +582,17 @@
           "default": null,
           "title": "Attention Backend"
         },
-        "cuda_graph": {
+        "cudagraph_mode": {
           "anyOf": [
             {
               "items": {
-                "type": "boolean"
+                "enum": [
+                  "none",
+                  "full-decode",
+                  "piecewise",
+                  "full-and-piecewise"
+                ],
+                "type": "string"
               },
               "minItems": 1,
               "type": "array"
@@ -590,7 +602,7 @@
             }
           ],
           "default": null,
-          "title": "Cuda Graph"
+          "title": "Cudagraph Mode"
         }
       },
       "title": "SystemSweepSpec",
@@ -1022,7 +1034,7 @@
           "attention_backend": null,
           "batching_method": null,
           "caching_spec": null,
-          "cuda_graph": null,
+          "cudagraph_mode": null,
           "scheduler_spec": null
         }
       }

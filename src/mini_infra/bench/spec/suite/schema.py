@@ -41,6 +41,7 @@ from mini_infra.bench.spec.common.schema import (
 )
 from mini_infra.engine import BatchingMethod
 from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -68,9 +69,7 @@ class SystemSweepSpec(_Strict):
     attention_backend: (
         Annotated[list[AttentionBackendKind], Field(min_length=1)] | None
     ) = None
-    cuda_graph: (
-        Annotated[list[Annotated[bool, Field(strict=True)]], Field(min_length=1)] | None
-    ) = None
+    cudagraph_mode: Annotated[list[CudaGraphMode], Field(min_length=1)] | None = None
 
 
 class SweepSpec(_Strict):
@@ -164,12 +163,12 @@ class SuiteSpec(_Strict):
         return list(self.sweep.system.attention_backend)
 
     @property
-    def effective_sweep_cuda_graphs(self) -> list[bool]:
-        """计算 sweep 展开实际生效的 cuda_graph 开关列表：未配置 sweep 时取
-        system.cuda_graph。"""
-        if self.sweep.system.cuda_graph is None:
-            return [self.system.cuda_graph]
-        return list(self.sweep.system.cuda_graph)
+    def effective_sweep_cudagraph_modes(self) -> list[CudaGraphMode]:
+        """计算 sweep 展开实际生效的 CudaGraphMode 列表：未配置 sweep 时取
+        system.cudagraph_mode。"""
+        if self.sweep.system.cudagraph_mode is None:
+            return [self.system.cudagraph_mode]
+        return list(self.sweep.system.cudagraph_mode)
 
     @field_validator("name")
     @classmethod
@@ -225,7 +224,7 @@ class SuiteSpec(_Strict):
         effective_caching_specs = self.effective_sweep_caching_specs
         effective_batching_methods = self.effective_sweep_batching_methods
         effective_scheduler_specs = self.effective_sweep_scheduler_specs
-        effective_cuda_graphs = self.effective_sweep_cuda_graphs
+        effective_cudagraph_modes = self.effective_sweep_cudagraph_modes
 
         # 3. 根据引擎类别校验对应特性的支持边界
         if isinstance(self.system.engine_mode, SchedulerEngineSpec):
@@ -233,14 +232,14 @@ class SuiteSpec(_Strict):
                 effective_caching_specs,
                 effective_batching_methods,
                 effective_scheduler_specs,
-                effective_cuda_graphs,
+                effective_cudagraph_modes,
             )
         else:
             self._check_lockstep(
                 effective_caching_specs,
                 effective_batching_methods,
                 effective_scheduler_specs,
-                effective_cuda_graphs,
+                effective_cudagraph_modes,
             )
         return self
 
@@ -249,17 +248,19 @@ class SuiteSpec(_Strict):
         effective_caching_specs: list[CachingSpec],
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
-        effective_cuda_graphs: list[bool],
+        effective_cudagraph_modes: list[CudaGraphMode],
     ) -> None:
         if any(spec.max_running_requests is None for spec in effective_scheduler_specs):
             raise ValueError(
                 "scheduler suite 必须提供 max_running_requests"
                 "（在 system.scheduler_spec 或 sweep.system.scheduler_spec 中指定）"
             )
-        if any(effective_cuda_graphs) and any(
+        if any(m != "none" for m in effective_cudagraph_modes) and any(
             not isinstance(c, PagedCacheSpec) for c in effective_caching_specs
         ):
-            raise ValueError("cuda_graph 要求生效的 caching_spec 全部为 paged-kv-cache")
+            raise ValueError(
+                "cudagraph_mode 要求生效的 caching_spec 全部为 paged-kv-cache"
+            )
 
         budgeted_specs = [
             spec
@@ -302,7 +303,7 @@ class SuiteSpec(_Strict):
         effective_caching_specs: list[CachingSpec],
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
-        effective_cuda_graphs: list[bool],
+        effective_cudagraph_modes: list[CudaGraphMode],
     ) -> None:
         if any(s.max_running_requests is not None for s in effective_scheduler_specs):
             raise ValueError("lockstep suite 不支持 max_running_requests")
@@ -313,8 +314,8 @@ class SuiteSpec(_Strict):
                 )
         if any(isinstance(c, PagedCacheSpec) for c in effective_caching_specs):
             raise ValueError("lockstep suite 不支持 paged-kv-cache")
-        if any(effective_cuda_graphs):
-            raise ValueError("lockstep suite 不支持 cuda_graph")
+        if any(m != "none" for m in effective_cudagraph_modes):
+            raise ValueError("lockstep suite 不支持 cudagraph_mode")
         if BatchingMethod.CONTINUOUS in effective_batching_methods:
             raise ValueError("lockstep suite 不支持 continuous-batching")
         if self.execution.interleave:

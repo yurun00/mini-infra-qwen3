@@ -1103,7 +1103,7 @@ def test_cuda_graph_decode_scaling_builtin_suite():
     from mini_infra.bench.scheduler.plan import RunPhase, build_scheduler_run_plan
 
     suite = get_benchmark_suite("scheduler", "eager-vs-cuda-graph-decode-scaling")
-    assert suite.interleave == (CaseDimension.CUDA_GRAPH,)
+    assert suite.interleave == (CaseDimension.CUDAGRAPH_MODE,)
     assert (suite.warmup, suite.repeats) == (1, 3)
 
     expected_wids = [f"b{c}_p{p}_o33" for c in (1, 2, 4, 8) for p in (128, 512, 2048)]
@@ -1112,30 +1112,30 @@ def test_cuda_graph_decode_scaling_builtin_suite():
             c.key.workload_id,
             c.key.caching_method,
             c.key.attention_backend,
-            c.key.cuda_graph,
+            c.key.cudagraph_mode,
         )
         for c in suite.cases
     ] == [
-        (wid, "paged-kv-cache", "flash", is_cg)
+        (wid, "paged-kv-cache", "flash", cg_mode)
         for wid in expected_wids
-        for is_cg in (False, True)
+        for cg_mode in ("none", "full-decode")
     ]
 
     eager_key, cg_key = suite.cases[0].key, suite.cases[1].key
     assert (cg_key.max_running_requests, cg_key.block_size) == (8, 16)
-    assert "cuda_graph=" not in eager_key.canonical_id
-    assert cg_key.canonical_id.endswith("/block=16/attn=flash/cuda_graph=enabled")
-    assert "cuda_graph" not in eager_key.to_dict()
-    assert cg_key.to_dict()["cuda_graph"] is True
+    assert "cudagraph_mode=" not in eager_key.canonical_id
+    assert cg_key.canonical_id.endswith("/block=16/attn=flash/cudagraph_mode=full-decode")
+    assert "cudagraph_mode" not in eager_key.to_dict()
+    assert cg_key.to_dict()["cudagraph_mode"] == "full-decode"
     assert eager_key.abbreviated_engine_config == "pkc+cb+fa"
-    assert cg_key.abbreviated_engine_config == "pkc+cb+fa+cg"
+    assert cg_key.abbreviated_engine_config == "pkc+cb+fa+cgfd"
     assert CaseKey.from_dict(cg_key.to_dict()) == cg_key
-    assert not eager_key.engine_config.is_cudagraph_enabled
-    assert cg_key.engine_config.is_cudagraph_enabled
+    assert eager_key.engine_config.cudagraph_mode == "none"
+    assert cg_key.engine_config.cudagraph_mode == "full-decode"
 
     assert suite.comparison is not None
     assert suite.comparison.group_by == (CaseDimension.WORKLOAD_ID,)
-    assert suite.comparison.baseline == {CaseDimension.CUDA_GRAPH: False}
+    assert suite.comparison.baseline == {CaseDimension.CUDAGRAPH_MODE: "none"}
     assert [m.name for m in suite.comparison.metrics] == [
         "decode-step",
         "decode-host-submit",
@@ -1152,25 +1152,25 @@ def test_cuda_graph_decode_scaling_builtin_suite():
         repeats=suite.repeats,
         interleave=suite.interleave,
     )
-    assert [(p.phase, p.repeat_idx, p.case.key.cuda_graph) for p in plan] == [
-        (RunPhase.WARMUP, None, False),
-        (RunPhase.WARMUP, None, True),
-        (RunPhase.MEASURE, 0, False),
-        (RunPhase.MEASURE, 0, True),
-        (RunPhase.MEASURE, 1, True),
-        (RunPhase.MEASURE, 1, False),
-        (RunPhase.MEASURE, 2, False),
-        (RunPhase.MEASURE, 2, True),
+    assert [(p.phase, p.repeat_idx, p.case.key.cudagraph_mode) for p in plan] == [
+        (RunPhase.WARMUP, None, "none"),
+        (RunPhase.WARMUP, None, "full-decode"),
+        (RunPhase.MEASURE, 0, "none"),
+        (RunPhase.MEASURE, 0, "full-decode"),
+        (RunPhase.MEASURE, 1, "full-decode"),
+        (RunPhase.MEASURE, 1, "none"),
+        (RunPhase.MEASURE, 2, "none"),
+        (RunPhase.MEASURE, 2, "full-decode"),
     ]
 
 
 def test_cuda_graph_serving_builtin_suite():
     """验证 eager-vs-cuda-graph-serving 套件展开（prefill-first × ragged-batch ×
-    cuda_graph）与分组对比。"""
+    cudagraph_mode）与分组对比。"""
     from mini_infra.bench.scheduler.plan import build_scheduler_run_plan
 
     suite = get_benchmark_suite("scheduler", "eager-vs-cuda-graph-serving")
-    assert suite.interleave == (CaseDimension.CUDA_GRAPH,)
+    assert suite.interleave == (CaseDimension.CUDAGRAPH_MODE,)
     assert (suite.warmup, suite.repeats) == (1, 3)
 
     expected_wids = ["dynamic_padded_decode", "long_prefill_dilution"]
@@ -1179,14 +1179,14 @@ def test_cuda_graph_serving_builtin_suite():
             c.key.workload_id,
             c.key.batching_policy,
             c.key.token_budget,
-            c.key.cuda_graph,
+            c.key.cudagraph_mode,
         )
         for c in suite.cases
     ] == [
-        (wid, policy, budget, is_cg)
+        (wid, policy, budget, cg_mode)
         for wid in expected_wids
         for policy, budget in (("prefill-first", None), ("ragged-batch", 256))
-        for is_cg in (False, True)
+        for cg_mode in ("none", "full-decode")
     ]
 
     assert suite.comparison is not None
@@ -1194,7 +1194,7 @@ def test_cuda_graph_serving_builtin_suite():
         CaseDimension.WORKLOAD_ID,
         CaseDimension.BATCHING_POLICY,
     )
-    assert suite.comparison.baseline == {CaseDimension.CUDA_GRAPH: False}
+    assert suite.comparison.baseline == {CaseDimension.CUDAGRAPH_MODE: "none"}
     plan = build_scheduler_run_plan(
         suite.cases,
         warmup=suite.warmup,

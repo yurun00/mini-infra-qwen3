@@ -377,8 +377,8 @@ def test_build_engine_config_from_flat_args():
         "token-budget",
         "--token-budget",
         "64",
-        "--cuda-graph",
-        "enabled",
+        "--cudagraph-mode",
+        "full-decode",
     )
     assert build_engine_config(args) == EngineConfig(
         PagedCacheConfig(block_size=8, num_blocks=32),
@@ -386,7 +386,7 @@ def test_build_engine_config_from_flat_args():
         scheduler_config=SchedulerConfig(
             max_running_requests=4, batching_policy=TokenBudgetConfig(64)
         ),
-        is_cudagraph_enabled=True,
+        cudagraph_mode="full-decode",
     )
 
 
@@ -474,10 +474,12 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
     ]
 
     configs, name = resolve_compare_feature(
-        parse_run_args(*base, "--compare-feature", "cuda-graph", "disabled", "enabled")
+        parse_run_args(
+            *base, "--compare-feature", "cudagraph-mode", "none", "full-and-piecewise"
+        )
     )
-    assert name == "cuda-graph: disabled vs enabled"
-    assert [c.is_cudagraph_enabled for c in configs] == [False, True]
+    assert name == "cudagraph-mode: none vs full-and-piecewise"
+    assert [c.cudagraph_mode for c in configs] == ["none", "full-and-piecewise"]
 
 
 @pytest.mark.parametrize(
@@ -499,7 +501,7 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
             "prefill-first",
             "token-budget",
         ),  # 未提供 --token-budget
-        ("cuda-graph", "disabled", "unknown"),
+        ("cudagraph-mode", "none", "unknown"),
     ],
 )
 def test_resolve_compare_feature_rejects_invalid(compare):

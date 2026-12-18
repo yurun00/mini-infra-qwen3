@@ -85,7 +85,7 @@ def run_scheduler(
             batching_method=batching_method,
             pad_token_id=pad_token_id,
             attention_backend=config.attention_backend,
-            is_cudagraph_enabled=config.is_cudagraph_enabled,
+            cudagraph_mode=config.cudagraph_mode,
             profiler_config=profiler_config,
         ) as engine:
             return engine.run(

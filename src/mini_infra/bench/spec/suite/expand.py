@@ -19,6 +19,7 @@ from mini_infra.bench.spec.common.workload import (
 from mini_infra.bench.spec.suite.schema import SuiteSpec
 from mini_infra.engine import BatchingMethod
 from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 
 @dataclass(frozen=True)
@@ -30,7 +31,7 @@ class CaseSpec:
     caching_spec: CachingSpec
     scheduler_spec: SchedulerSpec
     attention_backend: AttentionBackendKind = "eager"
-    is_cudagraph_enabled: bool = False
+    cudagraph_mode: CudaGraphMode = "none"
 
 
 def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:
@@ -59,19 +60,19 @@ def expand_workload(spec: SuiteSpec) -> list[ResolvedWorkloadSpec]:
 
 
 _SystemCase = tuple[
-    BatchingMethod, CachingSpec, SchedulerSpec, AttentionBackendKind, bool
+    BatchingMethod, CachingSpec, SchedulerSpec, AttentionBackendKind, CudaGraphMode
 ]
 
 
 def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
     """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec,
-    attention_backend, cuda_graph)。"""
+    attention_backend, cudagraph_mode)。"""
     yield from itertools.product(
         spec.effective_sweep_batching_methods,
         spec.effective_sweep_caching_specs,
         spec.effective_sweep_scheduler_specs,
         spec.effective_sweep_attention_backends,
-        spec.effective_sweep_cuda_graphs,
+        spec.effective_sweep_cudagraph_modes,
     )
 
 
@@ -111,7 +112,7 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             caching_spec=caching_spec,
             scheduler_spec=scheduler_spec,
             attention_backend=attention_backend,
-            is_cudagraph_enabled=is_cudagraph_enabled,
+            cudagraph_mode=cudagraph_mode,
         )
         for workload in workloads
         for (
@@ -119,7 +120,7 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             caching_spec,
             scheduler_spec,
             attention_backend,
-            is_cudagraph_enabled,
+            cudagraph_mode,
         ) in sys_cases
     ]
 

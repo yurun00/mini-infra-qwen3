@@ -43,11 +43,14 @@ from mini_infra.verification.parity.compare_cuda_graph import (
     execute_compare_cuda_graph,
 )
 from mini_infra.worker import (
+    CudaGraphMode,
     CudaGraphWrapper,
     InputBatch,
     PagedRunner,
+    PiecewiseCudaGraphWrapper,
     SeqInput,
     compute_cudagraph_batch_sizes,
+    cudagraph_capture_stream,
 )
 from mini_infra.worker.cuda_graph import weak_ref_tensor
 
@@ -111,7 +114,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
         max_num_tokens=128,
         attention_backend=attention_backend,
     )
-    assert pairwise_runner.graph_runner.input_batch.cudagraph_batch_sizes == (1, 2, 4, 6)
+    assert pairwise_runner.graph_runner.cudagraph_dispatcher.batch_sizes == (1, 2, 4, 6)
 
     replayed_batch_sizes: list[int] = []
     original_call = CudaGraphWrapper.__call__
@@ -227,13 +230,13 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
         model,
         block_size=_BLOCK_SIZE,
         attention_backend=attention_backend,
-        is_cudagraph_enabled=False,
+        cudagraph_mode="none",
     )
     graph_runner = PagedRunner(
         model,
         block_size=_BLOCK_SIZE,
         attention_backend=attention_backend,
-        is_cudagraph_enabled=True,
+        cudagraph_mode="full-decode",
     )
     for runner in (eager_runner, graph_runner):
         runner.initialize_input_batch(
@@ -321,13 +324,13 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
     vocab_size = 65536
     weight = torch.randn((32, vocab_size), device=device, dtype=torch.bfloat16)
     embed = torch.randn((16, 32), device=device, dtype=torch.bfloat16)
+    batch_sizes = compute_cudagraph_batch_sizes(64)
     batch = InputBatch(
         max_num_reqs=64,
         max_num_tokens=64,
         max_blocks_per_req=2,
         block_size=4,
         device=device,
-        cudagraph_batch_sizes=compute_cudagraph_batch_sizes(64),
     )
 
     def runnable(inputs):  # type: ignore[no-untyped-def]
@@ -335,21 +338,20 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
 
     with torch.inference_mode():
         wrapper = CudaGraphWrapper()
-        for batch_size in reversed(batch.cudagraph_batch_sizes):
-            wrapper.warmup(runnable, batch.prepare_dummy_decode(batch_size))
-        torch.cuda.synchronize()
-        alloc_before_capture = torch.cuda.memory_allocated()
+        with cudagraph_capture_stream(device):
+            for batch_size in reversed(batch_sizes):
+                wrapper.warmup(runnable, batch.prepare_dummy_decode(batch_size))
+            torch.cuda.synchronize()
+            alloc_before_capture = torch.cuda.memory_allocated()
 
-        for batch_size in reversed(batch.cudagraph_batch_sizes):
-            wrapper.capture(runnable, batch.prepare_dummy_decode(batch_size))
-        torch.cuda.synchronize()
+            for batch_size in reversed(batch_sizes):
+                wrapper.capture(runnable, batch.prepare_dummy_decode(batch_size))
+            torch.cuda.synchronize()
         alloc_after_capture = torch.cuda.memory_allocated()
 
-        unshared_output_bytes = (
-            sum(batch.cudagraph_batch_sizes) * vocab_size * weight.element_size()
-        )
-        # 所有桶的 output 已在录制末尾释放回私有池，活跃已分配增量至多为捕获流 cuBLAS
-        # workspace（<< 未共享累加量）
+        unshared_output_bytes = sum(batch_sizes) * vocab_size * weight.element_size()
+        # warmup 与 capture 共享同一非默认录制流（cuBLAS workspace 已提前建在默认池），
+        # 且所有桶的 output 在录制末尾释放回私有池，活跃已分配增量远小于未共享累加量
         assert alloc_after_capture - alloc_before_capture < unshared_output_bytes // 3
 
         for batch_size in (64, 40, 8, 1):
@@ -369,7 +371,7 @@ def test_cuda_graph_engine_is_freed_by_refcount() -> None:
         PagedCacheConfig(block_size=_BLOCK_SIZE, num_blocks=_NUM_BLOCKS),
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=_MAX_NUM_REQS),
-        is_cudagraph_enabled=True,
+        cudagraph_mode="full-decode",
     )
     requests = make_requests([[1, 2, 3, 4, 5]] * 3, [4] * 3)
     run_scheduler(config, model, requests, stop_on_eos=False)  # 预热 Allocator 与 cuBLAS
@@ -396,18 +398,22 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
     device = torch.device("cuda")
     model = _build_random_model(device)
     profiles = {}
-    for mode, is_cudagraph_enabled in (("eager", False), ("cuda_graph", True)):
+    mode_pairs: tuple[tuple[str, CudaGraphMode], ...] = (
+        ("eager", "none"),
+        ("cuda_graph", "full-decode"),
+    )
+    for mode, cudagraph_mode in mode_pairs:
         runner = PagedRunner(
             model,
             _BLOCK_SIZE,
             attention_backend="flash",
-            is_cudagraph_enabled=is_cudagraph_enabled,
+            cudagraph_mode=cudagraph_mode,
         )
         runner.initialize_input_batch(
             _MAX_BLOCKS_PER_REQ, max_num_reqs=2, max_num_tokens=64
         )
         runner.initialize_kv_cache(_NUM_BLOCKS)
-        if is_cudagraph_enabled:
+        if cudagraph_mode != "none":
             runner.capture_model()
         with torch.inference_mode():
             # Prefill (5 tokens -> 2 blocks) + 1 步预热 Decode (pos=5，仍落在第 2 块)
@@ -465,7 +471,7 @@ def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
     run_scheduler(base_cfg, model, requests[:1], stop_on_eos=False)
     eager_res = run_scheduler(base_cfg, model, requests, stop_on_eos=False)
     graph_res = run_scheduler(
-        base_cfg.with_cudagraph(True), model, requests, stop_on_eos=False
+        base_cfg.with_cudagraph_mode("full-decode"), model, requests, stop_on_eos=False
     )
 
     eager_sm = eager_res.schedule_metrics
@@ -490,3 +496,397 @@ def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
 
 def test_cuda_graph_model_level_parity() -> None:
     assert execute_compare_cuda_graph(max_new_tokens=16) == 0
+
+
+@pytest.mark.parametrize("attention_backend", ["eager", "flash"])
+@pytest.mark.parametrize("cudagraph_mode", ["piecewise", "full-and-piecewise"])
+def test_piecewise_and_full_and_piecewise_match_eager_stepwise_logits(
+    attention_backend: str,
+    cudagraph_mode: CudaGraphMode,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L4 真机校验 piecewise / full-and-piecewise 在 Prefill / MIXED / Decode 逐步 Logits
+    <= 1e-5、整池 K/V 隔离与精确图分派。"""
+    device = torch.device("cuda")
+    model = _build_random_model(device)
+    pairwise_runner = PairwisePagedRunner(
+        model,
+        block_size=_BLOCK_SIZE,
+        num_blocks=_NUM_BLOCKS,
+        max_blocks_per_req=_MAX_BLOCKS_PER_REQ,
+        max_num_reqs=_MAX_NUM_REQS,
+        max_num_tokens=64,
+        attention_backend=attention_backend,  # type: ignore[arg-type]
+        cudagraph_mode=cudagraph_mode,
+    )
+
+    dispatch_log: list[tuple[str, int]] = []
+    orig_full_call = CudaGraphWrapper.__call__
+    orig_pw_replay = PiecewiseCudaGraphWrapper.replay
+
+    def spy_full(self: CudaGraphWrapper, inputs):  # type: ignore[no-untyped-def]
+        dispatch_log.append(("full", inputs.input_ids.shape[0]))
+        return orig_full_call(self, inputs)
+
+    def spy_pw(
+        self: PiecewiseCudaGraphWrapper,
+        num_padded_tokens: int,
+        num_actual_tokens: int,
+        attn_metadata,
+        attn_backend,
+        kv_pools,
+    ):  # type: ignore[no-untyped-def]
+        dispatch_log.append(("piecewise", num_padded_tokens))
+        return orig_pw_replay(
+            self,
+            num_padded_tokens,
+            num_actual_tokens,
+            attn_metadata,
+            attn_backend,
+            kv_pools,
+        )
+
+    with torch.inference_mode():
+        profile = pairwise_runner.capture()
+        assert profile.cudagraph_mode == cudagraph_mode
+        assert profile.piecewise is not None
+        assert profile.piecewise.num_segments == model.config.num_hidden_layers + 1
+        assert profile.piecewise.workspace_bytes > 0
+        assert profile.piecewise.captured_token_sizes == (
+            1,
+            2,
+            4,
+            8,
+            16,
+            24,
+            32,
+            40,
+            48,
+            56,
+            64,
+        )
+        if cudagraph_mode == "full-and-piecewise":
+            assert profile.captured_batch_sizes == (1, 2, 4, 6)
+        else:
+            assert profile.captured_batch_sizes == ()
+
+        monkeypatch.setattr(CudaGraphWrapper, "__call__", spy_full)
+        monkeypatch.setattr(PiecewiseCudaGraphWrapper, "replay", spy_pw)
+
+        generator = torch.Generator().manual_seed(17)
+
+        def prompt(length: int) -> list[int]:
+            return torch.randint(1, 128, (length,), generator=generator).tolist()
+
+        # 覆盖 Prefill（29->32）、Decode（5->6 或 5->8）、退场复用与 MIXED（10->16）
+        steps = [
+            (
+                {0: prompt(5), 1: prompt(9), 2: prompt(3), 3: prompt(12)},
+                [],
+                (),
+                ("piecewise", 32),
+            ),
+            (
+                {},
+                [0, 1, 2, 3],
+                (),
+                ("full", 4)
+                if cudagraph_mode == "full-and-piecewise"
+                else ("piecewise", 4),
+            ),
+            (
+                {4: prompt(7)},
+                [0, 1, 2, 3],
+                (),
+                ("piecewise", 16),  # 4 + 7 = 11 -> 16
+            ),
+            (
+                {},
+                [0, 1, 2, 3, 4],
+                (),
+                ("full", 6)
+                if cudagraph_mode == "full-and-piecewise"
+                else ("piecewise", 8),
+            ),
+            (
+                {1: prompt(6)},
+                [0, 2, 3, 4],
+                (1,),  # 退场 slot 1 并在同一步复用
+                ("piecewise", 16),  # 4 + 6 = 10 -> 16
+            ),
+            (
+                {},
+                [0, 1, 4],
+                (2, 3),
+                ("full", 4)
+                if cudagraph_mode == "full-and-piecewise"
+                else ("piecewise", 4),
+            ),
+            (
+                {2: prompt(5)},
+                [0, 1, 4],
+                (),
+                ("piecewise", 8),  # 3 + 5 = 8 恰好命中桶
+            ),
+        ]
+        expected_dispatch: list[tuple[str, int]] = []
+        for prompts_map, decode_slots, retired, expected_entry in steps:
+            base_logits, graph_logits = pairwise_runner.step(
+                prompts_by_batch_slot=prompts_map,
+                decode_batch_slots=decode_slots,
+                retired_batch_slots=retired,
+            )
+            torch.testing.assert_close(graph_logits, base_logits, atol=1e-5, rtol=0)
+            assert torch.isfinite(graph_logits).all()
+            expected_dispatch.append(expected_entry)
+
+    assert dispatch_log == expected_dispatch
+    assert pairwise_runner.is_tokens_matched
+    assert max(pairwise_runner.step_logit_errors) <= 1e-5
+    report = pairwise_runner.check_kv_and_isolation()
+    assert report.is_kv_finite
+    assert report.max_kv_error <= 1e-5
+    assert report.is_pool_isolated
+    assert report.is_padding_rows_trimmed
+    assert report.is_inactive_batch_slots_isolated
+    if cudagraph_mode == "piecewise":
+        # 纯 piecewise 全程紧凑 Attention，连 null block slot 0 也保持全零
+        graph_pools = pairwise_runner.graph_runner._require_block_cache().kv_pools
+        for key_pool, value_pool in graph_pools:
+            assert torch.count_nonzero(key_pool[0]) == 0
+            assert torch.count_nonzero(value_pool[0]) == 0
+
+
+@pytest.mark.parametrize("attention_backend", ["eager", "flash"])
+def test_piecewise_chunked_prefill_partial_sampling_and_oversize_fallback(
+    attention_backend: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 Piecewise 对 Chunked Prefill 不采样、MIXED 部分采样与超 1024 Token 回落 eager
+    的数值等价性。"""
+    device = torch.device("cuda")
+    model = _build_random_model(device)
+    eager_runner = PagedRunner(
+        model,
+        block_size=16,
+        attention_backend=attention_backend,  # type: ignore[arg-type]
+        cudagraph_mode="none",
+    )
+    pw_runner = PagedRunner(
+        model,
+        block_size=16,
+        attention_backend=attention_backend,  # type: ignore[arg-type]
+        cudagraph_mode="piecewise",
+    )
+    for runner in (eager_runner, pw_runner):
+        runner.initialize_input_batch(
+            max_blocks_per_req=70, max_num_reqs=4, max_num_tokens=1100
+        )
+        runner.initialize_kv_cache(num_blocks=120)
+
+    replayed_tokens: list[int] = []
+    orig_replay = PiecewiseCudaGraphWrapper.replay
+
+    def spy_replay(self, num_padded_tokens, *args, **kwargs):  # type: ignore[no-untyped-def]
+        replayed_tokens.append(num_padded_tokens)
+        return orig_replay(self, num_padded_tokens, *args, **kwargs)
+
+    with torch.inference_mode():
+        profile = pw_runner.capture_model()
+        assert profile.piecewise is not None
+        assert profile.piecewise.captured_token_sizes[-1] == 1024
+        monkeypatch.setattr(PiecewiseCudaGraphWrapper, "replay", spy_replay)
+
+        # 1. 中间 Chunked Prefill（全不采样，10 tokens -> 补齐到 16）
+        chunk_1 = [SeqInput(0, list(range(1, 11)), start_pos=0, num_sampled_tokens=0)]
+        blocks_1 = [(0, (1, 2))]
+        e1 = eager_runner.execute_model(
+            chunk_1, new_blocks_by_batch_slot=blocks_1, should_capture_logits=True
+        )
+        g1 = pw_runner.execute_model(
+            chunk_1, new_blocks_by_batch_slot=blocks_1, should_capture_logits=True
+        )
+        assert g1.next_tokens == [] and e1.next_tokens == []
+        assert g1.captured_logits is not None and g1.captured_logits.shape[0] == 0
+
+        # 2. MIXED 部分采样：slot 1 首次 Prefill + slot 0 尾块 Chunk（6 + 9 = 15 -> 16）
+        mixed_2 = [
+            SeqInput(1, list(range(20, 26)), start_pos=0, num_sampled_tokens=1),
+            SeqInput(0, list(range(11, 20)), start_pos=10, num_sampled_tokens=1),
+        ]
+        blocks_2 = [(1, (3,))]
+        e2 = eager_runner.execute_model(
+            mixed_2, new_blocks_by_batch_slot=blocks_2, should_capture_logits=True
+        )
+        g2 = pw_runner.execute_model(
+            mixed_2, new_blocks_by_batch_slot=blocks_2, should_capture_logits=True
+        )
+        assert g2.next_tokens == e2.next_tokens
+        assert e2.captured_logits is not None and g2.captured_logits is not None
+        torch.testing.assert_close(
+            g2.captured_logits, e2.captured_logits, atol=1e-5, rtol=0
+        )
+
+        # 3. 超出最大 Piecewise 桶（1040 > 1024）自动回落 eager，不触发 replay
+        oversize_tokens = [1 + (i % 100) for i in range(1040)]
+        oversize_blocks = tuple(range(10, 10 + 65))
+        oversize_in = [SeqInput(2, oversize_tokens, start_pos=0, num_sampled_tokens=1)]
+        e3 = eager_runner.execute_model(
+            oversize_in,
+            new_blocks_by_batch_slot=[(2, oversize_blocks)],
+            should_capture_logits=True,
+        )
+        g3 = pw_runner.execute_model(
+            oversize_in,
+            new_blocks_by_batch_slot=[(2, oversize_blocks)],
+            should_capture_logits=True,
+        )
+        assert g3.next_tokens == e3.next_tokens
+        assert e3.captured_logits is not None and g3.captured_logits is not None
+        torch.testing.assert_close(
+            g3.captured_logits, e3.captured_logits, atol=1e-5, rtol=0
+        )
+
+    assert replayed_tokens == [16, 16]
+
+
+def test_full_and_piecewise_shared_pool_and_refcount_cleanup() -> None:
+    """full-and-piecewise 共享 graph pool 复用显存，gc.disable() 下销毁后显存按引用计数
+    归零。"""
+    device = torch.device("cuda")
+    model = _build_random_model(device)
+
+    def _run_once() -> None:
+        runner = PagedRunner(
+            model,
+            block_size=_BLOCK_SIZE,
+            attention_backend="flash",
+            cudagraph_mode="full-and-piecewise",
+        )
+        runner.initialize_input_batch(
+            _MAX_BLOCKS_PER_REQ, max_num_reqs=4, max_num_tokens=64
+        )
+        runner.initialize_kv_cache(_NUM_BLOCKS)
+        with torch.inference_mode():
+            profile = runner.capture_model()
+            assert profile.cudagraph_mode == "full-and-piecewise"
+            assert profile.captured_batch_sizes == (1, 2, 4)
+            assert profile.piecewise is not None
+            assert profile.piecewise.captured_token_sizes[-1] == 64
+            assert profile.piecewise.workspace_bytes > 0
+            out = runner.execute_model(
+                [SeqInput(0, [1, 2, 3, 4, 5], start_pos=0)],
+                new_blocks_by_batch_slot=[(0, (1, 2))],
+            )
+            runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
+
+    # 预热一次吸收 Triton JIT 与 Allocator 冷启动
+    _run_once()
+    gc.disable()
+    try:
+        torch.cuda.synchronize()
+        allocated_before = torch.cuda.memory_allocated()
+        _run_once()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == allocated_before
+    finally:
+        gc.enable()
+
+
+def test_piecewise_launch_profile_reduces_mixed_host_kernel_launches() -> None:
+    """稳态 MIXED 步经 profile_scope 剖析：piecewise 触发 L + 1 次 cudaGraphLaunch，普通
+    kernel launch 锐减且 host_submit_ms 显著下降。"""
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    num_layers = 8
+    config = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=num_layers,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="bfloat16",
+        tie_word_embeddings=False,
+    )
+    model = Qwen3ForCausalLM(config).to(device=device, dtype=torch.bfloat16).eval()
+
+    profiles = {}
+    host_submit_by_mode: dict[str, float] = {}
+    mode_pairs: tuple[tuple[str, CudaGraphMode], ...] = (
+        ("eager", "none"),
+        ("piecewise", "piecewise"),
+    )
+    for label, cg_mode in mode_pairs:
+        runner = PagedRunner(
+            model,
+            block_size=16,
+            attention_backend="flash",
+            cudagraph_mode=cg_mode,
+        )
+        runner.initialize_input_batch(
+            max_blocks_per_req=8, max_num_reqs=4, max_num_tokens=64
+        )
+        runner.initialize_kv_cache(num_blocks=32)
+        if cg_mode != "none":
+            runner.capture_model()
+        with torch.inference_mode():
+            # slot 0 先 Prefill（4 tokens）随后参与 MIXED；slot 1 以 12-token chunk 混批
+            init_out = runner.execute_model(
+                [SeqInput(0, [1, 2, 3, 4], start_pos=0)],
+                new_blocks_by_batch_slot=[(0, (1, 2))],
+            )
+            runner.execute_model(
+                [
+                    SeqInput(0, (init_out.next_tokens[0],), start_pos=4),
+                    SeqInput(1, list(range(10, 22)), start_pos=0, num_sampled_tokens=0),
+                ],
+                new_blocks_by_batch_slot=[(1, (3, 4))],
+            )
+            synchronize(device)
+
+            # 计时连续 10 步 MIXED 的 host_submit_ms（1 Decode + 12 Prefill = 13 -> 16）
+            submit_samples: list[float] = []
+            for step_idx in range(10):
+                step_out = runner.execute_model(
+                    [
+                        SeqInput(0, (init_out.next_tokens[0],), start_pos=5 + step_idx),
+                        SeqInput(
+                            1, list(range(22, 34)), start_pos=12, num_sampled_tokens=0
+                        ),
+                    ]
+                )
+                submit_samples.append(step_out.host_submit_ms)
+            host_submit_by_mode[label] = sum(submit_samples) / len(submit_samples)
+
+            synchronize(device)
+            with profile_scope(device=device) as profiler:
+                runner.execute_model(
+                    [
+                        SeqInput(0, (init_out.next_tokens[0],), start_pos=15),
+                        SeqInput(
+                            1, list(range(22, 34)), start_pos=12, num_sampled_tokens=0
+                        ),
+                    ]
+                )
+                synchronize(device)
+        launch_profile = profiler.get_launch_profile()
+        assert launch_profile is not None
+        profiles[label] = launch_profile
+
+    eager_prof = profiles["eager"]
+    pw_prof = profiles["piecewise"]
+    assert eager_prof.graph_launch_calls == 0
+    assert pw_prof.graph_launch_calls == num_layers + 1
+    assert pw_prof.kernel_launch_calls < eager_prof.kernel_launch_calls // 2
+    reduction = compute_host_submit_reduction(
+        host_submit_by_mode["eager"], host_submit_by_mode["piecewise"]
+    )
+    assert reduction is not None and reduction > 0.35, (
+        f"expected >35% MIXED host_submit_ms reduction, got "
+        f"eager={host_submit_by_mode['eager']:.3f}ms vs "
+        f"piecewise={host_submit_by_mode['piecewise']:.3f}ms ({reduction})"
+    )

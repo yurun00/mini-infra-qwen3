@@ -249,15 +249,29 @@ class PagedCacheConfigRecord(_RecordModel):
     prefix_caching: bool = False
 
 
+class PiecewiseCaptureRecord(_RecordModel):
+    """Piecewise 分段 CUDA Graph 录制专属元数据 Schema（对应
+    `worker.cuda_graph.PiecewiseCaptureProfile.to_dict()`）。"""
+
+    captured_token_sizes: list[int] = Field(default_factory=list)
+    num_segments: int = 0
+    workspace_bytes: int = 0
+
+
 class CudaGraphCaptureRecord(_RecordModel):
     """CUDA Graph 录制阶段耗时与显存画像 Schema（对应
     `engine.metrics.CudaGraphCaptureProfile.to_dict()`）。"""
 
+    # 早于 piecewise-cudagraph 的历史记录无 cudagraph_mode / piecewise，缺省以兼容
+    cudagraph_mode: Literal["none", "full-decode", "piecewise", "full-and-piecewise"] = (
+        "full-decode"
+    )
     captured_batch_sizes: list[int] = Field(default_factory=list)
     capture_ms: float = 0.0
     capture_allocated_bytes: int = 0
     capture_reserved_bytes: int = 0
     static_buffer_bytes: int = 0
+    piecewise: PiecewiseCaptureRecord | None = None
 
 
 class CaseKeyRecord(_RecordModel):
@@ -273,7 +287,7 @@ class CaseKeyRecord(_RecordModel):
     batching_policy: str | None = None  # 缺省即默认 prefill-first
     token_budget: int | None = None
     attention_backend: str | None = None  # 缺省即默认 eager
-    cuda_graph: bool = False
+    cudagraph_mode: str | None = None  # 缺省即默认 none
     canonical_id: str | None = None
 
 
@@ -369,6 +383,7 @@ __all__ = [
     "PackingInfoRecord",
     "PagedCacheConfigRecord",
     "PagedCacheProfileRecord",
+    "PiecewiseCaptureRecord",
     "RequestAggregatedMetricsRecord",
     "SCHEMA_VERSION",
     "ScheduleMetricsRecord",

@@ -9,7 +9,7 @@ description: >-
 execution:
   warmup: 1
   repeats: 3
-  interleave: [cuda_graph]
+  interleave: [cudagraph_mode]
 system:
   engine_mode: scheduler
   batching_method: continuous-batching
@@ -18,13 +18,13 @@ system:
     max_running_requests: 8
     batching_policy: prefill-first
   attention_backend: flash
-  cuda_graph: false
+  cudagraph_mode: none
 sweep:
   system:
     scheduler_spec:
       - {batching_policy: prefill-first}
       - {batching_policy: {kind: ragged-batch, token_budget: 256}}
-    cuda_graph: [false, true]
+    cudagraph_mode: [none, full-decode]
   workload:
     # 1) 动态 padded decode：t=0 到达 6 条异构长度请求（首次 Decode 即触发 6 -> 8 padded decode），
     #    随短请求陆续完结与 t=120 ms 第二波到达，活跃并发持续穿越非桶批大小并复用 batch slot。
@@ -49,7 +49,7 @@ workload:
   groups: "${groups}"
 comparison:
   group_by: [workload_id, batching_policy]
-  baseline: {cuda_graph: false}
+  baseline: {cudagraph_mode: none}
   metrics:
     - {path: schedule_metrics.mean_decode_step_ms, kind: speedup, name: decode-step}
     - {path: schedule_metrics.mean_decode_host_submit_ms, kind: reduction, name: decode-host-submit}

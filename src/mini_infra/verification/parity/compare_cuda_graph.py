@@ -275,7 +275,7 @@ def _compare_ragged_schedule_cudagraph_off_vs_on(
         should_capture_first_token_logits=True,
     )
     cuda_graph = run_scheduler(
-        base_config.with_cudagraph(True),
+        base_config.with_cudagraph_mode("full-decode"),
         model,
         requests,
         eos_token_id=eos_token_id,

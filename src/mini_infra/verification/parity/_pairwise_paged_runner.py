@@ -16,7 +16,12 @@ import torch
 from mini_infra.core import KVCacheManager
 from mini_infra.model import AttentionBackendKind
 from mini_infra.verification.numerics import are_tensors_finite, logits_abs_error
-from mini_infra.worker import CudaGraphCaptureProfile, PagedRunner, SeqInput
+from mini_infra.worker import (
+    CudaGraphCaptureProfile,
+    CudaGraphMode,
+    PagedRunner,
+    SeqInput,
+)
 
 
 class KVAndIsolationReport(NamedTuple):
@@ -51,21 +56,23 @@ class PairwisePagedRunner:
         max_num_reqs: int,
         max_num_tokens: int,
         attention_backend: AttentionBackendKind,
+        cudagraph_mode: CudaGraphMode = "full-decode",
     ) -> None:
         self.block_size = block_size
         self.max_num_reqs = max_num_reqs
+        self.cudagraph_mode = cudagraph_mode
         self.manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
         self.baseline_runner = PagedRunner(
             model,
             block_size=block_size,
             attention_backend=attention_backend,
-            is_cudagraph_enabled=False,
+            cudagraph_mode="none",
         )
         self.graph_runner = PagedRunner(
             model,
             block_size=block_size,
             attention_backend=attention_backend,
-            is_cudagraph_enabled=True,
+            cudagraph_mode=cudagraph_mode,
         )
         for runner in (self.baseline_runner, self.graph_runner):
             runner.initialize_input_batch(
@@ -81,10 +88,11 @@ class PairwisePagedRunner:
         self.is_tokens_matched = True
         self.is_logits_finite = True
         self.is_padding_rows_trimmed = True
+        self.step_logit_errors: list[float] = []
         self.decode_step_logit_errors: list[float] = []
 
     def capture(self) -> CudaGraphCaptureProfile:
-        """录制开启 cuda-graph 一侧的整步 Decode 图并返回录制剖析。"""
+        """录制开启 cuda-graph 一侧的骨干 CUDA Graph 并返回录制剖析。"""
         return self.graph_runner.capture_model()
 
     def prefill(
@@ -157,12 +165,13 @@ class PairwisePagedRunner:
         self.is_logits_finite &= are_tensors_finite(
             (baseline_out.captured_logits, graph_out.captured_logits)
         )
+        step_logit_error = logits_abs_error(
+            baseline_out.captured_logits, graph_out.captured_logits
+        )[0]
+        self.step_logit_errors.append(step_logit_error)
         is_pure_decode = not prompts_map and bool(decode_batch_slots)
         if is_pure_decode:
-            decode_logit_error = logits_abs_error(
-                baseline_out.captured_logits, graph_out.captured_logits
-            )[0]
-            self.decode_step_logit_errors.append(decode_logit_error)
+            self.decode_step_logit_errors.append(step_logit_error)
 
         # 用 baseline 采样出的 Token 推进历史（teacher forcing），保证双侧输入逐步对齐。
         for seq_input, token in zip(seq_inputs, baseline_out.next_tokens):

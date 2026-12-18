@@ -443,10 +443,10 @@ def test_recompute_preemption_gpu_parity() -> None:
     assert roomy_ref.first_token_logits is not None
     expected_tokens = [s.token_ids for s in roomy_ref.sequences]
 
-    for is_prefix_caching_enabled, is_cudagraph_enabled in (
-        (False, False),
-        (True, False),
-        (True, True),
+    for is_prefix_caching_enabled, cudagraph_mode in (
+        (False, "none"),
+        (True, "none"),
+        (True, "full-decode"),
     ):
         tight = run_scheduler(
             EngineConfig(
@@ -460,7 +460,7 @@ def test_recompute_preemption_gpu_parity() -> None:
                     max_running_requests=3, batching_policy=RaggedBatchConfig(64)
                 ),
                 attention_backend="flash",
-                is_cudagraph_enabled=is_cudagraph_enabled,
+                cudagraph_mode=cudagraph_mode,
             ),
             model,
             requests,
@@ -469,8 +469,7 @@ def test_recompute_preemption_gpu_parity() -> None:
             should_capture_first_token_logits=True,
         )
         label = (
-            f"prefix_caching={is_prefix_caching_enabled}, "
-            f"cuda_graph={is_cudagraph_enabled}"
+            f"prefix_caching={is_prefix_caching_enabled}, cudagraph_mode={cudagraph_mode}"
         )
         assert [s.token_ids for s in tight.sequences] == expected_tokens, (
             f"recompute preemption token mismatch: {label}"

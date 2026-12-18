@@ -12,6 +12,7 @@ from mini_infra.bench.cases import CaseDimension, CaseDimensionValue, CaseKey
 from mini_infra.core import parse_batching_policy_kind, parse_kv_cache_kind
 from mini_infra.engine import BatchingMethod
 from mini_infra.model.attention import parse_attention_backend_kind
+from mini_infra.worker.cudagraph_dispatcher import parse_cudagraph_mode
 
 if TYPE_CHECKING:
     from mini_infra.bench.spec.suite.schema import ComparisonSpec
@@ -98,10 +99,10 @@ class Comparison:
                 baseline[dim] = raw
             elif dim is CaseDimension.ATTENTION_BACKEND:
                 baseline[dim] = parse_attention_backend_kind(str(raw))
-            elif dim is CaseDimension.CUDA_GRAPH:
-                if not isinstance(raw, bool):
-                    raise ValueError("baseline.cuda_graph 必须是布尔值")
-                baseline[dim] = raw
+            elif dim is CaseDimension.CUDAGRAPH_MODE:
+                if not isinstance(raw, str):
+                    raise ValueError("baseline.cudagraph_mode 必须是合法模式字符串")
+                baseline[dim] = parse_cudagraph_mode(raw)
             else:
                 raise ValueError(f"baseline 不支持维度 {dim.value}")
         return cls(

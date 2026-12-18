@@ -282,11 +282,11 @@ def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
             "paged-kv-cache",
             "--attention-backend",
             "flash",
-            "--cuda-graph",
-            "enabled",
+            "--cudagraph-mode",
+            "full-decode",
         ]
     )
-    assert case_args.cuda_graph == "enabled"
+    assert case_args.cudagraph_mode == "full-decode"
 
     rel_args = parser.parse_args(
         [
@@ -302,16 +302,16 @@ def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
             "paged-kv-cache",
             "--attention-backend",
             "flash",
-            "--cuda-graph",
-            "enabled",
+            "--cudagraph-mode",
+            "full-decode",
             "--scales",
             "small",
             "--skip-regression",
         ]
     )
     steps = _plan_release_steps(rel_args)
-    assert "--cuda-graph" in steps[0].cmd
-    assert steps[0].cmd[steps[0].cmd.index("--cuda-graph") + 1] == "enabled"
+    assert "--cudagraph-mode" in steps[0].cmd
+    assert steps[0].cmd[steps[0].cmd.index("--cudagraph-mode") + 1] == "full-decode"
 
     bad_lockstep_args = parser.parse_args(
         [
@@ -323,9 +323,11 @@ def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
             "v0.12.0",
             "--release-feature",
             "cuda graph",
-            "--cuda-graph",
-            "enabled",
+            "--cudagraph-mode",
+            "full-decode",
         ]
     )
-    with pytest.raises(ValueError, match="lockstep 引擎不支持 --cuda-graph enabled"):
+    with pytest.raises(
+        ValueError, match="lockstep 引擎不支持 --cudagraph-mode full-decode"
+    ):
         _plan_release_steps(bad_lockstep_args)

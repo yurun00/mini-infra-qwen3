@@ -43,6 +43,7 @@ from mini_infra.model import (
     resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
+from mini_infra.worker import CUDA_GRAPH_MODES, parse_cudagraph_mode
 
 # 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可
 # 选的对比维度。
@@ -96,11 +97,12 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "help": "Attention 核心计算后端：eager 显式物化 Score / Probability（baseline），"
         "flash 为 Triton 手写 FlashAttention 前向 Kernel（需 CUDA；默认: %(default)s）",
     },
-    "--cuda-graph": {
-        "default": "disabled",
-        "choices": ["disabled", "enabled"],
-        "help": "整步 Decode CUDA Graph：录制并重放 uniform decode 步前向以消除发射开销，"
-        "仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
+    "--cudagraph-mode": {
+        "default": "none",
+        "choices": list(CUDA_GRAPH_MODES),
+        "help": "CUDA Graph 录制与重放模式：full-decode 仅整图捕获纯单 Token 步，"
+        "piecewise 分段捕获全部步非 Attention 骨干，full-and-piecewise 两者结合；"
+        "非 none 仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
     },
 }
 
@@ -184,7 +186,7 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
             token_budget=args.token_budget,
         ),
         attention_backend=parse_attention_backend_kind(args.attention_backend),
-        is_cudagraph_enabled=args.cuda_graph == "enabled",
+        cudagraph_mode=parse_cudagraph_mode(args.cudagraph_mode),
     )
 
 

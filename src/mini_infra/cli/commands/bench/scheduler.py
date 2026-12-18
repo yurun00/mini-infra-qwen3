@@ -41,6 +41,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
     resolve_model_directory,
 )
+from mini_infra.worker import CUDA_GRAPH_MODES, parse_cudagraph_mode
 
 
 def _add_scheduler_case_args(
@@ -105,11 +106,11 @@ def _add_scheduler_case_args(
         help="Attention 核心计算后端（默认: %(default)s）",
     )
     p.add_argument(
-        "--cuda-graph",
-        choices=["disabled", "enabled"],
-        default="disabled",
-        help="整步 Decode CUDA Graph：初始化时按 cudagraph batch size 录制，运行期 uniform decode 步补齐重放，"
-        "仅支持 paged-kv-cache（默认: %(default)s）",
+        "--cudagraph-mode",
+        choices=list(CUDA_GRAPH_MODES),
+        default="none",
+        help="CUDA Graph 录制与重放模式：none / full-decode / piecewise / full-and-piecewise，"
+        "非 none 仅支持 paged-kv-cache（默认: %(default)s）",
     )
     p.add_argument(
         "--prompt-length",
@@ -194,13 +195,13 @@ def handle_case(args: argparse.Namespace) -> int:
     attention_backend = parse_attention_backend_kind(
         getattr(args, "attention_backend", "eager")
     )
-    is_cudagraph_enabled = getattr(args, "cuda_graph", "disabled") == "enabled"
+    cudagraph_mode = parse_cudagraph_mode(getattr(args, "cudagraph_mode", "none"))
     target_config = EngineConfig(
         kv_cache_config,
         batching_method=method,
         scheduler_config=scheduler_config,
         attention_backend=attention_backend,
-        is_cudagraph_enabled=is_cudagraph_enabled,
+        cudagraph_mode=cudagraph_mode,
     )
     validate_engine_config(target_config)
 
@@ -258,7 +259,7 @@ def handle_case(args: argparse.Namespace) -> int:
         kv_cache_config=kv_cache_config,
         scheduler_config=scheduler_config,
         attention_backend=attention_backend,
-        is_cudagraph_enabled=is_cudagraph_enabled,
+        cudagraph_mode=cudagraph_mode,
         suite_name=case_name,
         engine="scheduler",
     )
