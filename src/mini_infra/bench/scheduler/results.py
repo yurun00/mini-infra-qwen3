@@ -14,7 +14,7 @@ from mini_infra.bench.stats import DistributionStats
 from mini_infra.core import collapse_uniform
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
-    CUDAGraphCaptureProfile,
+    CudaGraphCaptureProfile,
     ExecutionMetrics,
     MemoryProfile,
     RequestAggregatedMetrics,
@@ -79,7 +79,7 @@ class SchedulerCaseResult:
     group_metrics: dict[str, RequestAggregatedMetrics[DistributionStats]] = field(
         default_factory=dict
     )
-    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None
+    cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
     scale: str | None = None
     seed: int | None = None
 

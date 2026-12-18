@@ -29,7 +29,7 @@ _NUM_CUDAGRAPH_WARMUPS = 1
 
 
 @dataclass(frozen=True)
-class CUDAGraphCaptureProfile:
+class CudaGraphCaptureProfile:
     """CUDA Graph 录制阶段的耗时与显存占用纯元数据画像（不含任何张量，可安全跨层传递）。
 
     captured_batch_sizes:    已录制的 cudagraph batch size（升序）
@@ -105,7 +105,7 @@ def weak_ref_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return raw_bytes.view(tensor.dtype).view(tensor.shape)
 
 
-class CUDAGraphWrapper:
+class CudaGraphWrapper:
     """按 padded decode 批大小录制并重放整步前向的 CUDA Graph 集合（共享 graph pool）。
 
     不持有 runnable：仅在 capture 时传入，避免「Runner -> wrapper -> Runner 绑定方法」引用环拖延
@@ -156,8 +156,8 @@ class CUDAGraphWrapper:
 
 
 __all__ = [
-    "CUDAGraphCaptureProfile",
-    "CUDAGraphWrapper",
+    "CudaGraphCaptureProfile",
+    "CudaGraphWrapper",
     "compute_cudagraph_batch_sizes",
     "weak_ref_tensor",
 ]

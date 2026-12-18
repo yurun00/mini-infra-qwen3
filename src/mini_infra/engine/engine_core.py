@@ -35,7 +35,7 @@ from mini_infra.device import (
     synchronize,
 )
 from mini_infra.engine.metrics import (
-    CUDAGraphCaptureProfile,
+    CudaGraphCaptureProfile,
     PagedCacheProfile,
     ScheduleEvent,
     summarize_schedule,
@@ -141,7 +141,7 @@ class EngineCore:
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
-        self.cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None
+        self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
         if is_cudagraph_enabled:
             self.cudagraph_capture_profile = self.runner.capture_model()
             self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
@@ -298,7 +298,7 @@ class EngineCore:
                 if not self.scheduler.running_queue:
                     retired_slots = self.scheduler.flush_retired_slots()
                     if retired_slots:
-                        self.runner.retire_slots(retired_slots)
+                        self.runner.retire_batch_slots(retired_slots)
                     self._assert_idle_blocks_released()
 
                 events.append(

@@ -234,8 +234,8 @@ class PagedCacheConfigRecord(_RecordModel):
     prefix_caching: bool = False
 
 
-class CUDAGraphCaptureRecord(_RecordModel):
-    """CUDA Graph 录制阶段耗时与显存画像 Schema（对应 `engine.metrics.CUDAGraphCaptureProfile.to_dict()`）。"""
+class CudaGraphCaptureRecord(_RecordModel):
+    """CUDA Graph 录制阶段耗时与显存画像 Schema（对应 `engine.metrics.CudaGraphCaptureProfile.to_dict()`）。"""
 
     captured_batch_sizes: list[int] = Field(default_factory=list)
     capture_ms: float = 0.0
@@ -271,7 +271,7 @@ class SchedulerCaseRecord(BaseCaseRecord):
     repeat_samples: list[dict[str, Any]] = Field(default_factory=list)
     sample_event_trace: list[dict[str, Any]] = Field(default_factory=list)
     paged_cache_config: PagedCacheConfigRecord | None = None
-    cudagraph_capture_profile: CUDAGraphCaptureRecord | None = None
+    cudagraph_capture_profile: CudaGraphCaptureRecord | None = None
     group_metrics: dict[str, RequestAggregatedMetricsRecord] | None = None
 
 
@@ -339,7 +339,7 @@ __all__ = [
     "AnyBenchmarkRecord",
     "BaseCaseRecord",
     "BenchmarkEnvelopeBase",
-    "CUDAGraphCaptureRecord",
+    "CudaGraphCaptureRecord",
     "CaseKeyRecord",
     "ComparisonResultRecord",
     "DistributionStatsRecord",

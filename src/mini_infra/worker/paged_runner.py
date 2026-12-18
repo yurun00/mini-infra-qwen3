@@ -24,8 +24,8 @@ from mini_infra.model.attention import (
 )
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.cuda_graph import (
-    CUDAGraphCaptureProfile,
-    CUDAGraphWrapper,
+    CudaGraphCaptureProfile,
+    CudaGraphWrapper,
     compute_cudagraph_batch_sizes,
 )
 from mini_infra.worker.input_batch import (
@@ -86,7 +86,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         )
         self._block_cache: PagedBlockCache | None = None
         self._input_batch: InputBatch | None = None
-        self._cudagraph_wrapper: CUDAGraphWrapper | None = None
+        self._cudagraph_wrapper: CudaGraphWrapper | None = None
         self._step_timer = StagedStepTimer(self.device)
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> AttentionBackend:
@@ -157,9 +157,9 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             )
         return self._block_cache
 
-    def retire_slots(self, retired_batch_slots: Sequence[int]) -> None:
+    def retire_batch_slots(self, retired_batch_slots: Sequence[int]) -> None:
         """清理已完成请求的常驻 batch_slot_idx 状态。"""
-        self.input_batch.retire_slots(retired_batch_slots)
+        self.input_batch.retire_batch_slots(retired_batch_slots)
 
     def clear_batch(self) -> None:
         """清空 InputBatch 中全部活跃槽位映射（不释放底层预分配静态缓冲）。"""
@@ -200,7 +200,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         return self.model.compute_logits(hidden_states, logits_indices)  # type: ignore[operator]
 
     @torch.inference_mode()
-    def capture_model(self) -> CUDAGraphCaptureProfile:
+    def capture_model(self) -> CudaGraphCaptureProfile:
         """按 cudagraph batch size 降序预热并录制整步 Decode 骨干前向（共享 graph pool，不含 lm_head），返回录制耗时与显存画像。
 
         先完成全部 cudagraph batch size 的 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace 初始化），
@@ -211,7 +211,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         if not self.is_cudagraph_enabled:
             raise RuntimeError("未启用 cuda graph（is_cudagraph_enabled=False）")
         batch_sizes = self.input_batch.cudagraph_batch_sizes
-        wrapper = CUDAGraphWrapper()
+        wrapper = CudaGraphWrapper()
         for batch_size in reversed(batch_sizes):
             wrapper.warmup(
                 self._run_backbone, self.input_batch.prepare_dummy_decode(batch_size)
@@ -236,7 +236,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         )
 
         self._cudagraph_wrapper = wrapper
-        return CUDAGraphCaptureProfile(
+        return CudaGraphCaptureProfile(
             captured_batch_sizes=batch_sizes,
             capture_ms=capture_ms,
             capture_allocated_bytes=capture_allocated_bytes,
@@ -244,7 +244,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             static_buffer_bytes=self.input_batch.static_buffer_bytes,
         )
 
-    def _require_cudagraph_wrapper(self) -> CUDAGraphWrapper:
+    def _require_cudagraph_wrapper(self) -> CudaGraphWrapper:
         if self._cudagraph_wrapper is None:
             raise RuntimeError("CUDA Graph 尚未录制，请先调用 capture_model()")
         return self._cudagraph_wrapper

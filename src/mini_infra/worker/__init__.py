@@ -2,8 +2,8 @@
 
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.cuda_graph import (
-    CUDAGraphCaptureProfile,
-    CUDAGraphWrapper,
+    CudaGraphCaptureProfile,
+    CudaGraphWrapper,
     compute_cudagraph_batch_sizes,
 )
 from mini_infra.worker.input_batch import (
@@ -20,8 +20,8 @@ from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
     "BaseModelRunner",
-    "CUDAGraphCaptureProfile",
-    "CUDAGraphWrapper",
+    "CudaGraphCaptureProfile",
+    "CudaGraphWrapper",
     "InputBatch",
     "PagedBlockCache",
     "PagedBlockPoolSpec",

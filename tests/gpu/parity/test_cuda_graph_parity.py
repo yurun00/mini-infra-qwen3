@@ -36,7 +36,7 @@ from mini_infra.verification.parity.compare_cuda_graph import (
     execute_compare_cuda_graph,
 )
 from mini_infra.worker import (
-    CUDAGraphWrapper,
+    CudaGraphWrapper,
     InputBatch,
     PagedRunner,
     SeqInput,
@@ -59,7 +59,7 @@ _MAX_NUM_REQS = 6  # cudagraph batch sizes: (1, 2, 4, 6)
 class _ReplayStep:
     """Runner 级多步回归脚本的单步指令（未填字段默认为空或期望走 eager）。"""
 
-    prefills: dict[int, list[int]] = field(default_factory=dict)
+    prompts_by_batch_slot: dict[int, list[int]] = field(default_factory=dict)
     decode_batch_slots: list[int] = field(default_factory=list)
     retired_batch_slots: tuple[int, ...] = ()
     expected_replay_batch_size: int | None = None
@@ -106,9 +106,9 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
     assert pairwise_runner.graph_runner.input_batch.cudagraph_batch_sizes == (1, 2, 4, 6)
 
     replayed_batch_sizes: list[int] = []
-    original_call = CUDAGraphWrapper.__call__
+    original_call = CudaGraphWrapper.__call__
 
-    def spy_call(self: CUDAGraphWrapper, inputs):  # type: ignore[no-untyped-def]
+    def spy_call(self: CudaGraphWrapper, inputs):  # type: ignore[no-untyped-def]
         replayed_batch_sizes.append(inputs.input_ids.shape[0])
         return original_call(self, inputs)
 
@@ -122,7 +122,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
             capture_profile.static_buffer_bytes
             == pairwise_runner.graph_runner.input_batch.static_buffer_bytes
         )
-        monkeypatch.setattr(CUDAGraphWrapper, "__call__", spy_call)
+        monkeypatch.setattr(CudaGraphWrapper, "__call__", spy_call)
 
         generator = torch.Generator().manual_seed(7)
 
@@ -131,7 +131,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
 
         script: list[_ReplayStep] = [
             _ReplayStep(
-                prefills={
+                prompts_by_batch_slot={
                     0: prompt(5),
                     1: prompt(9),
                     2: prompt(3),
@@ -150,7 +150,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
             ),  # 退场后恰为 4
             _ReplayStep(decode_batch_slots=[0, 2, 3, 4], expected_replay_batch_size=4),
             _ReplayStep(
-                prefills={1: prompt(6)}, decode_batch_slots=[0, 2, 3, 4]
+                prompts_by_batch_slot={1: prompt(6)}, decode_batch_slots=[0, 2, 3, 4]
             ),  # 混批回落 eager，batch slot 1 复用
             _ReplayStep(decode_batch_slots=[0, 1, 2, 3, 4], expected_replay_batch_size=6),
             _ReplayStep(
@@ -171,7 +171,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
             ),
             _ReplayStep(decode_batch_slots=[4], expected_replay_batch_size=1),
             _ReplayStep(
-                prefills={5: prompt(4)}, decode_batch_slots=[4]
+                prompts_by_batch_slot={5: prompt(4)}, decode_batch_slots=[4]
             ),  # 混批回落 eager
             _ReplayStep(decode_batch_slots=[4, 5], expected_replay_batch_size=2),
             _ReplayStep(decode_batch_slots=[4, 5], expected_replay_batch_size=2),
@@ -179,7 +179,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
         expected_replays: list[int] = []
         for step in script:
             baseline_logits, graph_logits = pairwise_runner.step(
-                prefills=step.prefills,
+                prompts_by_batch_slot=step.prompts_by_batch_slot,
                 decode_batch_slots=step.decode_batch_slots,
                 retired_batch_slots=step.retired_batch_slots,
             )
@@ -233,15 +233,15 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
         runner.initialize_kv_cache(_NUM_BLOCKS)
 
     replayed_batch_sizes: list[int] = []
-    original_call = CUDAGraphWrapper.__call__
+    original_call = CudaGraphWrapper.__call__
 
-    def spy_call(self: CUDAGraphWrapper, inputs):  # type: ignore[no-untyped-def]
+    def spy_call(self: CudaGraphWrapper, inputs):  # type: ignore[no-untyped-def]
         replayed_batch_sizes.append(inputs.input_ids.shape[0])
         return original_call(self, inputs)
 
     with torch.inference_mode():
         graph_runner.capture_model()
-        monkeypatch.setattr(CUDAGraphWrapper, "__call__", spy_call)
+        monkeypatch.setattr(CudaGraphWrapper, "__call__", spy_call)
 
         prefill_inputs = [
             SeqInput(0, [1, 2, 3], start_pos=0),
@@ -323,7 +323,7 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
         return embed[inputs.input_ids] @ weight
 
     with torch.inference_mode():
-        wrapper = CUDAGraphWrapper()
+        wrapper = CudaGraphWrapper()
         for batch_size in reversed(batch.cudagraph_batch_sizes):
             wrapper.warmup(runnable, batch.prepare_dummy_decode(batch_size))
         torch.cuda.synchronize()

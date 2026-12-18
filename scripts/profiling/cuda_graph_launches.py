@@ -35,7 +35,7 @@ from mini_infra.model import (
     resolve_model_directory,
 )
 from mini_infra.profiling import LaunchProfile, ProfilerConfig, profile_scope
-from mini_infra.worker import CUDAGraphCaptureProfile, PagedRunner, SeqInput
+from mini_infra.worker import CudaGraphCaptureProfile, PagedRunner, SeqInput
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
@@ -150,7 +150,7 @@ def profile_single_decode_step(
     warmup_decode_steps: int = 1,
     top_cpu: int = 20,
     tensorboard_dir: Path | None = None,
-) -> tuple[LaunchProfile, CUDAGraphCaptureProfile | None]:
+) -> tuple[LaunchProfile, CudaGraphCaptureProfile | None]:
     """完成 Prefill、可选 capture_model() 与预热 Decode 后，仅对单步稳态 Decode 采集 LaunchProfile。"""
     device = next(model.parameters()).device
     batch_size = len(prompts)
@@ -173,7 +173,7 @@ def profile_single_decode_step(
     )
     runner.initialize_kv_cache(num_blocks)
 
-    capture_profile: CUDAGraphCaptureProfile | None = None
+    capture_profile: CudaGraphCaptureProfile | None = None
     if is_cudagraph_enabled:
         capture_profile = runner.capture_model()
 

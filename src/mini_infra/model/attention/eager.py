@@ -20,16 +20,16 @@ from mini_infra.model.attention.backend import (
 )
 
 
-def _repeat_key_value(hidden_states: torch.Tensor, repeat_count: int) -> torch.Tensor:
+def _repeat_key_value(kv_states: torch.Tensor, repeat_count: int) -> torch.Tensor:
     """把较少的 KV 头按 GQA 分组复制到与 Query 头数相同。
 
-    hidden_states: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, contiguous / non-contiguous
-    Returns:       [batch_size, num_heads, kv_len, head_dim],    model_dtype,
-                   repeat_count == 1 时保持原视图，否则 contiguous
+    kv_states: [batch_size, num_kv_heads, kv_len, head_dim], model_dtype, contiguous / non-contiguous
+    Returns:   [batch_size, num_heads, kv_len, head_dim],    model_dtype,
+               repeat_count == 1 时保持原视图，否则 contiguous
     """
     if repeat_count == 1:
-        return hidden_states
-    return hidden_states.repeat_interleave(repeat_count, dim=1)
+        return kv_states
+    return kv_states.repeat_interleave(repeat_count, dim=1)
 
 
 def eager_gqa_attention(
@@ -49,9 +49,9 @@ def eager_gqa_attention(
     batch_size, num_heads, query_len, _ = query.shape
 
     # 只在真正计算 Attention 前按 GQA 组展开为 [batch_size, num_heads, kv_len, head_dim]，避免 Cache 存冗余副本。
-    num_key_value_groups = num_heads // key.shape[1]
-    attention_key = _repeat_key_value(key, num_key_value_groups)
-    attention_value = _repeat_key_value(value, num_key_value_groups)
+    num_kv_groups = num_heads // key.shape[1]
+    attention_key = _repeat_key_value(key, num_kv_groups)
+    attention_value = _repeat_key_value(value, num_kv_groups)
 
     # transpose(2, 3): [batch_size, num_heads, head_dim, kv_len]（non-contiguous 视图，直接由 matmul 消费）
     # -> attention_scores: [batch_size, num_heads, query_len, kv_len], model_dtype, contiguous

@@ -17,7 +17,7 @@ from mini_infra.core.types import (
 )
 from mini_infra.profiling import OpLatencyBreakdown
 from mini_infra.utils import percentile
-from mini_infra.worker.cuda_graph import CUDAGraphCaptureProfile
+from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
 
 _MetricT = TypeVar("_MetricT")
 
@@ -215,8 +215,8 @@ def summarize_repeated_kv_cache_profiles(
 
 
 def summarize_repeated_cudagraph_capture_profiles(
-    profiles: Sequence[CUDAGraphCaptureProfile],
-) -> CUDAGraphCaptureProfile | None:
+    profiles: Sequence[CudaGraphCaptureProfile],
+) -> CudaGraphCaptureProfile | None:
     """汇总同一 Case 多轮重复运行的 CUDA Graph 录制画像：固定配置保持一致，耗时取均值，显存增量取 max。"""
     if not profiles:
         return None
@@ -229,7 +229,7 @@ def summarize_repeated_cudagraph_capture_profiles(
         "All CUDA Graph capture profiles must share identical static configuration "
         "(captured_batch_sizes, static_buffer_bytes)"
     )
-    return CUDAGraphCaptureProfile(
+    return CudaGraphCaptureProfile(
         captured_batch_sizes=first.captured_batch_sizes,
         capture_ms=sum(p.capture_ms for p in profiles) / len(profiles),
         capture_allocated_bytes=max(p.capture_allocated_bytes for p in profiles),
@@ -546,7 +546,7 @@ def summarize_schedule(
     is_cuda: bool = False,
     kv_cache_config: KVCacheConfig | None = None,
     paged_cache_profile: PagedCacheProfile | None = None,
-    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None,
+    cudagraph_capture_profile: CudaGraphCaptureProfile | None = None,
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
 ) -> Any:
@@ -710,7 +710,7 @@ def summarize_schedule(
 
 __all__ = [
     "BatchScheduleInfo",
-    "CUDAGraphCaptureProfile",
+    "CudaGraphCaptureProfile",
     "ExecutionMetrics",
     "GenerationTrace",
     "KVCacheProfile",

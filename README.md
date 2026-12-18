@@ -63,7 +63,7 @@ mini-infra-qwen3/
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend）
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
 │       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲、增量块表同步与 padded decode
-│       │   ├── cuda_graph.py          # CUDAGraphWrapper：按 cudagraph batch size 录制 / 重放整步 Decode CUDA Graph
+│       │   ├── cuda_graph.py          # CudaGraphWrapper：按 cudagraph batch size 录制 / 重放整步 Decode CUDA Graph
 │       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（持有 InputBatch 与物理池，消费增量 diff 执行）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）

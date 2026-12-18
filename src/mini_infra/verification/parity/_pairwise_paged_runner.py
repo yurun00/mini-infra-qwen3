@@ -14,7 +14,7 @@ import torch
 from mini_infra.core import KVCacheManager
 from mini_infra.model import AttentionBackendKind
 from mini_infra.verification.numerics import are_tensors_finite, logits_abs_error
-from mini_infra.worker import CUDAGraphCaptureProfile, PagedRunner, SeqInput
+from mini_infra.worker import CudaGraphCaptureProfile, PagedRunner, SeqInput
 
 
 class KVAndIsolationReport(NamedTuple):
@@ -79,7 +79,7 @@ class PairwisePagedRunner:
         self.is_padding_rows_trimmed = True
         self.decode_step_logit_errors: list[float] = []
 
-    def capture(self) -> CUDAGraphCaptureProfile:
+    def capture(self) -> CudaGraphCaptureProfile:
         """录制开启 cuda-graph 一侧的整步 Decode 图并返回录制剖析。"""
         return self.graph_runner.capture_model()
 
@@ -87,7 +87,7 @@ class PairwisePagedRunner:
         self, prompts_by_batch_slot: Mapping[int, Sequence[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """执行纯 Prefill 步，返回 (baseline_logits, graph_logits)。"""
-        return self.step(prefills=prompts_by_batch_slot)
+        return self.step(prompts_by_batch_slot=prompts_by_batch_slot)
 
     def decode(
         self, batch_slots: Sequence[int], *, retired_batch_slots: Sequence[int] = ()
@@ -100,7 +100,7 @@ class PairwisePagedRunner:
     def step(
         self,
         *,
-        prefills: Mapping[int, Sequence[int]] | None = None,
+        prompts_by_batch_slot: Mapping[int, Sequence[int]] | None = None,
         decode_batch_slots: Sequence[int] = (),
         retired_batch_slots: Sequence[int] = (),
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -108,35 +108,35 @@ class PairwisePagedRunner:
         for batch_slot_idx in retired_batch_slots:
             self.manager.free(batch_slot_idx)
             del self.history_by_batch_slot[batch_slot_idx]
-        prefill_map = prefills or {}
+        prompts_map = prompts_by_batch_slot or {}
 
         seq_inputs: list[SeqInput] = []
-        new_blocks: list[tuple[int, tuple[int, ...]]] = []
+        new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
         for batch_slot_idx in decode_batch_slots:
             history = self.history_by_batch_slot[batch_slot_idx]
             allocated = self.manager.allocate_slots(batch_slot_idx, 1)
             assert allocated is not None
             if allocated:
-                new_blocks.append((batch_slot_idx, allocated))
+                new_blocks_by_batch_slot.append((batch_slot_idx, allocated))
             seq_inputs.append(SeqInput(batch_slot_idx, (history[-1],), len(history) - 1))
-        for batch_slot_idx, prompt in prefill_map.items():
+        for batch_slot_idx, prompt in prompts_map.items():
             tokens = list(prompt)
             self._ever_used_batch_slots.add(batch_slot_idx)
             self.history_by_batch_slot[batch_slot_idx] = tokens
             allocated = self.manager.allocate_slots(batch_slot_idx, len(tokens))
             assert allocated is not None
-            new_blocks.append((batch_slot_idx, allocated))
+            new_blocks_by_batch_slot.append((batch_slot_idx, allocated))
             seq_inputs.append(SeqInput(batch_slot_idx, tokens, 0))
 
         baseline_out = self.baseline_runner.execute_model(
             seq_inputs,
-            new_blocks_by_batch_slot=new_blocks,
+            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
             should_capture_logits=True,
         )
         graph_out = self.graph_runner.execute_model(
             seq_inputs,
-            new_blocks_by_batch_slot=new_blocks,
+            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
             should_capture_logits=True,
         )
@@ -151,7 +151,7 @@ class PairwisePagedRunner:
         self.is_logits_finite &= are_tensors_finite(
             (baseline_out.captured_logits, graph_out.captured_logits)
         )
-        is_pure_decode = not prefill_map and bool(decode_batch_slots)
+        is_pure_decode = not prompts_map and bool(decode_batch_slots)
         if is_pure_decode:
             decode_logit_error = logits_abs_error(
                 baseline_out.captured_logits, graph_out.captured_logits
@@ -172,8 +172,12 @@ class PairwisePagedRunner:
         ]
         if not never_used_batch_slots:
             return True
-        slot_tables_gpu = self.graph_runner.input_batch._slot_block_tables.gpu
-        return not bool(slot_tables_gpu[never_used_batch_slots].any().item())
+        block_tables_by_batch_slot_gpu = (
+            self.graph_runner.input_batch._block_tables_by_batch_slot.gpu
+        )
+        return not bool(
+            block_tables_by_batch_slot_gpu[never_used_batch_slots].any().item()
+        )
 
     def check_kv_and_isolation(self) -> KVAndIsolationReport:
         """直接整池比对双侧 physical block pool（排除 padded decode 伪序列独占的 slot 0）。

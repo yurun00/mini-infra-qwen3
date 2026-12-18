@@ -313,7 +313,7 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
 
     prefill_and_decode_once(manager, runner, 0, [3, 5, 7, 9, 11, 13, 15])
     manager.free(0)
-    runner.retire_slots([0])
+    runner.retire_batch_slots([0])
     recycled = prefill_and_decode_once(manager, runner, 1, [17, 19])
 
     fresh_runner = make_paged_runner(model, num_blocks=8, block_size=block_size)

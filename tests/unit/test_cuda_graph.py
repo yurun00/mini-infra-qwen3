@@ -21,7 +21,7 @@ from mini_infra.core import (
     make_requests,
 )
 from mini_infra.engine import (
-    CUDAGraphCaptureProfile,
+    CudaGraphCaptureProfile,
     EngineConfig,
     EngineCore,
     ScheduleEvent,
@@ -245,14 +245,14 @@ def test_input_batch_static_buffer_bytes_counts_backing_buffers_without_views():
 def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     assert summarize_repeated_cudagraph_capture_profiles([]) is None
 
-    p1 = CUDAGraphCaptureProfile(
+    p1 = CudaGraphCaptureProfile(
         captured_batch_sizes=(1, 2, 4),
         capture_ms=100.0,
         capture_allocated_bytes=1024,
         capture_reserved_bytes=4 * 1024**2,
         static_buffer_bytes=8192,
     )
-    p2 = CUDAGraphCaptureProfile(
+    p2 = CudaGraphCaptureProfile(
         captured_batch_sizes=(1, 2, 4),
         capture_ms=140.0,
         capture_allocated_bytes=2048,
@@ -260,7 +260,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
         static_buffer_bytes=8192,
     )
     agg = summarize_repeated_cudagraph_capture_profiles([p1, p2])
-    assert agg == CUDAGraphCaptureProfile(
+    assert agg == CudaGraphCaptureProfile(
         captured_batch_sizes=(1, 2, 4),
         capture_ms=120.0,
         capture_allocated_bytes=2048,
@@ -275,7 +275,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
         "static_buffer_bytes": 8192,
     }
 
-    mismatch = CUDAGraphCaptureProfile(
+    mismatch = CudaGraphCaptureProfile(
         captured_batch_sizes=(1, 2),
         capture_ms=90.0,
         static_buffer_bytes=8192,
@@ -383,7 +383,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     recorded_stages: list[str] = []
     mem_state = {"allocated": 100 * 1024**2, "reserved": 200 * 1024**2}
 
-    class _FakeCUDAGraphWrapper:
+    class _FakeCudaGraphWrapper:
         def warmup(self, runnable, inputs) -> None:
             call_log.append(("warmup", inputs.input_ids.shape[0]))
             # 预热期的分配不应被计入 capture 增量
@@ -402,7 +402,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
 
     import mini_infra.worker.paged_runner as paged_runner_mod
 
-    monkeypatch.setattr(paged_runner_mod, "CUDAGraphWrapper", _FakeCUDAGraphWrapper)
+    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
     monkeypatch.setattr(
         torch.cuda, "memory_allocated", lambda _device=None: mem_state["allocated"]
     )
@@ -557,7 +557,7 @@ def _enable_cpu_fake_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
     """在 CPU 单测中放行 PagedRunner(is_cudagraph_enabled=True) 并以直接调用替身替代真实 CUDA Graph。"""
     import mini_infra.worker.paged_runner as paged_runner_mod
 
-    class _FakeCUDAGraphWrapper:
+    class _FakeCudaGraphWrapper:
         def warmup(self, runnable, inputs) -> None:
             runnable(inputs)
 
@@ -588,7 +588,7 @@ def _enable_cpu_fake_cudagraph(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         self.is_cudagraph_enabled = is_cudagraph_enabled
 
-    monkeypatch.setattr(paged_runner_mod, "CUDAGraphWrapper", _FakeCUDAGraphWrapper)
+    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
     monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
@@ -722,14 +722,16 @@ def test_pairwise_runner_check_kv_and_isolation(
         graph_pools[layer_idx][kv_idx][block_id, offset, 0, 0] = 0.0
 
     # 3. 未使用 batch slot 的常驻块表被污染时 is_inactive_batch_slots_isolated 判 False
-    slot_tables_gpu = pairwise_runner.graph_runner.input_batch._slot_block_tables.gpu
-    slot_tables_gpu[3, 0] = 1
+    block_tables_by_batch_slot_gpu = (
+        pairwise_runner.graph_runner.input_batch._block_tables_by_batch_slot.gpu
+    )
+    block_tables_by_batch_slot_gpu[3, 0] = 1
     assert not pairwise_runner.check_kv_and_isolation().is_inactive_batch_slots_isolated
-    slot_tables_gpu[3, 0] = 0
+    block_tables_by_batch_slot_gpu[3, 0] = 0
 
     # 4. 退场后回收复用块（双侧尾部残留相同历史 K/V）：直接整池比对零误报
     pairwise_runner.step(
-        prefills={0: [10, 11, 12, 13, 14]},
+        prompts_by_batch_slot={0: [10, 11, 12, 13, 14]},
         decode_batch_slots=[1, 2],
         retired_batch_slots=(0,),
     )

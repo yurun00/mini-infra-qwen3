@@ -141,7 +141,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
         new_blocks_by_batch_slot=[(slot_idx, [slot_idx + 1]) for slot_idx in range(7)],
     )
     assert batch.num_block_table_syncs == 1
-    assert batch.num_block_table_slot_writes == 7
+    assert batch.num_block_table_batch_slot_writes == 7
     assert batch.num_block_table_gathers == 1
 
     # 1) 队首 slot 0 退场：slot 1..6 左移组成紧凑 batch，但常驻槽位表零变动 -> 0 次 H2D 同步！
@@ -150,7 +150,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
         retired_batch_slots=[0],
     )
     assert batch.num_block_table_syncs == 1  # 零块表 H2D！
-    assert batch.num_block_table_slot_writes == 7  # 零槽位重写！
+    assert batch.num_block_table_batch_slot_writes == 7  # 零槽位重写！
     assert batch.num_block_table_gathers == 2  # 仅设备端 index_select 汇聚 1 次
     assert step_after_head_retire.raw_attn_metadata.block_tables.tolist() == [
         [2],
@@ -175,7 +175,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     )
     assert sub_prefill.raw_attn_metadata.block_tables.tolist() == [[8]]
     assert batch.num_block_table_syncs == 2
-    assert batch.num_block_table_slot_writes == 8
+    assert batch.num_block_table_batch_slot_writes == 8
 
     # 切回全量 DECODE（slot 1..7）：全部块表已在常驻 GPU 槽位表中 -> 0 次 H2D！
     full_decode = batch.prepare_step(
@@ -211,7 +211,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
         new_blocks_by_batch_slot=[(6, [15]), (1, [14])],
     )
     assert batch.num_block_table_syncs == 3
-    assert batch.num_block_table_slot_writes == 8 + 2
+    assert batch.num_block_table_batch_slot_writes == 8 + 2
     assert sparse_step.raw_attn_metadata.block_tables.tolist() == [
         [2, 14],
         [3, 0],
