@@ -31,6 +31,7 @@ from mini_infra.model.attention.backend import (
     AttentionMetadataBuilder,
     PagedKVPool,
     RawAttentionMetadata,
+    validate_attention_out,
     write_kv_to_paged_pool,
 )
 
@@ -398,6 +399,7 @@ def _validate_inputs(
     context_lens: torch.Tensor,
     max_query_len: int,
     num_decode_seqs: int,
+    out: torch.Tensor | None = None,
 ) -> None:
     """Paged 算子 API 边界校验（纯 Python 元数据检查，零 Host-Device 同步）。"""
     _require_triton()
@@ -440,6 +442,22 @@ def _validate_inputs(
         )
     if num_tokens < num_seqs or (num_decode_seqs == num_seqs and num_tokens != num_seqs):
         raise ValueError("query Token 总数与 num_decode_seqs / num_seqs 不匹配")
+    if out is not None:
+        expected_out_shape = (num_tokens, num_heads, head_dim)
+        if tuple(out.shape) != expected_out_shape:
+            raise ValueError(
+                "out 应为 %s，实际为 %s" % (expected_out_shape, tuple(out.shape))
+            )
+        if out.device != query.device:
+            raise ValueError(
+                "out 设备（%s）必须与 query（%s）一致" % (out.device, query.device)
+            )
+        if out.dtype != query.dtype:
+            raise ValueError(
+                "out dtype（%s）必须与 query（%s）一致" % (out.dtype, query.dtype)
+            )
+        if not out.is_contiguous():
+            raise ValueError("out 必须内存连续（contiguous）")
 
 
 def _select_varlen_block_sizes(
@@ -468,6 +486,8 @@ def paged_flash_attention_forward(
     max_query_len: int,
     num_decode_seqs: int,
     softmax_scale: float | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """直接基于 physical block pool 执行 Paged FlashAttention（按 num_decode_seqs 分流
     Decode 与 Varlen）。
@@ -485,6 +505,8 @@ def paged_flash_attention_forward(
     num_decode_seqs: 前导单 Token（Decode）序列数（0 <= num_decode_seqs <= num_seqs）；
                      前缀走 GQA 头折叠 + Split-KV Decode 通路，后缀走 Varlen
                      FlashAttention 通路
+    out:             可选预分配输出缓冲 [num_tokens, num_heads, head_dim]，同 device /
+                     dtype、contiguous；提供时由 Kernel 原地直写并返回 out 本身。
 
     Returns:
         output: [num_tokens, num_heads, head_dim], model_dtype, contiguous
@@ -498,6 +520,7 @@ def paged_flash_attention_forward(
         context_lens,
         max_query_len,
         num_decode_seqs,
+        out=out,
     )
     assert triton is not None
     num_tokens, num_heads, head_dim = query.shape
@@ -514,8 +537,12 @@ def paged_flash_attention_forward(
     # 度。
     input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
 
-    output = torch.empty(
-        (num_tokens, num_heads, head_dim), dtype=query.dtype, device=query.device
+    output = (
+        out
+        if out is not None
+        else torch.empty(
+            (num_tokens, num_heads, head_dim), dtype=query.dtype, device=query.device
+        )
     )
 
     if num_decode_seqs > 0:
@@ -700,6 +727,8 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
         kv_pool: PagedKVPool,
         attn_metadata: FlashAttentionMetadata,
         scaling: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """按 slot_mapping 就地写池并执行 Triton Paged Varlen / Split-KV FlashAttention。
 
@@ -707,9 +736,14 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
         key / value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
         kv_pool:     (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads,
                      head_dim]，
-                     model_dtype, contiguous（就地写入本步新 K/V）
+                     model_dtype, contiguous（本方法内就地写入本步新 K/V）
+        out:         可选预分配输出缓冲 [num_tokens, num_heads * head_dim]，同 device /
+                     dtype、contiguous；提供时零拷贝 view 为 3D 供 Kernel 原地直写并
+                     返回 out。
         Returns:     [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
+        if out is not None:
+            validate_attention_out(out, query)
         write_kv_to_paged_pool(key, value, kv_pool, attn_metadata.slot_mapping)
         num_tokens = query.shape[0]
         key_pool, value_pool = kv_pool
@@ -723,7 +757,12 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
             attn_metadata.max_query_len,
             attn_metadata.num_decode_seqs,
             softmax_scale=scaling,
+            # view_as: [num_tokens, num_heads * head_dim] -> [num_tokens, num_heads,
+            # head_dim], contiguous（零拷贝）
+            out=out.view_as(query) if out is not None else None,
         )
+        if out is not None:
+            return out
         # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为
         # [num_tokens, num_heads * head_dim]，零拷贝。
         return output.view(num_tokens, -1)

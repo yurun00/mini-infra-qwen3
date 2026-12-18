@@ -277,6 +277,181 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     assert torch.equal(mixed_value_pool, serial_value_pool)
 
 
+def test_decoder_layer_pre_and_post_attention_match_forward():
+    """Qwen3DecoderLayer.pre_attention + AttentionBackend(out=) + post_attention 与
+    forward 严格等价。"""
+    model = build_tiny_model()
+    layer = model.model.layers[0]
+    runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=4)
+    step_inputs = runner.input_batch.prepare_step(
+        [SeqInput(0, [1], start_pos=2), SeqInput(1, [2, 3, 4], start_pos=0)],
+        new_blocks_by_batch_slot=[(0, [1]), (1, [2])],
+    )
+    attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
+
+    generator = torch.Generator().manual_seed(7)
+    num_tokens = step_inputs.input_ids.shape[0]
+    hidden_states = torch.randn(
+        (num_tokens, model.config.hidden_size), generator=generator
+    )
+    cosine, sine = model.model.rotary_emb(step_inputs.position_ids, hidden_states.dtype)
+
+    pool_shape = (
+        4,
+        4,
+        model.config.num_key_value_heads,
+        model.config.head_dim,
+    )
+    base_key_pool = torch.randn(pool_shape, generator=generator)
+    base_value_pool = torch.randn(pool_shape, generator=generator)
+
+    fwd_pool = (base_key_pool.clone(), base_value_pool.clone())
+    split_pool = (base_key_pool.clone(), base_value_pool.clone())
+    out_dim = model.config.num_attention_heads * model.config.head_dim
+    out_buf = torch.full((num_tokens + 2, out_dim), -77.0)
+
+    with torch.inference_mode():
+        expected = layer(
+            hidden_states,
+            cosine,
+            sine,
+            fwd_pool,
+            attn_metadata,
+            EAGER_ATTENTION_BACKEND,
+        )
+        query, key, value = layer.pre_attention(hidden_states, cosine, sine)
+        attn_out = EAGER_ATTENTION_BACKEND.forward(
+            query,
+            key,
+            value,
+            split_pool,
+            attn_metadata,
+            layer.self_attn.scaling,
+            out=out_buf[:num_tokens],
+        )
+        actual = layer.post_attention(hidden_states, attn_out)
+
+    assert attn_out is not out_buf
+    assert attn_out.data_ptr() == out_buf.data_ptr()
+    assert torch.all(out_buf[num_tokens:] == -77.0)
+    assert torch.allclose(actual, expected, atol=1e-6)
+    assert torch.equal(split_pool[0], fwd_pool[0])
+    assert torch.equal(split_pool[1], fwd_pool[1])
+
+
+@pytest.mark.parametrize(
+    ("seq_inputs", "new_blocks"),
+    [
+        # Decode-only
+        (
+            [SeqInput(0, [1], start_pos=2), SeqInput(1, [2], start_pos=1)],
+            [(0, [1]), (1, [2])],
+        ),
+        # Prefill-only
+        (
+            [SeqInput(0, [1, 2, 3], start_pos=0), SeqInput(1, [4, 5], start_pos=0)],
+            [(0, [1]), (1, [2])],
+        ),
+        # Mixed (leading decode + trailing prefill)
+        (
+            [SeqInput(0, [1], start_pos=2), SeqInput(1, [2, 3, 4], start_pos=0)],
+            [(0, [1]), (1, [2])],
+        ),
+    ],
+)
+def test_eager_attention_backend_out_buffer_in_place_and_sentinel_isolation(
+    seq_inputs, new_blocks
+):
+    """EagerAttentionBackend.forward(..., out=) 在 Decode/Prefill/MIXED 原地写回并隔离
+    哨兵。"""
+    model = build_tiny_model()
+    runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=4)
+    step_inputs = runner.input_batch.prepare_step(
+        seq_inputs, new_blocks_by_batch_slot=new_blocks
+    )
+    attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
+
+    generator = torch.Generator().manual_seed(11)
+    num_tokens = step_inputs.input_ids.shape[0]
+    num_heads = model.config.num_attention_heads
+    num_kv_heads = model.config.num_key_value_heads
+    head_dim = model.config.head_dim
+    out_dim = num_heads * head_dim
+    scaling = head_dim**-0.5
+
+    query = torch.randn((num_tokens, num_heads, head_dim), generator=generator)
+    key = torch.randn((num_tokens, num_kv_heads, head_dim), generator=generator)
+    value = torch.randn((num_tokens, num_kv_heads, head_dim), generator=generator)
+    base_k = torch.randn((4, 4, num_kv_heads, head_dim), generator=generator)
+    base_v = torch.randn((4, 4, num_kv_heads, head_dim), generator=generator)
+
+    ref_pool = (base_k.clone(), base_v.clone())
+    out_pool = (base_k.clone(), base_v.clone())
+    expected = EAGER_ATTENTION_BACKEND.forward(
+        query, key, value, ref_pool, attn_metadata, scaling
+    )
+
+    sentinel = -999.0
+    backing = torch.full((num_tokens + 3, out_dim), sentinel)
+    out_slice = backing[:num_tokens]
+    actual = EAGER_ATTENTION_BACKEND.forward(
+        query, key, value, out_pool, attn_metadata, scaling, out=out_slice
+    )
+    assert actual is out_slice
+    assert actual.data_ptr() == backing.data_ptr()
+    assert torch.allclose(actual, expected, atol=1e-6)
+    assert torch.all(backing[num_tokens:] == sentinel)
+    assert torch.equal(out_pool[0], ref_pool[0])
+    assert torch.equal(out_pool[1], ref_pool[1])
+
+
+def test_eager_attention_backend_rejects_invalid_out_without_polluting_kv_pool():
+    """非法 out 在写池前即拒绝，physical block pool 保持全零不变。"""
+    model = build_tiny_model()
+    runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=2)
+    step_inputs = runner.input_batch.prepare_step(
+        [SeqInput(0, [1, 2], start_pos=0)], new_blocks_by_batch_slot=[(0, [1])]
+    )
+    attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
+    num_tokens = step_inputs.input_ids.shape[0]
+    num_heads = model.config.num_attention_heads
+    num_kv_heads = model.config.num_key_value_heads
+    head_dim = model.config.head_dim
+    out_dim = num_heads * head_dim
+    query = torch.randn((num_tokens, num_heads, head_dim))
+    key = torch.randn((num_tokens, num_kv_heads, head_dim))
+    value = torch.randn((num_tokens, num_kv_heads, head_dim))
+    kv_pool = (
+        torch.zeros((3, 4, num_kv_heads, head_dim)),
+        torch.zeros((3, 4, num_kv_heads, head_dim)),
+    )
+
+    with pytest.raises(ValueError, match="out 应为"):
+        EAGER_ATTENTION_BACKEND.forward(
+            query, key, value, kv_pool, attn_metadata, 1.0, out=torch.empty((1, out_dim))
+        )
+    with pytest.raises(ValueError, match="out dtype"):
+        EAGER_ATTENTION_BACKEND.forward(
+            query,
+            key,
+            value,
+            kv_pool,
+            attn_metadata,
+            1.0,
+            out=torch.empty((num_tokens, out_dim), dtype=torch.float16),
+        )
+    non_contig = torch.empty((out_dim, num_tokens)).transpose(0, 1)
+    with pytest.raises(ValueError, match="contiguous"):
+        EAGER_ATTENTION_BACKEND.forward(
+            query, key, value, kv_pool, attn_metadata, 1.0, out=non_contig
+        )
+    assert torch.count_nonzero(kv_pool[0]) == 0
+    assert torch.count_nonzero(kv_pool[1]) == 0
+
+
 def test_write_kv_to_paged_pool_validates_slot_mapping_shape():
     key = torch.randn((3, 2, 4))
     value = torch.randn((3, 2, 4))

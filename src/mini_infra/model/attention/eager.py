@@ -19,6 +19,7 @@ from mini_infra.model.attention.backend import (
     AttentionMetadataBuilder,
     PagedKVPool,
     RawAttentionMetadata,
+    validate_attention_out,
     write_kv_to_paged_pool,
 )
 
@@ -209,6 +210,8 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
         kv_pool: PagedKVPool,
         attn_metadata: EagerAttentionMetadata,
         scaling: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """按 slot_mapping 就地写池、按 block_tables 还原历史 K/V 并分流执行 GQA
         Attention。
@@ -220,10 +223,14 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
                        model_dtype, contiguous（就地写入本步新 K/V）
         attn_metadata: EagerAttentionMetadata（builder 预计算的分流 attn_bias 与变长行映
         射）
+        out:           可选预分配输出缓冲 [num_tokens, num_heads * head_dim]，同 device /
+                       dtype、contiguous；提供时原地写入并返回 out。
         Returns:       [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
+        if out is not None:
+            validate_attention_out(out, query)
         write_kv_to_paged_pool(key, value, kv_pool, attn_metadata.slot_mapping)
-        num_tokens, num_heads, head_dim = query.shape
+        _, num_heads, head_dim = query.shape
         out_dim = num_heads * head_dim
         key_pool, value_pool = kv_pool
         block_size = key_pool.shape[1]
@@ -259,9 +266,12 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
                 history_value[:num_decode_seqs],
                 attn_metadata.decode_attn_bias,
                 scaling,
-            )
+            ).view(num_decode_seqs, out_dim)
             if num_prefill_seqs == 0:
-                return decode_out.view(num_tokens, out_dim)
+                if out is not None:
+                    out.copy_(decode_out)
+                    return out
+                return decode_out
 
         assert attn_metadata.prefill_attn_bias is not None
         assert attn_metadata.prefill_padded_row_indices is not None
@@ -289,9 +299,16 @@ class EagerAttentionBackend(AttentionBackend[EagerAttentionMetadata]):
             num_prefill_seqs * max_prefill_q, out_dim
         ).index_select(0, attn_metadata.prefill_padded_row_indices)
         if decode_out is None:
+            if out is not None:
+                out.copy_(prefill_out)
+                return out
             return prefill_out
+        if out is not None:
+            out[:num_decode_seqs].copy_(decode_out)
+            out[num_decode_seqs:].copy_(prefill_out)
+            return out
         # cat(dim=0): [num_tokens, out_dim], model_dtype, contiguous
-        return torch.cat((decode_out.view(num_decode_seqs, out_dim), prefill_out), dim=0)
+        return torch.cat((decode_out, prefill_out), dim=0)
 
 
 # 无状态单例：get_attn_backend("eager") 的返回值。

@@ -50,12 +50,16 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
 
-    def _project_qkv(
-        self, hidden_states: torch.Tensor
+    def prepare_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """线性投影并完成 head 内 QK-Norm。
+        """线性投影、head 内 QK-Norm 并施加 RoPE（Attention 切分点前半段）。
 
         hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
+        cosine / sine: [num_tokens, head_dim],    model_dtype, contiguous
 
         Returns:
             query: [num_tokens, num_heads, head_dim],    model_dtype, contiguous
@@ -82,7 +86,16 @@ class Qwen3Attention(nn.Module):
         value = self.v_proj(hidden_states).view(
             num_tokens, self.num_key_value_heads, self.head_dim
         )
+        query, key = apply_rotary_emb(query, key, cosine, sine)
         return query, key, value
+
+    def project_output(self, attention_output: torch.Tensor) -> torch.Tensor:
+        """对 Attention 输出做线性投影（Attention 切分点后半段）。
+
+        attention_output: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns:          [num_tokens, hidden_size],          model_dtype, contiguous
+        """
+        return self.o_proj(attention_output)
 
     def forward(
         self,
@@ -106,14 +119,13 @@ class Qwen3Attention(nn.Module):
         Returns:
             attention_output: [num_tokens, hidden_size], model_dtype, contiguous
         """
-        query, key, value = self._project_qkv(hidden_states)
-        query, key = apply_rotary_emb(query, key, cosine, sine)
+        query, key, value = self.prepare_qkv(hidden_states, cosine, sine)
         # attn_backend.forward -> [num_tokens, num_heads * head_dim], model_dtype,
         # contiguous
         attention_output = attn_backend.forward(
             query, key, value, kv_pool, attn_metadata, self.scaling
         )
-        return self.o_proj(attention_output)
+        return self.project_output(attention_output)
 
 
 class Qwen3DecoderLayer(nn.Module):
@@ -125,6 +137,46 @@ class Qwen3DecoderLayer(nn.Module):
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    # TODO(torch-compile): pre_attention / post_attention 为当前无 torch.compile
+    # 场景下 Piecewise CUDA Graph 手动按 Attention 切分 L+1 段子图的入口（eager
+    # forward 保留 self.self_attn(...) 以维持 profiling/hooks.py 的 scope 钩子）；
+    # 后续接入 torch.compile 时，将 AttentionBackend 包装为 torch.library.custom_op
+    # 配合 FX split_gm 自动切图，即可删除本对方法与 _run_piecewise_*，回归单一 forward。
+    def pre_attention(
+        self,
+        hidden_states: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """执行注意力前路径（Input RMSNorm + QKV 投影 + QK-Norm + RoPE）。
+
+        hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
+        cosine / sine: [num_tokens, head_dim],    model_dtype, contiguous
+
+        Returns:
+            query: [num_tokens, num_heads, head_dim],    model_dtype, contiguous
+            key:   [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+            value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+        """
+        return self.self_attn.prepare_qkv(
+            self.input_layernorm(hidden_states), cosine, sine
+        )
+
+    def post_attention(
+        self,
+        residual: torch.Tensor,
+        attention_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """执行注意力后路径（O-Proj + 残差 + Post-Attention RMSNorm + SwiGLU MLP +
+        残差）。
+
+        residual:         [num_tokens, hidden_size],          model_dtype, contiguous
+        attention_output: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns:          [num_tokens, hidden_size],          model_dtype, contiguous
+        """
+        hidden_states = residual + self.self_attn.project_output(attention_output)
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
 
     def forward(
         self,

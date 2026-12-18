@@ -145,6 +145,199 @@ def test_flash_kernel_rejects_invalid_inputs() -> None:
             2,
             2,
         )
+    # 3D out 校验（形状、dtype、device、连续性）
+    valid_q = torch.randn((2, 4, 64), device=device)
+    valid_kv = torch.randn((2, 4, 2, 64), device=device)
+    valid_qsl = torch.tensor([0, 2], device=device)
+    valid_bt = torch.tensor([[1]], device=device)
+    valid_ctx = torch.tensor([2], device=device)
+    with pytest.raises(ValueError, match="out 应为"):
+        paged_flash_attention_forward(
+            valid_q,
+            valid_kv,
+            valid_kv,
+            valid_qsl,
+            valid_bt,
+            valid_ctx,
+            2,
+            0,
+            out=torch.empty((3, 4, 64), device=device),
+        )
+    with pytest.raises(ValueError, match="out dtype"):
+        paged_flash_attention_forward(
+            valid_q,
+            valid_kv,
+            valid_kv,
+            valid_qsl,
+            valid_bt,
+            valid_ctx,
+            2,
+            0,
+            out=torch.empty((2, 4, 64), device=device, dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="out 设备"):
+        paged_flash_attention_forward(
+            valid_q,
+            valid_kv,
+            valid_kv,
+            valid_qsl,
+            valid_bt,
+            valid_ctx,
+            2,
+            0,
+            out=torch.empty((2, 4, 64), device="cpu"),
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        paged_flash_attention_forward(
+            valid_q,
+            valid_kv,
+            valid_kv,
+            valid_qsl,
+            valid_bt,
+            valid_ctx,
+            2,
+            0,
+            out=torch.empty((4, 2, 64), device=device).transpose(0, 1),
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["decode-single", "decode-split-kv", "prefill", "mixed"])
+def test_flash_attention_backend_out_buffer_zero_copy_and_sentinel_isolation(
+    dtype: torch.dtype, mode: str
+) -> None:
+    """FlashAttentionBackend.forward(..., out=) 在全部通路零拷贝直写且不污染哨兵区间。"""
+    from mini_infra.model.attention import RawAttentionMetadata, get_attn_backend
+
+    device = torch.device("cuda")
+    flash = get_attn_backend("flash")
+    block_size = 16
+    num_heads, num_kv_heads, head_dim = 8, 2, 64
+    out_dim = num_heads * head_dim
+    scaling = head_dim**-0.5
+
+    if mode == "decode-single":
+        slot_mapping = torch.tensor([16 + 5, 32 + 3], device=device)
+        query_start_loc = torch.tensor([0, 1, 2], device=device)
+        block_tables = torch.tensor([[1], [2]], device=device)
+        context_lens = torch.tensor([6, 4], device=device)
+        max_query_len, num_decode_seqs, num_blocks = 1, 2, 4
+    elif mode == "decode-split-kv":
+        # base_ctas = 1 * 2 < 64 且 max_context_capacity = 288 >= 256 -> 触发 Split-KV
+        slot_mapping = torch.tensor([18 * block_size + 3], device=device)
+        query_start_loc = torch.tensor([0, 1], device=device)
+        block_tables = torch.arange(1, 19, device=device).unsqueeze(0)
+        context_lens = torch.tensor([17 * block_size + 4], device=device)
+        max_query_len, num_decode_seqs, num_blocks = 1, 1, 20
+    elif mode == "prefill":
+        slot_mapping = torch.tensor([16, 17, 18, 32, 33], device=device)
+        query_start_loc = torch.tensor([0, 3, 5], device=device)
+        block_tables = torch.tensor([[1], [2]], device=device)
+        context_lens = torch.tensor([3, 2], device=device)
+        max_query_len, num_decode_seqs, num_blocks = 3, 0, 4
+    else:
+        # MIXED: 前 2 条单 Token Decode + 后 1 条变长 Prefill（q_len=4）
+        slot_mapping = torch.tensor([16 + 4, 32 + 2, 48, 49, 50, 51], device=device)
+        query_start_loc = torch.tensor([0, 1, 2, 6], device=device)
+        block_tables = torch.tensor([[1], [2], [3]], device=device)
+        context_lens = torch.tensor([5, 3, 4], device=device)
+        max_query_len, num_decode_seqs, num_blocks = 4, 2, 5
+
+    num_tokens = slot_mapping.shape[0]
+    generator = torch.Generator(device=device).manual_seed(123)
+    query = torch.randn(
+        (num_tokens, num_heads, head_dim), device=device, dtype=dtype, generator=generator
+    )
+    key = torch.randn(
+        (num_tokens, num_kv_heads, head_dim),
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    value = torch.randn(
+        (num_tokens, num_kv_heads, head_dim),
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    base_k = torch.randn(
+        (num_blocks, block_size, num_kv_heads, head_dim),
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    base_v = torch.randn(
+        (num_blocks, block_size, num_kv_heads, head_dim),
+        device=device,
+        dtype=dtype,
+        generator=generator,
+    )
+    attn_meta = flash.get_builder_cls()(block_size=block_size, dtype=dtype).build(
+        RawAttentionMetadata(
+            slot_mapping=slot_mapping,
+            query_start_loc=query_start_loc,
+            block_tables=block_tables,
+            context_lens=context_lens,
+            max_query_len=max_query_len,
+            num_decode_seqs=num_decode_seqs,
+        )
+    )
+
+    ref_pool = (base_k.clone(), base_v.clone())
+    out_pool = (base_k.clone(), base_v.clone())
+    sentinel = -512.0
+    backing = torch.full((num_tokens + 5, out_dim), sentinel, device=device, dtype=dtype)
+    out_slice = backing[:num_tokens]
+
+    with torch.inference_mode():
+        expected = flash.forward(query, key, value, ref_pool, attn_meta, scaling)
+        actual = flash.forward(
+            query, key, value, out_pool, attn_meta, scaling, out=out_slice
+        )
+
+    assert actual is out_slice
+    assert actual.data_ptr() == backing.data_ptr()
+    assert torch.equal(actual, expected)
+    assert torch.all(backing[num_tokens:] == sentinel)
+    assert torch.equal(out_pool[0], ref_pool[0])
+    assert torch.equal(out_pool[1], ref_pool[1])
+
+
+def test_flash_attention_backend_rejects_invalid_out_without_polluting_kv_pool() -> None:
+    """FlashAttentionBackend.forward 在写池前拒绝非法 out，不污染 physical block pool。"""
+    from mini_infra.model.attention import RawAttentionMetadata, get_attn_backend
+
+    device = torch.device("cuda")
+    flash = get_attn_backend("flash")
+    query = torch.randn((2, 4, 64), device=device)
+    key = torch.randn((2, 2, 64), device=device)
+    value = torch.randn((2, 2, 64), device=device)
+    kv_pool = (
+        torch.zeros((2, 4, 2, 64), device=device),
+        torch.zeros((2, 4, 2, 64), device=device),
+    )
+    attn_meta = flash.get_builder_cls()(block_size=4, dtype=torch.float32).build(
+        RawAttentionMetadata(
+            slot_mapping=torch.tensor([4, 5], device=device),
+            query_start_loc=torch.tensor([0, 2], device=device),
+            block_tables=torch.tensor([[1]], device=device),
+            context_lens=torch.tensor([2], device=device),
+            max_query_len=2,
+            num_decode_seqs=0,
+        )
+    )
+    with pytest.raises(ValueError, match="out 设备"):
+        flash.forward(
+            query,
+            key,
+            value,
+            kv_pool,
+            attn_meta,
+            0.125,
+            out=torch.empty((2, 256), device="cpu"),
+        )
+    assert torch.count_nonzero(kv_pool[0]) == 0
+    assert torch.count_nonzero(kv_pool[1]) == 0
 
 
 def test_compare_flash_attention_model_direct() -> None:

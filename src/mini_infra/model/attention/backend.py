@@ -98,6 +98,31 @@ def write_kv_to_paged_pool(
     value_pool.view(pool_shape).index_copy_(0, slot_mapping, value)
 
 
+def validate_attention_out(
+    out: torch.Tensor,
+    query: torch.Tensor,
+) -> None:
+    """校验 AttentionBackend.forward 的外部输出缓冲 out 契约（纯 Python 元数据检查，零
+    Host-Device 同步）。
+
+    out:   [num_tokens, num_heads * head_dim], 与 query 同 dtype / device, contiguous
+    query: [num_tokens, num_heads, head_dim],  model_dtype, contiguous
+    """
+    expected_shape = (query.shape[0], query.shape[1] * query.shape[2])
+    if tuple(out.shape) != expected_shape:
+        raise ValueError("out 应为 %s，实际为 %s" % (expected_shape, tuple(out.shape)))
+    if out.device != query.device:
+        raise ValueError(
+            "out 设备（%s）必须与 query（%s）一致" % (out.device, query.device)
+        )
+    if out.dtype != query.dtype:
+        raise ValueError(
+            "out dtype（%s）必须与 query（%s）一致" % (out.dtype, query.dtype)
+        )
+    if not out.is_contiguous():
+        raise ValueError("out 必须内存连续（contiguous）")
+
+
 @dataclass(frozen=True)
 class AttentionMetadata:
     """现代主干 backend 专属 attention metadata 基类（模型入口透传，由
@@ -152,6 +177,8 @@ class AttentionBackend(abc.ABC, Generic[AttentionMetadataT]):
         kv_pool: PagedKVPool,
         attn_metadata: AttentionMetadataT,
         scaling: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """按 slot_mapping 就地写池并基于 physical block pool 执行扁平变长 GQA Attention
         （覆盖 Prefill / Chunk / Decode / 混批）。
@@ -161,6 +188,8 @@ class AttentionBackend(abc.ABC, Generic[AttentionMetadataT]):
         kv_pool:     (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads,
                      head_dim]，
                      model_dtype, contiguous（本方法内就地写入本步新 K/V）
+        out:         可选外部预分配输出缓冲 [num_tokens, num_heads * head_dim]，与 query
+                     同 device / dtype、contiguous；提供时原地写入并返回 out 本身。
         Returns:     [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
 
@@ -175,5 +204,6 @@ __all__ = [
     "PagedKVPool",
     "RawAttentionMetadata",
     "parse_attention_backend_kind",
+    "validate_attention_out",
     "write_kv_to_paged_pool",
 ]
