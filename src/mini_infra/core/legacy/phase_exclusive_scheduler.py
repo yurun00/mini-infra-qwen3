@@ -35,6 +35,14 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         kv_cache_manager: BaseKVCacheManager,
     ) -> None:
         super().__init__(scheduler_config, batching_method, kv_cache_manager)
+        policy = self.scheduler_config.batching_policy
+        if not isinstance(
+            policy, (PrefillFirstConfig, TokenBudgetConfig, ChunkedPrefillConfig)
+        ):
+            raise TypeError(
+                "PhaseExclusiveIterationScheduler 不支持 "
+                f"batching_policy: {type(policy).__name__}"
+            )
         self._last_phase: SchedulePhase | None = None
 
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:

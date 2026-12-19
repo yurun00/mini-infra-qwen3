@@ -74,9 +74,9 @@ mini-infra-qwen3/
 │       ├── core/                      # 调度与请求核心 control plane（纯 CPU 逻辑，无 GPU/模型依赖）
 │       │   ├── block_manager.py       # FreeKVCacheBlockQueue（free block queue）、KVCacheManager（请求级 block table）与 PagedCacheConfig
 │       │   ├── request.py             # Request, RequestState (append_token), RequestStatus 请求生命周期模型
-│       │   ├── scheduler.py           # 三级队列（ArrivalQueue -> WaitingQueue -> RunningQueue）与 IterationScheduler / SchedulerOutput
+│       │   ├── scheduler.py           # 三级队列（ArrivalQueue -> WaitingQueue -> RunningQueue）、BaseIterationScheduler 与主干 IterationScheduler（ragged-batch）
 │       │   ├── types.py               # KVCacheConfig, SchedulerConfig, BatchingMethod, SequenceOutput, RequestMetrics 基础 control plane 类型
-│       │   └── legacy/                # Dense 基线专用控制面空对象（NullKVCacheManager）
+│       │   └── legacy/                # 历史对照控制面子包（NullKVCacheManager / PhaseExclusiveIterationScheduler）
 │       ├── entrypoints/               # 用户级推理入口域
 │       │   ├── offline.py             # 离线文本生成薄入口（Offline Entrypoint）：generate
 │       │   └── types.py               # GenerationOptions 专用配置结构体

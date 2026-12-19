@@ -10,8 +10,10 @@ from mini_infra.core import (
     BaseIterationScheduler,
     BaseKVCacheManager,
     BatchingMethod,
+    ChunkedPrefillConfig,
     IterationScheduler,
     KVCacheManager,
+    PrefillFirstConfig,
     RaggedBatchConfig,
     Request,
     RequestState,
@@ -21,6 +23,7 @@ from mini_infra.core import (
     SchedulePhase,
     SchedulerConfig,
     SchedulerOutput,
+    TokenBudgetConfig,
     WaitingQueue,
     make_requests,
     prepare_schedule,
@@ -291,10 +294,41 @@ CONTINUOUS = BatchingMethod.CONTINUOUS
 def test_scheduler_requires_resolved_max_running_requests():
     with pytest.raises(ValueError, match="max_running_requests"):
         IterationScheduler(
-            SchedulerConfig(max_running_requests=None),
+            SchedulerConfig(
+                max_running_requests=None, batching_policy=RaggedBatchConfig(4)
+            ),
             CONTINUOUS,
             NULL_KV_CACHE_MANAGER,
         )
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [PrefillFirstConfig(), TokenBudgetConfig(8), ChunkedPrefillConfig(8)],
+    ids=["prefill-first", "token-budget", "chunked-prefill"],
+)
+def test_iteration_scheduler_rejects_phase_exclusive_policies(policy):
+    with pytest.raises(TypeError, match="RaggedBatchConfig"):
+        IterationScheduler(
+            SchedulerConfig(max_running_requests=2, batching_policy=policy),
+            CONTINUOUS,
+            NULL_KV_CACHE_MANAGER,
+        )
+
+
+@pytest.mark.parametrize("batching_method", [BatchingMethod.FIXED, BatchingMethod.NONE])
+def test_iteration_scheduler_rejects_non_continuous_batching_method(batching_method):
+    with pytest.raises(ValueError, match="continuous-batching"):
+        IterationScheduler(
+            SchedulerConfig(max_running_requests=2, batching_policy=RaggedBatchConfig(8)),
+            batching_method,
+            NULL_KV_CACHE_MANAGER,
+        )
+
+
+def test_iteration_scheduler_max_step_tokens_equals_token_budget():
+    scheduler = ragged_scheduler(token_budget=32, capacity=4)
+    assert scheduler.max_step_tokens(num_blocks=64, block_size=16) == 32
 
 
 # ---------------------------------------------------------------------------

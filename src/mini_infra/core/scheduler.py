@@ -8,9 +8,12 @@ Scheduler。
 - RunningQueue：已分配 batch slot 并在计算中的活跃队列（RequestStatus.RUNNING，batch slot
   池上限为 capacity），
   含 Prompt 尚未写满 KV Cache 的 chunked prefill 请求；
-- IterationScheduler：按 SchedulerConfig 的 batching policy（prefill-first / token-budget
-  / chunked-prefill / ragged-batch）
-  逐步产出 SchedulerOutput。
+- BaseIterationScheduler：迭代调度器共享基座，承载队列转移、prefix caching 引用/登记、
+  逻辑块分配与 recompute 抢占闭环；
+- IterationScheduler：现代主干调度器，仅实现 `ragged-batch`（统一 Token-Budget 混批范
+  式）；历史 P/D 相位互斥策略（`prefill-first` / `token-budget` / `chunked-prefill`）
+  隔离于 `core/legacy/phase_exclusive_scheduler.py`
+  （`PhaseExclusiveIterationScheduler`）。
 
 正交调度维度演进路线（详见 `core/types.py`）：
 1. `queue_policy`（排队序）：当前固定为 FCFS；TODO 支持 `priority`（优先级）与 `srtf`（最
@@ -640,23 +643,33 @@ class BaseIterationScheduler(abc.ABC):
 class IterationScheduler(BaseIterationScheduler):
     """现代主干迭代级请求调度器：实现 ragged-batch（统一 Token-Budget 混批调度）。"""
 
-    def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
+    def __init__(
+        self,
+        scheduler_config: SchedulerConfig,
+        batching_method: BatchingMethod,
+        kv_cache_manager: BaseKVCacheManager,
+    ) -> None:
+        super().__init__(scheduler_config, batching_method, kv_cache_manager)
         policy = self.scheduler_config.batching_policy
-        if isinstance(policy, RaggedBatchConfig):
-            return policy.token_budget
-        raise TypeError(
-            f"IterationScheduler 仅支持 RaggedBatchConfig，实际为 {type(policy).__name__}"
-        )
+        if not isinstance(policy, RaggedBatchConfig):
+            raise TypeError(
+                "IterationScheduler 仅支持 RaggedBatchConfig，"
+                f"实际为 {type(policy).__name__}"
+            )
+        if batching_method is not BatchingMethod.CONTINUOUS:
+            raise ValueError(
+                "IterationScheduler 仅支持 continuous-batching，"
+                f"实际为 {batching_method.value}"
+            )
+        self._token_budget = policy.token_budget
+
+    def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
+        return self._token_budget
 
     def schedule(self, clock_ms: float) -> SchedulerOutput | None:
         """单遍执行调度决策、队列转移、batch slot 分配、逻辑块增量分配与 recompute 抢占；
         空闲时返回 None。"""
-        policy = self.scheduler_config.batching_policy
-        if isinstance(policy, RaggedBatchConfig):
-            return self._schedule_ragged(policy.token_budget, clock_ms)
-        raise TypeError(
-            f"IterationScheduler 仅支持 RaggedBatchConfig，实际为 {type(policy).__name__}"
-        )
+        return self._schedule_ragged(self._token_budget, clock_ms)
 
     def _schedule_ragged(
         self, token_budget: int, clock_ms: float

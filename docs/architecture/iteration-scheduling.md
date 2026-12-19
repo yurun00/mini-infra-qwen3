@@ -1,6 +1,6 @@
 # 迭代级组批与调度策略 (Iteration-level Batching & Scheduling Policy)
 
-> 本文描述 `core.IterationScheduler` 每一步「执行 Prefill 还是 Decode、哪些请求入场」的决策逻辑，以及正交调度维度的演进边界。队列、batch slot 与 KV Cache 的机制见 [Continuous Batching](continuous-batching.md) 与 [Paged KV Cache](paged-kv-cache.md)。
+> 本文描述迭代调度器（现代主干 `core.IterationScheduler` 与历史对照 `core.legacy.PhaseExclusiveIterationScheduler`，共用 `core.BaseIterationScheduler` 基座）每一步「执行 Prefill 还是 Decode、哪些请求入场」的决策逻辑，以及正交调度维度的演进边界。队列、batch slot 与 KV Cache 的机制见 [Continuous Batching](continuous-batching.md) 与 [Paged KV Cache](paged-kv-cache.md)。
 
 ---
 
@@ -20,9 +20,14 @@
 
 ---
 
-## 一、状态与入场决策收敛于 `IterationScheduler`
+## 一、状态与入场决策收敛于 `BaseIterationScheduler`
 
-`core.IterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `schedule()` 与 `commit_step()` 内闭环完成队列状态流转与逻辑块分配/释放。现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
+`core.BaseIterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `commit_step()` 与内部原语中闭环完成队列状态流转、prefix caching 引用/登记、逻辑块分配/释放与 recompute 抢占。两类子类严格互斥：
+
+- **`core.IterationScheduler`（现代主干）**：仅实现 `ragged-batch`（`RaggedBatchConfig` + `continuous-batching`），作为 `EngineCore` 默认调度器；
+- **`core.legacy.PhaseExclusiveIterationScheduler`（历史对照）**：隔离承载三套 P/D 相位互斥策略（`prefill-first` / `token-budget` / `chunked-prefill`），由薄路由 `engine/dispatch.py` 经 `EngineCore(..., scheduler_factory=...)` 按配置注入，或由 `engine/legacy/dense_scheduler_loop.py` 直接使用，保证现代主干对 `legacy` 零反向依赖。
+
+现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
 
 ```mermaid
 sequenceDiagram
@@ -162,7 +167,7 @@ token-budget 的软预算无法切分长 Prompt：队头单独超预算时只能
 ## 六、不变量与验证
 
 - 各策略只决定「谁在哪一步入场、每步算 Prompt 的哪一段」，`position_ids`、block table 寻址与因果可见范围仍由 worker 保证，逐请求输出与串行 `generate` 逐 Token 一致。
-- CPU：`tests/unit/test_scheduler.py`（决策单测，含 chunk 区间、硬预算、decode protection、入场预留）、`test_paged_block_cache.py`（分轮 chunk 与整段 Prefill 的 K/V 与首 Token 等价）、`test_continuous.py` / `test_paged_scheduler.py`（串行一致性与事件不变量）、`test_compare_schedulers.py`、`mini-infra verify smoke`（`check_token_budget_scheduling` / `check_chunked_prefill_scheduling`）。
+- CPU：`tests/unit/test_scheduler.py`（公共队列、`IterationScheduler` `ragged-batch` 与抢占决策单测）、`tests/unit/test_legacy_scheduler.py`（`PhaseExclusiveIterationScheduler` 覆盖 `prefill-first` / `token-budget` / `chunked-prefill` 与 decode protection / 入场预留单测）、`test_legacy_isolation.py`（主干对 `legacy` 零反向依赖守门）、`test_paged_block_cache.py`（分轮 chunk 与整段 Prefill 的 K/V 与首 Token 等价）、`test_continuous.py` / `test_paged_scheduler.py`（串行一致性与事件不变量）、`test_compare_schedulers.py`、`mini-infra verify smoke`（`check_token_budget_scheduling` / `check_chunked_prefill_scheduling`）。
 - GPU：`mini-infra verify schedulers-token-budget`（`compare_schedulers_token_budget.py` 错峰 Burst 轨迹与指标对比）、`mini-infra verify chunked-prefill`（`compare_chunked_prefill.py` 超长 Prompt 下 `token-budget` vs `chunked-prefill` 逐 Token / 首 Token Logits 误差 / 轨迹对比）与 `tests/gpu/parity/test_scheduler_batch_parity.py` 在 `float32` 下覆盖 Dense / Paged × 预算（含 oversize prefill）及 Paged × chunked-prefill 预算（含每请求每步 1 个 Token 的极限切分）。
 
 ## 七、使用

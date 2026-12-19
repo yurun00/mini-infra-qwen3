@@ -12,6 +12,7 @@ from mini_infra.core import (
     ChunkedPrefillConfig,
     KVCacheManager,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     Request,
     RequestState,
     RequestStatus,
@@ -71,6 +72,32 @@ def step(scheduler: BaseIterationScheduler, clock_ms: float) -> SchedulerOutput:
         out, [7] * num_tokens, clock_ms, eos_token_id=None, stop_on_eos=False
     )
     return out
+
+
+def test_phase_exclusive_scheduler_rejects_ragged_batch_config():
+    with pytest.raises(TypeError, match="RaggedBatchConfig"):
+        PhaseExclusiveIterationScheduler(
+            SchedulerConfig(max_running_requests=2, batching_policy=RaggedBatchConfig(8)),
+            CONTINUOUS,
+            NULL_KV_CACHE_MANAGER,
+        )
+
+
+def test_phase_exclusive_scheduler_max_step_tokens():
+    chunked = PhaseExclusiveIterationScheduler(
+        SchedulerConfig(max_running_requests=2, batching_policy=ChunkedPrefillConfig(32)),
+        CONTINUOUS,
+        NULL_KV_CACHE_MANAGER,
+    )
+    assert chunked.max_step_tokens(num_blocks=64, block_size=16) == 32
+
+    for policy in (PrefillFirstConfig(), TokenBudgetConfig(32)):
+        scheduler = PhaseExclusiveIterationScheduler(
+            SchedulerConfig(max_running_requests=2, batching_policy=policy),
+            CONTINUOUS,
+            NULL_KV_CACHE_MANAGER,
+        )
+        assert scheduler.max_step_tokens(num_blocks=64, block_size=16) == 63 * 16
 
 
 def test_scheduler_prefill_first_decisions():
