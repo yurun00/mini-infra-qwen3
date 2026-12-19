@@ -13,8 +13,11 @@ from mini_infra.model.attention import (
     parse_attention_backend_kind,
 )
 from mini_infra.model.config import (
+    DEFAULT_DRAFT_MODEL_ID,
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    DEFAULT_TARGET_MODEL_ID,
+    MODEL_REVISIONS,
     Qwen3Config,
     model_dtype_from_config,
 )
@@ -38,9 +41,12 @@ from mini_infra.model.qwen3 import (
 
 __all__ = [
     "ATTENTION_BACKEND_KINDS",
+    "DEFAULT_DRAFT_MODEL_ID",
     "DEFAULT_MODEL_ID",
     "DEFAULT_MODEL_REVISION",
+    "DEFAULT_TARGET_MODEL_ID",
     "EAGER_ATTENTION_BACKEND",
+    "MODEL_REVISIONS",
     "AttentionBackend",
     "AttentionBackendKind",
     "AttentionMetadata",

@@ -8,6 +8,13 @@ import torch
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3-0.6B"
 DEFAULT_MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"
+DEFAULT_TARGET_MODEL_ID = "Qwen/Qwen3-4B"
+DEFAULT_DRAFT_MODEL_ID = DEFAULT_MODEL_ID
+MODEL_REVISIONS: dict[str, str] = {
+    "Qwen/Qwen3-0.6B": DEFAULT_MODEL_REVISION,
+    "Qwen/Qwen3-1.7B": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "Qwen/Qwen3-4B": "1cfa9a7208912126459214e8b04321603b3df60c",
+}
 
 
 @dataclass

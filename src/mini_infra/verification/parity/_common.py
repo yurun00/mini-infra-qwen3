@@ -20,6 +20,7 @@ from mini_infra.verification.numerics import logits_abs_error
 
 _DTYPE_BY_NAME = {
     "float32": torch.float32,
+    "float16": torch.float16,
     "bfloat16": torch.bfloat16,
 }
 
@@ -52,7 +53,7 @@ def _require_cuda() -> torch.device:
 
 def prepare_cuda_model(
     model: str,
-    revision: str,
+    revision: str | None = None,
     dtype: str | None = None,
 ) -> tuple[torch.device, str, Qwen3Tokenizer, torch.nn.Module]:
     """守卫 CUDA、固定种子并加载模型，返回 (device, model_directory, tokenizer, model)。
@@ -71,7 +72,7 @@ def build_environment(
     device: torch.device,
     *,
     model: str,
-    revision: str,
+    revision: str | None,
     dtype: str,
     **extra: Any,
 ) -> dict[str, Any]:
