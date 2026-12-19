@@ -5,8 +5,12 @@ from mini_infra.core.legacy.null_block_manager import (
     NULL_KV_CACHE_MANAGER,
     NullKVCacheManager,
 )
+from mini_infra.core.legacy.phase_exclusive_scheduler import (
+    PhaseExclusiveIterationScheduler,
+)
 
 __all__ = [
     "NULL_KV_CACHE_MANAGER",
     "NullKVCacheManager",
+    "PhaseExclusiveIterationScheduler",
 ]

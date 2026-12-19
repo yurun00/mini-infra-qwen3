@@ -12,7 +12,6 @@ from mini_infra.core import (
     BatchingMethod,
     ComputedBlocks,
     FreeKVCacheBlockQueue,
-    IterationScheduler,
     KVCacheManager,
     KVCacheStats,
     PagedCacheConfig,
@@ -23,7 +22,11 @@ from mini_infra.core import (
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
 )
-from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER, NullKVCacheManager
+from mini_infra.core.legacy import (
+    NULL_KV_CACHE_MANAGER,
+    NullKVCacheManager,
+    PhaseExclusiveIterationScheduler,
+)
 
 
 def test_num_blocks_for_tokens_rounds_up():
@@ -203,7 +206,7 @@ def test_null_kv_cache_manager_contract():
     )
     assert null_mgr.free(0) is None
     assert (
-        IterationScheduler(
+        PhaseExclusiveIterationScheduler(
             SchedulerConfig(max_running_requests=2),
             BatchingMethod.CONTINUOUS,
             null_mgr,

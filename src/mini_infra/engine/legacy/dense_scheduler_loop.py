@@ -12,13 +12,12 @@ import torch
 from mini_infra.core import (
     BatchingMethod,
     DenseCacheConfig,
-    IterationScheduler,
     Request,
     SchedulePhase,
     SchedulerConfig,
     prepare_schedule,
 )
-from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER
+from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER, PhaseExclusiveIterationScheduler
 from mini_infra.device import (
     allocated_memory_mb,
     peak_memory_mb,
@@ -69,7 +68,7 @@ def run_dense_scheduler(
         snapshot_tracker.record_stage("01_dense_init")
 
         states, arrival_queue, clock_ms = prepare_schedule(requests, max_running_requests)
-        scheduler = IterationScheduler(
+        scheduler = PhaseExclusiveIterationScheduler(
             scheduler_config.with_max_running_requests(max_running_requests),
             batching_method,
             NULL_KV_CACHE_MANAGER,

@@ -10,7 +10,7 @@ Data Plane（PagedRunner），驱动「外部到达 → 迭代调度 → 统一�
 """
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from types import TracebackType
 from typing import NamedTuple
 
@@ -84,7 +84,8 @@ class EngineCore:
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-        scheduler_cls: type[BaseIterationScheduler] = IterationScheduler,
+        scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler]
+        | None = None,
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
         """num_blocks: physical block pool 大小（含 null block）；
@@ -93,8 +94,9 @@ class EngineCore:
         block table 列宽，亦即 padded decode CUDA Graph 的静态 block table 宽度；
         cudagraph_mode: CUDA Graph 录制与重放模式（none / full-decode / piecewise /
         full-and-piecewise；非 none 时在初始化末尾录制，录制耗时不计入 run() 的墙钟）；
-        scheduler_cls: 迭代调度器实现类（默认主干 IterationScheduler；仅由薄路由按配置注入
-        legacy 调度器实现）；
+        scheduler_factory: 可选调度器工厂（接收本引擎创建的 KVCacheManager 返回
+        BaseIterationScheduler；None 时默认构造主干 IterationScheduler，供薄路由按配置
+        注入 legacy 或自定义调度器而不耦合子类构造签名）；
         profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开销；
         录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）。
         """
@@ -121,10 +123,14 @@ class EngineCore:
             num_blocks,
             is_prefix_caching_enabled=paged_cache_config.is_prefix_caching_enabled,
         )
-        self.scheduler: BaseIterationScheduler = scheduler_cls(
-            scheduler_config.with_max_running_requests(max_running_requests),
-            batching_method,
-            self.kv_cache_manager,
+        self.scheduler: BaseIterationScheduler = (
+            scheduler_factory(self.kv_cache_manager)
+            if scheduler_factory is not None
+            else IterationScheduler(
+                scheduler_config.with_max_running_requests(max_running_requests),
+                batching_method,
+                self.kv_cache_manager,
+            )
         )
         self.runner = PagedRunner(
             model,

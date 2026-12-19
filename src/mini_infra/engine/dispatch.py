@@ -5,18 +5,23 @@
 run_dense_scheduler。
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 
 import torch
 
 from mini_infra.core import (
+    BaseIterationScheduler,
     BatchingMethod,
+    KVCacheManager,
     NoCacheConfig,
     PagedCacheConfig,
+    RaggedBatchConfig,
     Request,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
 )
+from mini_infra.core.legacy import PhaseExclusiveIterationScheduler
 from mini_infra.engine.config import EngineConfig, validate_engine_config
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.legacy import run_dense_scheduler
@@ -75,6 +80,15 @@ def run_scheduler(
                 f"num_blocks={num_blocks} 无法容纳单个请求所需的 {largest_request_blocks} "
                 "个物理块（另需 1 个 null block）"
             )
+        scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler] | None = (
+            None
+            if isinstance(config.scheduler_config.batching_policy, RaggedBatchConfig)
+            else partial(
+                PhaseExclusiveIterationScheduler,
+                config.scheduler_config.with_max_running_requests(max_running_requests),
+                batching_method,
+            )
+        )
         with EngineCore(
             model=model,
             num_blocks=num_blocks,
@@ -86,6 +100,7 @@ def run_scheduler(
             pad_token_id=pad_token_id,
             attention_backend=config.attention_backend,
             cudagraph_mode=config.cudagraph_mode,
+            scheduler_factory=scheduler_factory,
             profiler_config=profiler_config,
         ) as engine:
             return engine.run(
