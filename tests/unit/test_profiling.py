@@ -12,6 +12,7 @@ from mini_infra.core import (
     DenseCacheConfig,
     NoCacheConfig,
     PagedCacheConfig,
+    RaggedBatchConfig,
     Request,
     SchedulerConfig,
     make_requests,
@@ -920,7 +921,9 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
         max_blocks_per_req=4,
         max_running_requests=2,
         paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=8),
-        scheduler_config=SchedulerConfig(max_running_requests=2),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+        ),
         batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         assert engine.snapshot_tracker.device == torch.device("cpu")
@@ -942,7 +945,9 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         max_blocks_per_req=4,
         max_running_requests=2,
         paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(max_running_requests=2),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+        ),
         batching_method=BatchingMethod.CONTINUOUS,
     ) as baseline_engine:
         assert baseline_engine.profiler is NULL_PROFILER
@@ -958,7 +963,9 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         max_blocks_per_req=4,
         max_running_requests=2,
         paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(max_running_requests=2),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+        ),
         batching_method=BatchingMethod.CONTINUOUS,
         profiler_config=ProfilerConfig(delay_steps=1, max_steps=2, report_top_kernels=5),
     ) as profiled_engine:

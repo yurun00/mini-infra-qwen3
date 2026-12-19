@@ -19,6 +19,7 @@ from mini_infra.core import (
     KVCacheManager,
     PagedCacheConfig,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     Request,
     RequestState,
     RequestStatus,
@@ -488,7 +489,9 @@ def test_engine_core_rejects_unreleased_blocks_when_idle(model):
         max_blocks_per_req=3,
         max_running_requests=1,
         paged_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
-        scheduler_config=SchedulerConfig(max_running_requests=1),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=1, batching_policy=RaggedBatchConfig(token_budget=4)
+        ),
     )
     assert engine.scheduler.kv_cache_manager is engine.kv_cache_manager
     assert engine.kv_cache_manager.allocate_slots(0, 5) == (1, 2)

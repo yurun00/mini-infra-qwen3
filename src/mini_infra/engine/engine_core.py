@@ -17,12 +17,11 @@ from typing import NamedTuple
 import torch
 
 from mini_infra.core import (
+    BaseIterationScheduler,
     BatchingMethod,
-    ChunkedPrefillConfig,
     IterationScheduler,
     KVCacheManager,
     PagedCacheConfig,
-    RaggedBatchConfig,
     Request,
     SchedulePhase,
     SchedulerConfig,
@@ -85,6 +84,7 @@ class EngineCore:
         pad_token_id: int = 0,
         attention_backend: AttentionBackendKind = "eager",
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+        scheduler_cls: type[BaseIterationScheduler] = IterationScheduler,
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
         """num_blocks: physical block pool 大小（含 null block）；
@@ -93,6 +93,8 @@ class EngineCore:
         block table 列宽，亦即 padded decode CUDA Graph 的静态 block table 宽度；
         cudagraph_mode: CUDA Graph 录制与重放模式（none / full-decode / piecewise /
         full-and-piecewise；非 none 时在初始化末尾录制，录制耗时不计入 run() 的墙钟）；
+        scheduler_cls: 迭代调度器实现类（默认主干 IterationScheduler；仅由薄路由按配置注入
+        legacy 调度器实现）；
         profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开销；
         录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）。
         """
@@ -119,7 +121,7 @@ class EngineCore:
             num_blocks,
             is_prefix_caching_enabled=paged_cache_config.is_prefix_caching_enabled,
         )
-        self.scheduler = IterationScheduler(
+        self.scheduler: BaseIterationScheduler = scheduler_cls(
             scheduler_config.with_max_running_requests(max_running_requests),
             batching_method,
             self.kv_cache_manager,
@@ -131,13 +133,8 @@ class EngineCore:
             attention_backend,
             cudagraph_mode=cudagraph_mode,
         )
-        policy = scheduler_config.batching_policy
-        # 硬预算策略下单步 Token 数不超过 token_budget；否则（整批 Prefill）上界为物理池总
-        # 容量。
-        max_step_tokens = (
-            policy.token_budget
-            if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
-            else (num_blocks - 1) * paged_cache_config.block_size
+        max_step_tokens = self.scheduler.max_step_tokens(
+            num_blocks, paged_cache_config.block_size
         )
         self.runner.initialize_input_batch(
             max_blocks_per_req,

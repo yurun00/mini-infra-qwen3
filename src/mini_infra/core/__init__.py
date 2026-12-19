@@ -25,6 +25,7 @@ from mini_infra.core.request import (
 )
 from mini_infra.core.scheduler import (
     ArrivalQueue,
+    BaseIterationScheduler,
     IterationScheduler,
     RunningQueue,
     ScheduledRequest,
@@ -66,6 +67,7 @@ __all__ = [
     "KV_CACHE_KINDS",
     "NULL_BLOCK_ID",
     "ArrivalQueue",
+    "BaseIterationScheduler",
     "BaseKVCacheManager",
     "BatchingMethod",
     "BatchingPolicy",

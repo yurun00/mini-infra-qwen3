@@ -29,6 +29,7 @@ Scheduler。
 `core/block_manager.py`）。
 """
 
+import abc
 import heapq
 from collections import deque
 from collections.abc import Iterable, Sequence
@@ -358,44 +359,13 @@ class SchedulerOutput:
         return self.num_scheduled_tokens - self.num_decode_items
 
 
-class IterationScheduler:
-    """迭代级请求调度器：持有等待/运行队列与逻辑块管理器，驱动单步调度与状态闭环。
+class BaseIterationScheduler(abc.ABC):
+    """迭代级请求调度器基座：持有等待/运行队列与逻辑块管理器，承载共享的入场、抢占与提交
+    闭环。
 
-    入场决策全部收敛于此，依次取 WaitingQueue 就绪前缀的交集（均为前缀截断，可交换、可组
-    合）：
-    1. batching method 约束：continuous-batching 有 free batch slot 即可入场；
-       fixed-batching / none 须等
-       RunningQueue 完全排空（wave barrier）；
-    2. batch slot 约束：至多 RunningQueue.num_free_batch_slots 个；
-    3. KV 显存约束（仅 Paged）：KVCacheManager 空闲 physical block 可容纳的前缀（须整段
-       Prompt 放得下，
-       并预留 chunked prefill 在途请求尚未写入的 Prompt 块；prefix cache 命中的块无需新分
-       配；
-       TODO(watermark): 后续在此支持预留 watermark 比例的空闲块防抢占抖动）；
-    4. batching policy 约束：
-       - PrefillFirstConfig：不再截断；
-       - TokenBudgetConfig：按 token budget 截断，且 RunningQueue 非空时禁止连续两步
-         PREFILL
-         （decode protection），以限制 Prefill burst 对在途请求 ITL 的冲击；
-       - ChunkedPrefillConfig：不截断请求数而是切分 Prompt——在途 chunked prefill 请求与新
-         入场
-         请求共享 token budget（每请求 chunk 上限 token_budget // 候选数），同样启用
-         decode protection（P/D 相位互斥）；
-       - RaggedBatchConfig：采用统一 Token-Budget 范式——解除 P/D 相位互斥，每步先保障
-         全部在途 Decode（1 Token/请求），剩余真实 Token 预算按 FCFS 贪心切分并混批在途与
-         新入场
-         prefill chunk（零 Padding 计费）。
-
-    prefix caching（仅 Paged）：新请求的 Prefill 区间从 prefix cache 命中长度起算（命中部
-    分不计入
-    token budget），入场时引用命中的 cached block；每步 K/V 落盘后（commit_step）再把新写
-    满的块登记为
-    cached block，保证同批请求只会命中 K/V 已写入的块。
-
-    chunked prefill 与 ragged-batch 均在 commit_step 内按完成切片推进
-    RequestState.cache_length（已写 KV Cache
-    的 Token 数）；序列写满的当步产出下一个 Token，之后逐步 Decode；物理块耗尽时按
-    recompute 尾部驱逐抢占。
+    子类仅需实现具体的单步调度决策（`schedule`）与单步 Token 上限推导
+    （`max_step_tokens`）；队列状态流转、prefix caching 引用与登记、物理块增量分配与
+    recompute 抢占全部收敛于本基类。
     """
 
     def __init__(
@@ -412,7 +382,6 @@ class IterationScheduler:
         self.running_queue = RunningQueue(scheduler_config.max_running_requests)
         # 逻辑块管理器（Paged 注入 KVCacheManager，Dense 基线注入 NullKVCacheManager）
         self.kv_cache_manager = kv_cache_manager
-        self._last_phase: SchedulePhase | None = None
         self._pending_retired_slots: list[int] = []
 
     @property
@@ -433,25 +402,15 @@ class IterationScheduler:
         self._pending_retired_slots.clear()
         return retired
 
+    @abc.abstractmethod
+    def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
+        """返回本调度器在给定 physical block pool 容量下的单步最大展平 Token 数（供
+        InputBatch 预分配）。"""
+
+    @abc.abstractmethod
     def schedule(self, clock_ms: float) -> SchedulerOutput | None:
         """单遍执行调度决策、队列转移、batch slot 分配、逻辑块增量分配与 recompute 抢占；
         空闲时返回 None。"""
-        policy = self.scheduler_config.batching_policy
-        match policy:
-            case PrefillFirstConfig():
-                output = self._schedule_prefill_first(clock_ms)
-            case TokenBudgetConfig(token_budget=token_budget):
-                output = self._schedule_token_budget(token_budget, clock_ms)
-            case ChunkedPrefillConfig(token_budget=token_budget):
-                output = self._schedule_chunked_prefill(token_budget, clock_ms)
-            case RaggedBatchConfig(token_budget=token_budget):
-                output = self._schedule_ragged(token_budget, clock_ms)
-            case _:
-                raise TypeError(f"未知 batching_policy: {type(policy).__name__}")
-        if output is None:
-            return None
-        self._last_phase = output.phase
-        return output
 
     def commit_step(
         self,
@@ -679,6 +638,45 @@ class IterationScheduler:
             retired_batch_slots=self.flush_retired_slots(),
             preempted_request_ids=tuple(preempted_ids),
         )
+
+
+class IterationScheduler(BaseIterationScheduler):
+    """迭代级请求调度器：按 SchedulerConfig 的 batching policy 驱动单步调度决策。"""
+
+    def __init__(
+        self,
+        scheduler_config: SchedulerConfig,
+        batching_method: BatchingMethod,
+        kv_cache_manager: BaseKVCacheManager,
+    ) -> None:
+        super().__init__(scheduler_config, batching_method, kv_cache_manager)
+        self._last_phase: SchedulePhase | None = None
+
+    def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
+        policy = self.scheduler_config.batching_policy
+        if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig)):
+            return policy.token_budget
+        return (num_blocks - 1) * block_size
+
+    def schedule(self, clock_ms: float) -> SchedulerOutput | None:
+        """单遍执行调度决策、队列转移、batch slot 分配、逻辑块增量分配与 recompute 抢占；
+        空闲时返回 None。"""
+        policy = self.scheduler_config.batching_policy
+        match policy:
+            case PrefillFirstConfig():
+                output = self._schedule_prefill_first(clock_ms)
+            case TokenBudgetConfig(token_budget=token_budget):
+                output = self._schedule_token_budget(token_budget, clock_ms)
+            case ChunkedPrefillConfig(token_budget=token_budget):
+                output = self._schedule_chunked_prefill(token_budget, clock_ms)
+            case RaggedBatchConfig(token_budget=token_budget):
+                output = self._schedule_ragged(token_budget, clock_ms)
+            case _:
+                raise TypeError(f"未知 batching_policy: {type(policy).__name__}")
+        if output is None:
+            return None
+        self._last_phase = output.phase
+        return output
 
     def _schedule_decode(
         self, preempted_ids: list[int] | None = None

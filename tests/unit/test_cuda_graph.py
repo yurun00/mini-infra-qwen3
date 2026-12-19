@@ -18,6 +18,7 @@ from mini_infra.cli.commands.run import print_result
 from mini_infra.core import (
     BatchingMethod,
     PagedCacheConfig,
+    RaggedBatchConfig,
     Request,
     RequestState,
     RequestStatus,
@@ -656,7 +657,9 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         max_blocks_per_req=4,
         max_running_requests=4,
         paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(max_running_requests=4),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=4, batching_policy=RaggedBatchConfig(token_budget=16)
+        ),
         batching_method=BatchingMethod.CONTINUOUS,
         cudagraph_mode="full-decode",
     )
