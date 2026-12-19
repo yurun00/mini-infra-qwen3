@@ -15,11 +15,11 @@
    block_tables / logits_indices）恒定切片自固定基址的静态 GPU buffer（data_ptr() 恒定不
    变），
    直接满足 CUDA Graph 录制（capture）与重放（replay）的静态显存地址硬约束；
-4. 启用 cudagraph batch size 时，单 Token 步（全部序列 q_len == 1）在同一次合并 H2D 内补齐
-   至最近的
-   cudagraph batch size（padded decode），并以满宽 block table 产出与录制时同形、同地址的
-   骨干输入视图；
-   logits_indices 仅保留真实待采样行（lm_head 在图外按需计算，与伪序列彻底解耦）。
+4. 不持有 CUDA Graph 分桶策略，仅消费上层 CudaGraphDispatcher 分派的
+   (cudagraph_mode, padded_num_tokens)：FULL_DECODE 步在同一次 H2D 内补齐伪序列至
+   padded_num_tokens 并以满宽 block table 产出与录制同形同基址的视图；PIECEWISE 步仅
+   补零 input_ids / position_ids，raw_attn_metadata 保持真实紧凑；logits_indices 始终
+   只保留真实待采样行（lm_head 在图外按需计算，与伪序列/补齐位彻底解耦）。
 
 本模块严守 data plane 边界：只认整数物理索引（batch_slot_idx / physical_block_id）与裸张
 量，

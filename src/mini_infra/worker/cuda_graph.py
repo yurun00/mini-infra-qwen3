@@ -234,12 +234,16 @@ class CudaGraphWrapper:
 class _PiecewiseWorkspace:
     """Piecewise CUDA Graph 段间传递用的独立静态工作区（驻留于 graph pool 之外）。
 
-    所有张量均为固定基址 contiguous 缓冲，全零初始化保证录制与运行期右侧补齐行恒为有限值：
-    hidden_states: [max_tokens, hidden_size],            model_dtype, contiguous
-    cosine / sine: [max_tokens, head_dim],               model_dtype, contiguous
-    query:         [max_tokens, num_heads, head_dim],    model_dtype, contiguous
-    key / value:   [max_tokens, num_kv_heads, head_dim], model_dtype, contiguous
-    attn_output:   [max_tokens, num_heads * head_dim],   model_dtype, contiguous
+    所有张量均为固定基址 contiguous 缓冲，全零初始化保证录制与运行期右侧补齐行恒为有限值，
+    按数据流向分为三组：
+    - 图内跨段常驻（不送入 AttentionBackend）：
+      hidden_states: [max_tokens, hidden_size],            model_dtype, contiguous
+      cosine / sine: [max_tokens, head_dim],               model_dtype, contiguous
+    - 图内 pre_attention -> AttentionBackend 输入：
+      query:         [max_tokens, num_heads, head_dim],    model_dtype, contiguous
+      key / value:   [max_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+    - AttentionBackend 输出 -> 图内 post_attention：
+      attn_output:   [max_tokens, num_heads * head_dim],   model_dtype, contiguous
     """
 
     def __init__(
@@ -254,11 +258,13 @@ class _PiecewiseWorkspace:
         device: torch.device,
     ) -> None:
         self.max_tokens = max_tokens
+        # 图内跨段常驻（不经过 AttentionBackend）
         self.hidden_states = torch.zeros(
             (max_tokens, hidden_size), dtype=dtype, device=device
         )
         self.cosine = torch.zeros((max_tokens, head_dim), dtype=dtype, device=device)
         self.sine = torch.zeros((max_tokens, head_dim), dtype=dtype, device=device)
+        # 图内 pre_attention 写出 -> 图外 AttentionBackend 读取
         self.query = torch.zeros(
             (max_tokens, num_heads, head_dim), dtype=dtype, device=device
         )
@@ -268,6 +274,7 @@ class _PiecewiseWorkspace:
         self.value = torch.zeros(
             (max_tokens, num_kv_heads, head_dim), dtype=dtype, device=device
         )
+        # 图外 AttentionBackend 就地写出 -> 图内 post_attention 读取
         self.attn_output = torch.zeros(
             (max_tokens, num_heads * head_dim), dtype=dtype, device=device
         )

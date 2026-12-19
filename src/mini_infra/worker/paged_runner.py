@@ -82,10 +82,10 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
       两者职责正交，运行期零输入张量动态分配；
     - 单一入口 execute_model(seq_inputs, ...) 消费增量 diff，统一承接 Prefill、Chunked
       Prefill、Decode 及混批；
-    - cudagraph_mode 非 "none" 时按模式配置 InputBatch 的 cudagraph_batch_sizes（Full
-      Decode padded decode）与 cudagraph_token_sizes（Piecewise 分段图），capture_model()
-      须在 initialize_kv_cache 之后、首次 execute_model 之前调用（图内固化静态缓冲与
-      physical block pool 地址）。
+    - cudagraph_mode 非 NONE 时由 initialize_input_batch 构造 CudaGraphDispatcher，统一
+      维护 Full Decode 的 batch_sizes 与 Piecewise 的 token_sizes 并产出录制计划与单步分
+      派；capture_model() 须在 initialize_kv_cache 之后、首次 execute_model 之前调用（图
+      内固化静态缓冲与 physical block pool 地址）。
     """
 
     def __init__(
