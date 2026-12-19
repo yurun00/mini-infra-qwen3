@@ -37,6 +37,9 @@
 | v0.13.0 (recompute preemption)* | `small` | a927e3d | 16 | 16..63(μ=35) | 9..31(μ=17) | 568.64 (4.23x) | 48.32 (18.88x) | 41.15 | 481.9 (4.23x) | 1264 | 68.2 | 105.0 | 100.0% | ✅ |
 | v0.13.0 (recompute preemption)* | `medium` | a927e3d | 32 | 64..247(μ=138) | 33..93(μ=58) | 3499.55 (3.37x) | 47.65 (50.07x) | 40.56 | 531.8 (3.37x) | 1619 | 218.8 | 449.8 | 99.9% | ✅ |
 | v0.13.0 (recompute preemption)* | `large` | a927e3d | 64 | 261..1003(μ=554) | 65..189(μ=116) | 10291.45 (5.50x) | 137.96 (103.47x) | 42.68 | 723.8 (5.50x) | 2961 | 1121.8 | 1744.8 | 99.4% | ✅ |
+| v0.14.0 (piecewise cuda graph)* | `small` | 9bdd483 | 16 | 16..63(μ=35) | 9..31(μ=17) | 532.61 (4.52x) | 12.20 (74.80x) | 10.41 | 514.4 (4.52x) | 1282 | 50.8 | 105.0 | 100.0% | ✅ |
+| v0.14.0 (piecewise cuda graph)* | `medium` | 9bdd483 | 32 | 64..247(μ=138) | 33..93(μ=58) | 3379.18 (3.49x) | 16.41 (145.36x) | 10.38 | 550.7 (3.49x) | 1626 | 210.0 | 449.8 | 99.9% | ✅ |
+| v0.14.0 (piecewise cuda graph)* | `large` | 9bdd483 | 64 | 261..1003(μ=554) | 65..189(μ=116) | 10248.95 (5.52x) | 49.58 (287.94x) | 21.69 | 726.8 (5.52x) | 2969 | 1109.5 | 1744.8 | 99.4% | ✅ |
 
 ## 一、跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)
 
@@ -46,20 +49,20 @@
 
 ![Profiling](./profiling_and_optimization.png)
 
-基于当前调度器版本 `v0.13.0 (recompute preemption)*`（`requests=32, max_running=16`）下的基准测量与轨迹剖析，诊断如下：
+基于当前调度器版本 `v0.14.0 (piecewise cuda graph)*`（`requests=32, max_running=16`）下的基准测量与轨迹剖析，诊断如下：
 
 ### 1. batch slot 与并发容量利用率诊断（调度效率）
-- 🔹 **执行 batch slot 有效率（Slot Utilization）为 99.9%**，**并发容量利用率（Running Capacity Utilization）为 37.6%**，**Prompt Padding 有效率为 100.0%**。
+- 🔹 **执行 batch slot 有效率（Slot Utilization）为 99.9%**，**并发容量利用率（Running Capacity Utilization）为 29.5%**，**Prompt Padding 有效率为 100.0%**。
 
 ### 2. 请求排队与尾延迟诊断（P50 vs P95）
-- 🔹 **排队延迟**：P50 = `5.6 ms`，P95 = `41.1 ms`；**Prefill 延迟**：P50 = `41.1 ms`，P95 = `82.5 ms`；**TTFT**：P50 = `47.7 ms`，P95 = `83.7 ms`。
-- 🔹 **Decode 步间延迟（ITL）**：P50 = `8.28 ms`，P95 = `40.56 ms`，Max = `49.43 ms`。
-- 🔹 **迭代调度步数**：Prefill `1` 步 / Decode `299` 步 / Mixed `24` 步，最长连续 Prefill `1` 步，oversize prefill `0` 次。
-- 🔹 **Prefill 步规模**：共 `34` 个 Prompt chunk，单步最大 padded token `512`，最长 Prefill 步 `49.43 ms`（在途 Decode 的阻塞上界）。
-- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**：建议引入 **更小的 token_budget** 以缩短单步混批（MIXED）耗时，或演进至 **Piecewise CUDA Graph** 捕获混批步的非 Attention 算子。
+- 🔹 **排队延迟**：P50 = `3.8 ms`，P95 = `17.5 ms`；**Prefill 延迟**：P50 = `10.7 ms`，P95 = `30.4 ms`；**TTFT**：P50 = `16.4 ms`，P95 = `36.1 ms`。
+- 🔹 **Decode 步间延迟（ITL）**：P50 = `8.27 ms`，P95 = `10.38 ms`，Max = `18.59 ms`。
+- 🔹 **迭代调度步数**：Prefill `1` 步 / Decode `375` 步 / Mixed `26` 步，最长连续 Prefill `1` 步，oversize prefill `0` 次。
+- 🔹 **Prefill 步规模**：共 `34` 个 Prompt chunk，单步最大 padded token `512`，最长 Prefill 步 `18.59 ms`（在途 Decode 的阻塞上界）。
+- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**：建议引入 **更小的 token_budget** 以缩短单步混批（MIXED）计算量，或引入 **异步调度流水线** 与 **算子融合** 进一步压低步间延迟。
 
 ### 3. 显存足迹与 KV Cache 管理诊断
-- 🔹 **峰值活跃 KV Cache 为 218.8 MiB**，动态显存峰值增量为 **474.2 MiB**，Allocator 预留碎片为 **130.8 MiB**，Cache 搬移开销占比为 **1.22%**。
-- 👉 **下一步核心演进方向**：引入 **Piecewise CUDA Graph（分段捕获 Prefill / MIXED 步非 Attention 算子）**、**异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）** 与 **Tensor Parallelism / 算子融合**，进一步压低混批步发射底噪并扩展单卡吞吐上限。
+- 🔹 **峰值活跃 KV Cache 为 210.0 MiB**，动态显存峰值增量为 **481.4 MiB**，Allocator 预留碎片为 **145.6 MiB**，Cache 搬移开销占比为 **1.93%**。
+- 👉 **下一步核心演进方向**：引入 **异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）**、**Speculative Decoding（多 Token 并行验证）** 与 **Tensor Parallelism / 算子融合**，进一步突破单卡延迟与吞吐上限。
 
 

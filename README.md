@@ -21,8 +21,9 @@
 - **FlashAttention（Triton 手写前向 Kernel）**：`--attention-backend flash` 以可替换的 attention backend 接入，分块读取 K/V、Online Softmax 累加，不物化完整 Score / Probability；原生 GQA、任意 stride K/V、因果 Tile 跳过，覆盖 Prefill / Chunked Prefill / Decode 与 Dense / Paged 全部路径，`eager` baseline 数值路径保持不变，详见 [FlashAttention](docs/architecture/flash-attention.md)。
 - **Paged Varlen Attention & Split-KV FlashDecoding**：Paged 主干（`EngineCore` + `PagedRunner` + `Qwen3Model.forward`）将 Prefill、Chunked Prefill 与 Decode 统一收敛为紧凑无 Padding 一维变长 Token 流（`[num_tokens]`），层内按 `slot_mapping` 就地写池并仅对 `logits_indices` 计算 `lm_head`；`FlashAttentionBackend` 直接按 `query_start_loc` + `block_tables` 流式寻址 physical block pool（零 gather 拷贝），并在小并发长上下文 Decode 下启用 GQA 头折叠 + 自适应 Split-KV 二阶段 LSE 归约。
 - **Ragged Batch（统一 Token-Budget 混批调度）**：`--batching-policy ragged-batch`（仅 `paged-kv-cache` + `continuous-batching`）解除 P/D 相位互斥，单步以真实 Token 总数为硬预算（零 Padding 计费），先保障全部在途 Decode 零停顿推进，再将剩余预算按 FCFS 贪心切分并混批在途与新入场 Prefill chunk（`SchedulePhase.MIXED`），与 `prefix-caching` 和 `flash` attention backend 完全正交组合。
-- **CUDA Graph（整步 Decode 图捕获）**：`--cuda-graph enabled`（`EngineConfig.is_cudagraph_enabled`，仅 `paged-kv-cache`，需 CUDA）在引擎初始化时按 cudagraph batch size（`[1, 2, 4]` + 8 的倍数 + 并发上限）降序、共享 graph pool 录制含 Attention 与 `lm_head` 的整步前向，运行期 uniform decode 步在 `InputBatch` 内补齐伪序列（只写 null block）后重放，Prefill / MIXED 步保持 eager；`eager` / `flash` backend 均可录制，详见 [CUDA Graph](docs/architecture/cuda-graph.md)。
+- **CUDA Graph（整步 Decode 图捕获）**：`--cudagraph-mode full-decode`（仅 `paged-kv-cache`，需 CUDA）在引擎初始化时按 cudagraph batch size（`[1, 2, 4]` + 8 的倍数 + 并发上限）降序、共享 graph pool 录制不含 `lm_head` 的整步 Decode 骨干前向，运行期纯单 Token 步在 `InputBatch` 内补齐伪序列（只写 null block）后重放，图外按 `logits_indices` 计算 `lm_head` 与采样，`eager` / `flash` backend 均可录制，详见 [CUDA Graph](docs/architecture/cuda-graph.md)。
 - **Recompute Preemption（抢占驱逐与重算恢复）**：统一 `RequestState.all_token_ids` 与 `SchedulerOutput.scheduled_items` 调度契约；在 `physical block pool` 耗尽时按尾序驱逐在途请求（优先驱逐在途 Prefill/重算，其次驱逐 Decode 尾部），释放 `physical block` 与 `batch slot` 并以 `PREEMPTED` 状态插回 `WaitingQueue` 队首优先重算恢复，无缝协同 `prefix caching`、`ragged-batch` 与 `cuda graph`，并全链路统计 `num_preemptions` 与 `num_recomputed_tokens`。
+- **Piecewise & Full-and-Piecewise CUDA Graph（分段图捕获）**：`--cudagraph-mode {none,full-decode,piecewise,full-and-piecewise}`（`EngineConfig.cudagraph_mode: CudaGraphMode` + 纯 CPU `CudaGraphDispatcher`）以 `AttentionBackend` 为切分点，按 cudagraph token size（上限 1024，共 31 桶）为每桶录制 `L + 1` 段非 Attention 骨干图，段间经独立静态工作区 `_PiecewiseWorkspace` 传递状态、层间仅对真实前缀 `[:num_actual_tokens]` 执行紧凑 Attention（零 Padding Attention 计算、零 null block 写入）；`full-and-piecewise` 在共享同一 graph pool 下对纯单 Token 步走 Full Decode 整图、对 Prefill / Chunked Prefill / `MIXED` 步走分段图（超上限自动回落 eager），全链路新增 `mean_mixed_step_ms` 与 `mean_mixed_host_submit_ms` 指标。
 
 ### 规划中特性 (Roadmap)
 - [x] **Continuous Batching 调度**：支持多请求动态并发与动态组批（DenseSlotCache + `mini-infra bench scheduler`）
@@ -35,6 +36,7 @@
 - [x] **Ragged Batch（P+D 统一混批调度）**：统一 Token-Budget 范式，零 Padding 计费与 Decode-first 混批 Prefill chunk
 - [x] **CUDA Graph**：按 cudagraph batch size 录制整步 Decode 前向（含 Attention），padded decode 重放消除主机侧 Kernel Launch 墙
 - [x] **Recompute Preemption**：统一控制面 Token 切片契约，显存受限时尾部驱逐并在 `WaitingQueue` 队首重算恢复（协同 `prefix caching` 与 `cuda graph`）
+- [x] **Piecewise CUDA Graph**：以 `AttentionBackend` 为切分点按 cudagraph token size 分段捕获非 Attention 骨干图，`full-and-piecewise` 共享 graph pool 覆盖 Decode / Prefill / `MIXED` 全场景
 - [ ] **Tensor Parallelism (TP)**：张量并行分布式推理
 
 ---
@@ -62,8 +64,9 @@ mini-infra-qwen3/
 │       ├── worker/                    # GPU data plane：专职执行器与物理 KV Cache 池（纯物理索引与张量）
 │       │   ├── base_runner.py         # BaseModelRunner 基础无状态模型执行器（持有模型/设备/attention backend）
 │       │   ├── sampler.py             # greedy_sample 设备端贪心采样算子
-│       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲、增量块表同步与 padded decode
-│       │   ├── cuda_graph.py          # CudaGraphWrapper：按 cudagraph batch size 录制 / 重放整步 Decode CUDA Graph
+│       │   ├── input_batch.py         # InputBatch：持久化 CPU pinned + 固定基址 GPU 静态缓冲、增量块表同步与 padded decode / piecewise 静态输入
+│       │   ├── cudagraph_dispatcher.py # CudaGraphMode / CudaGraphDispatcher：纯 CPU 分桶表、降序录制计划与运行期 O(1) 路径分派
+│       │   ├── cuda_graph.py          # CudaGraphWrapper / PiecewiseCudaGraphWrapper：Full Decode 整图与 Piecewise 分段图录制 / 重放
 │       │   ├── paged_runner.py        # PagedRunner 分页 KV 专职执行器（持有 InputBatch 与物理池，消费增量 diff 执行）
 │       │   ├── paged_block_cache.py   # PagedBlockCache 逐层 physical block pool
 │       │   └── legacy/                # 已被 Paged 主干取代的历史对照实现（LockstepRunner / SlotRunner / DenseSlotCache）

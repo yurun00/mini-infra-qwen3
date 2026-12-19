@@ -158,7 +158,7 @@ mini-infra bench release \
   --batching-policy ragged-batch \
   --token-budget 512 \
   --attention-backend flash \
-  --cuda-graph enabled
+  --cudagraph-mode full-decode
 
 # 11) 若为 Recompute Preemption（抢占驱逐与重算恢复）特性（如 v0.13.0 Recompute Preemption）：
 mini-infra bench release \
@@ -170,7 +170,19 @@ mini-infra bench release \
   --batching-policy ragged-batch \
   --token-budget 512 \
   --attention-backend flash \
-  --cuda-graph enabled
+  --cudagraph-mode full-decode
+
+# 12) 若为 Piecewise CUDA Graph（分段图捕获与全场景混合重放）特性（如 v0.14.0 Piecewise CUDA Graph）：
+mini-infra bench release \
+  --engine scheduler \
+  --tag "v0.14.0" \
+  --release-feature "piecewise cuda graph" \
+  --caching-method paged-kv-cache \
+  --prefix-caching enabled \
+  --batching-policy ragged-batch \
+  --token-budget 512 \
+  --attention-backend flash \
+  --cudagraph-mode full-and-piecewise
 ```
 
 > 💡 **支持 `--dry-run` 预览**：在无 GPU 环境或执行前可附加 `--dry-run` 参数查看完整的子命令展开与预期生成的全部产物清单。
