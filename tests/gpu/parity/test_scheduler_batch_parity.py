@@ -1,4 +1,5 @@
-"""GPU 测试：验证真实 Qwen3 模型在 Continuous Batching 与 Serial Generate 下的逐 Token 完全对齐。
+"""GPU 测试：验证真实 Qwen3 模型在 Continuous Batching 与 Serial Generate 下的逐 Token 完
+全对齐。
 
 需要 GPU 和已下载的权重；不满足时自动跳过。
 运行：pytest tests/gpu/parity/test_continuous_parity.py
@@ -92,7 +93,8 @@ def test_continuous_batching_gpu_parity() -> None:
         stop_on_eos=False,
     )
 
-    # token-budget 调度：预算 2（= 并发上限）使每次 Prefill 都是 oversize prefill；预算 32 可入场多请求
+    # token-budget 调度：预算 2（= 并发上限）使每次 Prefill 都是 oversize prefill；预算 32
+    # 可入场多请求
     token_budget_results = {
         (kv_cache_config.kind, token_budget): run_scheduler(
             EngineConfig(
@@ -115,7 +117,8 @@ def test_continuous_batching_gpu_parity() -> None:
         for token_budget in (2, 32)
     }
 
-    # chunked-prefill 调度（仅 Paged）：预算 2（= 并发上限，每请求每步 1 个 Token）、8（Prompt 被切成多个 chunk）、
+    # chunked-prefill 调度（仅 Paged）：预算 2（= 并发上限，每请求每步 1 个 Token）、8
+    # （Prompt 被切成多个 chunk）、
     # 256（整段 Prompt 一步写满，退化为 prefill-first 的 Prefill 形态）
     chunked_results = {
         token_budget: run_scheduler(
@@ -136,7 +139,8 @@ def test_continuous_batching_gpu_parity() -> None:
     }
 
     # ragged-batch 调度（仅 Paged，覆盖 eager 与 flash 两种 attention backend）：
-    # 预算 2（= 并发上限，极限混批）、8（多 chunk 与 Decode 混批）、256（单步吸收长 Prompt）
+    # 预算 2（= 并发上限，极限混批）、8（多 chunk 与 Decode 混批）、256（单步吸收长
+    # Prompt）
     ragged_results = {
         (attention_backend, token_budget): run_scheduler(
             EngineConfig(
@@ -317,7 +321,8 @@ def test_compare_prefix_caching_cli(dtype: str):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
 def test_prefix_caching_gpu_parity_across_policies() -> None:
-    """真实权重 float32：共享前缀负载在三种 batching policy、并发 1/2 下，prefix caching 与单请求串行逐 Token 一致。"""
+    """真实权重 float32：共享前缀负载在三种 batching policy、并发 1/2 下，prefix caching
+    与单请求串行逐 Token 一致。"""
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
     model = load_model(model_dir, device="cuda", dtype=torch.float32)
@@ -390,7 +395,8 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
 def test_recompute_preemption_gpu_parity() -> None:
-    """真实权重 float32：紧缺 physical block 池强迫触发 recompute 抢占（覆盖 prefix caching 与 cuda graph）。"""
+    """真实权重 float32：紧缺 physical block 池强迫触发 recompute 抢占（覆盖 prefix
+    caching 与 cuda graph）。"""
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
     model = load_model(model_dir, device="cuda", dtype=torch.float32)
@@ -410,7 +416,8 @@ def test_recompute_preemption_gpu_parity() -> None:
     eos_token_id = tokenizer.eos_token_id or -1
     block_size = 16
 
-    # 单请求最大峰值块数（含 +1 保证单请求放得下，但 3 并发总需求远超该池容量 -> 必触发多次抢占）
+    # 单请求最大峰值块数（含 +1 保证单请求放得下，但 3 并发总需求远超该池容量 -> 必触发多
+    # 次抢占）
     max_single_req_blocks = max(
         (req.prompt_len + req.max_new_tokens - 1 + block_size - 1) // block_size
         for req in requests
@@ -436,10 +443,10 @@ def test_recompute_preemption_gpu_parity() -> None:
     assert roomy_ref.first_token_logits is not None
     expected_tokens = [s.token_ids for s in roomy_ref.sequences]
 
-    for is_prefix_caching_enabled, is_cudagraph_enabled in (
-        (False, False),
-        (True, False),
-        (True, True),
+    for is_prefix_caching_enabled, cudagraph_mode in (
+        (False, "none"),
+        (True, "none"),
+        (True, "full-decode"),
     ):
         tight = run_scheduler(
             EngineConfig(
@@ -453,7 +460,7 @@ def test_recompute_preemption_gpu_parity() -> None:
                     max_running_requests=3, batching_policy=RaggedBatchConfig(64)
                 ),
                 attention_backend="flash",
-                is_cudagraph_enabled=is_cudagraph_enabled,
+                cudagraph_mode=cudagraph_mode,
             ),
             model,
             requests,
@@ -462,8 +469,7 @@ def test_recompute_preemption_gpu_parity() -> None:
             should_capture_first_token_logits=True,
         )
         label = (
-            f"prefix_caching={is_prefix_caching_enabled}, "
-            f"cuda_graph={is_cudagraph_enabled}"
+            f"prefix_caching={is_prefix_caching_enabled}, cudagraph_mode={cudagraph_mode}"
         )
         assert [s.token_ids for s in tight.sequences] == expected_tokens, (
             f"recompute preemption token mismatch: {label}"

@@ -1,4 +1,5 @@
-"""调度核心领域包（纯 CPU control plane）：请求模型、三级调度队列、Paged KV Cache 逻辑块管理（含 prefix caching）。"""
+"""调度核心领域包（纯 CPU control plane）：请求模型、三级调度队列、Paged KV Cache 逻辑块管
+理（含 prefix caching）。"""
 
 from mini_infra.core.block_manager import (
     EMPTY_COMPUTED_BLOCKS,

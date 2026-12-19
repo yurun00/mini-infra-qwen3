@@ -32,7 +32,8 @@ class HardwarePeakSpecs:
 
     @staticmethod
     def _match_name(gpu_name: str) -> tuple[float | None, float | None]:
-        """按词边界匹配 GPU 型号，优先最长 key：避免 `A10` 命中 `A100`、`L4` 命中 `L40S`。"""
+        """按词边界匹配 GPU 型号，优先最长 key：避免 `A10` 命中 `A100`、`L4` 命中
+        `L40S`。"""
         best_key: str | None = None
         for key in GPU_PEAK_SPECS:
             if re.search(rf"(?<![0-9A-Za-z]){re.escape(key)}(?![0-9])", gpu_name):
@@ -73,7 +74,8 @@ class ModelCostProfile:
     def from_model(cls, model: torch.nn.Module) -> ModelCostProfile:
         """理想工作量模型（与引擎实现无关）：用于计算 MBU/MFU。
 
-        weight_bytes：每个 decode step 至少读取一遍全部权重（tied embedding 只算一份，lm_head 会读它）。
+        weight_bytes：每个 decode step 至少读取一遍全部权重（tied embedding 只算一份，
+        lm_head 会读它）。
         flops_per_token：2 * 参数量（线性层）；注意力部分另按上下文长度计算。
         """
         cfg = model.config
@@ -120,7 +122,8 @@ class EfficiencyMetrics:
         ttft_ms: float,
         tpot_ms: float,
     ) -> EfficiencyMetrics:
-        """基于理想工作量与实测延迟，计算 prefill/decode 的 MFU 与 decode 的 MBU（带宽利用率）。"""
+        """基于理想工作量与实测延迟，计算 prefill/decode 的 MFU 与 decode 的 MBU（带宽利用
+        率）。"""
         avg_out_len = (
             sum(max_new_tokens) / len(max_new_tokens)
             if isinstance(max_new_tokens, Sequence)

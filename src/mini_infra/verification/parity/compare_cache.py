@@ -25,7 +25,8 @@ def _compare_cache_step_by_step(model, input_ids, max_new_tokens, eos_token_id):
         nonlocal generated_ids, cached_input, past_key_values
         # baseline 路径：全量历史重新计算，past_key_values=None 即不使用 Cache
         baseline_logits, _ = dense_eager_forward(model, generated_ids)
-        # cached 路径：首步 past_key_values=None 即 Prefill，其后直接传入上一步返回的历史键值增量追加
+        # cached 路径：首步 past_key_values=None 即 Prefill，其后直接传入上一步返回的历史
+        # 键值增量追加
         cached_logits, past_key_values = dense_eager_forward(
             model, cached_input, past_key_values=past_key_values
         )

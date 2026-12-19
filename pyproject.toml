@@ -71,6 +71,9 @@ target-version = "py310"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
-# 教学代码统一使用 % 格式化；zip 不需要 strict；行宽由 ruff format 统一控制（注释、docstring 与长字符串不强拆）
+select = ["E", "F", "I", "UP", "B", "W505"]
+# 教学代码统一使用 % 格式化；zip 不需要 strict；代码行宽由 ruff format 控制，注释与 docstring 由 W505 限制
 ignore = ["UP031", "B905", "E501"]
+
+[tool.ruff.lint.pycodestyle]
+max-doc-length = 90

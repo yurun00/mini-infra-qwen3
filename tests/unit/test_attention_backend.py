@@ -1,6 +1,8 @@
-"""attention backend 抽象（Dense / Paged 对称协议、eager / flash 选择、EngineConfig 与 CLI 联动）的 CPU 单元测试。
+"""attention backend 抽象（Dense / Paged 对称协议、eager / flash 选择、EngineConfig 与 CLI
+联动）的 CPU 单元测试。
 
-flash backend 的 Triton Kernel 数值正确性需要 CUDA，见 tests/gpu/parity/test_flash_attention_parity.py。
+flash backend 的 Triton Kernel 数值正确性需要 CUDA，见
+tests/gpu/parity/test_flash_attention_parity.py。
 """
 
 import argparse
@@ -26,6 +28,7 @@ from mini_infra.model.attention import (
     EagerAttentionMetadataBuilder,
     RawAttentionMetadata,
 )
+from mini_infra.model.attention.backend import write_kv_to_paged_pool
 from mini_infra.model.legacy import (
     DENSE_EAGER_ATTENTION_BACKEND,
     DenseEagerAttentionMetadata,
@@ -58,7 +61,8 @@ def test_get_dense_and_spine_eager_backends_are_distinct_singletons():
 
 
 def test_dense_eager_metadata_builder_causal_with_left_padding_and_past_len():
-    """Chunked Prefill 形态：历史 past_len=3、本步 query_len=2，第 1 行左 padding 2 个位置。"""
+    """Chunked Prefill 形态：历史 past_len=3、本步 query_len=2，第 1 行左 padding 2 个位
+    置。"""
     assert (
         DENSE_EAGER_ATTENTION_BACKEND.get_builder_cls()
         is DenseEagerAttentionMetadataBuilder
@@ -89,7 +93,8 @@ def test_dense_eager_metadata_builder_causal_with_left_padding_and_past_len():
 
 
 def test_eager_metadata_builder_decode_varlen_and_mixed_split():
-    """EagerAttentionMetadataBuilder 按 num_decode_seqs 预计算纯 Decode、纯 Varlen 与 P+D 混批分流偏置。"""
+    """EagerAttentionMetadataBuilder 按 num_decode_seqs 预计算纯 Decode、纯 Varlen 与 P+D
+    混批分流偏置。"""
     assert EAGER_ATTENTION_BACKEND.get_builder_cls() is EagerAttentionMetadataBuilder
     builder = EagerAttentionMetadataBuilder(block_size=4, dtype=torch.float32)
     decode_metadata = builder.build(
@@ -142,7 +147,8 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
     assert varlen_rows is not None
     assert varlen_rows.tolist() == [0, 1, 2]
 
-    # P+D 混批：前 2 条为 Decode（q_len=1），后 2 条为 Varlen（q_len=3, 1）；Decode 偏置保持 1 行，不膨胀为 3 行
+    # P+D 混批：前 2 条为 Decode（q_len=1），后 2 条为 Varlen（q_len=3, 1）；Decode 偏置保
+    # 持 1 行，不膨胀为 3 行
     mixed_metadata = builder.build(
         RawAttentionMetadata(
             slot_mapping=torch.tensor([5, 6, 8, 9, 10, 12]),
@@ -170,7 +176,8 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
 
 
 def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
-    """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立计算严格一致。"""
+    """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立
+    计算严格一致。"""
     model = build_tiny_model()
     runner = PagedRunner(model, block_size=4)
     runner.initialize_input_batch(max_blocks_per_req=7)
@@ -206,8 +213,8 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     num_kv_heads = model.config.num_key_value_heads
     head_dim = model.config.head_dim
     scaling = head_dim**-0.5
-    key_pool = torch.randn((8, 4, num_kv_heads, head_dim), generator=generator)
-    value_pool = torch.randn((8, 4, num_kv_heads, head_dim), generator=generator)
+    key_pool = torch.randn((9, 4, num_kv_heads, head_dim), generator=generator)
+    value_pool = torch.randn((9, 4, num_kv_heads, head_dim), generator=generator)
     key_pool[0].zero_()
     value_pool[0].zero_()
 
@@ -225,20 +232,28 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
             (1, [1]),
             (2, [3, 6]),
             (3, [4, 7]),
-            (4, [7]),
+            (4, [8]),
         ],
     )
     assert mixed_inputs.raw_attn_metadata.num_decode_seqs == 2
     total_tokens = mixed_inputs.input_ids.shape[0]
     query = torch.randn((total_tokens, num_heads, head_dim), generator=generator)
+    key = torch.randn((total_tokens, num_kv_heads, head_dim), generator=generator)
+    value = torch.randn((total_tokens, num_kv_heads, head_dim), generator=generator)
 
+    mixed_key_pool = key_pool.clone()
+    mixed_value_pool = value_pool.clone()
     mixed_out = EAGER_ATTENTION_BACKEND.forward(
         query,
-        (key_pool, value_pool),
+        key,
+        value,
+        (mixed_key_pool, mixed_value_pool),
         runner.attn_metadata_builder.build(mixed_inputs.raw_attn_metadata),
         scaling,
     )
 
+    serial_key_pool = key_pool.clone()
+    serial_value_pool = value_pool.clone()
     offset = 0
     serial_slices = []
     for seq in seq_inputs:
@@ -246,7 +261,9 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
         single_inputs = batch.prepare_step([seq])
         single_out = EAGER_ATTENTION_BACKEND.forward(
             query[offset : offset + q_len],
-            (key_pool, value_pool),
+            key[offset : offset + q_len],
+            value[offset : offset + q_len],
+            (serial_key_pool, serial_value_pool),
             runner.attn_metadata_builder.build(single_inputs.raw_attn_metadata),
             scaling,
         )
@@ -256,6 +273,195 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     expected = torch.cat(serial_slices, dim=0)
     assert mixed_out.shape == expected.shape and mixed_out.is_contiguous()
     assert torch.allclose(mixed_out, expected, atol=1e-6)
+    assert torch.equal(mixed_key_pool, serial_key_pool)
+    assert torch.equal(mixed_value_pool, serial_value_pool)
+
+
+def test_decoder_layer_pre_and_post_attention_match_forward():
+    """Qwen3DecoderLayer.pre_attention + AttentionBackend(out=) + post_attention 与
+    forward 严格等价。"""
+    model = build_tiny_model()
+    layer = model.model.layers[0]
+    runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=4)
+    step_inputs = runner.input_batch.prepare_step(
+        [SeqInput(0, [1], start_pos=2), SeqInput(1, [2, 3, 4], start_pos=0)],
+        new_blocks_by_batch_slot=[(0, [1]), (1, [2])],
+    )
+    attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
+
+    generator = torch.Generator().manual_seed(7)
+    num_tokens = step_inputs.input_ids.shape[0]
+    hidden_states = torch.randn(
+        (num_tokens, model.config.hidden_size), generator=generator
+    )
+    cosine, sine = model.model.rotary_emb(step_inputs.position_ids, hidden_states.dtype)
+
+    pool_shape = (
+        4,
+        4,
+        model.config.num_key_value_heads,
+        model.config.head_dim,
+    )
+    base_key_pool = torch.randn(pool_shape, generator=generator)
+    base_value_pool = torch.randn(pool_shape, generator=generator)
+
+    fwd_pool = (base_key_pool.clone(), base_value_pool.clone())
+    split_pool = (base_key_pool.clone(), base_value_pool.clone())
+    out_dim = model.config.num_attention_heads * model.config.head_dim
+    out_buf = torch.full((num_tokens + 2, out_dim), -77.0)
+
+    with torch.inference_mode():
+        expected = layer(
+            hidden_states,
+            cosine,
+            sine,
+            fwd_pool,
+            attn_metadata,
+            EAGER_ATTENTION_BACKEND,
+        )
+        query, key, value = layer.pre_attention(hidden_states, cosine, sine)
+        attn_out = EAGER_ATTENTION_BACKEND.forward(
+            query,
+            key,
+            value,
+            split_pool,
+            attn_metadata,
+            layer.self_attn.scaling,
+            out=out_buf[:num_tokens],
+        )
+        actual = layer.post_attention(hidden_states, attn_out)
+
+    assert attn_out is not out_buf
+    assert attn_out.data_ptr() == out_buf.data_ptr()
+    assert torch.all(out_buf[num_tokens:] == -77.0)
+    assert torch.allclose(actual, expected, atol=1e-6)
+    assert torch.equal(split_pool[0], fwd_pool[0])
+    assert torch.equal(split_pool[1], fwd_pool[1])
+
+
+@pytest.mark.parametrize(
+    ("seq_inputs", "new_blocks"),
+    [
+        # Decode-only
+        (
+            [SeqInput(0, [1], start_pos=2), SeqInput(1, [2], start_pos=1)],
+            [(0, [1]), (1, [2])],
+        ),
+        # Prefill-only
+        (
+            [SeqInput(0, [1, 2, 3], start_pos=0), SeqInput(1, [4, 5], start_pos=0)],
+            [(0, [1]), (1, [2])],
+        ),
+        # Mixed (leading decode + trailing prefill)
+        (
+            [SeqInput(0, [1], start_pos=2), SeqInput(1, [2, 3, 4], start_pos=0)],
+            [(0, [1]), (1, [2])],
+        ),
+    ],
+)
+def test_eager_attention_backend_out_buffer_in_place_and_sentinel_isolation(
+    seq_inputs, new_blocks
+):
+    """EagerAttentionBackend.forward(..., out=) 在 Decode/Prefill/MIXED 原地写回并隔离
+    哨兵。"""
+    model = build_tiny_model()
+    runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=4)
+    step_inputs = runner.input_batch.prepare_step(
+        seq_inputs, new_blocks_by_batch_slot=new_blocks
+    )
+    attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
+
+    generator = torch.Generator().manual_seed(11)
+    num_tokens = step_inputs.input_ids.shape[0]
+    num_heads = model.config.num_attention_heads
+    num_kv_heads = model.config.num_key_value_heads
+    head_dim = model.config.head_dim
+    out_dim = num_heads * head_dim
+    scaling = head_dim**-0.5
+
+    query = torch.randn((num_tokens, num_heads, head_dim), generator=generator)
+    key = torch.randn((num_tokens, num_kv_heads, head_dim), generator=generator)
+    value = torch.randn((num_tokens, num_kv_heads, head_dim), generator=generator)
+    base_k = torch.randn((4, 4, num_kv_heads, head_dim), generator=generator)
+    base_v = torch.randn((4, 4, num_kv_heads, head_dim), generator=generator)
+
+    ref_pool = (base_k.clone(), base_v.clone())
+    out_pool = (base_k.clone(), base_v.clone())
+    expected = EAGER_ATTENTION_BACKEND.forward(
+        query, key, value, ref_pool, attn_metadata, scaling
+    )
+
+    sentinel = -999.0
+    backing = torch.full((num_tokens + 3, out_dim), sentinel)
+    out_slice = backing[:num_tokens]
+    actual = EAGER_ATTENTION_BACKEND.forward(
+        query, key, value, out_pool, attn_metadata, scaling, out=out_slice
+    )
+    assert actual is out_slice
+    assert actual.data_ptr() == backing.data_ptr()
+    assert torch.allclose(actual, expected, atol=1e-6)
+    assert torch.all(backing[num_tokens:] == sentinel)
+    assert torch.equal(out_pool[0], ref_pool[0])
+    assert torch.equal(out_pool[1], ref_pool[1])
+
+
+def test_eager_attention_backend_rejects_invalid_out_without_polluting_kv_pool():
+    """非法 out 在写池前即拒绝，physical block pool 保持全零不变。"""
+    model = build_tiny_model()
+    runner = PagedRunner(model, block_size=4)
+    runner.initialize_input_batch(max_blocks_per_req=2)
+    step_inputs = runner.input_batch.prepare_step(
+        [SeqInput(0, [1, 2], start_pos=0)], new_blocks_by_batch_slot=[(0, [1])]
+    )
+    attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
+    num_tokens = step_inputs.input_ids.shape[0]
+    num_heads = model.config.num_attention_heads
+    num_kv_heads = model.config.num_key_value_heads
+    head_dim = model.config.head_dim
+    out_dim = num_heads * head_dim
+    query = torch.randn((num_tokens, num_heads, head_dim))
+    key = torch.randn((num_tokens, num_kv_heads, head_dim))
+    value = torch.randn((num_tokens, num_kv_heads, head_dim))
+    kv_pool = (
+        torch.zeros((3, 4, num_kv_heads, head_dim)),
+        torch.zeros((3, 4, num_kv_heads, head_dim)),
+    )
+
+    with pytest.raises(ValueError, match="out 应为"):
+        EAGER_ATTENTION_BACKEND.forward(
+            query, key, value, kv_pool, attn_metadata, 1.0, out=torch.empty((1, out_dim))
+        )
+    with pytest.raises(ValueError, match="out dtype"):
+        EAGER_ATTENTION_BACKEND.forward(
+            query,
+            key,
+            value,
+            kv_pool,
+            attn_metadata,
+            1.0,
+            out=torch.empty((num_tokens, out_dim), dtype=torch.float16),
+        )
+    non_contig = torch.empty((out_dim, num_tokens)).transpose(0, 1)
+    with pytest.raises(ValueError, match="contiguous"):
+        EAGER_ATTENTION_BACKEND.forward(
+            query, key, value, kv_pool, attn_metadata, 1.0, out=non_contig
+        )
+    assert torch.count_nonzero(kv_pool[0]) == 0
+    assert torch.count_nonzero(kv_pool[1]) == 0
+
+
+def test_write_kv_to_paged_pool_validates_slot_mapping_shape():
+    key = torch.randn((3, 2, 4))
+    value = torch.randn((3, 2, 4))
+    kv_pool = (torch.zeros((4, 4, 2, 4)), torch.zeros((4, 4, 2, 4)))
+    with pytest.raises(ValueError, match="slot_mapping"):
+        write_kv_to_paged_pool(key, value, kv_pool, torch.tensor([4, 5]))
+    write_kv_to_paged_pool(key, value, kv_pool, torch.tensor([4, 9, 14]))
+    assert torch.equal(kv_pool[0][1, 0], key[0])
+    assert torch.equal(kv_pool[0][2, 1], key[1])
+    assert torch.equal(kv_pool[1][3, 2], value[2])
 
 
 def test_model_and_dense_wrapper_reject_mismatched_backend():
@@ -364,7 +570,8 @@ def test_cli_attention_backend_and_compare_feature():
 
 
 def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatch):
-    """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读 RuntimeError。"""
+    """未安装 Triton 时选择 Dense / Paged flash backend 或调用算子均给出可读
+    RuntimeError。"""
     from mini_infra.model.attention import flash
     from mini_infra.model.legacy.attention import dense_flash
 
@@ -396,7 +603,8 @@ def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatc
 
 
 def test_kernel_case_mask_specs_build_expected_geometries():
-    """验证 _MaskSpec 各变体（无 Padding / 左填充 / Chunk 中间空洞）构造的 attention_mask 几何。"""
+    """验证 _MaskSpec 各变体（无 Padding / 左填充 / Chunk 中间空洞）构造的 attention_mask
+    几何。"""
     from mini_infra.verification.parity.compare_flash_attention import (
         _ChunkSpans,
         _KernelCase,

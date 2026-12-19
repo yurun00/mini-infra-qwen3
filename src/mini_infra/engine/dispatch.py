@@ -1,7 +1,8 @@
 """调度执行引擎薄路由入口（归属 ② engine 协调层）。
 
 作为 engine 层内唯一允许按 EngineConfig 分派至 engine.legacy 的薄路由模块：
-将 PagedCacheConfig 路由至现代主干 EngineCore，将 DenseCacheConfig 路由至 legacy run_dense_scheduler。
+将 PagedCacheConfig 路由至现代主干 EngineCore，将 DenseCacheConfig 路由至 legacy
+run_dense_scheduler。
 """
 
 from collections.abc import Sequence
@@ -84,7 +85,7 @@ def run_scheduler(
             batching_method=batching_method,
             pad_token_id=pad_token_id,
             attention_backend=config.attention_backend,
-            is_cudagraph_enabled=config.is_cudagraph_enabled,
+            cudagraph_mode=config.cudagraph_mode,
             profiler_config=profiler_config,
         ) as engine:
             return engine.run(

@@ -1,4 +1,5 @@
-"""SuiteSpec 展开：sweep 笛卡尔积 / 显式场景 → 与引擎无关的 CaseSpec 列表（纯 CPU，不依赖 vocab 与 torch）。
+"""SuiteSpec 展开：sweep 笛卡尔积 / 显式场景 → 与引擎无关的 CaseSpec 列表（纯 CPU，不依赖
+vocab 与 torch）。
 
 展开顺序（与历史手写 suite 的 case 顺序严格一致）：
     workload sweep 点（外层） → batching_method → caching_spec → scheduler_spec
@@ -18,6 +19,7 @@ from mini_infra.bench.spec.common.workload import (
 from mini_infra.bench.spec.suite.schema import SuiteSpec
 from mini_infra.engine import BatchingMethod
 from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 
 @dataclass(frozen=True)
@@ -29,7 +31,7 @@ class CaseSpec:
     caching_spec: CachingSpec
     scheduler_spec: SchedulerSpec
     attention_backend: AttentionBackendKind = "eager"
-    is_cudagraph_enabled: bool = False
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
 
 def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:
@@ -52,23 +54,25 @@ def _resolve_workload(spec: SuiteSpec, point: dict[str, Any]) -> ResolvedWorkloa
 
 
 def expand_workload(spec: SuiteSpec) -> list[ResolvedWorkloadSpec]:
-    """把 SuiteSpec 的 workload 模板按 sweep.workload 展开为 ResolvedWorkloadSpec 列表。"""
+    """把 SuiteSpec 的 workload 模板按 sweep.workload 展开为 ResolvedWorkloadSpec
+    列表。"""
     return [_resolve_workload(spec, point) for point in _expand_workload_points(spec)]
 
 
 _SystemCase = tuple[
-    BatchingMethod, CachingSpec, SchedulerSpec, AttentionBackendKind, bool
+    BatchingMethod, CachingSpec, SchedulerSpec, AttentionBackendKind, CudaGraphMode
 ]
 
 
 def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
-    """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec, attention_backend, cuda_graph)。"""
+    """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec,
+    attention_backend, cudagraph_mode)。"""
     yield from itertools.product(
         spec.effective_sweep_batching_methods,
         spec.effective_sweep_caching_specs,
         spec.effective_sweep_scheduler_specs,
         spec.effective_sweep_attention_backends,
-        spec.effective_sweep_cuda_graphs,
+        spec.effective_sweep_cudagraph_modes,
     )
 
 
@@ -108,7 +112,7 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             caching_spec=caching_spec,
             scheduler_spec=scheduler_spec,
             attention_backend=attention_backend,
-            is_cudagraph_enabled=is_cudagraph_enabled,
+            cudagraph_mode=cudagraph_mode,
         )
         for workload in workloads
         for (
@@ -116,7 +120,7 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             caching_spec,
             scheduler_spec,
             attention_backend,
-            is_cudagraph_enabled,
+            cudagraph_mode,
         ) in sys_cases
     ]
 

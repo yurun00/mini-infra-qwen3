@@ -1,4 +1,5 @@
-"""bench 共享基础设施子模块（paths / stats / efficiency / env / correctness / cases）的单元测试（CPU 可运行）。"""
+"""bench 共享基础设施子模块（paths / stats / efficiency / env / correctness / cases）的单
+元测试（CPU 可运行）。"""
 
 import sys
 

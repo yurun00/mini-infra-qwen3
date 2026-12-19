@@ -95,7 +95,8 @@ class LockstepInputBatch:
             model_input:    [B, query_len],            long, contiguous
             attention_mask: [B, past_len + query_len], bool, contiguous
             position_ids:   [B, query_len],            long, contiguous / expand 视图
-            past_kvs:       逐层 [B, H_kv, past_len, D], model_dtype, contiguous（无 Cache 时为 None）
+            past_kvs:       逐层 [B, H_kv, past_len, D], model_dtype, contiguous（无 Cache
+                            时为 None）
         """
         model_input = self.curr_input_ids if use_cache else self.full_input_ids
         position_ids = self.curr_position_ids if use_cache else self.full_position_ids
@@ -118,9 +119,11 @@ class LockstepInputBatch:
 
 
 class LockstepRunner(BaseModelRunner[DenseAttentionBackend]):
-    """齐步（Lockstep）场景专职执行器：无状态，驱动 LockstepInputBatch 完成单步推理与输入张量迭代。
+    """齐步（Lockstep）场景专职执行器：无状态，驱动 LockstepInputBatch 完成单步推理与输入
+    张量迭代。
 
-    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对 builder，
+    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对
+    builder，
     每次前向先构建 backend 专属 DenseAttentionMetadata 再透传给模型。
     """
 
@@ -170,7 +173,8 @@ class LockstepRunner(BaseModelRunner[DenseAttentionBackend]):
         should_capture_logits: bool = False,
         use_cache: bool = True,
     ) -> LockstepOutput:
-        """执行单步齐步前向推理：读取 batch 张量、执行前向、就地更新 batch.past_key_values 并返回采样 Token。"""
+        """执行单步齐步前向推理：读取 batch 张量、执行前向、就地更新 batch.past_key_values
+        并返回采样 Token。"""
         model_input, attention_mask, position_ids, past_kvs = batch.get_model_inputs(
             use_cache
         )
@@ -203,8 +207,10 @@ class LockstepRunner(BaseModelRunner[DenseAttentionBackend]):
         """根据当前各 batch slot 活跃状态与生成结果，为齐步批次准备下一步的模型输入张量。
 
         更新后 batch.attention_mask 形状为 [B, S_prev + 1]（bool, contiguous）；
-        use_cache=True 时 curr_input_ids / curr_position_ids 为 [B, 1]（long, contiguous），
-        use_cache=False 时 full_input_ids / full_position_ids 为 [B, S_prev + 1]（long, contiguous）。
+        use_cache=True 时 curr_input_ids / curr_position_ids 为 [B, 1]（long,
+        contiguous），
+        use_cache=False 时 full_input_ids / full_position_ids 为 [B, S_prev + 1]（long,
+        contiguous）。
         """
         active_mask = torch.tensor(
             is_active, dtype=torch.bool, device=self.device

@@ -1,9 +1,12 @@
-"""Release 标准负载的 YAML 声明（`benchmarks/specs/release/<engine>.yaml`）：三档确定性伪随机负载。
+"""Release 标准负载的 YAML 声明（`benchmarks/specs/release/<engine>.yaml`）：三档确定性伪
+随机负载。
 
 与 suite 不同，release 负载不通过 sweep 扫描，只声明：
-    default_seed / system / execution（warmup、repeats）/ scales（每档的 workload 与 seed_salt）/ checks
+    default_seed / system / execution（warmup、repeats）/ scales（每档的 workload 与
+    seed_salt）/ checks
 
-每档的随机分布共用 `random.Random(seed * 1000 + seed_salt)`（见 WorkloadSpec），`--seed` 只覆盖 seed。
+每档的随机分布共用 `random.Random(seed * 1000 + seed_salt)`（见 WorkloadSpec），`--seed`
+只覆盖 seed。
 """
 
 from typing import Annotated, Any, Literal
@@ -70,8 +73,8 @@ class ReleaseSpec(_Strict):
         if isinstance(self.system.engine_mode, LockstepEngineSpec):
             if isinstance(self.system.caching_spec, PagedCacheSpec):
                 raise ValueError("lockstep release 不支持 paged-kv-cache")
-            if self.system.cuda_graph:
-                raise ValueError("lockstep release 不支持 cuda_graph")
+            if self.system.cudagraph_mode != "none":
+                raise ValueError("lockstep release 不支持 cudagraph_mode")
             if self.system.scheduler_spec.max_running_requests is not None:
                 raise ValueError("lockstep release 不支持 max_running_requests")
             policy = self.system.scheduler_spec.batching_policy
@@ -88,10 +91,10 @@ class ReleaseSpec(_Strict):
                 raise ValueError(
                     "scheduler release 必须在 system.scheduler_spec 中提供 max_running_requests"
                 )
-            if self.system.cuda_graph and not isinstance(
+            if self.system.cudagraph_mode != "none" and not isinstance(
                 self.system.caching_spec, PagedCacheSpec
             ):
-                raise ValueError("cuda_graph 要求 caching_spec 为 paged-kv-cache")
+                raise ValueError("cudagraph_mode 要求 caching_spec 为 paged-kv-cache")
             policy = self.system.scheduler_spec.batching_policy
             if isinstance(policy, BudgetedBatchingPolicySpec):
                 if self.system.batching_method is not BatchingMethod.CONTINUOUS:
@@ -114,8 +117,10 @@ class ReleaseSpec(_Strict):
 def release_json_schema() -> dict[str, Any]:
     """导出供 IDE 补全用的 release 声明 JSON Schema（描述 YAML 文件形状）。
 
-    与内部模型的差异：允许 `extends`；`required` 置空（可由 extends 继承）；`scales` 展开为 small / medium / large
-    三个显式属性；每档 `workload` 含 ${var} 之外的随机分布等，只约束外形（单组字段含义见 `$defs.GroupSpec`，仅作参考）。
+    与内部模型的差异：允许 `extends`；`required` 置空（可由 extends 继承）；`scales` 展开
+    为 small / medium / large
+    三个显式属性；每档 `workload` 含 ${var} 之外的随机分布等，只约束外形（单组字段含义见
+    `$defs.GroupSpec`，仅作参考）。
     """
     schema = ReleaseSpec.model_json_schema()
     schema["title"] = "mini-infra release workload"

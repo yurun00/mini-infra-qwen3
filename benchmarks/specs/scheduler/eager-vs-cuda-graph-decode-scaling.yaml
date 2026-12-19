@@ -10,7 +10,7 @@ description: >-
 execution:
   warmup: 1
   repeats: 3
-  interleave: [cuda_graph]
+  interleave: [cudagraph_mode]
 system:
   engine_mode: scheduler
   batching_method: continuous-batching
@@ -19,10 +19,10 @@ system:
     max_running_requests: 8
     batching_policy: prefill-first
   attention_backend: flash
-  cuda_graph: false
+  cudagraph_mode: none
 sweep:
   system:
-    cuda_graph: [false, true]
+    cudagraph_mode: [none, full-decode]
   workload:
     count: [1, 2, 4, 8]
     prompt_len: [128, 512, 2048]
@@ -37,7 +37,7 @@ workload:
   output_len: "${output_len}"
 comparison:
   group_by: [workload_id]
-  baseline: {cuda_graph: false}
+  baseline: {cudagraph_mode: none}
   metrics:
     - {path: schedule_metrics.mean_decode_step_ms, kind: speedup, name: decode-step}
     - {path: schedule_metrics.mean_decode_host_submit_ms, kind: reduction, name: decode-host-submit}

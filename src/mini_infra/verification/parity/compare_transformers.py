@@ -29,7 +29,8 @@ def _compare_transformers_step_by_step(
 
     def step_fn():
         nonlocal current_input_ids
-        # 1. 手写模型单步前向：只取最后一个 Token 的 Logits 进行贪心选取（返回的历史键值这里用不到）。
+        # 1. 手写模型单步前向：只取最后一个 Token 的 Logits 进行贪心选取（返回的历史键值这
+        #    里用不到）。
         handwritten_logits = dense_eager_forward(handwritten_model, current_input_ids)[0][
             :, -1, :
         ]
@@ -57,7 +58,8 @@ def execute_compare_transformers(
     logits_atol: float = 0.25,
     output: str | None = None,
 ) -> int:
-    """与 Transformers 进行逐步对齐验证，返回退出码（0 成功，1 Token 不一致，2 误差超标，3 输入不一致）。"""
+    """与 Transformers 进行逐步对齐验证，返回退出码（0 成功，1 Token 不一致，2 误差超标，3
+    输入不一致）。"""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     if max_new_tokens < 1:

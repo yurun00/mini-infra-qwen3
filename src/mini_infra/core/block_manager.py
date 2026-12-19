@@ -1,12 +1,18 @@
 """Paged KV Cache 的逻辑块管理（Logical Block Allocator）与 prefix caching。
 
-- control plane 只维护「请求 -> 物理 Block ID 列表（block table）」、physical block 引用计数与 free block queue；
-  物理显存（K/V 张量）由 worker/paged_block_cache.py 持有，二者仅通过整数 physical_block_id 对接。
-- prefix caching：K/V 已写入 physical block pool 的满块以 block hash（父块哈希 + 本块 Token ID 的链式哈希）
-  登记为 cached block；新请求入场时沿 block hash 链匹配最长前缀命中（computed blocks），引用计数 +1 共享物理块，
+- control plane 只维护「请求 -> 物理 Block ID 列表（block table）」、physical block 引用计
+  数与 free block queue；
+  物理显存（K/V 张量）由 worker/paged_block_cache.py 持有，二者仅通过整数
+  physical_block_id 对接。
+- prefix caching：K/V 已写入 physical block pool 的满块以 block hash（父块哈希 + 本块
+  Token ID 的链式哈希）
+  登记为 cached block；新请求入场时沿 block hash 链匹配最长前缀命中（computed blocks），引
+  用计数 +1 共享物理块，
   跳过这段 Prompt 的 Prefill 计算。
-- 惰性淘汰（lazy eviction）：引用计数归零的块（含 cached block）回到 free block queue 尾部且保留 block hash，
-  仍可被后续请求命中；只有从队首被重新分配时才真正淘汰其 block hash，free block queue 次序即 LRU 次序。
+- 惰性淘汰（lazy eviction）：引用计数归零的块（含 cached block）回到 free block queue 尾部
+  且保留 block hash，
+  仍可被后续请求命中；只有从队首被重新分配时才真正淘汰其 block hash，free block queue 次序
+  即 LRU 次序。
 
 注意：本模块处于纯 CPU control plane，严禁 import torch 或持有任何 GPU 张量。
 """
@@ -34,10 +40,12 @@ def num_blocks_for_tokens(num_tokens: int, block_size: int) -> int:
 def infer_num_blocks_in_pool(
     requests: Sequence[Request], max_running_requests: int, block_size: int
 ) -> int:
-    """保证任意 max_running_requests 个请求并发都不会耗尽的 physical block pool 大小（含 null block）。
+    """保证任意 max_running_requests 个请求并发都不会耗尽的 physical block pool 大小（含
+    null block）。
 
     请求生命周期内 KV Cache 最多持有 prompt_len + max_new_tokens - 1 个 Token：
-    最后一个生成的 Token 不会再被前向消费，其 K/V 永远不会写入。取最长的 max_running_requests 个请求求和即为上界。
+    最后一个生成的 Token 不会再被前向消费，其 K/V 永远不会写入。取最长的
+    max_running_requests 个请求求和即为上界。
     prefix caching 下共享块只会降低实际占用，cached block 又可随时淘汰，该上界依然成立。
     """
     peak_tokens = sorted(
@@ -53,7 +61,8 @@ def infer_num_blocks_in_pool(
 class BlockHash(NamedTuple):
     """满块的 block hash：作为 cached block 索引的字典键。
 
-    hash_value 由父块 hash_value 与本块 Token ID 链式求得，覆盖从 Prompt 开头到本块的整段前缀；
+    hash_value 由父块 hash_value 与本块 Token ID 链式求得，覆盖从 Prompt 开头到本块的整段
+    前缀；
     token_ids 参与字典等值比较，使「末块 Token 不同但 hash_value 碰撞」不会误命中。
     """
 
@@ -92,7 +101,8 @@ def hash_block_tokens(
 class KVCacheBlock:
     """physical block 的 control plane 元数据。
 
-    ref_cnt：引用该块的请求数（prefix caching 下可 > 1）；block_hash：已登记为 cached block 时的 block hash。
+    ref_cnt：引用该块的请求数（prefix caching 下可 > 1）；block_hash：已登记为 cached
+    block 时的 block hash。
     """
 
     block_id: int
@@ -117,9 +127,11 @@ class KVCacheStats:
 
 
 class FreeKVCacheBlockQueue:
-    """物理块 ID 的空闲队列（FIFO：先释放的先复用；prefix caching 下队首即 LRU 淘汰候选）。
+    """物理块 ID 的空闲队列（FIFO：先释放的先复用；prefix caching 下队首即 LRU 淘汰候
+    选）。
 
-    以 OrderedDict 维护次序，支持 O(1) 的队首取出、队尾追加与按 ID 中途摘除（空闲 cached block 被重新命中）。
+    以 OrderedDict 维护次序，支持 O(1) 的队首取出、队尾追加与按 ID 中途摘除（空闲 cached
+    block 被重新命中）。
     """
 
     def __init__(self, num_blocks: int, stats: KVCacheStats):
@@ -168,7 +180,8 @@ class FreeKVCacheBlockQueue:
         self.stats.block_release_count += len(block_ids)
 
     def remove(self, block_id: int) -> None:
-        """从队列中途摘除一个空闲块（空闲 cached block 被 prefix cache 命中而重新引用）。"""
+        """从队列中途摘除一个空闲块（空闲 cached block 被 prefix cache 命中而重新引
+        用）。"""
         del self._free_block_ids[block_id]
         self.stats.peak_used_blocks = max(
             self.stats.peak_used_blocks, self.num_used_blocks
@@ -180,19 +193,21 @@ class BlockPool:
 
     可分配 physical block（1..num_blocks-1，block 0 为永不分配的 null block）的状态转换：
 
-        Free/Uncached  ──allocate()──▶  Active/Uncached  ──cache()──▶  Active/Cached ◀─┐
-        (ref=0, hash=∅) ◀────free()──── (ref=1, hash=∅)                (ref≥1, hash≠∅) │ touch() / free(ref>1)
-                                              ▲                           │   ▲        └─┘
-                                      allocate() 淘汰               free()│   │touch()
-                                      (清 hash, ref=1)            (ref→0) │   │(移出队)
-                                              │                           ▼   │
-                                              └─────────────────────── Free/Cached
-                                                                      (ref=0, hash≠∅)
+    Free/Uncached  ──allocate()─▶ Active/Uncached  ──cache()─▶ Active/Cached ◀─┐
+    (ref=0,hash=∅) ◀───free()──── (ref=1,hash=∅)               (ref≥1,hash≠∅)  │touch()/
+                                        ▲                         │   ▲        │free(>1)
+                                allocate() 淘汰             free()│   │touch() └─┘
+                                (清 hash, ref=1)          (ref→0) │   │(移出队)
+                                        │                         ▼   │
+                                        └──────────────────── Free/Cached
+                                                              (ref=0,hash≠∅)
 
     不变量：
     - block 在 free block queue 中 <=> ref_cnt == 0（Active 块绝不会被淘汰）；
-    - block.block_hash is not None <=> _cached_block_id_by_hash[block.block_hash] == block.block_id；
-    - Active/Uncached 为请求私有块，恒有 ref_cnt == 1（未写满、未启用 prefix caching 或重复 hash）。
+    - block.block_hash is not None <=> _cached_block_id_by_hash[block.block_hash] ==
+      block.block_id；
+    - Active/Uncached 为请求私有块，恒有 ref_cnt == 1（未写满、未启用 prefix caching 或重
+      复 hash）。
     """
 
     def __init__(self, num_blocks: int):
@@ -203,7 +218,8 @@ class BlockPool:
 
     @property
     def num_cached_blocks(self) -> int:
-        """当前登记在 prefix cache 中的 cached block 数（含引用计数为 0、可被淘汰的块）。"""
+        """当前登记在 prefix cache 中的 cached block 数（含引用计数为 0、可被淘汰的
+        块）。"""
         return len(self._cached_block_id_by_hash)
 
     def get_cached_block(self, block_hash: BlockHash) -> int | None:
@@ -211,12 +227,14 @@ class BlockPool:
         return self._cached_block_id_by_hash.get(block_hash)
 
     def allocate(self, num_blocks: int) -> list[int]:
-        """从 free block queue 队首取出 num_blocks 个块（引用计数置 1）；取到仍带 block hash 的块即淘汰其登记。"""
+        """从 free block queue 队首取出 num_blocks 个块（引用计数置 1）；取到仍带 block
+        hash 的块即淘汰其登记。"""
         block_ids = self.free_block_queue.allocate(num_blocks)
         for block_id in block_ids:
             block = self.blocks[block_id]
             if block.block_hash is not None:
-                # 惰性淘汰：Free/Cached 仅在被重新分配时清除 block hash，直接转为 Active/Uncached
+                # 惰性淘汰：Free/Cached 仅在被重新分配时清除 block hash，直接转为
+                # Active/Uncached
                 del self._cached_block_id_by_hash[block.block_hash]
                 block.block_hash = None
                 self.stats.prefix_cache_block_eviction_count += 1
@@ -224,7 +242,8 @@ class BlockPool:
         return block_ids
 
     def touch(self, block_ids: Sequence[int]) -> None:
-        """引用 prefix cache 命中的 cached block：引用计数 +1，原本空闲的块移出 free block queue（不再可被淘汰）。"""
+        """引用 prefix cache 命中的 cached block：引用计数 +1，原本空闲的块移出 free block
+        queue（不再可被淘汰）。"""
         for block_id in block_ids:
             block = self.blocks[block_id]
             if block.ref_cnt == 0:
@@ -233,13 +252,15 @@ class BlockPool:
             block.ref_cnt += 1
 
     def free(self, block_ids: Iterable[int]) -> None:
-        """引用计数 -1；归零的块按给定次序追加到 free block queue 尾部（保留 block hash，惰性淘汰）。"""
+        """引用计数 -1；归零的块按给定次序追加到 free block queue 尾部（保留 block hash，
+        惰性淘汰）。"""
         freed_block_ids = []
         for block_id in block_ids:
             block = self.blocks[block_id]
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
-                # 归零后保留 block_hash，按调用方给定次序入队尾（Free/Cached 可继续命中或惰性淘汰）
+                # 归零后保留 block_hash，按调用方给定次序入队尾（Free/Cached 可继续命中或
+                # 惰性淘汰）
                 freed_block_ids.append(block_id)
         self.free_block_queue.free(freed_block_ids)
 
@@ -255,7 +276,8 @@ class BlockPool:
 
 
 class BaseKVCacheManager(abc.ABC):
-    """IterationScheduler 依赖的逻辑块管理抽象契约（Paged 实际管理与 Dense 空对象共享）。"""
+    """IterationScheduler 依赖的逻辑块管理抽象契约（Paged 实际管理与 Dense 空对象共
+    享）。"""
 
     __slots__ = ()
 
@@ -278,14 +300,16 @@ class BaseKVCacheManager(abc.ABC):
 
     @abc.abstractmethod
     def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
-        """请求入场（含抢占重算）时引用已缓存块并建立初始映射，返回命中的块元组与命中 Token 数。"""
+        """请求入场（含抢占重算）时引用已缓存块并建立初始映射，返回命中的块元组与命中
+        Token 数。"""
         ...
 
     @abc.abstractmethod
     def allocate_slots(
         self, request_idx: int, num_new_tokens: int
     ) -> tuple[int, ...] | None:
-        """为请求追加 num_new_tokens 个 Token 的缓存位，返回本次新分配的块号元组（未跨块为 ()）；容量不足返回 None。"""
+        """为请求追加 num_new_tokens 个 Token 的缓存位，返回本次新分配的块号元组（未跨块为
+        ()）；容量不足返回 None。"""
         ...
 
     @abc.abstractmethod
@@ -302,7 +326,8 @@ class BaseKVCacheManager(abc.ABC):
 class KVCacheManager(BaseKVCacheManager):
     """请求级 block table 管理：按 Token 数按需追加物理块，请求结束时整体释放引用。
 
-    启用 prefix caching 时，额外负责 computed blocks 查找与入场引用（num_computed_tokens / allocate_computed_blocks）
+    启用 prefix caching 时，额外负责 computed blocks 查找与入场引用（num_computed_tokens /
+    allocate_computed_blocks）
     与 K/V 落盘后的满块登记（cache_blocks）。
     """
 
@@ -319,16 +344,20 @@ class KVCacheManager(BaseKVCacheManager):
         self.is_prefix_caching_enabled = is_prefix_caching_enabled
         # physical block 元数据池：引用计数、free block queue 与 cached block 索引
         self.block_pool = BlockPool(num_blocks)
-        # 请求级 block table 映射（request_idx -> 物理块号列表），列表下标即为逻辑块号（logical_block_idx）
+        # 请求级 block table 映射（request_idx -> 物理块号列表），列表下标即为逻辑块号
+        # （logical_block_idx）
         self._block_tables: dict[int, list[int]] = {}
-        # 请求已分配缓存的有效 Token 总数（request_idx -> total_tokens），用于判断追加 Token 时是否跨越块边界
+        # 请求已分配缓存的有效 Token 总数（request_idx -> total_tokens），用于判断追加
+        # Token 时是否跨越块边界
         self._num_tokens_by_request_idx: dict[int, int] = {}
         # 请求满块的 block hash 缓存（request_idx -> 逐逻辑块 block hash），按需增量计算
         self._block_hashes_by_request_idx: dict[int, list[BlockHash]] = {}
-        # 请求 block table 前缀中已登记（或命中）为 cached block 的块数，cache_blocks 只处理其后新写满的块
+        # 请求 block table 前缀中已登记（或命中）为 cached block 的块数，cache_blocks 只处
+        # 理其后新写满的块
         self._num_cached_blocks_by_request_idx: dict[int, int] = {}
 
-        # 运行期纯统计指标（与上方控制态解耦，与 BlockPool / FreeKVCacheBlockQueue 共享同一实例）
+        # 运行期纯统计指标（与上方控制态解耦，与 BlockPool / FreeKVCacheBlockQueue 共享同
+        # 一实例）
         self.stats = self.block_pool.stats
 
     @property
@@ -342,13 +371,16 @@ class KVCacheManager(BaseKVCacheManager):
         return self.block_pool.free_block_queue.num_used_blocks
 
     def block_table(self, request_idx: int) -> list[int]:
-        """Test-only：返回请求当前的 Block Table（逻辑块号 -> 物理块号），仅供单测与等价性核验只读使用。"""
+        """Test-only：返回请求当前的 Block Table（逻辑块号 -> 物理块号），仅供单测与等价性
+        核验只读使用。"""
         return self._block_tables[request_idx]
 
     def _get_computed_blocks(self, state: RequestState) -> list[int]:
-        """prefix cache 对请求逻辑序列（all_token_ids）的最长前缀命中（只读，不改引用计数）。
+        """prefix cache 对请求逻辑序列（all_token_ids）的最长前缀命中（只读，不改引用计
+        数）。
 
-        最多命中 (state.num_tokens - 1) // block_size 个整块：至少保留末位 1 个 Token 参与前向以产出下一个 Token。
+        最多命中 (state.num_tokens - 1) // block_size 个整块：至少保留末位 1 个 Token 参与
+        前向以产出下一个 Token。
         """
         if not self.is_prefix_caching_enabled:
             return []
@@ -364,7 +396,8 @@ class KVCacheManager(BaseKVCacheManager):
         return computed_block_ids
 
     def num_computed_tokens(self, state: RequestState) -> int:
-        """请求入场（含抢占重算）时 prefix cache 可命中的 Token 数（恒为 block_size 的整数倍）。"""
+        """请求入场（含抢占重算）时 prefix cache 可命中的 Token 数（恒为 block_size 的整数
+        倍）。"""
         return len(self._get_computed_blocks(state)) * self.block_size
 
     def num_admissible(
@@ -374,9 +407,11 @@ class KVCacheManager(BaseKVCacheManager):
     ) -> int:
         """按 FCFS 次序，扣除在途未写满请求预留块后的空闲块最多能容纳前多少个请求。
 
-        prefilling_states：已入场但尚有未写满区间的在途请求（含 chunked prefill 与重算），先行预留其尚需追加的块数，
+        prefilling_states：已入场但尚有未写满区间的在途请求（含 chunked prefill 与重算），
+        先行预留其尚需追加的块数，
         保证后续 chunk 的块分配不会被新入场请求抢占而卡死。
-        prefix cache 命中的块无需新分配；但其中引用计数为 0 的空闲 cached block 被引用后会离开 free block queue，
+        prefix cache 命中的块无需新分配；但其中引用计数为 0 的空闲 cached block 被引用后会
+        离开 free block queue，
         同样消耗空闲额度（同批多个请求命中同一块只计一次）。
         """
         num_reserved_blocks = sum(
@@ -411,10 +446,13 @@ class KVCacheManager(BaseKVCacheManager):
         return admissible
 
     def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
-        """请求入场（含抢占重算）：以 prefix cache 命中的 computed blocks 作为 block table 前缀并引用之。
+        """请求入场（含抢占重算）：以 prefix cache 命中的 computed blocks 作为 block table
+        前缀并引用之。
 
-        同一步的多个新请求须先全部调用本方法、再统一 allocate_slots：新块分配可能从队首淘汰空闲 cached block，
-        先引用可保证同批后续请求已规划的命中不被淘汰；仅首次入场（num_preemptions == 0）计入 Prompt 命中统计。
+        同一步的多个新请求须先全部调用本方法、再统一 allocate_slots：新块分配可能从队首淘
+        汰空闲 cached block，
+        先引用可保证同批后续请求已规划的命中不被淘汰；仅首次入场（num_preemptions == 0）计
+        入 Prompt 命中统计。
         """
         computed_block_ids = self._get_computed_blocks(state)
         self.block_pool.touch(computed_block_ids)
@@ -431,7 +469,8 @@ class KVCacheManager(BaseKVCacheManager):
     def allocate_slots(
         self, request_idx: int, num_new_tokens: int
     ) -> tuple[int, ...] | None:
-        """为请求新增 num_new_tokens 个 Token 的缓存位，返回本次新追加的块号元组（未跨块为 ()）；块不足时返回 None。"""
+        """为请求新增 num_new_tokens 个 Token 的缓存位，返回本次新追加的块号元组（未跨块为
+        ()）；块不足时返回 None。"""
         block_table = self._block_tables.get(request_idx, [])
         total_tokens = (
             self._num_tokens_by_request_idx.get(request_idx, 0) + num_new_tokens
@@ -448,9 +487,11 @@ class KVCacheManager(BaseKVCacheManager):
         return new_block_ids
 
     def cache_blocks(self, state: RequestState) -> None:
-        """本步 K/V 落盘后把请求前 state.cache_length 个 Token 中新写满的块登记为 cached block。
+        """本步 K/V 落盘后把请求前 state.cache_length 个 Token 中新写满的块登记为 cached
+        block。
 
-        直接切片 state.all_token_ids 增量哈希 [num_cached_blocks, cache_length // block_size)，
+        直接切片 state.all_token_ids 增量哈希 [num_cached_blocks, cache_length //
+        block_size)，
         无需整序列拼接，且跨块跳步推进时也能完整登记全部满块。
         必须在本步前向与 K/V 落盘完成后调用；未启用 prefix caching 时无操作。
         """
@@ -483,7 +524,8 @@ class KVCacheManager(BaseKVCacheManager):
     def _block_hashes(
         self, request_idx: int, token_ids: Sequence[int], num_full_blocks: int
     ) -> list[BlockHash]:
-        """请求前 num_full_blocks 个满块的 block hash（增量计算并缓存，已算部分不重复哈希）。"""
+        """请求前 num_full_blocks 个满块的 block hash（增量计算并缓存，已算部分不重复哈
+        希）。"""
         block_hashes = self._block_hashes_by_request_idx.setdefault(request_idx, [])
         for block_idx in range(len(block_hashes), num_full_blocks):
             start = block_idx * self.block_size

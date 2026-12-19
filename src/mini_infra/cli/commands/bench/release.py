@@ -1,15 +1,20 @@
 """CLI 子命令：mini-infra bench release
 
 使用 `mini_infra.bench.spec.release` 加载的多规模伪随机真实 Traffic 工作负载
-（声明于 `benchmarks/specs/release/{lockstep,scheduler}.yaml`，含 small / medium / large 三档），
-根据输入的 `--engine`（lockstep / scheduler）、`--tag` 与 `--release-feature` 一键生成版本发布所需的全部基准评测产物：
-1. 多规模历史记录：`benchmarks/results/history/{lockstep,scheduler}/<commit>_<tag>.json`（含 small/medium/large 三档）
+（声明于 `benchmarks/specs/release/{lockstep,scheduler}.yaml`，含 small / medium / large
+三档），
+根据输入的 `--engine`（lockstep / scheduler）、`--tag` 与 `--release-feature` 一键生成版本
+发布所需的全部基准评测产物：
+1. 多规模历史记录：`benchmarks/results/history/{lockstep,scheduler}/<commit>_<tag>.json`
+   （含 small/medium/large 三档）
 2. 演进报告与剖析大图：
-   `benchmarks/reports/{lockstep,scheduler}/{SUMMARY.md, evolution_and_scaling.png, profiling_and_optimization.png}`
+   `benchmarks/reports/{lockstep,scheduler}/{SUMMARY.md, evolution_and_scaling.png,
+   profiling_and_optimization.png}`
 3. 零退化回归参考基线：`benchmarks/golden/reference.json`
 
 用法示例：
-    # 生成 Scheduler 固定批处理基准线 (baseline: Fixed Batching，仅 Mode 不同，其余 Workload 完全一致)
+    # 生成 Scheduler 固定批处理基准线 (baseline: Fixed Batching，仅 Mode 不同，其余
+    # Workload 完全一致)
     mini-infra bench release \
         --engine scheduler \
         --tag baseline \
@@ -78,6 +83,7 @@ from mini_infra.engine import (
     validate_engine_config,
 )
 from mini_infra.model import ATTENTION_BACKEND_KINDS, parse_attention_backend_kind
+from mini_infra.worker import CudaGraphMode
 
 
 @dataclass(frozen=True)
@@ -186,8 +192,8 @@ def _build_scheduler_case_cmd(
             cmd.extend(["--block-size", str(block_size)])
         if config.kv_cache_config.is_prefix_caching_enabled:
             cmd.extend(["--prefix-caching", "enabled"])
-    if config.is_cudagraph_enabled:
-        cmd.extend(["--cuda-graph", "enabled"])
+    if config.cudagraph_mode != "none":
+        cmd.extend(["--cudagraph-mode", config.cudagraph_mode])
     policy = config.scheduler_config.batching_policy
     if isinstance(policy, BudgetedBatchingPolicy):
         cmd.extend(
@@ -321,10 +327,10 @@ def _add_release_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="覆盖 Attention 核心计算后端（默认: eager）",
     )
     p.add_argument(
-        "--cuda-graph",
-        choices=["disabled", "enabled"],
+        "--cudagraph-mode",
+        choices=[m.value for m in CudaGraphMode],
         default=None,
-        help="覆盖整步 Decode CUDA Graph 开关（默认: disabled，仅 scheduler + paged-kv-cache 生效）",
+        help="覆盖 CUDA Graph 模式（默认: none，仅 scheduler + paged-kv-cache 生效）",
     )
     p.add_argument(
         "--profiling-mode",
@@ -359,7 +365,8 @@ def register_parser(
 
 
 def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
-    """根据解析后的参数生成有序的 _ReleaseStep 列表（仅替换 EngineConfig，其余 Workload 字段保持一致）。"""
+    """根据解析后的参数生成有序的 _ReleaseStep 列表（仅替换 EngineConfig，其余 Workload 字
+    段保持一致）。"""
     steps: list[_ReleaseStep] = []
     is_prefix_caching_enabled = getattr(args, "prefix_caching", "disabled") == "enabled"
     if getattr(args, "caching_method", None):
@@ -385,9 +392,12 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             if raw_attn is not None
             else loaded.default_engine_config.attention_backend
         )
-        raw_cg = getattr(args, "cuda_graph", None)
-        if raw_cg == "enabled":
-            raise ValueError("lockstep 引擎不支持 --cuda-graph enabled")
+        raw_cg = getattr(args, "cudagraph_mode", None)
+        if (
+            raw_cg is not None
+            and CudaGraphMode.from_str(raw_cg) is not CudaGraphMode.NONE
+        ):
+            raise ValueError(f"lockstep 引擎不支持 --cudagraph-mode {raw_cg}")
         config = EngineConfig(
             kv_cache_config, batching_method=bm, attention_backend=attn_backend
         )
@@ -452,18 +462,18 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             if raw_attn is not None
             else loaded.default_engine_config.attention_backend
         )
-        raw_cg = getattr(args, "cuda_graph", None)
-        is_cudagraph_enabled = (
-            raw_cg == "enabled"
+        raw_cg = getattr(args, "cudagraph_mode", None)
+        cudagraph_mode = (
+            CudaGraphMode.from_str(raw_cg)
             if raw_cg is not None
-            else loaded.default_engine_config.is_cudagraph_enabled
+            else loaded.default_engine_config.cudagraph_mode
         )
         target_config = EngineConfig(
             kv_cache_config,
             batching_method=bm,
             scheduler_config=scheduler_config,
             attention_backend=attn_backend,
-            is_cudagraph_enabled=is_cudagraph_enabled,
+            cudagraph_mode=cudagraph_mode,
         )
         validate_engine_config(target_config)
         block_size = getattr(args, "block_size", None)

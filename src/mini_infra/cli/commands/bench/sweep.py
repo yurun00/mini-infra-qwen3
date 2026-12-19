@@ -1,6 +1,7 @@
 """CLI 子命令：mini-infra bench sweep
 
-一次调用顺序运行多个 suite（内置、任意 YAML 或全部内置），共享同一份模型加载、正确性检查与环境信息，
+一次调用顺序运行多个 suite（内置、任意 YAML 或全部内置），共享同一份模型加载、正确性检查与
+环境信息，
 并在结尾汇总各 suite 的产物与对比结论。配置层面的 sweep 由 YAML 的 `sweep:` 块声明，
 本命令负责「跨 suite 批量运行」与命令行 `--set` 覆盖。
 """
@@ -40,7 +41,8 @@ class _Target:
 
 
 def _use_suite_execution_defaults(parser: argparse.ArgumentParser) -> None:
-    """suite 的 warmup / repeats 由 YAML 的 execution 声明；CLI 的 --warmup / --repeats 仅在显式传入时覆盖。"""
+    """suite 的 warmup / repeats 由 YAML 的 execution 声明；CLI 的 --warmup / --repeats 仅
+    在显式传入时覆盖。"""
     for action in parser._actions:
         if action.dest in ("warmup", "repeats"):
             action.default = None
@@ -57,8 +59,10 @@ def suite_output_path(
 ) -> Path:
     """`--output` 优先；内置套件写入 benchmarks/results/suites/<engine>/<name>/；
 
-    experimental（`--spec` 或带 `--set` 覆盖的非标准配置）写入被 .gitignore 忽略的 tmp/results/suites/<engine>/<name>/，
-    以免污染受控的 benchmarks/。公开导出亦供单测直接验证落盘路径规则（Test-only 外部调用）。
+    experimental（`--spec` 或带 `--set` 覆盖的非标准配置）写入被 .gitignore 忽略的
+    tmp/results/suites/<engine>/<name>/，
+    以免污染受控的 benchmarks/。公开导出亦供单测直接验证落盘路径规则（Test-only 外部调
+    用）。
     """
     if args.output is not None:
         return args.output
@@ -157,7 +161,8 @@ def _load_suites(
     targets: Sequence[_Target],
     overrides: dict[str, object],
 ) -> list[BenchmarkSuite]:
-    """加载全部目标（任何一个非法都在运行前暴露）；suite 名称必须唯一，否则结果文件会互相覆盖。"""
+    """加载全部目标（任何一个非法都在运行前暴露）；suite 名称必须唯一，否则结果文件会互相
+    覆盖。"""
     suites = [
         load_benchmark_suite(target.path, overrides, expected_engine=engine)
         for target in targets

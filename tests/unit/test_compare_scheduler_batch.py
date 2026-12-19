@@ -1,4 +1,5 @@
-"""CPU 单元测试：Scheduler 批处理动态请求归属与输出一致性比对 (compare_scheduler_batch)。"""
+"""CPU 单元测试：Scheduler 批处理动态请求归属与输出一致性比对
+(compare_scheduler_batch)。"""
 
 import json
 from unittest.mock import patch
@@ -14,7 +15,8 @@ from mini_infra.verification.parity.compare_batch_scheduler import (
 
 
 def test_run_compare_scheduler_batch_on_cpu(diverse_model, tmp_path):
-    """在 CPU 上使用 diverse_model 验证 serialized、fixed 与 continuous 输出完全一致及 admission trace。"""
+    """在 CPU 上使用 diverse_model 验证 serialized、fixed 与 continuous 输出完全一致及
+    admission trace。"""
     device = torch.device("cpu")
     sequences = [
         [1, 2, 3, 4],

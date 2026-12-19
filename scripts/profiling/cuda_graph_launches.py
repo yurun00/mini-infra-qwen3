@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-r"""用 PyTorch Profiler 对比单步稳态 Decode 在 eager 与 cuda-graph 下的 Host CUDA Runtime 提交事件数。
+r"""用 PyTorch Profiler 对比单步稳态 Decode 在 eager 与 cuda-graph 下的 Host CUDA Runtime
+提交事件数。
 
 复用 mini_infra.profiling（profile_scope + LaunchProfile）与主干 PagedRunner：
-- 关闭 module 级 scope hooks（model=None），避免 mi_scope::* 的 CPU 事件干扰 eager/cuda-graph 对照；
-- Prefill、capture_model() 与至少 1 步预热 Decode 均在 Profiler 之外完成，确保仅捕获单步稳态 Decode；
-- Profiler 本身会扰动延迟，本脚本只用于观察 cudaLaunchKernel / cuLaunchKernel / cudaGraphLaunch /
+- 关闭 module 级 scope hooks（model=None），避免 mi_scope::* 的 CPU 事件干扰
+  eager/cuda-graph 对照；
+- Prefill、capture_model() 与至少 1 步预热 Decode 均在 Profiler 之外完成，确保仅捕获单步稳
+  态 Decode；
+- Profiler 本身会扰动延迟，本脚本只用于观察 cudaLaunchKernel / cuLaunchKernel /
+  cudaGraphLaunch /
   cudaMemcpyAsync 等提交事件数量与 Trace 导出，性能结论以正式 benchmark 为准。
 
 典型运行命令：
@@ -35,7 +39,12 @@ from mini_infra.model import (
     resolve_model_directory,
 )
 from mini_infra.profiling import LaunchProfile, ProfilerConfig, profile_scope
-from mini_infra.worker import CUDAGraphCaptureProfile, PagedRunner, SeqInput
+from mini_infra.worker import (
+    CudaGraphCaptureProfile,
+    CudaGraphMode,
+    PagedRunner,
+    SeqInput,
+)
 
 _DTYPE_BY_NAME: dict[str, torch.dtype] = {
     "bfloat16": torch.bfloat16,
@@ -87,6 +96,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Attention 计算后端（默认: %(default)s）",
     )
     parser.add_argument(
+        "--cudagraph-modes",
+        nargs="+",
+        choices=[m.value for m in CudaGraphMode],
+        default=[CudaGraphMode.NONE.value, CudaGraphMode.FULL_DECODE.value],
+        help="要对比剖析的 CUDA Graph 模式列表（默认: none full-decode）",
+    )
+    parser.add_argument(
         "--top-cpu",
         type=int,
         default=20,
@@ -96,7 +112,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--tensorboard-dir",
         default=None,
-        help="可选：导出 Chrome / TensorBoard Trace 的根目录（自动分 eager/ 与 cuda_graph/ 子目录）",
+        help="可选：导出 Chrome / TensorBoard Trace 的根目录（自动按 cudagraph_mode 分子目录）",
     )
     parser.add_argument(
         "--output",
@@ -134,7 +150,6 @@ def _allocate_step_inputs(
                 batch_slot_idx,
                 token_ids,
                 start_pos=start_pos,
-                should_sample=True,
             )
         )
     return seq_inputs, new_blocks_by_batch_slot
@@ -147,12 +162,13 @@ def profile_single_decode_step(
     *,
     block_size: int,
     attention_backend: AttentionBackendKind,
-    is_cudagraph_enabled: bool,
+    cudagraph_mode: CudaGraphMode,
     warmup_decode_steps: int = 1,
     top_cpu: int = 20,
     tensorboard_dir: Path | None = None,
-) -> tuple[LaunchProfile, CUDAGraphCaptureProfile | None]:
-    """完成 Prefill、可选 capture_model() 与预热 Decode 后，仅对单步稳态 Decode 采集 LaunchProfile。"""
+) -> tuple[LaunchProfile, CudaGraphCaptureProfile | None]:
+    """完成 Prefill、可选 capture_model() 与预热 Decode 后，仅对单步稳态 Decode 采集
+    LaunchProfile。"""
     device = next(model.parameters()).device
     batch_size = len(prompts)
     prompt_length = len(prompts[0])
@@ -165,7 +181,7 @@ def profile_single_decode_step(
         model,
         block_size=block_size,
         attention_backend=attention_backend,
-        is_cudagraph_enabled=is_cudagraph_enabled,
+        cudagraph_mode=cudagraph_mode,
     )
     runner.initialize_input_batch(
         max_blocks_per_req,
@@ -174,8 +190,8 @@ def profile_single_decode_step(
     )
     runner.initialize_kv_cache(num_blocks)
 
-    capture_profile: CUDAGraphCaptureProfile | None = None
-    if is_cudagraph_enabled:
+    capture_profile: CudaGraphCaptureProfile | None = None
+    if cudagraph_mode != "none":
         capture_profile = runner.capture_model()
 
     # 1. Prefill 步（不纳入 Profiler）
@@ -271,20 +287,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     tb_root = Path(args.tensorboard_dir) if args.tensorboard_dir else None
 
+    cudagraph_modes: tuple[CudaGraphMode, ...] = tuple(
+        CudaGraphMode.from_str(m) for m in args.cudagraph_modes
+    )
     results: list[dict[str, Any]] = []
-    for mode, is_cudagraph_enabled in (("eager", False), ("cuda_graph", True)):
+    for cudagraph_mode in cudagraph_modes:
         launch_profile, capture_profile = profile_single_decode_step(
             model,
             prompts,
             block_size=args.block_size,
             attention_backend=attention_backend,
-            is_cudagraph_enabled=is_cudagraph_enabled,
+            cudagraph_mode=cudagraph_mode,
             warmup_decode_steps=args.warmup_decode_steps,
             top_cpu=args.top_cpu,
-            tensorboard_dir=(tb_root / mode) if tb_root is not None else None,
+            tensorboard_dir=(tb_root / cudagraph_mode) if tb_root is not None else None,
         )
         entry: dict[str, Any] = {
-            "mode": mode,
+            "cudagraph_mode": cudagraph_mode,
             "launch_profile": launch_profile.to_dict(),
         }
         if capture_profile is not None:
@@ -294,7 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             "[%s] kernel_launch=%d, graph_launch=%d, memcpy=%d, raw_cuda_activities=%d"
             % (
-                mode,
+                cudagraph_mode,
                 launch_profile.kernel_launch_calls,
                 launch_profile.graph_launch_calls,
                 launch_profile.memcpy_calls,

@@ -54,7 +54,7 @@ def test_batching_method():
 
 def test_engine_config_default():
     cfg = EngineConfig()
-    assert not cfg.is_cudagraph_enabled
+    assert cfg.cudagraph_mode == "none"
     assert cfg.kv_cache_config == NoCacheConfig()
     assert cfg.batching_method == BatchingMethod.NONE
     assert cfg.scheduler_config == SchedulerConfig(batching_policy=PrefillFirstConfig())
@@ -64,13 +64,26 @@ def test_engine_config_default():
     assert str(cfg) == "no-cache"
 
 
-def test_engine_config_with_cudagraph():
+def test_engine_config_with_cudagraph_mode():
     base = EngineConfig(PagedCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
-    assert not base.is_cudagraph_enabled
-    enabled = base.with_cudagraph(True)
-    assert enabled.is_cudagraph_enabled
-    assert str(enabled) == "paged-kv-cache(block_size=16)+continuous-batching+cuda-graph"
-    assert enabled.with_cudagraph(False) == base
+    assert base.cudagraph_mode == "none"
+    full = base.with_cudagraph_mode("full-decode")
+    assert full.cudagraph_mode == "full-decode"
+    assert (
+        str(full)
+        == "paged-kv-cache(block_size=16)+continuous-batching+cuda-graph(full-decode)"
+    )
+    pw = base.with_cudagraph_mode("piecewise")
+    assert (
+        str(pw)
+        == "paged-kv-cache(block_size=16)+continuous-batching+cuda-graph(piecewise)"
+    )
+    fap = base.with_cudagraph_mode("full-and-piecewise")
+    assert (
+        str(fap)
+        == "paged-kv-cache(block_size=16)+continuous-batching+cuda-graph(full-and-piecewise)"
+    )
+    assert full.with_cudagraph_mode("none") == base
 
 
 def test_engine_config_with_kv_cache_config():
@@ -135,7 +148,7 @@ def test_validate_engine_config():
     paged_cuda_graph = EngineConfig(
         PagedCacheConfig(),
         batching_method=BatchingMethod.CONTINUOUS,
-        is_cudagraph_enabled=True,
+        cudagraph_mode="full-decode",
     )
     validate_engine_config(paged_cuda_graph)
     with pytest.raises(ValueError, match="cuda-graph 仅支持 paged-kv-cache"):
@@ -213,7 +226,7 @@ def test_engine_config_with_scheduler_config():
     expected_sched = SchedulerConfig(
         max_running_requests=4, batching_policy=TokenBudgetConfig(256)
     )
-    assert budgeted.with_cudagraph(True).scheduler_config == expected_sched
+    assert budgeted.with_cudagraph_mode("full-decode").scheduler_config == expected_sched
     assert (
         budgeted.with_kv_cache_config(PagedCacheConfig()).scheduler_config
         == expected_sched

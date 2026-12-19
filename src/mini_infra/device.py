@@ -4,12 +4,15 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from types import TracebackType
+from typing import NamedTuple
 
 import torch
 
 __all__ = [
     "PendingStepLatencies",
+    "StagedStepTimer",
     "StepTimer",
+    "StepTimings",
     "allocated_memory_mb",
     "peak_memory_mb",
     "reset_peak_memory",
@@ -28,15 +31,18 @@ class StepTimer:
 
     with 块退出后立即结算两个正交指标：
     - elapsed_ms:     设备执行耗时（CUDA 下为 start_event -> end_event；CPU 下为墙钟耗时）
-    - host_submit_ms: Host 侧提交耗时（退出时在末尾 synchronize 之前结算；CPU 下等于 elapsed_ms）
+    - host_submit_ms: Host 侧提交耗时（退出时在末尾 synchronize 之前结算；CPU 下等于
+      elapsed_ms）
 
     CUDA 计时时序：
         进入: synchronize -> start_event.record() -> 记录 CPU 起点
         退出: 结算 host_submit_ms -> end_event.record() -> synchronize -> 结算 elapsed_ms
 
     host_submit_ms 解读边界：
-    - 准确：稳态且未顶满 CUDA 异步命令队列（如 CUDA Graph replay、overhead-bound Decode）；
-    - 含额外阻塞：冷启动（Triton JIT / 首次 cudaMalloc）、开启 Profiler / CUDA_LAUNCH_BLOCKING，
+    - 准确：稳态且未顶满 CUDA 异步命令队列（如 CUDA Graph replay、overhead-bound
+      Decode）；
+    - 含额外阻塞：冷启动（Triton JIT / 首次 cudaMalloc）、开启 Profiler /
+      CUDA_LAUNCH_BLOCKING，
       或 GPU-bound 长步提交数超过驱动异步队列深度触发反压。
     """
 
@@ -74,11 +80,94 @@ class StepTimer:
             self.elapsed_ms = host_elapsed_ms
 
 
+class StepTimings(NamedTuple):
+    """单步双阶段正交耗时结算结果（单位 ms）。"""
+
+    prepare_ms: float
+    model_ms: float
+    host_submit_ms: float
+
+
+class StagedStepTimer:
+    """可复用的单步双阶段计时器：以链式 CUDA Event 正交拆解 prepare_ms 与 model_ms，每步仅
+    步尾同步 1 次。
+
+    CUDA 计时时序（3 个 Event 在构造期预分配并跨步复用，零 cudaEventCreate /
+    cudaEventDestroy 抖动）：
+        start_prepare(): prepare_start_event.record()
+        start_model():   model_start_event.record() + 记录 CPU 发射起点（不阻塞 CPU）
+        finish():        结算 host_submit_ms -> model_end_event.record() ->
+        synchronize(device)
+                         -> prepare_ms = elapsed(prepare_start, model_start)
+                         -> model_ms   = elapsed(model_start, model_end)
+    非 CUDA 下退化为两段 perf_counter 墙钟耗时，host_submit_ms == model_ms。
+    """
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._is_cuda = device.type == "cuda"
+        self._prepare_start_event: torch.cuda.Event | None = None
+        self._model_start_event: torch.cuda.Event | None = None
+        self._model_end_event: torch.cuda.Event | None = None
+        if self._is_cuda:
+            self._prepare_start_event = torch.cuda.Event(enable_timing=True)
+            self._model_start_event = torch.cuda.Event(enable_timing=True)
+            self._model_end_event = torch.cuda.Event(enable_timing=True)
+        self._prepare_start_s: float = 0.0
+        self._prepare_ms: float = 0.0
+        self._host_submit_start_s: float = 0.0
+
+    def start_prepare(self) -> None:
+        """标记单步输入准备（prepare）阶段起点（零 Host-Device 同步）。"""
+        if self._is_cuda:
+            assert self._prepare_start_event is not None
+            self._prepare_start_event.record()
+        else:
+            self._prepare_start_s = time.perf_counter()
+
+    def start_model(self) -> None:
+        """标记 prepare 结束与模型前向（model）起点，不阻塞 CPU 发射流水线。"""
+        if self._is_cuda:
+            assert self._model_start_event is not None
+            self._model_start_event.record()
+            self._host_submit_start_s = time.perf_counter()
+        else:
+            now = time.perf_counter()
+            self._prepare_ms = (now - self._prepare_start_s) * 1000.0
+            self._host_submit_start_s = now
+
+    def finish(self) -> StepTimings:
+        """结算 host_submit_ms 后在步尾同步 1 次并读取正交的 prepare_ms 与 model_ms。"""
+        host_submit_ms = (time.perf_counter() - self._host_submit_start_s) * 1000.0
+        if self._is_cuda:
+            assert (
+                self._prepare_start_event is not None
+                and self._model_start_event is not None
+                and self._model_end_event is not None
+            )
+            self._model_end_event.record()
+            synchronize(self.device)
+            return StepTimings(
+                prepare_ms=self._prepare_start_event.elapsed_time(
+                    self._model_start_event
+                ),
+                model_ms=self._model_start_event.elapsed_time(self._model_end_event),
+                host_submit_ms=host_submit_ms,
+            )
+        return StepTimings(
+            prepare_ms=self._prepare_ms,
+            model_ms=host_submit_ms,
+            host_submit_ms=host_submit_ms,
+        )
+
+
 class PendingStepLatencies:
-    """跨步延迟异步收集器：在循环中通过 measure_step() 连续打点，循环结束后调用 settle() 一次性结算。
+    """跨步延迟异步收集器：在循环中通过 measure_step() 连续打点，循环结束后调用 settle()
+    一次性结算。
 
     用于齐步自回归（Lockstep）等追求纯吞吐的执行循环。
-    CUDA 下记录 Event 对并在 settle() 一次性同步结算，避免在每步 Decode 中间同步破坏 kernel 发射流水线；
+    CUDA 下记录 Event 对并在 settle() 一次性同步结算，避免在每步 Decode 中间同步破坏
+    kernel 发射流水线；
     非 CUDA 下内部记录 CPU 墙钟。对外彻底屏蔽硬件差异，严禁底层 Event 跨层泄漏。
     """
 

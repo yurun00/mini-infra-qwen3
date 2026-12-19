@@ -1,4 +1,5 @@
-"""使用真实 Qwen3 权重比较 token-budget（整段 Prefill）与 chunked-prefill 的输出、首 Token Logits 与调度轨迹。
+"""使用真实 Qwen3 权重比较 token-budget（整段 Prefill）与 chunked-prefill 的输出、首 Token
+Logits 与调度轨迹。
 
 入口：mini-infra verify chunked-prefill。
 """
@@ -99,7 +100,8 @@ def run_compare_chunked_prefill(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """比较 token-budget（整段 Prefill）与 chunked-prefill 的输出一致性、首 Token Logits 误差与调度轨迹。"""
+    """比较 token-budget（整段 Prefill）与 chunked-prefill 的输出一致性、首 Token Logits
+    误差与调度轨迹。"""
     requests = make_requests(
         sequences,
         budgets,

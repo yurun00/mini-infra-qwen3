@@ -1,4 +1,5 @@
-"""Dense 调度基线专用的无逻辑块管理器空对象（归属 ③ core control plane，纯 Python 零 torch 依赖）。"""
+"""Dense 调度基线专用的无逻辑块管理器空对象（归属 ③ core control plane，纯 Python 零 torch
+依赖）。"""
 
 from collections.abc import Sequence
 
@@ -11,7 +12,8 @@ from mini_infra.core.request import RequestState
 
 
 class NullKVCacheManager(BaseKVCacheManager):
-    """无逻辑块管理器的空对象实现（Dense 路径）：不施加块容量约束，分配恒返回空元组，登记与释放均为空操作。"""
+    """无逻辑块管理器的空对象实现（Dense 路径）：不施加块容量约束，分配恒返回空元组，登记
+    与释放均为空操作。"""
 
     __slots__ = ()
 

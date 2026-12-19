@@ -26,7 +26,8 @@ GOLDEN_MAX_OUTPUT_TOKENS = 32
 class CorrectnessReport:
     """正确性门禁检查报告。"""
 
-    # infra-legacy(naming): 字段名对齐已落盘 JSON schema (correctness.checked/passed/updated_golden)
+    # infra-legacy(naming): 字段名对齐已落盘 JSON schema
+    # (correctness.checked/passed/updated_golden)
     checked: bool
     passed: bool | None
     match_ratio: float | None
@@ -48,12 +49,15 @@ def check_correctness(
     device: torch.device,
     update_golden: bool = False,  # infra-legacy(naming): 对齐 CLI --update-golden 参数名
 ) -> CorrectnessReport:
-    """正确性门禁：固定 prompt 的 greedy 输出必须与 golden 一致（低精度非 eager 后端按首步 Logits 对齐）。"""
+    """正确性门禁：固定 prompt 的 greedy 输出必须与 golden 一致（低精度非 eager 后端按首步
+    Logits 对齐）。"""
     if update_golden and config.attention_backend != "eager":
         raise ValueError("golden 基准只能由 eager attention backend 生成")
     ids = torch.tensor([tokenizer.encode_chat_prompt(GOLDEN_PROMPT)], device=device)
-    # Golden 基准为单请求（batch=1）bfloat16 输出；单请求校验时将并发容量置空（按请求数推导为 1），
-    # 避免 DenseSlotCache 因预分配空闲 batch slot 触发 cuBLAS GEMV -> Tensor Core GEMM 算子切换舍入翻转
+    # Golden 基准为单请求（batch=1）bfloat16 输出；单请求校验时将并发容量置空（按请求数推
+    # 导为 1），
+    # 避免 DenseSlotCache 因预分配空闲 batch slot 触发 cuBLAS GEMV -> Tensor Core GEMM 算
+    # 子切换舍入翻转
     single_config = config.with_max_running_requests(None)
     options = (
         GenerationOptions(logits_capture="first-token")

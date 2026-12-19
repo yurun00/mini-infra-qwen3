@@ -1,9 +1,12 @@
 """prefix caching 的单元与端到端测试。
 
-1. control plane（纯 CPU，无 torch）：block hash 链、computed blocks 查找与 prompt_len - 1 上限、引用计数共享、
+1. control plane（纯 CPU，无 torch）：block hash 链、computed blocks 查找与 prompt_len - 1
+   上限、引用计数共享、
    惰性 LRU 淘汰（尾块先淘汰）、入场准入对空闲 cached block 的计费；
-2. 端到端（CPU tiny 模型，float32，贪心解码）：启用 prefix caching 后各 batching policy / block size / 并发度下
-   逐请求输出与串行 generate、未启用 prefix caching 逐位一致，且命中部分确实跳过 Prefill 计算。
+2. 端到端（CPU tiny 模型，float32，贪心解码）：启用 prefix caching 后各 batching policy /
+   block size / 并发度下
+   逐请求输出与串行 generate、未启用 prefix caching 逐位一致，且命中部分确实跳过 Prefill
+   计算。
 """
 
 import pytest
@@ -35,7 +38,8 @@ from mini_infra.entrypoints import GenerationOptions, generate
 
 
 def _prefill(manager: KVCacheManager, request: Request) -> list[int]:
-    """模拟一次入场 + 整段 Prompt Prefill + K/V 落盘后登记 cached block，返回 block table。"""
+    """模拟一次入场 + 整段 Prompt Prefill + K/V 落盘后登记 cached block，返回 block
+    table。"""
     state = RequestState(request)
     computed = manager.allocate_computed_blocks(state)
     assert (
@@ -74,7 +78,8 @@ def test_get_computed_blocks_matches_longest_full_block_prefix_and_keeps_last_to
     shares_two_blocks = RequestState(Request(1, (*range(1, 9), 50, 51, 52), 4))
     assert manager._get_computed_blocks(shares_two_blocks) == [1, 2]
     assert manager.num_computed_tokens(shares_two_blocks) == 8
-    # Prompt 恰为 2 个满块：最多命中 (8 - 1) // 4 = 1 块，保留最后一个 Token 前向计算首 Token logits
+    # Prompt 恰为 2 个满块：最多命中 (8 - 1) // 4 = 1 块，保留最后一个 Token 前向计算首
+    # Token logits
     assert manager._get_computed_blocks(
         RequestState(Request(2, tuple(range(1, 9)), 4))
     ) == [1]
@@ -160,7 +165,8 @@ def test_num_admissible_charges_free_cached_hits_once():
     third = RequestState(Request(3, (7, 7, 7), 1))  # 需 2 块（剩余 1 块放不下）
 
     assert manager.num_admissible([first, second, third], ()) == 2
-    # 在途请求（Prompt 3 Token = 2 块，已分配 2 Token = 1 个冷块，剩余 4 空闲块）预留 1 块，剩余预算 4 - 1 = 3 块只够 first
+    # 在途请求（Prompt 3 Token = 2 块，已分配 2 Token = 1 个冷块，剩余 4 空闲块）预留 1
+    # 块，剩余预算 4 - 1 = 3 块只够 first
     in_flight = RequestState(
         Request(99, (7, 7, 7), 1), status=RequestStatus.RUNNING, cache_length=2
     )
@@ -195,7 +201,8 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
     assert manager.allocate_slots(0, 9) == (1, 2, 3)
     for tok in (4, 5, 6, 7, 8, 9, 10):
         state.append_token(tok, float(tok))
-    # 模拟重算推进跳过块边界（cache_length 从 0 跳至 9，非 block_size 整数倍）：前 2 个满块仍须全部登记
+    # 模拟重算推进跳过块边界（cache_length 从 0 跳至 9，非 block_size 整数倍）：前 2 个满
+    # 块仍须全部登记
     state.cache_length = 9
     manager.cache_blocks(state)
     assert manager.block_pool.num_cached_blocks == 2
@@ -204,7 +211,8 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
         manager.stats.prefix_cache_hit_tokens,
     ) == (3, 0)
 
-    # 抢占释放后重新入场：all_token_ids 长度为 10，可命中包含已生成 Token 在内的前 2 块（8 Token），
+    # 抢占释放后重新入场：all_token_ids 长度为 10，可命中包含已生成 Token 在内的前 2 块（8
+    # Token），
     # 且重算入场不重复累加初始 Prompt 命中统计
     manager.free(0)
     state.mark_preempted()
@@ -360,7 +368,8 @@ def test_identical_prompt_hits_all_but_the_last_token_block(model):
 
 
 def test_running_request_blocks_are_shared_while_it_decodes(model):
-    """后到请求命中仍在 Decode 的请求已写满的 Prompt 块：共享 physical block，峰值占用低于未启用时。"""
+    """后到请求命中仍在 Decode 的请求已写满的 Prompt 块：共享 physical block，峰值占用低于
+    未启用时。"""
     prompts = shared_prefix_prompts([2, 3])
     budgets = [12, 4]
     requests = make_requests(prompts, budgets, [0.0, 0.0001])
@@ -379,7 +388,8 @@ def test_running_request_blocks_are_shared_while_it_decodes(model):
 
 
 def test_generated_token_blocks_are_cached_for_multi_turn_prompts(model):
-    """多轮对话：下一轮 Prompt = 上一轮 Prompt + 输出 + 新问题，命中范围覆盖上一轮 Decode 写满的块。"""
+    """多轮对话：下一轮 Prompt = 上一轮 Prompt + 输出 + 新问题，命中范围覆盖上一轮 Decode
+    写满的块。"""
     first_prompt = shared_prefix_prompts([0])[0][:6]
     first_output = serial_outputs(model, [first_prompt], [10])[0]
     second_prompt = first_prompt + first_output + [7, 8, 9]  # 19 Token
@@ -391,7 +401,8 @@ def test_generated_token_blocks_are_cached_for_multi_turn_prompts(model):
     assert [s.token_ids for s in result.sequences] == serial_outputs(
         model, prompts, [10, 3]
     )
-    # 首轮写入 K/V 的 Token 为 6 + 9 = 15 个（最后一个生成 Token 不前向）：3 个满块 = 12 Token，超出首轮 Prompt
+    # 首轮写入 K/V 的 Token 为 6 + 9 = 15 个（最后一个生成 Token 不前向）：3 个满块 = 12
+    # Token，超出首轮 Prompt
     assert result.sequences[1].prefix_cache_hit_tokens == 12
 
 
@@ -402,7 +413,8 @@ def test_tight_pool_evicts_cached_blocks_and_stays_correct(model):
     requests = make_requests(prompts, budgets)
     expected = serial_outputs(model, prompts, budgets)
 
-    # 自动推导的最小 pool（并发 1：仅 3 个可分配块）：B、C 入场即淘汰 A 的 cached block，A 再次到来未命中
+    # 自动推导的最小 pool（并发 1：仅 3 个可分配块）：B、C 入场即淘汰 A 的 cached block，A
+    # 再次到来未命中
     tight = run_paged(model, requests, 1, block_size=4, is_prefix_caching_enabled=True)
     assert [s.token_ids for s in tight.sequences] == expected
     assert tight.memory.kv_cache.paged_cache.prefix_cache_block_eviction_count > 0

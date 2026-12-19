@@ -1,4 +1,5 @@
-"""历史版本演化与单点深度剖析可视化（自顶向下拆解：公开编排入口 -> 独立单面板渲染纯函数）。"""
+"""历史版本演化与单点深度剖析可视化（自顶向下拆解：公开编排入口 -> 独立单面板渲染纯函
+数）。"""
 
 import math
 from collections.abc import Sequence
@@ -119,7 +120,8 @@ def plot_profiling_and_optimization(
     target_rec: RecordInput,
     out_path: Path,
 ) -> None:
-    """绘制第二类图表：当前版本深度剖析与优化指引（2x2 面板，支持 Lockstep 与 Scheduler 双域）。"""
+    """绘制第二类图表：当前版本深度剖析与优化指引（2x2 面板，支持 Lockstep 与 Scheduler 双
+    域）。"""
     plt = import_pyplot()
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
     validated_history = (

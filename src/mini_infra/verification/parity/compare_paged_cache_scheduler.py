@@ -1,4 +1,5 @@
-"""使用真实 Qwen3 权重在 Scheduler 调度环境下验证 Dense 与 Paged KV Cache 的输出一致性。"""
+"""使用真实 Qwen3 权重在 Scheduler 调度环境下验证 Dense 与 Paged KV Cache 的输出一
+致性。"""
 
 from collections.abc import Sequence
 from typing import Any
@@ -49,7 +50,8 @@ def run_compare_paged_cache_scheduler(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """在 Scheduler 调度环境下对比 Dense 与多个 Block Size 的 Paged KV Cache 输出一致性。"""
+    """在 Scheduler 调度环境下对比 Dense 与多个 Block Size 的 Paged KV Cache 输出一
+    致性。"""
     prompts_to_run = list(prompts) if prompts else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_run]
 

@@ -1,4 +1,5 @@
-"""具名语义守卫：校验 workload 与 system 联动的约束（在 expand 阶段对每个展开 case 执行）。
+"""具名语义守卫：校验 workload 与 system 联动的约束（在 expand 阶段对每个展开 case 执
+行）。
 
 这里只放无法由 schema 单独表达的跨块约束；新增检查需同步扩展 schema.CheckSpec。
 """

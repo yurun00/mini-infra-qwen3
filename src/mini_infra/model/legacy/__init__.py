@@ -1,4 +1,5 @@
-"""⑤ model 层历史对照子包：承载仅服务于 Dense / Lockstep 基线路径的注意力协议、算子与零拷贝模型包装器。"""
+"""⑤ model 层历史对照子包：承载仅服务于 Dense / Lockstep 基线路径的注意力协议、算子与零拷
+贝模型包装器。"""
 
 from mini_infra.model.legacy.attention import (
     DENSE_EAGER_ATTENTION_BACKEND,

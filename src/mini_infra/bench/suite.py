@@ -22,7 +22,8 @@ from mini_infra.engine import EngineConfig
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkSuite:
-    """评测套件通用容器：持有自包含的执行期属性与不可变用例元组（阶段二 Execution Plane）。"""
+    """评测套件通用容器：持有自包含的执行期属性与不可变用例元组（阶段二 Execution
+    Plane）。"""
 
     name: str
     engine: SuiteEngine
@@ -59,7 +60,8 @@ class BenchmarkSuite:
         return list(dict.fromkeys(c.engine_config for c in self.cases))
 
     def to_dict(self) -> dict[str, Any]:
-        """写入结果 JSON `suite` 块：合并后的完整 YAML 声明及其内容哈希（或执行画像字典）。"""
+        """写入结果 JSON `suite` 块：合并后的完整 YAML 声明及其内容哈希（或执行画像字
+        典）。"""
         if self.spec_info is not None:
             return dict(self.spec_info)
         info: dict[str, Any] = {
@@ -87,7 +89,7 @@ class BenchmarkSuite:
                     kv_cache_config=cs.caching_spec.kv_cache_config,
                     scheduler_config=cs.scheduler_spec.scheduler_config,
                     attention_backend=cs.attention_backend,
-                    is_cudagraph_enabled=cs.is_cudagraph_enabled,
+                    cudagraph_mode=cs.cudagraph_mode,
                     suite_name=loaded.spec.name,
                     engine=engine,
                 )

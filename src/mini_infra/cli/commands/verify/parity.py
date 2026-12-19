@@ -1,7 +1,8 @@
 """CLI 子命令：mini-infra verify 数值对齐与请求隔离验证。
 
 包含 transformers / cache / batch-lockstep / batch-scheduler / schedulers-token-budget /
-chunked-prefill / prefix-caching / paged-cache-logits / paged-cache-scheduler / cuda-graph。
+chunked-prefill / prefix-caching / paged-cache-logits / paged-cache-scheduler /
+cuda-graph。
 各子命令的参数集合与默认值均以对应 execute_compare_* 函数签名为唯一真源。
 """
 

@@ -23,14 +23,14 @@
         "batching_policy",
         "token_budget",
         "attention_backend",
-        "cuda_graph"
+        "cudagraph_mode"
       ],
       "title": "CaseDimension",
       "type": "string"
     },
     "ChunkedPrefillSpec": {
       "additionalProperties": false,
-      "description": "chunked-prefill 单步组批策略：padded chunk token 硬预算切分长 Prompt，并启用 decode protection。",
+      "description": "chunked-prefill 单步组批策略：padded chunk token 硬预算切分长 Prompt，并启用 decode\nprotection。",
       "properties": {
         "kind": {
           "const": "chunked-prefill",
@@ -49,6 +49,17 @@
       ],
       "title": "ChunkedPrefillSpec",
       "type": "object"
+    },
+    "CudaGraphMode": {
+      "description": "CUDA Graph 模式（兼具引擎配置与单步实际执行 / 录制路径两种语义）。\n\n- NONE：关闭图捕获（单步走紧凑 eager）；\n- FULL_DECODE：纯单 Token 步按 cudagraph batch size 补齐整图重放；\n- PIECEWISE：按 cudagraph token size 分段录制 L+1 段非 Attention 图，层间紧凑\n  Attention；\n- FULL_AND_PIECEWISE：仅作引擎配置——纯单 Token 步优先走 FULL_DECODE，其余步走\n  PIECEWISE。",
+      "enum": [
+        "none",
+        "full-decode",
+        "piecewise",
+        "full-and-piecewise"
+      ],
+      "title": "CudaGraphMode",
+      "type": "string"
     },
     "DenseCacheSpec": {
       "additionalProperties": false,
@@ -150,7 +161,7 @@
     },
     "PagedCacheSpec": {
       "additionalProperties": false,
-      "description": "Paged KV Cache（physical block pool，按需动态分配；prefix_caching 开启跨请求复用 cached block）。",
+      "description": "Paged KV Cache（physical block pool，按需动态分配；prefix_caching 开启跨请求复用\ncached block）。",
       "properties": {
         "kind": {
           "const": "paged-kv-cache",
@@ -202,7 +213,7 @@
     },
     "RaggedBatchSpec": {
       "additionalProperties": false,
-      "description": "ragged-batch 单步组批策略：统一 Token-Budget 范式，真实 Token 硬预算混批 Decode 与 Prefill chunk。",
+      "description": "ragged-batch 单步组批策略：统一 Token-Budget 范式，真实 Token 硬预算混批 Decode 与\nPrefill chunk。",
       "properties": {
         "kind": {
           "const": "ragged-batch",
@@ -380,10 +391,9 @@
           "title": "Attention Backend",
           "type": "string"
         },
-        "cuda_graph": {
-          "default": false,
-          "title": "Cuda Graph",
-          "type": "boolean"
+        "cudagraph_mode": {
+          "$ref": "#/$defs/CudaGraphMode",
+          "default": "none"
         }
       },
       "required": [
@@ -395,7 +405,7 @@
     },
     "TokenBudgetSpec": {
       "additionalProperties": false,
-      "description": "token-budget 单步组批策略：padded prompt token 预算限制单次 Prefill，并启用 decode protection。",
+      "description": "token-budget 单步组批策略：padded prompt token 预算限制单次 Prefill，并启用 decode\nprotection。",
       "properties": {
         "kind": {
           "const": "token-budget",
@@ -559,7 +569,7 @@
     },
     "LadderLength": {
       "additionalProperties": false,
-      "description": "阶梯稀疏分布 [max(floor, m//8), max(floor, m//4), max(floor, m//2), m]；要求组内 count == 4。",
+      "description": "阶梯稀疏分布 [max(floor, m//8), max(floor, m//4), max(floor, m//2), m]；要求组内\ncount == 4。",
       "properties": {
         "kind": {
           "const": "ladder",
@@ -587,7 +597,7 @@
     },
     "LogUniformLength": {
       "additionalProperties": false,
-      "description": "分层对数均匀分布（Stratified Log-Uniform）+ 随机打乱：短/中请求居多、长尾并存的偏态长度；需要 workload.seed。",
+      "description": "分层对数均匀分布（Stratified Log-Uniform）+ 随机打乱：短/中请求居多、长尾并存的偏态\n长度；需要 workload.seed。",
       "properties": {
         "kind": {
           "const": "log_uniform",
@@ -615,7 +625,7 @@
     },
     "PoissonArrival": {
       "additionalProperties": false,
-      "description": "带初始突发的泊松过程：前 initial_burst 个请求在 0 ms，其后为指数间隔（夹在 [5, 3×均值] ms）；需要 seed。",
+      "description": "带初始突发的泊松过程：前 initial_burst 个请求在 0 ms，其后为指数间隔（夹在 [5, 3×均\n值] ms）；需要 seed。",
       "properties": {
         "kind": {
           "const": "poisson",
@@ -643,7 +653,7 @@
     },
     "GroupSpec": {
       "additionalProperties": false,
-      "description": "一组同构请求；多个组按声明顺序拼接成整体请求序列（request_idx 连续编号）。\n\n可选 name 将该组对应的 [start, end) 请求切片注册为具名子集，产出 group_metrics.<name>.* 统计。",
+      "description": "一组同构请求；多个组按声明顺序拼接成整体请求序列（request_idx 连续编号）。\n\n可选 name 将该组对应的 [start, end) 请求切片注册为具名子集，产出\ngroup_metrics.<name>.* 统计。",
       "properties": {
         "name": {
           "anyOf": [

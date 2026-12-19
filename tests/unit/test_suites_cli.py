@@ -1,4 +1,5 @@
-"""bench suites 子命令、--spec 参数、lockstep --dry-run 与 suite JSON Schema 的单元测试（CPU 可运行）。"""
+"""bench suites 子命令、--spec 参数、lockstep --dry-run 与 suite JSON Schema 的单元测试
+（CPU 可运行）。"""
 
 import argparse
 import json

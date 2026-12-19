@@ -20,7 +20,8 @@ class _TorchProfilerProtocol(Protocol):
     def events(self) -> Iterable[Any]: ...
 
 
-# 算子类别关键字（按顺序匹配，小写）。kernel 名无法区分 attention 的 matmul 与线性层 GEMM，
+# 算子类别关键字（按顺序匹配，小写）。kernel 名无法区分 attention 的 matmul 与线性层
+# GEMM，
 # 这部分归因交给 module 级 scope 统计。
 KERNEL_CATEGORIES: list[tuple[str, tuple[str, ...]]] = [
     ("attention", ("flash", "fmha", "mem_efficient", "sdpa", "attention")),
@@ -90,10 +91,12 @@ def _build_op_latency_breakdown(
 ) -> OpLatencyBreakdown:
     """按指定时间属性（CUDA 设备时间或 CPU 回退时间）聚合算子耗时与模块占比。
 
-    self_time_attr:  事件自身独占耗时属性（self_device_time_total / self_cpu_time_total，不含子调用），
+    self_time_attr:  事件自身独占耗时属性（self_device_time_total / self_cpu_time_total，
+                     不含子调用），
                      用于算子 / Kernel 级汇总，防止父子嵌套事件重复计费；
     scope_time_attr: 含全部子调用的总耗时属性（device_time_total / cpu_time_total），
-                     用于 mi_scope::* 模块级范围归因（record_function 壳本身独占耗时为 0，耗时全在内部子算子）。
+                     用于 mi_scope::* 模块级范围归因（record_function 壳本身独占耗时为 0，
+                     耗时全在内部子算子）。
     """
     kernels = [
         e
@@ -273,7 +276,8 @@ def _classify_cuda_runtime_event(name: str) -> _CudaRuntimeKind | None:
 def parse_launch_profile(
     prof: _TorchProfilerProtocol, top_cpu: int = 20
 ) -> LaunchProfile:
-    """从已完成的 PyTorch Profiler 实例解析 Host 侧 CUDA Runtime 提交事件与 Top CPU 事件。"""
+    """从已完成的 PyTorch Profiler 实例解析 Host 侧 CUDA Runtime 提交事件与 Top CPU
+    事件。"""
     averages = list(prof.key_averages())
 
     cuda_runtime_events: list[CudaRuntimeEvent] = []

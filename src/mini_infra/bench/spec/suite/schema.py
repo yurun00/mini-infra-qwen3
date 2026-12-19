@@ -1,6 +1,7 @@
 """Suite YAML 声明式配置 schema（Pydantic v2，纯 CPU）。
 
-YAML 是外部输入边界：这里一次性完成全部校验，下游（expand / suites / run_suite）只信任已校验的类型。
+YAML 是外部输入边界：这里一次性完成全部校验，下游（expand / suites / run_suite）只信任已校
+验的类型。
 
 结构（与 docs 中的 YAML 设计一一对应）::
 
@@ -40,6 +41,7 @@ from mini_infra.bench.spec.common.schema import (
 )
 from mini_infra.engine import BatchingMethod
 from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
@@ -67,9 +69,7 @@ class SystemSweepSpec(_Strict):
     attention_backend: (
         Annotated[list[AttentionBackendKind], Field(min_length=1)] | None
     ) = None
-    cuda_graph: (
-        Annotated[list[Annotated[bool, Field(strict=True)]], Field(min_length=1)] | None
-    ) = None
+    cudagraph_mode: Annotated[list[CudaGraphMode], Field(min_length=1)] | None = None
 
 
 class SweepSpec(_Strict):
@@ -126,14 +126,16 @@ class SuiteSpec(_Strict):
 
     @property
     def effective_sweep_batching_methods(self) -> list[BatchingMethod]:
-        """计算 sweep 展开实际生效的 BatchingMethod 列表：未配置 sweep 时取 system.batching_method。"""
+        """计算 sweep 展开实际生效的 BatchingMethod 列表：未配置 sweep 时取
+        system.batching_method。"""
         if self.sweep.system.batching_method is None:
             return [self.system.batching_method]
         return list(self.sweep.system.batching_method)
 
     @property
     def effective_sweep_caching_specs(self) -> list[CachingSpec]:
-        """计算 sweep 展开实际生效的 CachingSpec 列表：同类变体未显式指定的字段从 system.caching_spec 继承。"""
+        """计算 sweep 展开实际生效的 CachingSpec 列表：同类变体未显式指定的字段从
+        system.caching_spec 继承。"""
         if self.sweep.system.caching_spec is None:
             return [self.system.caching_spec]
         return [
@@ -143,7 +145,8 @@ class SuiteSpec(_Strict):
 
     @property
     def effective_sweep_scheduler_specs(self) -> list[SchedulerSpec]:
-        """计算 sweep 展开实际生效的 SchedulerSpec 列表：sweep 项未显式指定的字段从 system.scheduler_spec 继承。"""
+        """计算 sweep 展开实际生效的 SchedulerSpec 列表：sweep 项未显式指定的字段从
+        system.scheduler_spec 继承。"""
         if self.sweep.system.scheduler_spec is None:
             return [self.system.scheduler_spec]
         return [
@@ -153,17 +156,19 @@ class SuiteSpec(_Strict):
 
     @property
     def effective_sweep_attention_backends(self) -> list[AttentionBackendKind]:
-        """计算 sweep 展开实际生效的 AttentionBackendKind 列表：未配置 sweep 时取 system.attention_backend。"""
+        """计算 sweep 展开实际生效的 AttentionBackendKind 列表：未配置 sweep 时取
+        system.attention_backend。"""
         if self.sweep.system.attention_backend is None:
             return [self.system.attention_backend]
         return list(self.sweep.system.attention_backend)
 
     @property
-    def effective_sweep_cuda_graphs(self) -> list[bool]:
-        """计算 sweep 展开实际生效的 cuda_graph 开关列表：未配置 sweep 时取 system.cuda_graph。"""
-        if self.sweep.system.cuda_graph is None:
-            return [self.system.cuda_graph]
-        return list(self.sweep.system.cuda_graph)
+    def effective_sweep_cudagraph_modes(self) -> list[CudaGraphMode]:
+        """计算 sweep 展开实际生效的 CudaGraphMode 列表：未配置 sweep 时取
+        system.cudagraph_mode。"""
+        if self.sweep.system.cudagraph_mode is None:
+            return [self.system.cudagraph_mode]
+        return list(self.sweep.system.cudagraph_mode)
 
     @field_validator("name")
     @classmethod
@@ -188,11 +193,15 @@ class SuiteSpec(_Strict):
         """跨字段联合语义校验。
 
         校验项包括：
-        1. sweep.workload 变量一致性：扫描的变量必须预先在 workload.vars 中声明，防止变量名拼写错误；
+        1. sweep.workload 变量一致性：扫描的变量必须预先在 workload.vars 中声明，防止变量
+           名拼写错误；
         2. 引擎特异性约束：
-           - scheduler: 必须明确指定 max_running_requests（在 system 基线或 sweep.system 中）；
-             token-budget 要求生效的 batching_method 全部为 continuous-batching，且 token_budget 不小于每个生效的
-             max_running_requests（与 engine.config.validate_engine_config 同一约束，在展开前提前拒绝）；
+           - scheduler: 必须明确指定 max_running_requests（在 system 基线或 sweep.system
+             中）；
+             token-budget 要求生效的 batching_method 全部为 continuous-batching，且
+             token_budget 不小于每个生效的
+             max_running_requests（与 engine.config.validate_engine_config 同一约束，在展
+             开前提前拒绝）；
            - lockstep: 严格限制仅走固定批次和 Dense 路径，禁止使用 scheduler 特性
              （如并发容量、PagedKV、Continuous Batching、token-budget 等）。
         """
@@ -210,11 +219,12 @@ class SuiteSpec(_Strict):
                 f"sweep.workload 引用了未在 workload.vars 中声明的变量: {sorted(unknown)}"
             )
 
-        # 2. 计算实际生效的系统维度取值集合（sweep.system 显式覆盖基线 system，缺省字段从基线继承）
+        # 2. 计算实际生效的系统维度取值集合（sweep.system 显式覆盖基线 system，缺省字段从
+        #    基线继承）
         effective_caching_specs = self.effective_sweep_caching_specs
         effective_batching_methods = self.effective_sweep_batching_methods
         effective_scheduler_specs = self.effective_sweep_scheduler_specs
-        effective_cuda_graphs = self.effective_sweep_cuda_graphs
+        effective_cudagraph_modes = self.effective_sweep_cudagraph_modes
 
         # 3. 根据引擎类别校验对应特性的支持边界
         if isinstance(self.system.engine_mode, SchedulerEngineSpec):
@@ -222,14 +232,14 @@ class SuiteSpec(_Strict):
                 effective_caching_specs,
                 effective_batching_methods,
                 effective_scheduler_specs,
-                effective_cuda_graphs,
+                effective_cudagraph_modes,
             )
         else:
             self._check_lockstep(
                 effective_caching_specs,
                 effective_batching_methods,
                 effective_scheduler_specs,
-                effective_cuda_graphs,
+                effective_cudagraph_modes,
             )
         return self
 
@@ -238,17 +248,19 @@ class SuiteSpec(_Strict):
         effective_caching_specs: list[CachingSpec],
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
-        effective_cuda_graphs: list[bool],
+        effective_cudagraph_modes: list[CudaGraphMode],
     ) -> None:
         if any(spec.max_running_requests is None for spec in effective_scheduler_specs):
             raise ValueError(
                 "scheduler suite 必须提供 max_running_requests"
                 "（在 system.scheduler_spec 或 sweep.system.scheduler_spec 中指定）"
             )
-        if any(effective_cuda_graphs) and any(
+        if any(m != "none" for m in effective_cudagraph_modes) and any(
             not isinstance(c, PagedCacheSpec) for c in effective_caching_specs
         ):
-            raise ValueError("cuda_graph 要求生效的 caching_spec 全部为 paged-kv-cache")
+            raise ValueError(
+                "cudagraph_mode 要求生效的 caching_spec 全部为 paged-kv-cache"
+            )
 
         budgeted_specs = [
             spec
@@ -291,7 +303,7 @@ class SuiteSpec(_Strict):
         effective_caching_specs: list[CachingSpec],
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
-        effective_cuda_graphs: list[bool],
+        effective_cudagraph_modes: list[CudaGraphMode],
     ) -> None:
         if any(s.max_running_requests is not None for s in effective_scheduler_specs):
             raise ValueError("lockstep suite 不支持 max_running_requests")
@@ -302,8 +314,8 @@ class SuiteSpec(_Strict):
                 )
         if any(isinstance(c, PagedCacheSpec) for c in effective_caching_specs):
             raise ValueError("lockstep suite 不支持 paged-kv-cache")
-        if any(effective_cuda_graphs):
-            raise ValueError("lockstep suite 不支持 cuda_graph")
+        if any(m != "none" for m in effective_cudagraph_modes):
+            raise ValueError("lockstep suite 不支持 cudagraph_mode")
         if BatchingMethod.CONTINUOUS in effective_batching_methods:
             raise ValueError("lockstep suite 不支持 continuous-batching")
         if self.execution.interleave:
@@ -320,8 +332,10 @@ class SuiteSpec(_Strict):
 def suite_json_schema() -> dict[str, Any]:
     """导出供 IDE 补全用的 JSON Schema（描述 YAML 文件形状，而非插值后的内部模型）。
 
-    与内部模型的差异：允许 `extends`；`workload` 含 ${var} 占位符，无法静态强类型化，因此只约束 id / vars / groups
-    的外形（单组字段的含义见 `$defs.GroupSpec`，仅作文档参考）；`required` 仅 name，因为其余字段可由 extends 继承。
+    与内部模型的差异：允许 `extends`；`workload` 含 ${var} 占位符，无法静态强类型化，因此
+    只约束 id / vars / groups
+    的外形（单组字段的含义见 `$defs.GroupSpec`，仅作文档参考）；`required` 仅 name，因为其
+    余字段可由 extends 继承。
     """
     schema = SuiteSpec.model_json_schema()
     schema["title"] = "mini-infra benchmark suite"

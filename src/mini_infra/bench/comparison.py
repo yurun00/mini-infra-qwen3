@@ -1,4 +1,5 @@
-"""Suite 级跨用例基准指标对比规约（Comparison）与相对统计计算（ComparisonResult）（纯 CPU，无 PyTorch 依赖）。"""
+"""Suite 级跨用例基准指标对比规约（Comparison）与相对统计计算（ComparisonResult）（纯
+CPU，无 PyTorch 依赖）。"""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from mini_infra.bench.cases import CaseDimension, CaseDimensionValue, CaseKey
 from mini_infra.core import parse_batching_policy_kind, parse_kv_cache_kind
 from mini_infra.engine import BatchingMethod
 from mini_infra.model.attention import parse_attention_backend_kind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 if TYPE_CHECKING:
     from mini_infra.bench.spec.suite.schema import ComparisonSpec
@@ -97,10 +99,10 @@ class Comparison:
                 baseline[dim] = raw
             elif dim is CaseDimension.ATTENTION_BACKEND:
                 baseline[dim] = parse_attention_backend_kind(str(raw))
-            elif dim is CaseDimension.CUDA_GRAPH:
-                if not isinstance(raw, bool):
-                    raise ValueError("baseline.cuda_graph 必须是布尔值")
-                baseline[dim] = raw
+            elif dim is CaseDimension.CUDAGRAPH_MODE:
+                if not isinstance(raw, str):
+                    raise ValueError("baseline.cudagraph_mode 必须是合法模式字符串")
+                baseline[dim] = CudaGraphMode.from_str(raw)
             else:
                 raise ValueError(f"baseline 不支持维度 {dim.value}")
         return cls(
@@ -135,7 +137,8 @@ class ComparisonResult:
 
     @property
     def _gain(self) -> float:
-        """(candidate - baseline) / baseline（针对越大越好的指标计算相对增益，如吞吐量）。"""
+        """(candidate - baseline) / baseline（针对越大越好的指标计算相对增益，如吞
+        吐量）。"""
         return (
             (self.candidate_value - self.baseline_value) / self.baseline_value
             if self.baseline_value > 0
@@ -144,7 +147,8 @@ class ComparisonResult:
 
     @property
     def _reduction(self) -> float:
-        """(baseline - candidate) / baseline（针对越小越好的指标计算相对削减比，如显存/Token）。"""
+        """(baseline - candidate) / baseline（针对越小越好的指标计算相对削减比，如显存
+        /Token）。"""
         return (
             (self.baseline_value - self.candidate_value) / self.baseline_value
             if self.baseline_value > 0
@@ -221,7 +225,8 @@ def compute_comparisons(
     case_results: Sequence[Any],
     comparison: Comparison,
 ) -> list[ComparisonResult]:
-    """根据 Comparison 将 case_results 分组，在每组中按 baseline 规则选出基线并计算指标对比。"""
+    """根据 Comparison 将 case_results 分组，在每组中按 baseline 规则选出基线并计算指标对
+    比。"""
     groups: dict[tuple[CaseDimensionValue, ...], list[Any]] = {}
     for r in case_results:
         g_key = r.key.project(comparison.group_by)

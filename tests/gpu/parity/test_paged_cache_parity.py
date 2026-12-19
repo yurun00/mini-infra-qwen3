@@ -2,7 +2,8 @@
 
 包含：
 1. 单 Prompt 逐步 Logits 绝对误差与 Greedy Token 一致性测试（CLI + 直接调用）；
-2. 调度器连续批处理环境下 Dense 与多 Block Size Paged KV Cache 输出一致性与入场轨迹测试（CLI + 直接调用）。
+2. 调度器连续批处理环境下 Dense 与多 Block Size Paged KV Cache 输出一致性与入场轨迹测试
+   （CLI + 直接调用）。
 
 需要 GPU 和已下载的权重；不满足时自动跳过。
 运行：pytest tests/gpu/parity/test_paged_cache_parity.py
@@ -130,7 +131,8 @@ def test_compare_paged_cache_scheduler_direct() -> None:
 def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     attention_backend: str,
 ) -> None:
-    """真实权重 CUDA float32：验证 PagedRunner.execute_model 在 eager/flash 下单步 P+D 混批与独立 Dense 等价。"""
+    """真实权重 CUDA float32：验证 PagedRunner.execute_model 在 eager/flash 下单步 P+D 混
+    批与独立 Dense 等价。"""
     from mini_infra.core import KVCacheManager
     from mini_infra.model.attention import AttentionBackendKind
     from mini_infra.verification.smoke import dense_eager_forward
@@ -169,8 +171,8 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
         assert warmup_blks_0 is not None and warmup_blks_2 is not None
         warmup_out = runner.execute_model(
             [
-                SeqInput(0, prompt_0, 0, should_sample=True),
-                SeqInput(2, prompt_2[:split_2], 0, should_sample=False),
+                SeqInput(0, prompt_0, 0, num_sampled_tokens=1),
+                SeqInput(2, prompt_2[:split_2], 0, num_sampled_tokens=0),
             ],
             new_blocks_by_batch_slot=[
                 (0, warmup_blks_0),
@@ -179,7 +181,8 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
         )
         tok_0 = warmup_out.next_tokens[0]
 
-        # 单步真混批：req 0 (Decode, q_len=1) + req 1 (中间 chunk, 不采样) + req 2 (尾 chunk, 采样)
+        # 单步真混批：req 0 (Decode, q_len=1) + req 1 (中间 chunk, 不采样) + req 2 (尾
+        # chunk, 采样)
         delta_0 = manager.allocate_slots(0, 1)
         delta_1 = manager.allocate_slots(1, split_1)
         delta_2 = manager.allocate_slots(2, len(prompt_2) - split_2)
@@ -187,13 +190,13 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
         step2_new_blocks = [(0, delta_0), (1, delta_1), (2, delta_2)]
         mixed_out = runner.execute_model(
             [
-                SeqInput(0, (tok_0,), len(prompt_0), should_sample=True),
-                SeqInput(1, prompt_1[:split_1], 0, should_sample=False),
+                SeqInput(0, (tok_0,), len(prompt_0), num_sampled_tokens=1),
+                SeqInput(1, prompt_1[:split_1], 0, num_sampled_tokens=0),
                 SeqInput(
                     2,
                     prompt_2[split_2:],
                     split_2,
-                    should_sample=True,
+                    num_sampled_tokens=1,
                 ),
             ],
             new_blocks_by_batch_slot=[

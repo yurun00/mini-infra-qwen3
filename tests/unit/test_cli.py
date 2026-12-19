@@ -83,7 +83,8 @@ def test_cli_verify_smoke(capsys):
 
 @pytest.mark.parametrize("spec", parity._COMMANDS, ids=lambda s: s.name)
 def test_cli_verify_parity_defaults_match_runner_signature(monkeypatch, spec):
-    """验证每个 verify parity 子命令默认参数与 execute_compare_* 签名真源 1:1 对齐透传。"""
+    """验证每个 verify parity 子命令默认参数与 execute_compare_* 签名真源 1:1 对齐
+    透传。"""
     captured_kwargs: dict[str, object] = {}
 
     @functools.wraps(spec.runner)
@@ -197,7 +198,8 @@ def test_cli_scheduler_suite_dry_run(capsys):
 
 
 def test_cli_scheduler_paged_suite_dry_run(capsys):
-    """测试 mini-infra bench sweep --engine scheduler 对 dense-vs-paged 套件的 --dry-run 执行。"""
+    """测试 mini-infra bench sweep --engine scheduler 对 dense-vs-paged 套件的 --dry-run
+    执行。"""
     ret = main(
         [
             "bench",
@@ -246,7 +248,8 @@ def test_cli_unknown_command():
 
 
 def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
-    """验证 bench sweep / scheduler case / release 的 cuda-graph CLI 参数解析与命令装配。"""
+    """验证 bench sweep / scheduler case / release 的 cuda-graph CLI 参数解析与命令
+    装配。"""
     from mini_infra.cli.commands.bench.release import _plan_release_steps
 
     ret = main(
@@ -279,11 +282,11 @@ def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
             "paged-kv-cache",
             "--attention-backend",
             "flash",
-            "--cuda-graph",
-            "enabled",
+            "--cudagraph-mode",
+            "full-decode",
         ]
     )
-    assert case_args.cuda_graph == "enabled"
+    assert case_args.cudagraph_mode == "full-decode"
 
     rel_args = parser.parse_args(
         [
@@ -299,16 +302,16 @@ def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
             "paged-kv-cache",
             "--attention-backend",
             "flash",
-            "--cuda-graph",
-            "enabled",
+            "--cudagraph-mode",
+            "full-decode",
             "--scales",
             "small",
             "--skip-regression",
         ]
     )
     steps = _plan_release_steps(rel_args)
-    assert "--cuda-graph" in steps[0].cmd
-    assert steps[0].cmd[steps[0].cmd.index("--cuda-graph") + 1] == "enabled"
+    assert "--cudagraph-mode" in steps[0].cmd
+    assert steps[0].cmd[steps[0].cmd.index("--cudagraph-mode") + 1] == "full-decode"
 
     bad_lockstep_args = parser.parse_args(
         [
@@ -320,9 +323,11 @@ def test_cli_cuda_graph_bench_dry_run_and_flags(capsys):
             "v0.12.0",
             "--release-feature",
             "cuda graph",
-            "--cuda-graph",
-            "enabled",
+            "--cudagraph-mode",
+            "full-decode",
         ]
     )
-    with pytest.raises(ValueError, match="lockstep 引擎不支持 --cuda-graph enabled"):
+    with pytest.raises(
+        ValueError, match="lockstep 引擎不支持 --cudagraph-mode full-decode"
+    ):
         _plan_release_steps(bad_lockstep_args)

@@ -1,30 +1,31 @@
-"""Benchmark 评测结果统一 Pydantic v2 Schema 与多态信封（Lockstep & Scheduler 共享，纯 CPU 零 PyTorch 依赖）。
+"""Benchmark 评测结果统一 Pydantic v2 Schema 与多态信封（Lockstep & Scheduler 共享，纯 CPU
+零 PyTorch 依赖）。
 
 核心架构设计：**三层结构 + 判别式联合（Discriminated Union）**
 
 ```
 pydantic.BaseModel
- └── _RecordModel                      # 基础能力基类：强类型属性访问 + 只读字典下标兼容 (rec["k"])
-      ├── 第一层：叶子统计与画像组件 (Leaf Value Records，与运行时领域 Dataclass 一一映射)
-      │    ├── DistributionStatsRecord     <-> bench.stats.DistributionStats
-      │    ├── MemoryProfileRecord         <-> engine.metrics.MemoryProfile
-      │    ├── PackingInfoRecord           <-> engine.metrics.BatchScheduleInfo[DistributionStats]
-      │    ├── EfficiencyMetricsRecord     <-> bench.efficiency.EfficiencyMetrics
-      │    ├── LockstepMetricsRecord       <-> engine.legacy.LockstepMetrics[DistributionStats]
-      │    └── ScheduleMetricsRecord       <-> engine.metrics.ScheduleMetrics[DistributionStats]
+ └── _RecordModel                 # 基类：强类型属性访问 + 只读下标兼容 (rec["k"])
+      ├── 第一层：叶子统计与画像组件 (与运行时领域 Dataclass 一一映射)
+      │    ├── DistributionStatsRecord  <-> bench.stats.DistributionStats
+      │    ├── MemoryProfileRecord      <-> engine.metrics.MemoryProfile
+      │    ├── PackingInfoRecord        <-> engine.metrics.BatchScheduleInfo[DistStats]
+      │    ├── EfficiencyMetricsRecord  <-> bench.efficiency.EfficiencyMetrics
+      │    ├── LockstepMetricsRecord    <-> engine.legacy.LockstepMetrics[DistStats]
+      │    └── ScheduleMetricsRecord    <-> engine.metrics.ScheduleMetrics[DistStats]
       │
       ├── 第二层：单用例记录层 (Case Level)
-      │    └── BaseCaseRecord              # 共享 ResolvedWorkloadSpec + 公共指标 + 叶子画像
-      │         ├── LockstepCaseRecord     <-> bench.lockstep.results.LockstepCaseResult
-      │         │                              (扩展 lockstep, op_latency_breakdown)
-      │         └── SchedulerCaseRecord    <-> bench.scheduler.results.SchedulerCaseResult
-      │                                        (扩展 workload_id, max_running_requests,
-      │                                         arrival_times_ms, schedule, paged_cache_config 等)
+      │    └── BaseCaseRecord           # 共享 ResolvedWorkloadSpec + 公共指标 + 叶子画像
+      │         ├── LockstepCaseRecord  <-> bench.lockstep.results.LockstepCaseResult
+      │         │                           (扩展 lockstep, op_latency_breakdown)
+      │         └── SchedulerCaseRecord <-> bench.scheduler.results.SchedulerCaseResult
+      │                                     (扩展 workload_id, max_running_requests,
+      │                                      arrival_times_ms, schedule 等)
       │
       └── 第三层：顶层文件信封层 (Envelope Level) + 判别式联合 (Discriminated Union)
-           └── BenchmarkEnvelopeBase       # 共享顶层元数据 (schema_version, tag, git, env, config, correctness, suite)
-                ├── LockstepBenchmarkRecord   # engine="lockstep",  cases: list[LockstepCaseRecord]
-                └── SchedulerBenchmarkRecord  # engine="scheduler", cases: list[SchedulerCaseRecord]
+           └── BenchmarkEnvelopeBase    # 顶层元数据 (schema_version, tag, git, env...)
+                ├── LockstepBenchmarkRecord   # engine="lockstep", cases: LockstepCase
+                └── SchedulerBenchmarkRecord  # engine="scheduler", cases: SchedulerCase
 ```
 
 通过 `AnyBenchmarkRecord`（`Field(discriminator="engine")`），
@@ -71,7 +72,8 @@ class DistributionStatsRecord(_RecordModel):
 
 
 class PagedCacheProfileRecord(_RecordModel):
-    """Paged KV Cache 专属 physical block pool 画像 Schema（对应 `engine.metrics.PagedCacheProfile.to_dict()`）。"""
+    """Paged KV Cache 专属 physical block pool 画像 Schema（对应
+    `engine.metrics.PagedCacheProfile.to_dict()`）。"""
 
     block_size: int = 0
     bytes_per_block: int = 0
@@ -109,7 +111,8 @@ class MemoryProfileRecord(_RecordModel):
 
 
 class PackingInfoRecord(_RecordModel):
-    """批处理打包（Padding 效率）与 slot_utilization Schema（对应 `BatchScheduleInfo[DistributionStats]`）。"""
+    """批处理打包（Padding 效率）与 slot_utilization Schema（对应
+    `BatchScheduleInfo[DistributionStats]`）。"""
 
     padding_efficiency: DistributionStatsRecord
     slot_utilization: DistributionStatsRecord
@@ -117,7 +120,8 @@ class PackingInfoRecord(_RecordModel):
 
 
 class EfficiencyMetricsRecord(_RecordModel):
-    """算力利用率 (MFU) 与显存带宽利用率 (MBU) Schema（对应 `bench.efficiency.EfficiencyMetrics`）。"""
+    """算力利用率 (MFU) 与显存带宽利用率 (MBU) Schema（对应
+    `bench.efficiency.EfficiencyMetrics`）。"""
 
     prefill_mfu: float | None = None
     decode_mfu: float | None = None
@@ -125,22 +129,26 @@ class EfficiencyMetricsRecord(_RecordModel):
 
 
 class LockstepMetricsRecord(_RecordModel):
-    """Lockstep 专属按步统计延迟 Schema（对应 `engine.legacy.LockstepMetrics[DistributionStats]`）。"""
+    """Lockstep 专属按步统计延迟 Schema（对应
+    `engine.legacy.LockstepMetrics[DistributionStats]`）。"""
 
     ttft_ms: DistributionStatsRecord
     tpot_ms: DistributionStatsRecord
-    # 单轮内 Decode 步分位数的跨轮分布：早于 lockstep 嵌套迁移的历史记录无此字段，缺省为 None（不伪造回填）
+    # 单轮内 Decode 步分位数的跨轮分布：早于 lockstep 嵌套迁移的历史记录无此字段，缺省为
+    # None（不伪造回填）
     p50_tpot_ms: DistributionStatsRecord | None = None
     p95_tpot_ms: DistributionStatsRecord | None = None
 
 
 class RequestAggregatedMetricsRecord(_RecordModel):
-    """请求级聚合指标 Schema（对应 `engine.metrics.RequestAggregatedMetrics[DistributionStats]`，全量与具名组共用）。"""
+    """请求级聚合指标 Schema（对应
+    `engine.metrics.RequestAggregatedMetrics[DistributionStats]`，全量与具名组共用）。"""
 
     request_count: int
     queue_ms_p50: DistributionStatsRecord
     queue_ms_p95: DistributionStatsRecord
-    # 剥离排队的请求级 Prefill 阶段延迟（first_token_ms - admitted_ms）：早于 prefix-caching 的历史记录无此字段，缺省为 None
+    # 剥离排队的请求级 Prefill 阶段延迟（first_token_ms - admitted_ms）：早于
+    # prefix-caching 的历史记录无此字段，缺省为 None
     prefill_ms_p50: DistributionStatsRecord | None = None
     prefill_ms_p95: DistributionStatsRecord | None = None
     ttft_ms_p50: DistributionStatsRecord
@@ -150,12 +158,14 @@ class RequestAggregatedMetricsRecord(_RecordModel):
     itl_ms_p50: DistributionStatsRecord
     itl_ms_p95: DistributionStatsRecord
     itl_ms_max: DistributionStatsRecord
-    # 扣除 prefix_cache_hit_tokens 后实际送入前向的 Prompt Token 数：早于 prefix-caching 评测套件的历史记录缺省为 None
+    # 扣除 prefix_cache_hit_tokens 后实际送入前向的 Prompt Token 数：早于 prefix-caching
+    # 评测套件的历史记录缺省为 None
     num_computed_prompt_tokens: DistributionStatsRecord | None = None
 
 
 class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
-    """Scheduler 专属队列与步进调度统计 Schema（对应 `engine.metrics.ScheduleMetrics[DistributionStats]`）。"""
+    """Scheduler 专属队列与步进调度统计 Schema（对应
+    `engine.metrics.ScheduleMetrics[DistributionStats]`）。"""
 
     max_running_requests: int
     makespan_ms: DistributionStatsRecord
@@ -166,20 +176,25 @@ class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
     # 迭代调度步数类指标：早于 token-budget 的历史记录无此字段，缺省为 None（不回填）
     num_prefill_steps: DistributionStatsRecord | None = None
     num_decode_steps: DistributionStatsRecord | None = None
-    # ragged-batch 引入的 P+D 混批步数：早于 ragged-batch 的历史记录无此字段，缺省为 None（不回填）
+    # ragged-batch 引入的 P+D 混批步数：早于 ragged-batch 的历史记录无此字段，缺省为 None
+    # （不回填）
     num_mixed_steps: DistributionStatsRecord | None = None
     max_consecutive_prefill_steps: DistributionStatsRecord | None = None
     num_oversize_prefill_steps: DistributionStatsRecord | None = None
-    # chunked-prefill 引入的 Prefill 步规模类指标：早于 chunked-prefill 的历史记录无此字段，缺省为 None（不回填）
+    # chunked-prefill 引入的 Prefill 步规模类指标：早于 chunked-prefill 的历史记录无此字
+    # 段，缺省为 None（不回填）
     num_prefill_chunks: DistributionStatsRecord | None = None
     max_prefill_step_tokens: DistributionStatsRecord | None = None
     max_prefill_step_ms: DistributionStatsRecord | None = None
-    # 纯 Decode 步平均单步耗时：早于 cuda-graph 的历史记录无此字段，缺省为 None（不回填）
+    # 纯 Decode / 混批 MIXED 步平均单步耗时：早于对应版本的历史记录无此字段，缺省为 None
     mean_decode_step_ms: DistributionStatsRecord | None = None
-    # Host 侧前向/采样提交耗时（不含同步等待 GPU 完成）：早于 host_submit_ms 拆分的历史记录缺省为 None（不回填）
+    mean_mixed_step_ms: DistributionStatsRecord | None = None
+    # Host 侧前向/采样提交耗时（不含同步等待 GPU 完成）：早于对应版本的历史记录缺省为 None
     host_submit_ms: DistributionStatsRecord | None = None
     mean_decode_host_submit_ms: DistributionStatsRecord | None = None
-    # recompute 抢占与重算 Token 数：早于 recompute-preemption 的历史记录无此字段，缺省为 None（不回填）
+    mean_mixed_host_submit_ms: DistributionStatsRecord | None = None
+    # recompute 抢占与重算 Token 数：早于 recompute-preemption 的历史记录无此字段，缺省为
+    # None（不回填）
     num_preemptions: DistributionStatsRecord | None = None
     num_recomputed_tokens: DistributionStatsRecord | None = None
 
@@ -220,7 +235,8 @@ class BaseCaseRecord(_RecordModel):
 
 
 class LockstepCaseRecord(BaseCaseRecord):
-    """Lockstep 单用例评测结果记录（对应 `bench.lockstep.results.LockstepCaseResult.to_record_dict()`）。"""
+    """Lockstep 单用例评测结果记录（对应
+    `bench.lockstep.results.LockstepCaseResult.to_record_dict()`）。"""
 
     lockstep: LockstepMetricsRecord
     op_latency_breakdown: dict[str, Any] | None = None
@@ -234,14 +250,29 @@ class PagedCacheConfigRecord(_RecordModel):
     prefix_caching: bool = False
 
 
-class CUDAGraphCaptureRecord(_RecordModel):
-    """CUDA Graph 录制阶段耗时与显存画像 Schema（对应 `engine.metrics.CUDAGraphCaptureProfile.to_dict()`）。"""
+class PiecewiseCaptureRecord(_RecordModel):
+    """Piecewise 分段 CUDA Graph 录制专属元数据 Schema（对应
+    `worker.cuda_graph.PiecewiseCaptureProfile.to_dict()`）。"""
 
+    captured_token_sizes: list[int] = Field(default_factory=list)
+    num_segments: int = 0
+    workspace_bytes: int = 0
+
+
+class CudaGraphCaptureRecord(_RecordModel):
+    """CUDA Graph 录制阶段耗时与显存画像 Schema（对应
+    `engine.metrics.CudaGraphCaptureProfile.to_dict()`）。"""
+
+    # 早于 piecewise-cudagraph 的历史记录无 cudagraph_mode / piecewise，缺省以兼容
+    cudagraph_mode: Literal["none", "full-decode", "piecewise", "full-and-piecewise"] = (
+        "full-decode"
+    )
     captured_batch_sizes: list[int] = Field(default_factory=list)
     capture_ms: float = 0.0
     capture_allocated_bytes: int = 0
     capture_reserved_bytes: int = 0
     static_buffer_bytes: int = 0
+    piecewise: PiecewiseCaptureRecord | None = None
 
 
 class CaseKeyRecord(_RecordModel):
@@ -257,12 +288,13 @@ class CaseKeyRecord(_RecordModel):
     batching_policy: str | None = None  # 缺省即默认 prefill-first
     token_budget: int | None = None
     attention_backend: str | None = None  # 缺省即默认 eager
-    cuda_graph: bool = False
+    cudagraph_mode: str | None = None  # 缺省即默认 none
     canonical_id: str | None = None
 
 
 class SchedulerCaseRecord(BaseCaseRecord):
-    """Scheduler 单用例评测结果记录（对应 `bench.scheduler.results.SchedulerCaseResult.to_record_dict()`）。"""
+    """Scheduler 单用例评测结果记录（对应
+    `bench.scheduler.results.SchedulerCaseResult.to_record_dict()`）。"""
 
     workload_id: str
     max_running_requests: int
@@ -271,7 +303,7 @@ class SchedulerCaseRecord(BaseCaseRecord):
     repeat_samples: list[dict[str, Any]] = Field(default_factory=list)
     sample_event_trace: list[dict[str, Any]] = Field(default_factory=list)
     paged_cache_config: PagedCacheConfigRecord | None = None
-    cudagraph_capture_profile: CUDAGraphCaptureRecord | None = None
+    cudagraph_capture_profile: CudaGraphCaptureRecord | None = None
     group_metrics: dict[str, RequestAggregatedMetricsRecord] | None = None
 
 
@@ -339,7 +371,7 @@ __all__ = [
     "AnyBenchmarkRecord",
     "BaseCaseRecord",
     "BenchmarkEnvelopeBase",
-    "CUDAGraphCaptureRecord",
+    "CudaGraphCaptureRecord",
     "CaseKeyRecord",
     "ComparisonResultRecord",
     "DistributionStatsRecord",
@@ -352,6 +384,7 @@ __all__ = [
     "PackingInfoRecord",
     "PagedCacheConfigRecord",
     "PagedCacheProfileRecord",
+    "PiecewiseCaptureRecord",
     "RequestAggregatedMetricsRecord",
     "SCHEMA_VERSION",
     "ScheduleMetricsRecord",

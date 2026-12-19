@@ -1,4 +1,5 @@
-"""CPU 单元测试：token-budget 与 chunked-prefill 输出、首 Token Logits 误差与调度轨迹比对。"""
+"""CPU 单元测试：token-budget 与 chunked-prefill 输出、首 Token Logits 误差与调度轨迹比
+对。"""
 
 import json
 from unittest.mock import patch
@@ -15,7 +16,8 @@ from mini_infra.verification.parity.compare_chunked_prefill import (
 
 
 def test_run_compare_chunked_prefill_on_cpu(diverse_model, tmp_path):
-    """在 CPU 上用 diverse_model 验证 token-budget 与 chunked-prefill 输出、首 Token Logits 误差与硬预算轨迹。"""
+    """在 CPU 上用 diverse_model 验证 token-budget 与 chunked-prefill 输出、首 Token
+    Logits 误差与硬预算轨迹。"""
     sequences = [
         [1, 2, 3, 4],
         [
@@ -67,7 +69,8 @@ def test_run_compare_chunked_prefill_on_cpu(diverse_model, tmp_path):
     }
     assert result["max_first_token_logit_error"] <= 1e-4
 
-    # token-budget（软预算）触发 oversize prefill；chunked-prefill（硬预算）无 oversize 且单步不超预算
+    # token-budget（软预算）触发 oversize prefill；chunked-prefill（硬预算）无 oversize 且
+    # 单步不超预算
     assert result["full_metrics"]["num_oversize_prefill_steps"] == 1
     assert result["chunked_metrics"]["num_oversize_prefill_steps"] == 0
     assert result["full_metrics"]["max_prefill_step_tokens"] == 14

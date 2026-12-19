@@ -5,7 +5,8 @@
 ================================================================================
 在大模型推理系统（如 Paged KV Cache）中，显存指标往往呈现“常驻池显存”、“增量活跃 KV Cache”
 与“单步前向激活值（Activation）”多重交织的现象。常见疑难问题包括：
-1. 为什么使用了 Paged KV Cache 消除碎片后，全局峰值显存（peak allocated memory）反而变高了？
+1. 为什么使用了 Paged KV Cache 消除碎片后，全局峰值显存（peak allocated memory）反而变高
+   了？
 2. Prefill 阶段与常驻 physical block pool 是否存在时空叠加？
 3. 请求退场后是否存在物理块泄漏或未释放的中间张量？
 
@@ -17,10 +18,14 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
 二、核心生命周期阶段点位（4 大关键节点）
 ================================================================================
 在 EngineCore（Paged 主干）与 legacy Dense 调度循环中，内置了以下细粒度阶段快照：
-1. `00_paged_before_pool_init`：模型加载完毕，尚未分配 physical block pool（基准模型权重显存）；
-2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定格点）；
-3. `01b_paged_cudagraph_captured`：启用 CUDA Graph 时，全部 cudagraph batch size 录制完成（观察 graph pool 显存增量）；
-4. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活值峰值，无跨层 K/V 副本）；
+1. `00_paged_before_pool_init`：模型加载完毕，尚未分配 physical block pool（基准模型权重显
+   存）；
+2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定
+   格点）；
+3. `01b_paged_cudagraph_captured`：启用 CUDA Graph 时，全部 cudagraph batch size 录制完成
+   （观察 graph pool 显存增量）；
+4. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活
+   值峰值，无跨层 K/V 副本）；
 5. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；
 6. `snapshot_full.pickle`：全生命周期连续时间线快照。
 
@@ -38,7 +43,8 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
         --repeats 1 \\
         --warmup 0
 
-运行后控制台将输出各阶段实时显存，并在指定目录下落盘一系列分阶段快照及 snapshot_full.pickle。
+运行后控制台将输出各阶段实时显存，并在指定目录下落盘一系列分阶段快照及
+snapshot_full.pickle。
 
 【方式 2：Python 脚本显式上下文管理器调用】
     from mini_infra.profiling import MemorySnapshotTracker
@@ -85,7 +91,8 @@ class MemorySnapshotTracker:
     ):
         env_dir = os.environ.get("MINI_INFRA_SNAPSHOT_DIR")
         target_dir = output_dir or env_dir
-        # TODO(tensor-parallel): 接入 TP 后引入 rank_idx，按 rank_{rank_idx} 隔离快照落盘目录与文件名。
+        # TODO(tensor-parallel): 接入 TP 后引入 rank_idx，按 rank_{rank_idx} 隔离快照落盘
+        # 目录与文件名。
         self.output_dir = Path(target_dir).expanduser().resolve() if target_dir else None
         self.device = device
         is_cuda_target = (
@@ -121,16 +128,20 @@ class MemorySnapshotTracker:
         """记录指定阶段的瞬时显存，并可选导出该阶段独立的内存快照 pickle。
 
         Args:
-            stage_name: 阶段语义标识（如 '01_paged_pool_allocated', '05_paged_decode_step'）。
+            stage_name: 阶段语义标识（如 '01_paged_pool_allocated',
+            '05_paged_decode_step'）。
             dump: 是否立即导出当前时间点的快照 pickle 文件。
             sampling_rate: 同一阶段重复调用时的采样率。
                 - 为 None 时，每次调用均执行记录。
-                - 为 float（0.0 < sampling_rate < 1.0）时，按比例（1 / sampling_rate）进行间隔采样。
-                - 为 int / float (>= 1.0) 时，表示每隔 N 次调用采样一次（如 10 表示每 10 次记录一次）。
+                - 为 float（0.0 < sampling_rate < 1.0）时，按比例（1 / sampling_rate）进行
+                  间隔采样。
+                - 为 int / float (>= 1.0) 时，表示每隔 N 次调用采样一次（如 10 表示每 10
+                  次记录一次）。
                 - <= 0 时不进行记录。
 
         Returns:
-            (allocated_mb, peak_mb): 当前已分配显存与历史峰值已分配显存（MiB）。未触发采样时返回 (0.0, 0.0)。
+            (allocated_mb, peak_mb): 当前已分配显存与历史峰值已分配显存（MiB）。未触发采样
+            时返回 (0.0, 0.0)。
         """
         if not self.enabled:
             return 0.0, 0.0

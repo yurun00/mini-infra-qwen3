@@ -39,12 +39,14 @@ class RMSNorm(nn.Module):
 class RotaryEmbedding(nn.Module):
     """旋转位置编码 (Rotary Position Embedding, RoPE)。
 
-    将词向量拆分为二维子空间并施加复数旋转，把绝对位置编码为 Query 与 Key 间的相对位置距离。
+    将词向量拆分为二维子空间并施加复数旋转，把绝对位置编码为 Query 与 Key 间的相对位置距
+    离。
     """
 
     def __init__(self, head_dim: int, rope_theta: float):
         super().__init__()
-        # 每两个维度共享一个旋转频率；inv_freq 不参与训练，注册为非持久化 buffer（保持 float32）。
+        # 每两个维度共享一个旋转频率；inv_freq 不参与训练，注册为非持久化 buffer（保持
+        # float32）。
         dimensions = torch.arange(0, head_dim, 2, dtype=torch.float32)
         inv_freq = 1.0 / (rope_theta ** (dimensions / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
@@ -52,15 +54,18 @@ class RotaryEmbedding(nn.Module):
     def forward(
         self, position_ids: torch.Tensor, output_dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """计算指定位置索引的余弦与正弦编码（内部以 float32 计算角度后转回 output_dtype）。
+        """计算指定位置索引的余弦与正弦编码（内部以 float32 计算角度后转回
+        output_dtype）。
 
-        position_ids: [...,], long, contiguous / expand 或切片视图（主干为 [num_tokens]，legacy 为 [B, Q]）
+        position_ids: [...,], long, contiguous / expand 或切片视图（主干为 [num_tokens]，
+        legacy 为 [B, Q]）
         output_dtype: 目标输出精度（model_dtype）
 
         Returns:
             (cosine, sine): 各 [..., head_dim], output_dtype, contiguous
         """
-        # unsqueeze(-1): [..., 1] * [head_dim // 2] -> [..., head_dim // 2], float32, contiguous
+        # unsqueeze(-1): [..., 1] * [head_dim // 2] -> [..., head_dim // 2], float32,
+        # contiguous
         freqs = position_ids.float().unsqueeze(-1) * self.inv_freq
         # cat: [..., head_dim], float32, contiguous
         embedding = torch.cat((freqs, freqs), dim=-1)
@@ -95,7 +100,8 @@ def apply_rotary_emb(
     Returns:
         (rotated_query, rotated_key): 形状分别同 query / key，model_dtype，contiguous
     """
-    # unsqueeze(1): [num_tokens, 1, head_dim]，沿 head 维广播，逐元素乘加落地为 contiguous 张量。
+    # unsqueeze(1): [num_tokens, 1, head_dim]，沿 head 维广播，逐元素乘加落地为 contiguous
+    # 张量。
     cosine = cosine.unsqueeze(1)
     sine = sine.unsqueeze(1)
     rotated_query = query * cosine + rotate_half(query) * sine

@@ -1,4 +1,5 @@
-"""DenseSlotCache 的单元测试（CPU，tiny 模型）：入场写 batch slot、左侧扩容、Decode 输入与释放。"""
+"""DenseSlotCache 的单元测试（CPU，tiny 模型）：入场写 batch slot、左侧扩容、Decode 输入与
+释放。"""
 
 import pytest
 import torch
@@ -35,7 +36,8 @@ def assert_slot_matches_single_request(
     batch_slot_idx: int,
     prompt: list[int],
 ) -> None:
-    """batch slot 中右对齐的有效历史必须与该请求单独 Prefill 的 Cache 完全一致，且左侧空位被 mask。"""
+    """batch slot 中右对齐的有效历史必须与该请求单独 Prefill 的 Cache 完全一致，且左侧空位
+    被 mask。"""
     reference = prefill(model, [prompt])
     length, total = len(prompt), dense_slot_cache.length
     assert (

@@ -34,7 +34,7 @@ flowchart TD
 Dense 与 Paged 因张量契约与更新语义不同，拆分为两条独立入口，且均采用同构的「`Raw*Metadata` → `*MetadataBuilder.build()` → backend 专属 `*Metadata`」模式（步级 metadata 与 KV 数据彻底分离）：
 
 - **Dense 基线（`DenseQwen3ForCausalLM.forward`）**：`LockstepRunner` / `SlotRunner` 组装 `RawDenseAttentionMetadata(attention_mask, past_len)`，在模型外经配对 builder 构建 `DenseEagerAttentionMetadata`（预计算 `attn_bias`）或 `DenseFlashAttentionMetadata`（透传掩码与 `past_len`），连同配对 `attn_backend` 与只读历史 `past_key_values: Sequence[PastKeyValue]`（`[B, H_kv, past_len, D]`）传入零拷贝权重包装器 `DenseQwen3ForCausalLM.forward` 返回 `(logits, present_key_values)`。
-- **现代主干（`Qwen3ForCausalLM.forward`）**：`PagedRunner` 单次 H2D 组装 `RawAttentionMetadata`，由配对 builder 构建 `EagerAttentionMetadata` 或 `FlashAttentionMetadata`，连同配对 `attn_backend` 与常驻物理块池 `kv_pools: Sequence[PagedKVPool]`（`[num_blocks, block_size, H_kv, D]`）传入 `Qwen3ForCausalLM.forward`；模型只读基类字段 `slot_mapping` 就地写池并直接返回 `logits`。新增 backend 只需新增「backend + metadata + builder」，Runner 与模型不动。
+- **现代主干（`Qwen3ForCausalLM`）**：`PagedRunner` 单次 H2D 组装 `RawAttentionMetadata`，由配对 builder 构建 `EagerAttentionMetadata` 或 `FlashAttentionMetadata`，连同配对 `attn_backend` 与常驻 physical block pool `kv_pools: Sequence[PagedKVPool]`（`[num_blocks, block_size, H_kv, D]`）透传进 `Qwen3ForCausalLM.forward`（包括 `slot_mapping` 就地写池在内全部元数据均由 `AttentionBackend.forward` 消费），骨干返回 `hidden_states` 后由 `compute_logits` 按 `logits_indices` 计算词表 `logits`。新增 backend 只需新增「backend + metadata + builder」，Runner 与模型不动。
 
 ```text
 RawDenseAttentionMetadata:

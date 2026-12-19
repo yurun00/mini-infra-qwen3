@@ -53,7 +53,7 @@ def test_parse_interleave_dimension():
     )
     assert CaseDimension.from_str("workload_id") == CaseDimension.WORKLOAD_ID
     assert CaseDimension.from_str("attention_backend") == CaseDimension.ATTENTION_BACKEND
-    assert CaseDimension.from_str("cuda_graph") == CaseDimension.CUDA_GRAPH
+    assert CaseDimension.from_str("cudagraph_mode") == CaseDimension.CUDAGRAPH_MODE
 
     with pytest.raises(ValueError, match="未知的 interleave 特征维度"):
         CaseDimension.from_str("batch_method")
@@ -112,7 +112,8 @@ def test_case_key_dimension_value():
 
 
 def test_case_key_batching_policy_dimensions():
-    """默认 prefill-first 不进入 canonical_id / to_dict / 缩写名；token-budget 展平为两个正交维度。"""
+    """默认 prefill-first 不进入 canonical_id / to_dict / 缩写名；token-budget 展平为两个
+    正交维度。"""
     default_case = make_dummy_case(BatchingMethod.CONTINUOUS, kv_cache=True)
     assert default_case.key.value(CaseDimension.BATCHING_POLICY) == "prefill-first"
     assert default_case.key.value(CaseDimension.TOKEN_BUDGET) is None
@@ -165,7 +166,8 @@ def test_interleave_batching_method_unselected_kv_cache():
         cases, warmup=1, repeats=3, interleave=(CaseDimension.BATCHING_METHOD,)
     )
 
-    # 总步数：每个 Group 有 2 cases * 1 warmup + 2 cases * 3 repeats = 8 步，共 2 Groups = 16 步
+    # 总步数：每个 Group 有 2 cases * 1 warmup + 2 cases * 3 repeats = 8 步，共 2 Groups =
+    # 16 步
     assert len(plan) == 16
 
     # 拆解验证 Group 0 阶段
@@ -341,7 +343,8 @@ def test_multi_workload_id_grouping_and_interleaving():
         interleave=(CaseDimension.CACHING_METHOD, CaseDimension.BLOCK_SIZE),
     )
 
-    # 每个 workload 对应 1 个 Group：2 cases * 1 warmup + 2 cases * 2 repeats = 6 步，共 2 Groups = 12 步
+    # 每个 workload 对应 1 个 Group：2 cases * 1 warmup + 2 cases * 2 repeats = 6 步，共 2
+    # Groups = 12 步
     assert len(plan) == 12
 
     g0_steps = [p for p in plan if p.group_id == 0]
@@ -400,7 +403,8 @@ def test_dense_vs_paged_suites_plan():
     assert all(p.group_id == 0 for p in plan)
     assert len(plan) == 8
 
-    # 2. dense-vs-paged-length-ratio: 4 workloads (length_ratio_128, 512, 2048, 3072), 8 cases, 4 groups
+    # 2. dense-vs-paged-length-ratio: 4 workloads (length_ratio_128, 512, 2048, 3072), 8
+    #    cases, 4 groups
     ratio_suite = get_benchmark_suite("scheduler", "dense-vs-paged-length-ratio")
     cases = ratio_suite.cases
     assert len(cases) == 8
@@ -413,7 +417,8 @@ def test_dense_vs_paged_suites_plan():
     assert "[length_ratio_128]" in formatted
     assert "[length_ratio_3072]" in formatted
 
-    # 3. dense-vs-paged-block-size: 1 workload (block_size_sweep), 5 cases (dense + 4 paged), 1 group
+    # 3. dense-vs-paged-block-size: 1 workload (block_size_sweep), 5 cases (dense + 4
+    #    paged), 1 group
     bs_suite = get_benchmark_suite("scheduler", "dense-vs-paged-block-size")
     cases = bs_suite.cases
     assert len(cases) == 5

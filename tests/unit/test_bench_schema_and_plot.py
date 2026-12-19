@@ -143,7 +143,8 @@ def _make_single_case_scheduler_dict(
 
 
 def test_existing_benchmark_json_files_validate():
-    """验证仓库内所有基准 JSON 文件均通过 Pydantic Schema 校验，且 history 满足单 Case 约束。"""
+    """验证仓库内所有基准 JSON 文件均通过 Pydantic Schema 校验，且 history 满足单 Case 约
+    束。"""
     lockstep_history_dir = Path("benchmarks/results/history/lockstep")
     lockstep_files = sorted(lockstep_history_dir.glob("*.json"))
     assert len(lockstep_files) >= 4
@@ -183,7 +184,8 @@ def test_existing_benchmark_json_files_validate():
 
 
 def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
-    """验证 resolve_plot_specs 在纯 Lockstep、纯 Scheduler 与跨越边界时的动态图表规格解析与字段对齐。"""
+    """验证 resolve_plot_specs 在纯 Lockstep、纯 Scheduler 与跨越边界时的动态图表规格解析
+    与字段对齐。"""
     lockstep_rec = load_benchmark_record(
         Path("benchmarks/results/history/lockstep/1c21386_v0.3.0.json"),
         require_single_case=True,
@@ -210,21 +212,24 @@ def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
     )
     assert isinstance(sched_rec_1, SchedulerBenchmarkRecord)
 
-    # 1. 纯 Lockstep：包含 SHARED_PLOT_SPECS（含 tpot_ms），且 extract_primary_case 返回强类型记录
+    # 1. 纯 Lockstep：包含 SHARED_PLOT_SPECS（含 tpot_ms），且 extract_primary_case 返回强
+    #    类型记录
     lockstep_specs = resolve_plot_specs([lockstep_rec])
     assert lockstep_specs == list(SHARED_PLOT_SPECS)
     assert any(s.metric_key == "tpot_ms" for s in lockstep_specs)
     assert isinstance(extract_primary_case(lockstep_rec), LockstepCaseRecord)
     assert isinstance(extract_primary_case(sched_rec_1), SchedulerCaseRecord)
 
-    # 2. 纯 Scheduler：包含 SHARED + SCHEDULER_ONLY (含对齐后的 tpot_ms，以及 itl_ms_p95 / makespan_ms 等)
+    # 2. 纯 Scheduler：包含 SHARED + SCHEDULER_ONLY (含对齐后的 tpot_ms，以及 itl_ms_p95 /
+    #    makespan_ms 等)
     sched_specs = resolve_plot_specs([sched_rec_1, sched_rec_2])
     assert sched_specs == [*SHARED_PLOT_SPECS, *SCHEDULER_ONLY_PLOT_SPECS]
     assert any(s.metric_key == "tpot_ms" for s in sched_specs)
     assert any(s.metric_key == "itl_ms_p95" for s in sched_specs)
     assert any(s.metric_key == "makespan_ms" for s in sched_specs)
 
-    # 3. 跨越 Lockstep <-> Scheduler 边界：保留 SHARED_PLOT_SPECS（ttft_ms <-> ttft_ms_p50，tpot_ms <-> itl_ms_p50）
+    # 3. 跨越 Lockstep <-> Scheduler 边界：保留 SHARED_PLOT_SPECS（ttft_ms <->
+    #    ttft_ms_p50，tpot_ms <-> itl_ms_p50）
     cross_specs = resolve_plot_specs([lockstep_rec, sched_rec_2])
     assert cross_specs == list(SHARED_PLOT_SPECS)
     assert any(s.metric_key == "tpot_ms" for s in cross_specs)
@@ -232,12 +237,14 @@ def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
 
     wide_df = records_to_wide_df([lockstep_rec, sched_rec_2])
     assert len(wide_df) == len(lockstep_rec.cases) + len(sched_rec_2.cases)
-    # 验证 Lockstep 的 ttft_ms 与 Scheduler 的 schedule.ttft_ms_p50 对齐在同一列 ttft_ms.median
+    # 验证 Lockstep 的 ttft_ms 与 Scheduler 的 schedule.ttft_ms_p50 对齐在同一列
+    # ttft_ms.median
     assert wide_df["ttft_ms.median"].notna().all()
     assert wide_df.loc[wide_df["engine"] == "scheduler", "ttft_ms.median"].iloc[
         0
     ] == pytest.approx(44.0)
-    # 验证 Lockstep 的 tpot_ms 与 Scheduler 的 schedule.itl_ms_p50 对齐在同一列 tpot_ms.median
+    # 验证 Lockstep 的 tpot_ms 与 Scheduler 的 schedule.itl_ms_p50 对齐在同一列
+    # tpot_ms.median
     assert wide_df["tpot_ms.median"].notna().all()
     assert wide_df.loc[wide_df["engine"] == "scheduler", "tpot_ms.median"].iloc[
         0
@@ -252,7 +259,8 @@ def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
 
 
 def test_plot_compare_and_history_end_to_end(tmp_path: Path):
-    """验证 compare 与 history 在单 Case 约束下可生成 Markdown 表格与 Seaborn PNG 图表（含跨边界场景）。"""
+    """验证 compare 与 history 在单 Case 约束下可生成 Markdown 表格与 Seaborn PNG 图表（含
+    跨边界场景）。"""
     sched_fixed_path = tmp_path / "sched_fixed.json"
     sched_cont_path = tmp_path / "sched_cont.json"
     sched_fixed_path.write_text(
@@ -328,7 +336,8 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     assert evo_png.exists()
     assert prof_png.exists()
 
-    # 4. 纯 Scheduler 历史剖析图（验证 memory.weights_mb 为空时自动回退 baseline_allocated_mb）
+    # 4. 纯 Scheduler 历史剖析图（验证 memory.weights_mb 为空时自动回退
+    #    baseline_allocated_mb）
     sched_records = load_results(Path("benchmarks/results/history/scheduler"))
     sched_prof_png = tmp_path / "scheduler_profiling.png"
     plot_profiling_and_optimization(sched_records, sched_records[-1], sched_prof_png)
@@ -338,7 +347,8 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
 def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
     tmp_path: Path,
 ):
-    """验证含 comparisons 与 workload_id 的 Scheduler 记录在 Pydantic 与 Pandas 宽表中的往返完整性。"""
+    """验证含 comparisons 与 workload_id 的 Scheduler 记录在 Pydantic 与 Pandas 宽表中的往
+    返完整性。"""
     data = _make_single_case_scheduler_dict(
         "v0.5.0-paged",
         "paged-kv-cache+continuous-batching",
@@ -365,7 +375,7 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
                 "block_size": 16,
                 "num_blocks": 100,
                 "attention_backend": "flash",
-                "cuda_graph": True,
+                "cudagraph_mode": "full-decode",
             },
             "metric_path": "schedule_metrics.makespan_ms",
             "metric_name": "makespan",
@@ -395,8 +405,8 @@ def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
     assert comp.metric_name == "makespan"
     assert comp.candidate_key.block_size == 16
     assert comp.candidate_key.attention_backend == "flash"
-    assert comp.candidate_key.cuda_graph is True
-    assert comp.baseline_key.cuda_graph is False
+    assert comp.candidate_key.cudagraph_mode == "full-decode"
+    assert comp.baseline_key.cudagraph_mode is None
 
     wide_df = records_to_wide_df([rec])
     assert "workload_id" in wide_df.columns
@@ -436,7 +446,8 @@ def test_gpu_info_includes_host_environment_fields(
 def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     tmp_path: Path,
 ):
-    """新旧 Scheduler 记录混合：旧记录缺失迭代调度步数类指标时，宽表 / Tidy / 对比 / 报告与绘图均不报错。"""
+    """新旧 Scheduler 记录混合：旧记录缺失迭代调度步数类指标时，宽表 / Tidy / 对比 / 报告
+    与绘图均不报错。"""
     legacy = _make_single_case_scheduler_dict(
         "v0.6.0", "paged-kv-cache+continuous-batching+mrr=4", 2100.0, 44.0
     )
@@ -458,8 +469,10 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
         ("max_prefill_step_tokens", 256.0),
         ("max_prefill_step_ms", 31.5),
         ("mean_decode_step_ms", 8.2),
+        ("mean_mixed_step_ms", 19.6),
         ("host_submit_ms", 19.4),
         ("mean_decode_host_submit_ms", 0.25),
+        ("mean_mixed_host_submit_ms", 1.8),
         ("num_preemptions", 2.0),
         ("num_recomputed_tokens", 96.0),
     ):
@@ -478,10 +491,14 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert rec_current.cases[0].schedule.max_prefill_step_ms is not None
     assert rec_legacy.cases[0].schedule.mean_decode_step_ms is None
     assert rec_current.cases[0].schedule.mean_decode_step_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_mixed_step_ms is None
+    assert rec_current.cases[0].schedule.mean_mixed_step_ms is not None
     assert rec_legacy.cases[0].schedule.host_submit_ms is None
     assert rec_current.cases[0].schedule.host_submit_ms is not None
     assert rec_legacy.cases[0].schedule.mean_decode_host_submit_ms is None
     assert rec_current.cases[0].schedule.mean_decode_host_submit_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_mixed_host_submit_ms is None
+    assert rec_current.cases[0].schedule.mean_mixed_host_submit_ms is not None
     assert rec_legacy.cases[0].schedule.num_preemptions is None
     assert rec_current.cases[0].schedule.num_preemptions is not None
     assert rec_legacy.cases[0].schedule.num_recomputed_tokens is None
@@ -492,6 +509,10 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert wide_df["host_submit_ms.median"].iloc[1] == pytest.approx(19.4)
     assert wide_df["mean_decode_host_submit_ms.median"].isna().iloc[0]
     assert wide_df["mean_decode_host_submit_ms.median"].iloc[1] == pytest.approx(0.25)
+    assert wide_df["mean_mixed_step_ms.median"].isna().iloc[0]
+    assert wide_df["mean_mixed_step_ms.median"].iloc[1] == pytest.approx(19.6)
+    assert wide_df["mean_mixed_host_submit_ms.median"].isna().iloc[0]
+    assert wide_df["mean_mixed_host_submit_ms.median"].iloc[1] == pytest.approx(1.8)
     assert wide_df["num_preemptions.median"].isna().iloc[0]
     assert wide_df["num_preemptions.median"].iloc[1] == pytest.approx(2.0)
     assert wide_df["num_recomputed_tokens.median"].isna().iloc[0]
@@ -572,12 +593,28 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     cudagraph_guidance = generate_optimization_guidance(cudagraph_dict)
     assert "Piecewise CUDA Graph" in cudagraph_guidance
 
+    for mode_suffix in ("piecewise", "full-and-piecewise"):
+        pw_dict = _make_single_case_scheduler_dict(
+            "v0.14.0",
+            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16"
+            f"+ragged-batch(token_budget=512)+flash-attention+cuda-graph({mode_suffix})",
+            750.0,
+            12.0,
+        )
+        pw_dict["release_feature"] = "piecewise cuda graph"
+        pw_dict["cases"][0]["schedule"]["itl_ms_max"] = {"median": 90.0, "mean": 90.0}
+        pw_guidance = generate_optimization_guidance(pw_dict)
+        assert "Piecewise CUDA Graph" not in pw_guidance
+        assert "异步调度流水线" in pw_guidance
+        assert "Speculative Decoding" in pw_guidance
+
 
 def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """验证演进图横轴仅显示简短版本号，并在空白面板渲染版本号与特性 Tag 对照表（含 >10 版本双列回退）。"""
+    """验证演进图横轴仅显示简短版本号，并在空白面板渲染版本号与特性 Tag 对照表（含 >10 版
+    本双列回退）。"""
     import matplotlib.pyplot as plt
     from matplotlib.table import Table
 

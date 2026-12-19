@@ -1,7 +1,9 @@
 """齐步自回归生成主循环（Lockstep Generation Loop）。
 
-不做请求队列调度（Scheduler），所有请求在 t=0 同时入场、打包进同一批次齐步执行（1 步 Prefill + N 步 Decode）。
-面向算子基准测试与数值等价性校验（支持 NoCacheConfig 全量重算对照、logits_capture 采集首步或逐步 Logits
+不做请求队列调度（Scheduler），所有请求在 t=0 同时入场、打包进同一批次齐步执行（1 步
+Prefill + N 步 Decode）。
+面向算子基准测试与数值等价性校验（支持 NoCacheConfig 全量重算对照、logits_capture 采集首步
+或逐步 Logits
 以及 CUDA Event 全异步计时）。
 作为协调层编排者，内部通过纯 CPU 状态机 LockstepState 驱动生命周期与完成判定，
 GPU 张量组装、物理 KV Cache 更新与采样由 Worker 层的 LockstepRunner 内部自治闭环。
@@ -37,7 +39,8 @@ from mini_infra.worker.legacy import LockstepRunner
 
 @dataclass
 class LockstepState:
-    """管理一次齐步（Lockstep）生成中所有 batch slot 的生命周期与完成判定（纯 CPU 列表状态机）。"""
+    """管理一次齐步（Lockstep）生成中所有 batch slot 的生命周期与完成判定（纯 CPU 列表状态
+    机）。"""
 
     batch_size: int
     padded_prompt_length: int
@@ -83,7 +86,8 @@ class LockstepState:
         eos_token_id: int | None,
         stop_on_eos: bool,
     ) -> bool:
-        """更新各 batch slot 输出 Token、预算/EOS 判定并返回是否所有 batch slot 均已完成（纯 CPU 列表操作）。"""
+        """更新各 batch slot 输出 Token、预算/EOS 判定并返回是否所有 batch slot 均已完成
+        （纯 CPU 列表操作）。"""
         num_active = sum(1 for a in self.is_active if a)
         self.active_counts_per_step.append(num_active)
 
@@ -107,7 +111,8 @@ class LockstepState:
         return not any(self.is_active)
 
     def _next_positions(self) -> list[int]:
-        """计算当前活跃 batch slot 在 Decode 阶段的 position_id（即已生成的总长度 - 1）。"""
+        """计算当前活跃 batch slot 在 Decode 阶段的 position_id（即已生成的总长度 -
+        1）。"""
         return [
             self.prompt_lengths[i] + self.generated_counts[i] - 1
             for i in range(self.batch_size)
@@ -148,9 +153,11 @@ def run_lockstep(
     logits_capture: LogitsCaptureMode = "none",
     profiler_config: ProfilerConfig | None = None,
 ) -> LockstepResult:
-    """执行齐步（Lockstep）自回归生成迭代循环（所有请求同时开始，含 step 0 Prefill 与后续 Decode 步）。
+    """执行齐步（Lockstep）自回归生成迭代循环（所有请求同时开始，含 step 0 Prefill 与后续
+    Decode 步）。
 
-    内部驱动纯 CPU LockstepState 状态机，委托 LockstepRunner 在 data plane 自治流转 GPU 输入与 KV Cache，
+    内部驱动纯 CPU LockstepState 状态机，委托 LockstepRunner 在 data plane 自治流转 GPU 输
+    入与 KV Cache，
     直接构建并返回 LockstepResult。
     """
     kv_cache_config = config.kv_cache_config

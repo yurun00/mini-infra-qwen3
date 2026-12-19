@@ -1,4 +1,5 @@
-"""命令行覆盖：`--set a.b.c=value`（value 按 YAML 解析）作用于 extends 合并后的原始声明。"""
+"""命令行覆盖：`--set a.b.c=value`（value 按 YAML 解析）作用于 extends 合并后的原始
+声明。"""
 
 import copy
 from collections.abc import Iterable, Mapping
@@ -8,7 +9,8 @@ import yaml
 
 
 def parse_set_args(raw: Iterable[str]) -> dict[str, Any]:
-    """把 ['execution.repeats=5', 'sweep.workload.n=[1,2]'] 解析为 {点分路径: YAML 值}。"""
+    """把 ['execution.repeats=5', 'sweep.workload.n=[1,2]'] 解析为 {点分路径: YAML
+    值}。"""
     overrides: dict[str, Any] = {}
     for item in raw:
         path, sep, text = item.partition("=")

@@ -1,6 +1,8 @@
-"""评测用例层（case）类型：用例身份键、对比规范与 Scheduler 最小单用例配置（纯 CPU，无 PyTorch 依赖）。
+"""评测用例层（case）类型：用例身份键、对比规范与 Scheduler 最小单用例配置（纯 CPU，无
+PyTorch 依赖）。
 
-YAML suite 声明（bench.spec）与 Scheduler 执行层共同依赖本模块，故置于 bench 包顶层以避免包级循环 import。
+YAML suite 声明（bench.spec）与 Scheduler 执行层共同依赖本模块，故置于 bench 包顶层以避免
+包级循环 import。
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from mini_infra.core import (
 )
 from mini_infra.engine.config import BatchingMethod, EngineConfig
 from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 DEFAULT_WARMUP = 3
 DEFAULT_REPEATS = 10
@@ -63,7 +66,7 @@ class CaseDimension(str, Enum):
     BATCHING_POLICY = "batching_policy"
     TOKEN_BUDGET = "token_budget"
     ATTENTION_BACKEND = "attention_backend"
-    CUDA_GRAPH = "cuda_graph"
+    CUDAGRAPH_MODE = "cudagraph_mode"
     # TODO: 后续引入正交调度维度时在此平铺扩展（严禁塞入 BATCHING_POLICY）：
     # QUEUE_POLICY = "queue_policy"        # "fcfs" | "priority" | "srtf"
     # PREEMPTION_MODE = "preemption_mode"  # "recompute" | "swap"
@@ -95,10 +98,13 @@ class CaseDimension(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class CaseKey:
-    """用例全局唯一身份键：聚合 workload_id、caching_method、batching_method、max_running_requests 等全展平维度。
+    """用例全局唯一身份键：聚合 workload_id、caching_method、batching_method、
+    max_running_requests 等全展平维度。
 
-    嵌套配置按 kind + 专属字段展平（caching_method + block_size / num_blocks / prefix_caching、batching_policy + token_budget）；
-    新增维度取默认值时不进入 canonical_id / to_dict / 缩写名，保证既有用例身份与历史记录不变。
+    嵌套配置按 kind + 专属字段展平（caching_method + block_size / num_blocks /
+    prefix_caching、batching_policy + token_budget）；
+    新增维度取默认值时不进入 canonical_id / to_dict / 缩写名，保证既有用例身份与历史记录不
+    变。
 
     符合现代推理评测规范：
     1. 不可变哈希（frozen=True）且纯标量正交存储
@@ -117,7 +123,7 @@ class CaseKey:
     batching_policy: BatchingPolicyKind = PrefillFirstConfig.kind
     token_budget: int | None = None
     attention_backend: AttentionBackendKind = "eager"
-    cuda_graph: bool = False
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -136,7 +142,7 @@ class CaseKey:
                 token_budget=self.token_budget,
             ),
             attention_backend=self.attention_backend,
-            is_cudagraph_enabled=self.cuda_graph,
+            cudagraph_mode=self.cudagraph_mode,
         )
 
     @property
@@ -146,6 +152,10 @@ class CaseKey:
     @property
     def _is_default_attention_backend(self) -> bool:
         return self.attention_backend == "eager"
+
+    @property
+    def _is_default_cudagraph_mode(self) -> bool:
+        return self.cudagraph_mode == "none"
 
     def value(self, dim: CaseDimension | str) -> CaseDimensionValue:
         """基于正交维度枚举的零分支反射提取。"""
@@ -158,7 +168,8 @@ class CaseKey:
         return tuple(self.value(d) for d in dims)
 
     def as_dimension_map(self) -> dict[CaseDimension, CaseDimensionValue]:
-        """导出完整的正交特征标签映射（类似于指标系统的 Label-Set）。专供测试使用（Test-only）。"""
+        """导出完整的正交特征标签映射（类似于指标系统的 Label-Set）。专供测试使用
+        （Test-only）。"""
         return {dim: self.value(dim) for dim in CaseDimension}
 
     @property
@@ -183,8 +194,8 @@ class CaseKey:
             parts.append(f"budget={self.token_budget}")
         if not self._is_default_attention_backend:
             parts.append(f"attn={self.attention_backend}")
-        if self.cuda_graph:
-            parts.append("cuda_graph=enabled")
+        if not self._is_default_cudagraph_mode:
+            parts.append(f"cudagraph_mode={self.cudagraph_mode}")
         return "/".join(parts)
 
     @property
@@ -193,15 +204,18 @@ class CaseKey:
 
     @property
     def abbreviated_workload_id(self) -> str:
-        """提取 workload_id 各词前 3 个字符缩写，保留 '_' 分隔符（如 long_short_stress -> lon_sho_str）。"""
+        """提取 workload_id 各词前 3 个字符缩写，保留 '_' 分隔符（如 long_short_stress ->
+        lon_sho_str）。"""
         parts = [p for p in self.workload_id.replace("-", "_").split("_") if p]
         return "_".join(p if p.isdigit() else p[:3] for p in parts)
 
     @property
     def abbreviated_engine_config(self) -> str:
-        """提取策略名各维度各词首字母缩写，保留 '+' 分隔符（如 dense-kv-cache+continuous-batching -> dkc+cb）。
+        """提取策略名各维度各词首字母缩写，保留 '+' 分隔符（如
+        dense-kv-cache+continuous-batching -> dkc+cb）。
 
-        非默认组批策略追加在末尾（如 paged-kv-cache+continuous-batching+token-budget -> pkc+cb+tb）；
+        非默认组批策略追加在末尾（如 paged-kv-cache+continuous-batching+token-budget ->
+        pkc+cb+tb）；
         开启 prefix caching 时紧随缓存类型（如 pkc+pc+cb+cp）。
         """
         cache_label = "no-cache" if self.caching_method == "none" else self.caching_method
@@ -214,8 +228,8 @@ class CaseKey:
             parts.append(self.batching_policy)
         if not self._is_default_attention_backend:
             parts.append(f"{self.attention_backend}-attention")
-        if self.cuda_graph:
-            parts.append("cuda-graph")
+        if not self._is_default_cudagraph_mode:
+            parts.append(f"cuda-graph-{self.cudagraph_mode}")
         return "+".join(
             "".join(w[0] for w in part.replace("_", "-").split("-") if w)
             for part in parts
@@ -225,7 +239,8 @@ class CaseKey:
     def abbreviated_display_name(self) -> str:
         """提取用例键的缩写显示名。
 
-        如 [vol] | dkc+cb | mrr=16、[lss] | pkc+cb | mrr=16 | blk-sz=16 或 [pre_bur] | pkc+cb+tb | mrr=8 | budget=512。
+        如 [vol] | dkc+cb | mrr=16、[lss] | pkc+cb | mrr=16 | blk-sz=16 或 [pre_bur] |
+        pkc+cb+tb | mrr=8 | budget=512。
         """
         parts = [
             f"[{self.abbreviated_workload_id}]",
@@ -264,8 +279,8 @@ class CaseKey:
             data["token_budget"] = self.token_budget
         if not self._is_default_attention_backend:
             data["attention_backend"] = self.attention_backend
-        if self.cuda_graph:
-            data["cuda_graph"] = True
+        if not self._is_default_cudagraph_mode:
+            data["cudagraph_mode"] = CudaGraphMode.from_str(self.cudagraph_mode).value
         return data
 
     @classmethod
@@ -296,7 +311,11 @@ class CaseKey:
                 if data.get("attention_backend") is not None
                 else "eager"
             ),
-            cuda_graph=bool(data.get("cuda_graph", False)),
+            cudagraph_mode=(
+                CudaGraphMode.from_str(str(data["cudagraph_mode"]))
+                if data.get("cudagraph_mode") is not None
+                else CudaGraphMode.NONE
+            ),
         )
 
 
@@ -376,7 +395,8 @@ class WorkloadProfile:
         _check_workload_groups(self.groups, self.num_total_requests)
 
     def to_payload(self, vocab_size: int) -> tuple[Request, ...]:
-        """把数值画像按需装配为具体合成 Token 序列的 Request 载荷元组（即用即弃，函数局部变量）。"""
+        """把数值画像按需装配为具体合成 Token 序列的 Request 载荷元组（即用即弃，函数局部
+        变量）。"""
         from mini_infra.bench.synthetic import make_sequences
 
         return tuple(
@@ -391,7 +411,8 @@ class WorkloadProfile:
     def from_requests(
         cls, workload_id: str, requests: Sequence[Request]
     ) -> WorkloadProfile:
-        """从已有的 Request 序列反向提取 WorkloadProfile 数值画像。专供测试使用（Test-only）。"""
+        """从已有的 Request 序列反向提取 WorkloadProfile 数值画像。专供测试使用
+        （Test-only）。"""
         return cls(
             workload_id=workload_id,
             num_total_requests=len(requests),
@@ -403,14 +424,15 @@ class WorkloadProfile:
 
 @dataclass(frozen=True)
 class BenchmarkCase:
-    """全仓统一的评测最小单用例执行实体：包含输入负载与系统执行维度（纯 CPU，解耦具体词表与 Tensor）。"""
+    """全仓统一的评测最小单用例执行实体：包含输入负载与系统执行维度（纯 CPU，解耦具体词表
+    与 Tensor）。"""
 
     profile: WorkloadProfile
     batching_method: BatchingMethod = BatchingMethod.NONE
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
-    is_cudagraph_enabled: bool = False
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     suite_name: str | None = None
     engine: Literal["scheduler", "lockstep"] = "scheduler"
 
@@ -434,7 +456,7 @@ class BenchmarkCase:
             batching_method=self.batching_method,
             scheduler_config=self.scheduler_config,
             attention_backend=self.attention_backend,
-            is_cudagraph_enabled=self.is_cudagraph_enabled,
+            cudagraph_mode=self.cudagraph_mode,
         )
 
     @property
@@ -461,7 +483,7 @@ class BenchmarkCase:
             batching_policy=policy.kind,
             token_budget=budget.token_budget if budget is not None else None,
             attention_backend=self.attention_backend,
-            cuda_graph=self.is_cudagraph_enabled,
+            cudagraph_mode=self.cudagraph_mode,
         )
 
     def format_summary(self) -> str:

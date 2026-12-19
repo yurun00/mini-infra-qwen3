@@ -1,14 +1,20 @@
-"""使用真实 Qwen3 权重比较关闭与开启 cuda-graph（整步 Decode CUDA Graph）的数值与行为等价性。
+"""使用真实 Qwen3 权重比较关闭与开启 cuda-graph（整步 Decode CUDA Graph）的数值与行为等价
+性。
 
 入口：mini-infra verify cuda-graph（真实权重默认针对生产路径 flash attention backend；
-eager attention backend 的图捕获兼容性由 tests/gpu/parity/test_cuda_graph_parity.py 覆盖）。
+eager attention backend 的图捕获兼容性由 tests/gpu/parity/test_cuda_graph_parity.py 覆
+盖）。
 
 包含两项正交检查：
-1. padded decode 逐步校验（PairwisePagedRunner）：同步驱动关闭 / 开启 cuda-graph 的两个 PagedRunner
-   （默认选 3 -> 4 padded decode），校验每步 Decode Token、逐步 Decode Logits、逐层 Decode 落盘 K/V、
+1. padded decode 逐步校验（PairwisePagedRunner）：同步驱动关闭 / 开启 cuda-graph 的两个
+   PagedRunner
+   （默认选 3 -> 4 padded decode），校验每步 Decode Token、逐步 Decode Logits、逐层 Decode
+   落盘 K/V、
    数值有限性及 physical block pool / 非活跃 batch slot 隔离；
-2. ragged-batch 动态调度校验（run_scheduler）：以错峰到达、退场复用与 MIXED <-> DECODE 交替运行
-   一次完整调度，验证 EngineCore 接线、多 cudagraph batch size 切换与端到端 Greedy Token 一致性。
+2. ragged-batch 动态调度校验（run_scheduler）：以错峰到达、退场复用与 MIXED <-> DECODE 交
+   替运行
+   一次完整调度，验证 EngineCore 接线、多 cudagraph batch size 切换与端到端 Greedy Token
+   一致性。
 """
 
 from collections.abc import Sequence
@@ -149,18 +155,21 @@ class SchedulerParityCase:
 def _select_padded_decode_batch_sizes(
     num_sequences: int, max_running_requests: int
 ) -> PaddedDecodePlan:
-    """为 Runner 级 padded decode 校验选取 PaddedDecodePlan(active_batch_size, padded_batch_size)。
+    """为 Runner 级 padded decode 校验选取 PaddedDecodePlan(active_batch_size,
+    padded_batch_size)。
 
     若活跃请求数恰好命中某个 cudagraph batch size（例如 max_running_requests=4 时取 4），
     重放不会补入伪序列，也就测不到伪序列与闲置 batch slot / null block 的隔离性。
     因此从可用并发上限 max_active 向下挑出最大的、不在 cudagraph batch size 中的数
-    （例如 (1, 2, 4) 下选 3 -> 补齐到 4）；仅当 1..max_active 全部都是 cudagraph batch size
+    （例如 (1, 2, 4) 下选 3 -> 补齐到 4）；仅当 1..max_active 全部都是 cudagraph batch
+    size
     （如 max_active <= 2）无法触发 padding 时，退回取 max_active。
     """
     cudagraph_batch_sizes = compute_cudagraph_batch_sizes(max_running_requests)
     cudagraph_size_set = set(cudagraph_batch_sizes)
     max_active = min(num_sequences, max_running_requests, cudagraph_batch_sizes[-1])
-    # 故意避开已录制的 cudagraph batch size，强制每步 Decode 触发 padded decode；找不到再兜底取 max_active。
+    # 故意避开已录制的 cudagraph batch size，强制每步 Decode 触发 padded decode；找不到再
+    # 兜底取 max_active。
     active_batch_size = next(
         (n for n in range(max_active, 0, -1) if n not in cudagraph_size_set),
         max_active,
@@ -185,7 +194,8 @@ def _compare_padded_decode_cudagraph_off_vs_on(
     max_running_requests: int = 4,
     attention_backend: AttentionBackendKind = "flash",
 ) -> DecodeParityCase:
-    """在 padded decode 场景下对照关闭与开启 cuda-graph 的逐步 Logits、落盘 K/V 与隔离性。"""
+    """在 padded decode 场景下对照关闭与开启 cuda-graph 的逐步 Logits、落盘 K/V 与
+    隔离性。"""
     active_sequences = [list(seq) for seq in sequences[: plan.active_batch_size]]
     final_lens = [len(seq) + num_decode_steps for seq in active_sequences]
     max_blocks_per_req = max(num_blocks_for_tokens(n, block_size) for n in final_lens)
@@ -243,7 +253,8 @@ def _compare_ragged_schedule_cudagraph_off_vs_on(
     token_budget: int,
     attention_backend: AttentionBackendKind = "flash",
 ) -> SchedulerParityCase:
-    """在 ragged-batch 动态调度下对照关闭与开启 cuda-graph（覆盖多 cudagraph batch size 切换与 MIXED <-> DECODE）。"""
+    """在 ragged-batch 动态调度下对照关闭与开启 cuda-graph（覆盖多 cudagraph batch size 切
+    换与 MIXED <-> DECODE）。"""
     policy = RaggedBatchConfig(token_budget)
     requests = make_requests(sequences, budgets, arrival_times_ms=arrivals)
     base_config = EngineConfig(
@@ -264,7 +275,7 @@ def _compare_ragged_schedule_cudagraph_off_vs_on(
         should_capture_first_token_logits=True,
     )
     cuda_graph = run_scheduler(
-        base_config.with_cudagraph(True),
+        base_config.with_cudagraph_mode("full-decode"),
         model,
         requests,
         eos_token_id=eos_token_id,

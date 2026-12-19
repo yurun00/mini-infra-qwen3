@@ -1,6 +1,7 @@
 """Qwen3 模型目录解析与 safetensors 权重加载。
 
-将文件 / 网络 I/O（Hugging Face Hub 下载、磁盘权重读取与设备搬运）与 qwen3.py 的纯张量计算图解耦。
+将文件 / 网络 I/O（Hugging Face Hub 下载、磁盘权重读取与设备搬运）与 qwen3.py 的纯张量计算
+图解耦。
 """
 
 from pathlib import Path

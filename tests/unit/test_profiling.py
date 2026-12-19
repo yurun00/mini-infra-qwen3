@@ -348,7 +348,8 @@ def test_bench_run_profiling_modes():
     assert res_extra.op_breakdown.total_ms > 0
     assert "op_latency_breakdown" in res_extra.to_record_dict()
 
-    # Mode 3: profiling_mode=ALL_REPEATS -> 每次 repeat 均 profile，直接从 runs 中提取 op_latency_breakdown
+    # Mode 3: profiling_mode=ALL_REPEATS -> 每次 repeat 均 profile，直接从 runs 中提取
+    # op_latency_breakdown
     res_full = run_case(
         model=model,
         device=device,
@@ -437,9 +438,11 @@ def test_merge_op_latency_breakdowns():
 
 
 def test_merge_op_latency_breakdowns_global_topk():
-    """验证：即使某个 kernel 在每个单次 run 的 top_kernels 里都不在（如排在局部第 3，局部 top=2），
+    """验证：即使某个 kernel 在每个单次 run 的 top_kernels 里都不在（如排在局部第 3，局部
+    top=2），
     但从全量 all_kernels 聚合后，其累计耗时可以成为全局第 1 名并入选最终 top_kernels。"""
-    # run 1: aten::mm (10ms), aten::silu (9ms), aten::add (8ms) -> top_kernels 只有 mm 和 silu
+    # run 1: aten::mm (10ms), aten::silu (9ms), aten::add (8ms) -> top_kernels 只有 mm 和
+    # silu
     b1 = OpLatencyBreakdown(
         total_ms=27.0,
         top_kernels=[
@@ -485,7 +488,8 @@ def test_merge_op_latency_breakdowns_global_topk():
         time_share_by_module={"mlp_block": 1.0},
     )
 
-    # run 2: aten::bmm (10ms), aten::mul (9ms), aten::add (8ms) -> top_kernels 只有 bmm 和 mul
+    # run 2: aten::bmm (10ms), aten::mul (9ms), aten::add (8ms) -> top_kernels 只有 bmm 和
+    # mul
     b2 = OpLatencyBreakdown(
         total_ms=27.0,
         top_kernels=[
@@ -536,7 +540,8 @@ def test_merge_op_latency_breakdowns_global_topk():
     assert merged is not None
     assert merged.total_ms == pytest.approx(54.0)
 
-    # aten::add 累计 8 + 8 = 16ms，超过 mm(10), bmm(10), silu(9), mul(9)，成为全局第 1 名！
+    # aten::add 累计 8 + 8 = 16ms，超过 mm(10), bmm(10), silu(9), mul(9)，成为全局第 1
+    # 名！
     top_names = [k.name for k in merged.top_kernels]
     assert top_names[0] == "aten::add"
     assert merged.top_kernels[0].cuda_ms == pytest.approx(16.0)
@@ -598,7 +603,8 @@ def test_memory_snapshot_tracker_sampling_rate(monkeypatch):
 
 
 def test_parse_launch_profile_extracts_runtime_driver_and_top_cpu_events():
-    """验证 parse_launch_profile 正确归类 CUDA Runtime/Driver API、过滤设备侧与 mi_scope 事件并汇总调用数。"""
+    """验证 parse_launch_profile 正确归类 CUDA Runtime/Driver API、过滤设备侧与 mi_scope
+    事件并汇总调用数。"""
     fake_averages = [
         SimpleNamespace(
             key="cudaLaunchKernel",
@@ -649,7 +655,8 @@ def test_parse_launch_profile_extracts_runtime_driver_and_top_cpu_events():
             self_device_time_total=0.0,
             device_type="DeviceType.CPU",
         ),
-        # 设备侧活动事件（即使名称含 cuda/memcpy 也不得混入 Host CUDA Runtime 列表或 Top CPU）
+        # 设备侧活动事件（即使名称含 cuda/memcpy 也不得混入 Host CUDA Runtime 列表或 Top
+        # CPU）
         SimpleNamespace(
             key="cuda_memcpy_device_kernel",
             count=4,
@@ -714,7 +721,8 @@ def test_parse_launch_profile_extracts_runtime_driver_and_top_cpu_events():
 
 
 def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
-    """验证 profile_scope 支持跳过 module scope hooks，并可通过 TorchProfiler.get_launch_profile() 采集事件。"""
+    """验证 profile_scope 支持跳过 module scope hooks，并可通过
+    TorchProfiler.get_launch_profile() 采集事件。"""
     model = build_tiny_model()
     x = torch.tensor([[1, 2, 3]])
     cpu = torch.device("cpu")
@@ -735,7 +743,8 @@ def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
         not e.key.startswith("mi_scope::") for e in profiler_no_model.prof.key_averages()
     )
 
-    # 2. 传入 model 但在 ProfilerConfig 中显式关闭 should_install_scope_hooks：不得注册 mi_scope::*
+    # 2. 传入 model 但在 ProfilerConfig 中显式关闭 should_install_scope_hooks：不得注册
+    #    mi_scope::*
     with profile_scope(
         model,
         device=cpu,
@@ -747,7 +756,8 @@ def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
         not e.key.startswith("mi_scope::") for e in profiler_no_hooks.prof.key_averages()
     )
 
-    # 3. 默认 should_install_scope_hooks=True：保留既有模块归因能力，同时 get_launch_profile 仍自动排除 mi_scope::*
+    # 3. 默认 should_install_scope_hooks=True：保留既有模块归因能力，同时
+    #    get_launch_profile 仍自动排除 mi_scope::*
     with profile_scope(model, device=cpu) as profiler_with_hooks:
         with torch.inference_mode():
             model.model.embed_tokens(x)
@@ -779,7 +789,8 @@ def test_null_profiler_and_create_profiler_factory():
 
 
 def test_torch_profiler_step_window_state_machine():
-    """验证 TorchProfiler 三态显式状态机（IDLE -> WAITING -> ACTIVE -> IDLE）与幂等保护。"""
+    """验证 TorchProfiler 三态显式状态机（IDLE -> WAITING -> ACTIVE -> IDLE）与幂等
+    保护。"""
     model = build_tiny_model()
     x = torch.tensor([[1, 2, 3]])
     profiler = create_profiler(
@@ -871,7 +882,8 @@ def test_install_scope_hooks_supports_custom_scope_mapping():
 
 
 def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
-    """验证 MemorySnapshotTracker 透传显式 device，以及 EngineCore 上下文退出确定性停止快照追踪。"""
+    """验证 MemorySnapshotTracker 透传显式 device，以及 EngineCore 上下文退出确定性停止快
+    照追踪。"""
     seen_devices: list[torch.device] = []
     target_device = torch.device("cuda:1")
     monkeypatch.setattr(torch.cuda, "synchronize", lambda d=None: seen_devices.append(d))
@@ -918,7 +930,8 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
 
 
 def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown():
-    """验证 EngineCore 按 delay_steps / max_steps 窗口剖析主循环，并在结束后自动停止与回填 op_breakdown。"""
+    """验证 EngineCore 按 delay_steps / max_steps 窗口剖析主循环，并在结束后自动停止与回填
+    op_breakdown。"""
     model = build_tiny_model()
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [4, 4])
 
@@ -936,7 +949,8 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         baseline = baseline_engine.run(requests, stop_on_eos=False)
     assert baseline.op_breakdown is None
 
-    # 2. delay_steps=1, max_steps=2：跳过步 0（Prefill），仅采集步 1、2（Decode），步 3 自动停止
+    # 2. delay_steps=1, max_steps=2：跳过步 0（Prefill），仅采集步 1、2（Decode），步 3 自
+    #    动停止
     active_trace: list[bool] = []
     with EngineCore(
         model=model,
@@ -979,7 +993,8 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
     ids=["paged", "dense"],
 )
 def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tmp_path):
-    """验证 generate() 在 Paged / Dense continuous-batching 路径均支持 profiler_config 与 Trace 落盘。"""
+    """验证 generate() 在 Paged / Dense continuous-batching 路径均支持 profiler_config 与
+    Trace 落盘。"""
     model = build_tiny_model()
     config = EngineConfig(
         kv_cache_config,

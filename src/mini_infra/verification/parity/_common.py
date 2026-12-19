@@ -145,7 +145,8 @@ def compare_logits(
     extra: str | None = None,
     verbose: bool = True,
 ) -> _LogitComparison:
-    """比较两组 last-token logits，打印单步结果并在分歧时打印 top-k 诊断，返回结构化比较记录。"""
+    """比较两组 last-token logits，打印单步结果并在分歧时打印 top-k 诊断，返回结构化比较记
+    录。"""
     max_error, mean_error = logits_abs_error(reference_logits, candidate_logits)
     reference_token = int(reference_logits.argmax(dim=-1).item())
     candidate_token = int(candidate_logits.argmax(dim=-1).item())
@@ -205,9 +206,11 @@ def run_stepwise_greedy_compare(
     """逐步贪心解码对齐框架：每步调用一次 step_fn 并比较两侧最后一位 logits。
 
     step_fn 的约定：
-    - 无入参；每次被调用需推进自身状态（闭包持有自回归历史，把新 token 拼到输入序列末尾）。
+    - 无入参；每次被调用需推进自身状态（闭包持有自回归历史，把新 token 拼到输入序列末
+      尾）。
     - 返回四元组 (reference_logits, candidate_logits, token_id, extra)：
-      * reference_logits / candidate_logits：两侧本步最后一位 logits，形状 [vocab]（或 [1, vocab]）。
+      * reference_logits / candidate_logits：两侧本步最后一位 logits，形状 [vocab]（或 [1,
+        vocab]）。
       * token_id：本步贪心选出的 token，追加到 generated_token_ids 并用于 EOS 判定；
         分歧时框架提前返回，此时两侧 token 必相等，故取驱动侧 argmax 即可。
       * extra：追加到单步打印行的可选诊断串，无则传 None。

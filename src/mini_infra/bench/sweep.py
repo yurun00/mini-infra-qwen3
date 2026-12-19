@@ -1,6 +1,8 @@
-"""Suite 批量运行（sweep）的汇总层：一次调用顺序执行多个 suite，并汇总每个 suite 的产物与对比（纯 CPU）。
+"""Suite 批量运行（sweep）的汇总层：一次调用顺序执行多个 suite，并汇总每个 suite 的产物与
+对比（纯 CPU）。
 
-执行本身由调用方注入的 `execute(suite)` 完成（它共享同一份已加载模型、正确性检查与环境信息），
+执行本身由调用方注入的 `execute(suite)` 完成（它共享同一份已加载模型、正确性检查与环境信
+息），
 这里只负责顺序驱动、计时与汇总输出，因而无需 GPU 即可单测。
 """
 
@@ -32,7 +34,8 @@ def run_sweep(
     execute: Callable[[SuiteT], SuiteRunSummary],
     on_start: Callable[[int, int, SuiteT], None] | None = None,
 ) -> list[SuiteRunSummary]:
-    """按给定顺序执行全部 suite；任一 suite 抛错即中止（不吞异常），已完成的结果已各自落盘。"""
+    """按给定顺序执行全部 suite；任一 suite 抛错即中止（不吞异常），已完成的结果已各自落
+    盘。"""
     summaries: list[SuiteRunSummary] = []
     for index, suite in enumerate(targets, 1):
         if on_start is not None:

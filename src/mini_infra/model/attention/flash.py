@@ -1,11 +1,16 @@
-"""Flash attention backend：消费扁平变长 Query 与 physical block pool 的 Triton Varlen / Split-KV Kernel（inference-only）。
+"""Flash attention backend：消费扁平变长 Query 与 physical block pool 的 Triton Varlen /
+Split-KV Kernel（inference-only）。
 
-直接按 query_start_loc + block_tables + context_lens 间接寻址 physical block pool，全程零 gather 拷贝，
-并按前导单 Token 序列数 num_decode_seqs 在算子内零拷贝分流（P+D 混批同时命中两条最优通路）：
-- Decode 前缀（0 .. num_decode_seqs - 1）：走 GQA 头折叠（同组 Query head 共享一次 KV 块读取）+ 自适应
+直接按 query_start_loc + block_tables + context_lens 间接寻址 physical block pool，全程零
+gather 拷贝，
+并按前导单 Token 序列数 num_decode_seqs 在算子内零拷贝分流（P+D 混批同时命中两条最优通
+路）：
+- Decode 前缀（0 .. num_decode_seqs - 1）：走 GQA 头折叠（同组 Query head 共享一次 KV 块读
+  取）+ 自适应
   Split-KV 二阶段 Log-Sum-Exp 归约，就地写入 output[:num_decode_seqs]；
 - Varlen 后缀（num_decode_seqs .. num_seqs - 1）：走 Paged Varlen FlashAttention Kernel，
-  直接消费 query_start_loc[num_decode_seqs:] 就地写入 output[num_decode_seqs:]（零偏移拷贝）。
+  直接消费 query_start_loc[num_decode_seqs:] 就地写入 output[num_decode_seqs:]（零偏移拷
+  贝）。
 """
 
 import math
@@ -26,6 +31,8 @@ from mini_infra.model.attention.backend import (
     AttentionMetadataBuilder,
     PagedKVPool,
     RawAttentionMetadata,
+    validate_attention_out,
+    write_kv_to_paged_pool,
 )
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -60,18 +67,17 @@ if triton is not None:
         stride_oh,
         block_size,
         softmax_scale_log2,
-        NUM_HEADS: tl.constexpr,
         NUM_KV_GROUPS: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         INPUT_PRECISION: tl.constexpr,
     ):
-        """Paged Varlen FlashAttention Kernel（覆盖 Full Prefill / Chunked Prefill / 混批）。"""
+        """Paged Varlen FlashAttention Kernel（Grid: (num_q_blocks, num_heads, num_seqs)；
+        覆盖 Full / Chunked Prefill / 混批）。"""
         query_block_idx = tl.program_id(0)
-        seq_head_idx = tl.program_id(1)
-        seq_idx = seq_head_idx // NUM_HEADS
-        head_idx = seq_head_idx % NUM_HEADS
+        head_idx = tl.program_id(1)
+        seq_idx = tl.program_id(2)
         # 原生 GQA：同组 Query head 共享同一个 KV head。
         kv_head_idx = head_idx // NUM_KV_GROUPS
 
@@ -83,7 +89,8 @@ if triton is not None:
             return
 
         context_len = tl.load(context_lens + seq_idx).to(tl.int32)
-        # 本步局部 Query 第 0 行在整条序列中的全局位置（Full Prefill 为 0，Chunked Prefill 为历史长度）。
+        # 本步局部 Query 第 0 行在整条序列中的全局位置（Full Prefill 为 0，Chunked Prefill
+        # 为历史长度）。
         causal_offset = context_len - q_len
 
         query_offsets = query_block_idx * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -91,7 +98,8 @@ if triton is not None:
         is_query_in_bounds = query_offsets < q_len
 
         query_token_indices = (q_start + query_offsets).to(tl.int64)
-        # query_tile: [BLOCK_M, HEAD_DIM], model_dtype；整个 Key 循环内常驻寄存器 / 共享内存。
+        # query_tile: [BLOCK_M, HEAD_DIM], model_dtype；整个 Key 循环内常驻寄存器 / 共享内
+        # 存。
         query_tile = tl.load(
             query
             + query_token_indices[:, None] * stride_qt
@@ -106,14 +114,16 @@ if triton is not None:
         accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
         block_table_base = block_tables + seq_idx * stride_bt_s
-        # 因果 Tile 跳过：本 Tile 末有效 Query 的可见上限为 causal_offset + min(q_len, (query_block_idx + 1) * BLOCK_M) - 1。
+        # 因果 Tile 跳过：本 Tile 末有效 Query 的可见上限为 causal_offset + min(q_len,
+        # (query_block_idx + 1) * BLOCK_M) - 1。
         key_end = causal_offset + tl.minimum(q_len, (query_block_idx + 1) * BLOCK_M)
 
         for key_start in range(0, key_end, BLOCK_N):
             key_offsets = key_start + tl.arange(0, BLOCK_N)
             is_key_in_bounds = key_offsets < key_end
 
-            # 逻辑位置 -> (logical_block_idx, block_offset) -> 查 block_tables 得 physical_block_id。
+            # 逻辑位置 -> (logical_block_idx, block_offset) -> 查 block_tables 得
+            # physical_block_id。
             logical_block_idx = key_offsets // block_size
             block_offset = (key_offsets % block_size).to(tl.int64)
             physical_block_id = tl.load(
@@ -128,7 +138,8 @@ if triton is not None:
                 + block_offset * stride_kv_o
                 + kv_head_idx * stride_kv_h
             )
-            # key_tile 以转置形态加载：[HEAD_DIM, BLOCK_N]，供 tl.dot(query_tile, key_tile) 直接得到 Score Tile。
+            # key_tile 以转置形态加载：[HEAD_DIM, BLOCK_N]，供 tl.dot(query_tile,
+            # key_tile) 直接得到 Score Tile。
             key_tile = tl.load(
                 key_pool + kv_slot_offsets[None, :] + dim_offsets[:, None],
                 mask=is_key_in_bounds[None, :],
@@ -210,9 +221,11 @@ if triton is not None:
         """Paged Decode GQA 头折叠 Kernel（Grid: (num_seqs, num_kv_heads, num_splits)）。
 
         每个 program 将共享 kv_head_idx 的 NUM_KV_GROUPS 个 Query head 折叠进 BLOCK_M，
-        按 block_tables 从 physical block pool 流式读取负责的 KV 区间并执行 Online Softmax（不修改 KV pool）：
+        按 block_tables 从 physical block pool 流式读取负责的 KV 区间并执行 Online Softmax
+        （不修改 KV pool）：
         - IS_SPLIT_KV=False：就地写最终结果到 output[seq_idx, head_indices, :]；
-        - IS_SPLIT_KV=True：有效分段就地写 float32 分段输出与 base-2 LSE 到 partial_out / partial_lse，
+        - IS_SPLIT_KV=True：有效分段就地写 float32 分段输出与 base-2 LSE 到 partial_out /
+          partial_lse，
           供 _paged_flash_decode_reduce_kernel 合并（超界分段直接早退不写入）。
         """
         seq_idx = tl.program_id(0)
@@ -230,7 +243,8 @@ if triton is not None:
             kv_start = 0
             kv_end = context_len
 
-        # 将同属 kv_head_idx 的 NUM_KV_GROUPS 个 Query head 折叠进 M 维（BLOCK_M >= 16 对齐 tl.dot）。
+        # 将同属 kv_head_idx 的 NUM_KV_GROUPS 个 Query head 折叠进 M 维（BLOCK_M >= 16 对
+        # 齐 tl.dot）。
         group_offsets = tl.arange(0, BLOCK_M)
         dim_offsets = tl.arange(0, HEAD_DIM)
         is_head_in_bounds = group_offsets < NUM_KV_GROUPS
@@ -298,7 +312,8 @@ if triton is not None:
 
         normalized = accumulator / row_sum[:, None]
         if IS_SPLIT_KV:
-            # 记录以 2 为底的 Log-Sum-Exp（与 exp2 配套），供二阶段 reduce 按权重合并各分段。
+            # 记录以 2 为底的 Log-Sum-Exp（与 exp2 配套），供二阶段 reduce 按权重合并各分
+            # 段。
             lse = row_max + tl.log2(row_sum)
             tl.store(
                 partial_lse
@@ -384,6 +399,7 @@ def _validate_inputs(
     context_lens: torch.Tensor,
     max_query_len: int,
     num_decode_seqs: int,
+    out: torch.Tensor | None = None,
 ) -> None:
     """Paged 算子 API 边界校验（纯 Python 元数据检查，零 Host-Device 同步）。"""
     _require_triton()
@@ -426,14 +442,32 @@ def _validate_inputs(
         )
     if num_tokens < num_seqs or (num_decode_seqs == num_seqs and num_tokens != num_seqs):
         raise ValueError("query Token 总数与 num_decode_seqs / num_seqs 不匹配")
+    if out is not None:
+        expected_out_shape = (num_tokens, num_heads, head_dim)
+        if tuple(out.shape) != expected_out_shape:
+            raise ValueError(
+                "out 应为 %s，实际为 %s" % (expected_out_shape, tuple(out.shape))
+            )
+        if out.device != query.device:
+            raise ValueError(
+                "out 设备（%s）必须与 query（%s）一致" % (out.device, query.device)
+            )
+        if out.dtype != query.dtype:
+            raise ValueError(
+                "out dtype（%s）必须与 query（%s）一致" % (out.dtype, query.dtype)
+            )
+        if not out.is_contiguous():
+            raise ValueError("out 必须内存连续（contiguous）")
 
 
 def _select_varlen_block_sizes(
     max_query_len: int, dtype: torch.dtype
 ) -> tuple[int, int, int, int]:
-    """按单请求最大 Query 长度与 dtype 选取 Varlen Kernel 的 (BLOCK_M, BLOCK_N, num_warps, num_stages)。
+    """按单请求最大 Query 长度与 dtype 选取 Varlen Kernel 的 (BLOCK_M, BLOCK_N, num_warps,
+    num_stages)。
 
-    max_query_len <= 16 时用 tl.dot 允许的最小 BLOCK_M=16；float32 Tile 字节数翻倍，缩小 Tile 以控制共享内存。
+    max_query_len <= 16 时用 tl.dot 允许的最小 BLOCK_M=16；float32 Tile 字节数翻倍，缩小
+    Tile 以控制共享内存。
     """
     if max_query_len <= 16:
         return (16, 64, 4, 2) if dtype != torch.float32 else (16, 32, 4, 2)
@@ -452,18 +486,27 @@ def paged_flash_attention_forward(
     max_query_len: int,
     num_decode_seqs: int,
     softmax_scale: float | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """直接基于 physical block pool 执行 Paged FlashAttention（按 num_decode_seqs 分流 Decode 与 Varlen）。
+    """直接基于 physical block pool 执行 Paged FlashAttention（按 num_decode_seqs 分流
+    Decode 与 Varlen）。
 
-    query:           [num_tokens, num_heads, head_dim],                 model_dtype, contiguous
-    key_pool:        [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype, contiguous
-    value_pool:      [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype, contiguous
+    query:           [num_tokens, num_heads, head_dim],                 model_dtype,
+                     contiguous
+    key_pool:        [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype,
+                     contiguous
+    value_pool:      [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype,
+                     contiguous
     query_start_loc: [num_seqs + 1],                                    long, contiguous
     block_tables:    [num_seqs, max_blocks],                            long, contiguous
     context_lens:    [num_seqs],                                        long, contiguous
     max_query_len:   单请求最大 Query 长度
     num_decode_seqs: 前导单 Token（Decode）序列数（0 <= num_decode_seqs <= num_seqs）；
-                     前缀走 GQA 头折叠 + Split-KV Decode 通路，后缀走 Varlen FlashAttention 通路
+                     前缀走 GQA 头折叠 + Split-KV Decode 通路，后缀走 Varlen
+                     FlashAttention 通路
+    out:             可选预分配输出缓冲 [num_tokens, num_heads, head_dim]，同 device /
+                     dtype、contiguous；提供时由 Kernel 原地直写并返回 out 本身。
 
     Returns:
         output: [num_tokens, num_heads, head_dim], model_dtype, contiguous
@@ -477,6 +520,7 @@ def paged_flash_attention_forward(
         context_lens,
         max_query_len,
         num_decode_seqs,
+        out=out,
     )
     assert triton is not None
     num_tokens, num_heads, head_dim = query.shape
@@ -489,11 +533,16 @@ def paged_flash_attention_forward(
     scale_log2 = (head_dim**-0.5 if softmax_scale is None else softmax_scale) * math.log2(
         math.e
     )
-    # float32 禁用 TF32，保证 float32 Parity 的 IEEE 精度；16 位输入走 Tensor Core 原生精度。
+    # float32 禁用 TF32，保证 float32 Parity 的 IEEE 精度；16 位输入走 Tensor Core 原生精
+    # 度。
     input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
 
-    output = torch.empty(
-        (num_tokens, num_heads, head_dim), dtype=query.dtype, device=query.device
+    output = (
+        out
+        if out is not None
+        else torch.empty(
+            (num_tokens, num_heads, head_dim), dtype=query.dtype, device=query.device
+        )
     )
 
     if num_decode_seqs > 0:
@@ -507,7 +556,8 @@ def paged_flash_attention_forward(
         block_n = 32 if query.dtype == torch.float32 else 64
         max_context_capacity = max_blocks * block_size
         base_ctas = num_decode_seqs * num_kv_heads
-        # 小并发长上下文 Decode 下沿 KV 维切分并行归约以打满 GPU SM；大并发或短序列保持单 pass 零归约开销。
+        # 小并发长上下文 Decode 下沿 KV 维切分并行归约以打满 GPU SM；大并发或短序列保持单
+        # pass 零归约开销。
         if base_ctas < 64 and max_context_capacity >= 256:
             target_splits = min(8, max_context_capacity // 256)
             split_kv_len = (
@@ -591,7 +641,8 @@ def paged_flash_attention_forward(
             )
 
     if num_prefill_seqs > 0:
-        # query_start_loc[num_decode_seqs:] 已存相对整段 query / output 的全局偏移，直接零拷贝切片传入，
+        # query_start_loc[num_decode_seqs:] 已存相对整段 query / output 的全局偏移，直接零
+        # 拷贝切片传入，
         # Kernel 自动读写 query[num_decode_seqs:] 与 output[num_decode_seqs:]。
         prefill_query_start_loc = query_start_loc[num_decode_seqs:]
         prefill_block_tables = block_tables[num_decode_seqs:]
@@ -599,7 +650,7 @@ def paged_flash_attention_forward(
         block_m, block_n, num_warps, num_stages = _select_varlen_block_sizes(
             max_query_len, query.dtype
         )
-        grid = (triton.cdiv(max_query_len, block_m), num_prefill_seqs * num_heads)
+        grid = (triton.cdiv(max_query_len, block_m), num_heads, num_prefill_seqs)
         _paged_flash_varlen_kernel[grid](
             query,
             key_pool,
@@ -618,7 +669,6 @@ def paged_flash_attention_forward(
             output.stride(1),
             block_size,
             scale_log2,
-            NUM_HEADS=num_heads,
             NUM_KV_GROUPS=num_kv_groups,
             HEAD_DIM=head_dim,
             BLOCK_M=block_m,
@@ -632,7 +682,8 @@ def paged_flash_attention_forward(
 
 @dataclass(frozen=True)
 class FlashAttentionMetadata(AttentionMetadata):
-    """FlashAttentionBackend 单次前向跨层共享的专属 metadata（直接持有扁平分页寻址元数据）。"""
+    """FlashAttentionBackend 单次前向跨层共享的专属 metadata（直接持有扁平分页寻址元数
+    据）。"""
 
     query_start_loc: torch.Tensor
     max_query_len: int
@@ -656,7 +707,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
 
 class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
-    """Triton FlashAttention backend：消费扁平变长 Query 并直接按 block_tables 寻址 physical block pool。"""
+    """Triton FlashAttention backend：消费扁平变长 Query 并直接按 block_tables 寻址
+    physical block pool。"""
 
     kind = "flash"
 
@@ -670,14 +722,29 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
     def forward(
         self,
         query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         kv_pool: PagedKVPool,
         attn_metadata: FlashAttentionMetadata,
         scaling: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """query: [num_tokens, num_heads, head_dim]；kv_pool: (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]。
+        """按 slot_mapping 就地写池并执行 Triton Paged Varlen / Split-KV FlashAttention。
 
-        Returns: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        query:       [num_tokens, num_heads, head_dim],    model_dtype, contiguous
+        key / value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+        kv_pool:     (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads,
+                     head_dim]，
+                     model_dtype, contiguous（本方法内就地写入本步新 K/V）
+        out:         可选预分配输出缓冲 [num_tokens, num_heads * head_dim]，同 device /
+                     dtype、contiguous；提供时零拷贝 view 为 3D 供 Kernel 原地直写并
+                     返回 out。
+        Returns:     [num_tokens, num_heads * head_dim],   model_dtype, contiguous
         """
+        if out is not None:
+            validate_attention_out(out, query)
+        write_kv_to_paged_pool(key, value, kv_pool, attn_metadata.slot_mapping)
         num_tokens = query.shape[0]
         key_pool, value_pool = kv_pool
         output = paged_flash_attention_forward(
@@ -690,8 +757,14 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
             attn_metadata.max_query_len,
             attn_metadata.num_decode_seqs,
             softmax_scale=scaling,
+            # view_as: [num_tokens, num_heads * head_dim] -> [num_tokens, num_heads,
+            # head_dim], contiguous（零拷贝）
+            out=out.view_as(query) if out is not None else None,
         )
-        # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为 [num_tokens, num_heads * head_dim]，零拷贝。
+        if out is not None:
+            return out
+        # output 底层已是 contiguous 的 [num_tokens, num_heads, head_dim]，view 为
+        # [num_tokens, num_heads * head_dim]，零拷贝。
         return output.view(num_tokens, -1)
 
 

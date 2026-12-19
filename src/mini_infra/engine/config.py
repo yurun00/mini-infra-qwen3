@@ -15,27 +15,30 @@ from mini_infra.core.types import (
     SchedulerConfig,
 )
 from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 
 @dataclass(frozen=True)
 class EngineConfig:
-    """引擎集中式运行配置：聚合 KV Cache 配置、批处理策略、调度器配置、attention backend 与 CUDA Graph 开关。
+    """引擎集中式运行配置：聚合 KV Cache 配置、批处理策略、调度器配置、attention backend
+    与 CUDA Graph 模式。
 
-    - kv_cache_config: 互斥的 KV Cache 配置（NoCacheConfig / DenseCacheConfig / PagedCacheConfig）。
+    - kv_cache_config: 互斥的 KV Cache 配置（NoCacheConfig / DenseCacheConfig /
+      PagedCacheConfig）。
     - batching_method: 互斥的宏观批处理策略（BatchingMethod.NONE / FIXED / CONTINUOUS）。
     - scheduler_config: 迭代级调度器配置（承载 max_running_requests 与 batching_policy；
       TODO 后续可扩展聚合 queue_policy 与 preemption_mode）。
     - attention_backend: attention 核心计算后端（eager / flash）；
       与 KV Cache、批处理、调度维度正交，由 worker 层 Runner 解析为 attn_backend 实例。
-    - is_cudagraph_enabled: 是否启用整步 Decode CUDA Graph（引擎初始化时按 cudagraph batch size 录制，
-      运行期 uniform decode 步补齐重放，Prefill / MIXED 步保持 eager；仅支持 paged-kv-cache 且需 CUDA）。
+    - cudagraph_mode: CUDA Graph 录制与重放模式（none / full-decode / piecewise /
+      full-and-piecewise）；非 none 仅支持 paged-kv-cache 且需 CUDA。
     """
 
     kv_cache_config: KVCacheConfig = NoCacheConfig()
     batching_method: BatchingMethod = BatchingMethod.NONE
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
-    is_cudagraph_enabled: bool = False
+    cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
     def with_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> "EngineConfig":
         """返回指定 kv_cache_config 修改后的新 EngineConfig 实例。"""
@@ -73,9 +76,9 @@ class EngineConfig:
         """返回指定 attention_backend 修改后的新 EngineConfig 实例。"""
         return replace(self, attention_backend=attention_backend)
 
-    def with_cudagraph(self, is_enabled: bool = True) -> "EngineConfig":
-        """返回指定 is_cudagraph_enabled 修改后的新 EngineConfig 实例。"""
-        return replace(self, is_cudagraph_enabled=is_enabled)
+    def with_cudagraph_mode(self, cudagraph_mode: CudaGraphMode) -> "EngineConfig":
+        """返回指定 cudagraph_mode 修改后的新 EngineConfig 实例。"""
+        return replace(self, cudagraph_mode=cudagraph_mode)
 
     @property
     def has_kv_cache(self) -> bool:
@@ -99,8 +102,8 @@ class EngineConfig:
         if self.attention_backend != "eager":
             parts.append(f"{self.attention_backend}-attention")
         # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
-        if self.is_cudagraph_enabled:
-            parts.append("cuda-graph")
+        if self.cudagraph_mode != CudaGraphMode.NONE:
+            parts.append(f"cuda-graph({self.cudagraph_mode})")
         return "+".join(parts)
 
 
@@ -108,10 +111,13 @@ def _validate_scheduler_config(
     scheduler_config: SchedulerConfig,
     batching_method: BatchingMethod,
 ) -> None:
-    """校验 SchedulerConfig 与批处理策略的组合；max_running_requests 为 None（未推导）时跳过预算下限校验。
+    """校验 SchedulerConfig 与批处理策略的组合；max_running_requests 为 None（未推导）时跳
+    过预算下限校验。
 
-    token-budget / chunked-prefill 仅对 continuous-batching 有意义（fixed 的 wave barrier 与 none 串行都不存在
-    跨步入场决策）；且 token_budget 不得小于并发上限，否则一次完整 Decode 即超预算，chunked-prefill
+    token-budget / chunked-prefill 仅对 continuous-batching 有意义（fixed 的 wave barrier
+    与 none 串行都不存在
+    跨步入场决策）；且 token_budget 不得小于并发上限，否则一次完整 Decode 即超预算，
+    chunked-prefill
     下还会使部分在途请求无法推进 1 个 Token。
     """
     policy = scheduler_config.batching_policy
@@ -129,7 +135,8 @@ def _validate_scheduler_config(
 
 
 def validate_engine_config(config: EngineConfig) -> None:
-    """校验 EngineConfig 的 (kv_cache_config, batching_method, scheduler_config) 是否落在合法组合内，非法即抛错。
+    """校验 EngineConfig 的 (kv_cache_config, batching_method, scheduler_config) 是否落在
+    合法组合内，非法即抛错。
 
     只编码与具体驱动无关的硬约束；run_scheduler / run_lockstep 再各自校验自身边界。
     """
@@ -151,7 +158,7 @@ def validate_engine_config(config: EngineConfig) -> None:
         raise ValueError(
             f"{policy_kind} 组批策略仅支持 paged-kv-cache（chunk 的历史 K/V 取自 physical block pool）"
         )
-    if config.is_cudagraph_enabled and not isinstance(
+    if config.cudagraph_mode != CudaGraphMode.NONE and not isinstance(
         config.kv_cache_config, PagedCacheConfig
     ):
         raise ValueError(

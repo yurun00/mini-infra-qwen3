@@ -1,14 +1,24 @@
-"""GPU data plane 执行与物理显存池域（Worker）：主干承载 PagedRunner、持久化 InputBatch、physical block pool、Decode CUDA Graph 与设备端采样。"""
+"""GPU data plane 执行与物理显存池域（Worker）：主干承载 PagedRunner、持久化 InputBatch、
+physical block pool、CUDA Graph（Full Decode / Piecewise）与设备端采样。"""
 
 from mini_infra.worker.base_runner import BaseModelRunner
 from mini_infra.worker.cuda_graph import (
-    CUDAGraphCaptureProfile,
-    CUDAGraphWrapper,
+    CudaGraphCaptureProfile,
+    CudaGraphWrapper,
+    PiecewiseCaptureProfile,
+    PiecewiseCudaGraphWrapper,
+    cudagraph_capture_stream,
+)
+from mini_infra.worker.cudagraph_dispatcher import (
+    CudaGraphDispatcher,
+    CudaGraphMode,
     compute_cudagraph_batch_sizes,
 )
 from mini_infra.worker.input_batch import (
+    FullCaptureInputs,
     InputBatch,
     ModelInputs,
+    PiecewiseCaptureInputs,
     SeqInput,
 )
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
@@ -20,15 +30,22 @@ from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
     "BaseModelRunner",
-    "CUDAGraphCaptureProfile",
-    "CUDAGraphWrapper",
+    "CudaGraphCaptureProfile",
+    "CudaGraphDispatcher",
+    "CudaGraphMode",
+    "CudaGraphWrapper",
+    "FullCaptureInputs",
     "InputBatch",
+    "ModelInputs",
     "PagedBlockCache",
     "PagedBlockPoolSpec",
     "PagedRunner",
-    "SeqInput",
-    "ModelInputs",
     "PagedStepOutput",
-    "greedy_sample",
+    "PiecewiseCaptureInputs",
+    "PiecewiseCaptureProfile",
+    "PiecewiseCudaGraphWrapper",
+    "SeqInput",
     "compute_cudagraph_batch_sizes",
+    "cudagraph_capture_stream",
+    "greedy_sample",
 ]

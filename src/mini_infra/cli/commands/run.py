@@ -43,8 +43,10 @@ from mini_infra.model import (
     resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
+from mini_infra.worker import CudaGraphMode
 
-# 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可选的对比维度。
+# 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可
+# 选的对比维度。
 # 新增 EngineConfig 字段时只需在此登记并在 build_engine_config 中消费，对比能力自动获得。
 _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
     "--caching-method": {
@@ -95,11 +97,12 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "help": "Attention 核心计算后端：eager 显式物化 Score / Probability（baseline），"
         "flash 为 Triton 手写 FlashAttention 前向 Kernel（需 CUDA；默认: %(default)s）",
     },
-    "--cuda-graph": {
-        "default": "disabled",
-        "choices": ["disabled", "enabled"],
-        "help": "整步 Decode CUDA Graph：录制并重放 uniform decode 步前向以消除发射开销，"
-        "仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
+    "--cudagraph-mode": {
+        "default": CudaGraphMode.NONE.value,
+        "choices": [m.value for m in CudaGraphMode],
+        "help": "CUDA Graph 录制与重放模式：full-decode 仅整图捕获纯单 Token 步，"
+        "piecewise 分段捕获全部步非 Attention 骨干，full-and-piecewise 两者结合；"
+        "非 none 仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
     },
 }
 
@@ -183,12 +186,13 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
             token_budget=args.token_budget,
         ),
         attention_backend=parse_attention_backend_kind(args.attention_backend),
-        is_cudagraph_enabled=args.cuda_graph == "enabled",
+        cudagraph_mode=CudaGraphMode.from_str(args.cudagraph_mode),
     )
 
 
 def _parse_engine_arg_value(flag: str, raw: str) -> Any:
-    """按参数登记的 type / choices 解析对比取值；默认值为 None 的参数接受 none 表示不设置。"""
+    """按参数登记的 type / choices 解析对比取值；默认值为 None 的参数接受 none 表示不设
+    置。"""
     kwargs = _ENGINE_CONFIG_ARGS[flag]
     if raw == "none" and kwargs["default"] is None:
         return None
@@ -204,9 +208,11 @@ def _parse_engine_arg_value(flag: str, raw: str) -> Any:
 def resolve_compare_feature(
     args: argparse.Namespace,
 ) -> tuple[tuple[EngineConfig, EngineConfig], str]:
-    """解析 --compare-feature ARG VALUE1 VALUE2：ARG 分别取两个值、其余参数不变，合成两个 EngineConfig。
+    """解析 --compare-feature ARG VALUE1 VALUE2：ARG 分别取两个值、其余参数不变，合成两个
+    EngineConfig。
 
-    返回 ((config1, config2), 对比描述)。若两个取值在当前其余参数下合成出相同配置（如 dense-kv-cache 下
+    返回 ((config1, config2), 对比描述)。若两个取值在当前其余参数下合成出相同配置（如
+    dense-kv-cache 下
     对比 kv-block-size），说明该参数不生效，直接报错而非输出无意义的对照。
     """
     arg_name, raw1, raw2 = args.compare_feature
@@ -232,7 +238,8 @@ def resolve_compare_feature(
 
 
 def resolve_budgets(max_new_tokens: Sequence[int], num_prompts: int) -> int | list[int]:
-    """将 --max-new-tokens 归一化：1 个值广播为 int，与 prompts 等长则逐请求预算，否则报错。"""
+    """将 --max-new-tokens 归一化：1 个值广播为 int，与 prompts 等长则逐请求预算，否则报
+    错。"""
     budgets = list(max_new_tokens)
     if any(b < 1 for b in budgets):
         raise ValueError("--max-new-tokens 必须大于 0")
@@ -253,7 +260,8 @@ def shrink_budgets(budgets: int | list[int], limit: int) -> int | list[int]:
 
 
 def uses_scheduler(configs: Sequence[EngineConfig]) -> bool:
-    """只要任一配置使用 continuous batching 或 paged-kv-cache，所有结果都统一由 run_scheduler 产出（指标可比）。"""
+    """只要任一配置使用 continuous batching 或 paged-kv-cache，所有结果都统一由
+    run_scheduler 产出（指标可比）。"""
     return any(
         c.batching_method is BatchingMethod.CONTINUOUS
         or isinstance(c.kv_cache_config, PagedCacheConfig)
@@ -270,7 +278,8 @@ def run_config(
     options: GenerationOptions,
     via_scheduler: bool,
 ) -> GenerationResult:
-    """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用 generate。"""
+    """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用
+    generate。"""
     if via_scheduler:
         if isinstance(config.kv_cache_config, NoCacheConfig):
             raise ValueError(
@@ -325,6 +334,11 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
         print(
             "平均 Decode 单步耗时: %.2f ms（Host 提交: %.3f ms）"
             % (sm.mean_decode_step_ms, sm.mean_decode_host_submit_ms)
+        )
+    if sm.num_mixed_steps > 0:
+        print(
+            "平均 Mixed 单步耗时: %.2f ms（Host 提交: %.3f ms）"
+            % (sm.mean_mixed_step_ms, sm.mean_mixed_host_submit_ms)
         )
     if sm.num_preemptions > 0:
         print(
@@ -413,17 +427,23 @@ def print_result(
     ):
         cg = result.cudagraph_capture_profile
         mib = 1024**2
-        print(
-            "CUDA Graph 录制: batch_sizes=%s, capture_ms=%.2f ms, "
-            "allocated_delta=%.2f MiB, reserved_delta=%.2f MiB, static_buffer=%.2f MiB"
-            % (
-                list(cg.captured_batch_sizes),
-                cg.capture_ms,
-                cg.capture_allocated_bytes / mib,
-                cg.capture_reserved_bytes / mib,
-                cg.static_buffer_bytes / mib,
-            )
+        parts = [f"mode={cg.cudagraph_mode}"]
+        if cg.captured_batch_sizes:
+            parts.append(f"batch_sizes={list(cg.captured_batch_sizes)}")
+        if cg.piecewise is not None:
+            pw = cg.piecewise
+            parts.append(f"token_sizes={list(pw.captured_token_sizes)}")
+            parts.append(f"segments={pw.num_segments}")
+            parts.append(f"workspace={pw.workspace_bytes / mib:.2f} MiB")
+        parts.extend(
+            [
+                f"capture_ms={cg.capture_ms:.2f} ms",
+                f"allocated_delta={cg.capture_allocated_bytes / mib:.2f} MiB",
+                f"reserved_delta={cg.capture_reserved_bytes / mib:.2f} MiB",
+                f"static_buffer={cg.static_buffer_bytes / mib:.2f} MiB",
+            ]
         )
+        print("CUDA Graph 录制: " + ", ".join(parts))
     if isinstance(result, LockstepResult):
         decode_times = result.trace.step_latencies_ms[1:]
         if decode_times:
@@ -601,6 +621,44 @@ def _handle_run(args: argparse.Namespace) -> int:
                         print(
                             "CUDA Graph 录制摊销步数（估算）: %.2f Decode 步" % break_even
                         )
+            baseline_mixed_ms = baseline.schedule_metrics.mean_mixed_step_ms
+            optimized_mixed_ms = optimized.schedule_metrics.mean_mixed_step_ms
+            if (
+                baseline.schedule_metrics.num_mixed_steps > 0
+                and optimized.schedule_metrics.num_mixed_steps > 0
+                and optimized_mixed_ms > 0
+            ):
+                print(
+                    "平均 Mixed 单步耗时: %.2f ms -> %.2f ms (%.2fx)"
+                    % (
+                        baseline_mixed_ms,
+                        optimized_mixed_ms,
+                        baseline_mixed_ms / optimized_mixed_ms,
+                    )
+                )
+                baseline_mixed_host_ms = (
+                    baseline.schedule_metrics.mean_mixed_host_submit_ms
+                )
+                optimized_mixed_host_ms = (
+                    optimized.schedule_metrics.mean_mixed_host_submit_ms
+                )
+                mixed_host_reduction = compute_host_submit_reduction(
+                    baseline_mixed_host_ms, optimized_mixed_host_ms
+                )
+                if mixed_host_reduction is not None:
+                    delta_label = (
+                        f"下降 {mixed_host_reduction * 100.0:.1f}%"
+                        if mixed_host_reduction >= 0.0
+                        else f"增加 {-mixed_host_reduction * 100.0:.1f}%"
+                    )
+                    print(
+                        "平均 Mixed Host 提交耗时: %.3f ms -> %.3f ms (%s)"
+                        % (
+                            baseline_mixed_host_ms,
+                            optimized_mixed_host_ms,
+                            delta_label,
+                        )
+                    )
         if baseline.metrics.e2e_wall_ms > 0 and optimized.metrics.e2e_wall_ms > 0:
             print(
                 "端到端 Wall-clock 耗时: %.2f ms -> %.2f ms"

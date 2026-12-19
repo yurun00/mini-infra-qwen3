@@ -1,4 +1,5 @@
-"""bench sweep：--set 覆盖、批量运行汇总、CPU 上跨 suite 共享环境的执行，以及随机分布 / release 声明校验（纯 CPU）。"""
+"""bench sweep：--set 覆盖、批量运行汇总、CPU 上跨 suite 共享环境的执行，以及随机分布 /
+release 声明校验（纯 CPU）。"""
 
 import json
 from pathlib import Path
@@ -129,7 +130,8 @@ def test_override_sweep_on_builtin_suite():
     ]
 
 
-# --------------------------------------------------------------------------- run_sweep / 汇总
+# --------------------------------------------------------------------------- run_sweep /
+# 汇总
 
 
 def test_run_sweep_runs_in_order_and_formats_summary(tmp_path):
@@ -183,7 +185,8 @@ def test_run_sweep_stops_on_first_error(tmp_path):
     assert seen == ["aa"]
 
 
-# --------------------------------------------------------------------------- CLI（dry-run）
+# --------------------------------------------------------------------------- CLI
+# （dry-run）
 
 
 def test_sweep_cli_dry_run_multiple_suites_and_overrides(capsys):
@@ -327,7 +330,8 @@ def test_sweep_cli_rejects_duplicate_suite_names(tmp_path):
         )
 
 
-# --------------------------------------------------------------------------- CPU 上共享环境执行
+# --------------------------------------------------------------------------- CPU 上共享环
+# 境执行
 
 
 def _args(**kw):
@@ -459,7 +463,8 @@ def test_sweep_cli_single_suite_with_output_writes_to_exact_file(tmp_path, monke
     assert record.suite is not None and record.suite["name"] == "single-suite"
 
 
-# --------------------------------------------------------------------------- 随机分布与 release 声明校验
+# --------------------------------------------------------------------------- 随机分布与
+# release 声明校验
 
 
 def test_suite_with_seeded_distributions_is_deterministic(tmp_path):

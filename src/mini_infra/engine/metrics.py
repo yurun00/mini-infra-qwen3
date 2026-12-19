@@ -17,7 +17,10 @@ from mini_infra.core.types import (
 )
 from mini_infra.profiling import OpLatencyBreakdown
 from mini_infra.utils import percentile
-from mini_infra.worker.cuda_graph import CUDAGraphCaptureProfile
+from mini_infra.worker.cuda_graph import (
+    CudaGraphCaptureProfile,
+    PiecewiseCaptureProfile,
+)
 
 _MetricT = TypeVar("_MetricT")
 
@@ -47,8 +50,10 @@ class GenerationTrace:
 class PagedCacheProfile:
     """Paged KV Cache 专属 physical block pool 画像（含 prefix caching 统计）。
 
-    prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次数；
-    prefix_cache_prompt_tokens / prefix_cache_hit_tokens：参与 prefix cache 匹配的 Prompt Token 总数与命中 Token 数
+    prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次
+    数；
+    prefix_cache_prompt_tokens / prefix_cache_hit_tokens：参与 prefix cache 匹配的 Prompt
+    Token 总数与命中 Token 数
     （未启用 prefix caching 时恒为 0）。
     """
 
@@ -89,7 +94,8 @@ class PagedCacheProfile:
 
 @dataclass(frozen=True)
 class KVCacheProfile:
-    """KV Cache 画像：活跃/池容量、扩容搬移、带宽访问，及 Paged 专属 physical block pool 明细。"""
+    """KV Cache 画像：活跃/池容量、扩容搬移、带宽访问，及 Paged 专属 physical block pool
+    明细。"""
 
     peak_live_kv_cache_mb: float = 0.0
     peak_kv_cache_pool_mb: float = 0.0
@@ -165,7 +171,8 @@ def build_memory_profile(
 def summarize_repeated_paged_cache_profiles(
     paged: Sequence[PagedCacheProfile],
 ) -> PagedCacheProfile | None:
-    """汇总同一 Case 多轮重复运行的 Paged physical block pool 画像：固定配置保持一致，峰值取 max，计数取 sum。"""
+    """汇总同一 Case 多轮重复运行的 Paged physical block pool 画像：固定配置保持一致，峰值
+    取 max，计数取 sum。"""
     if not paged:
         return None
     first = paged[0]
@@ -215,32 +222,47 @@ def summarize_repeated_kv_cache_profiles(
 
 
 def summarize_repeated_cudagraph_capture_profiles(
-    profiles: Sequence[CUDAGraphCaptureProfile],
-) -> CUDAGraphCaptureProfile | None:
-    """汇总同一 Case 多轮重复运行的 CUDA Graph 录制画像：固定配置保持一致，耗时取均值，显存增量取 max。"""
+    profiles: Sequence[CudaGraphCaptureProfile],
+) -> CudaGraphCaptureProfile | None:
+    """汇总同一 Case 多轮重复运行的 CUDA Graph 录制画像：固定配置保持一致，耗时取均值，显
+    存增量取 max。"""
     if not profiles:
         return None
     first = profiles[0]
+    first_static = (
+        first.cudagraph_mode,
+        first.captured_batch_sizes,
+        first.static_buffer_bytes,
+        first.piecewise,
+    )
     assert all(
-        (p.captured_batch_sizes, p.static_buffer_bytes)
-        == (first.captured_batch_sizes, first.static_buffer_bytes)
+        (
+            p.cudagraph_mode,
+            p.captured_batch_sizes,
+            p.static_buffer_bytes,
+            p.piecewise,
+        )
+        == first_static
         for p in profiles
     ), (
         "All CUDA Graph capture profiles must share identical static configuration "
-        "(captured_batch_sizes, static_buffer_bytes)"
+        "(cudagraph_mode, captured_batch_sizes, static_buffer_bytes, piecewise)"
     )
-    return CUDAGraphCaptureProfile(
+    return CudaGraphCaptureProfile(
+        cudagraph_mode=first.cudagraph_mode,
         captured_batch_sizes=first.captured_batch_sizes,
         capture_ms=sum(p.capture_ms for p in profiles) / len(profiles),
         capture_allocated_bytes=max(p.capture_allocated_bytes for p in profiles),
         capture_reserved_bytes=max(p.capture_reserved_bytes for p in profiles),
         static_buffer_bytes=first.static_buffer_bytes,
+        piecewise=first.piecewise,
     )
 
 
 @dataclass(frozen=True)
 class BatchScheduleInfo(Generic[_MetricT]):
-    """批处理打包（Padding 效率）与 slot_utilization 明细（支持标量 float 或统计分布 DistributionStats）。"""
+    """批处理打包（Padding 效率）与 slot_utilization 明细（支持标量 float 或统计分布
+    DistributionStats）。"""
 
     padding_efficiency: _MetricT
     slot_utilization: _MetricT
@@ -296,7 +318,8 @@ def compute_execution_metrics(
 ) -> ExecutionMetrics[float]:
     """计算跨引擎共享的吞吐率、耗时与 GPU 利用率标量指标。
 
-    busy_ms 缺省时取 e2e_model_ms（Lockstep 路径）；Scheduler 路径传入含 Cache 搬移耗时的 busy_ms。
+    busy_ms 缺省时取 e2e_model_ms（Lockstep 路径）；Scheduler 路径传入含 Cache 搬移耗时的
+    busy_ms。
     """
     denom_ms = e2e_model_ms if busy_ms is None else busy_ms
     throughput_tok_s = num_output_tokens * 1000.0 / denom_ms if denom_ms > 0 else 0.0
@@ -368,7 +391,8 @@ def _serialize_metric(val: Any) -> Any:
 
 @dataclass(frozen=True)
 class RequestAggregatedMetrics(Generic[_MetricT]):
-    """请求级聚合指标：仅由一组请求的 RequestMetrics 与 SequenceOutput 决定（支持标量或 DistributionStats）。"""
+    """请求级聚合指标：仅由一组请求的 RequestMetrics 与 SequenceOutput 决定（支持标量或
+    DistributionStats）。"""
 
     request_count: int
     queue_ms_p50: _MetricT
@@ -455,9 +479,15 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     max_prefill_step_tokens: _MetricT  # 含 Prefill 的单步最大计费 token 数（chunked-prefill / ragged-batch 下 <= token_budget）
     max_prefill_step_ms: _MetricT  # 含 Prefill 的单步最长耗时：在途 Decode 延迟波动的上界
     mean_decode_step_ms: _MetricT  # 纯 Decode 步（SchedulePhase.DECODE）的平均单步耗时；无纯 Decode 步时为 0.0
+    mean_mixed_step_ms: (
+        _MetricT  # P+D 混批步（SchedulePhase.MIXED）的平均单步耗时；无混批步时为 0.0
+    )
     host_submit_ms: _MetricT  # 全部调度步累计的 Host 侧前向/采样提交耗时（CUDA 下不含同步等待 GPU 完成）
     mean_decode_host_submit_ms: (
         _MetricT  # 纯 Decode 步的平均单步 Host 提交耗时；无纯 Decode 步时为 0.0
+    )
+    mean_mixed_host_submit_ms: (
+        _MetricT  # P+D 混批步的平均单步 Host 提交耗时；无混批步时为 0.0
     )
     num_preemptions: _MetricT  # 全过程因 physical block 耗尽触发 recompute 抢占的总次数
     num_recomputed_tokens: (
@@ -488,9 +518,13 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             "max_prefill_step_tokens": _serialize_metric(self.max_prefill_step_tokens),
             "max_prefill_step_ms": _serialize_metric(self.max_prefill_step_ms),
             "mean_decode_step_ms": _serialize_metric(self.mean_decode_step_ms),
+            "mean_mixed_step_ms": _serialize_metric(self.mean_mixed_step_ms),
             "host_submit_ms": _serialize_metric(self.host_submit_ms),
             "mean_decode_host_submit_ms": _serialize_metric(
                 self.mean_decode_host_submit_ms
+            ),
+            "mean_mixed_host_submit_ms": _serialize_metric(
+                self.mean_mixed_host_submit_ms
             ),
             "num_preemptions": _serialize_metric(self.num_preemptions),
             "num_recomputed_tokens": _serialize_metric(self.num_recomputed_tokens),
@@ -512,7 +546,8 @@ def estimate_capture_break_even_decode_steps(
 ) -> float | None:
     """估算摊平 CUDA Graph 录制耗时所需的 Decode 步数：capture_ms / 每步节省时间。
 
-    仅当单步 Decode 存在正向加速（baseline_decode_step_ms > cudagraph_decode_step_ms）时返回浮点步数；
+    仅当单步 Decode 存在正向加速（baseline_decode_step_ms > cudagraph_decode_step_ms）时返
+    回浮点步数；
     无加速或退化时返回 None。
     """
     saved_per_step_ms = baseline_decode_step_ms - cudagraph_decode_step_ms
@@ -527,7 +562,8 @@ def compute_host_submit_reduction(
 ) -> float | None:
     """计算相对基线的 Host 提交耗时下降比例：(baseline - optimized) / baseline。
 
-    baseline_host_submit_ms <= 0 时返回 None；正值表示下降（如 0.99 表示下降 99%），负值表示回退。
+    baseline_host_submit_ms <= 0 时返回 None；正值表示下降（如 0.99 表示下降 99%），负值表
+    示回退。
     """
     if baseline_host_submit_ms <= 0.0:
         return None
@@ -546,11 +582,12 @@ def summarize_schedule(
     is_cuda: bool = False,
     kv_cache_config: KVCacheConfig | None = None,
     paged_cache_profile: PagedCacheProfile | None = None,
-    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None,
+    cudagraph_capture_profile: CudaGraphCaptureProfile | None = None,
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
 ) -> Any:
-    """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous 共用）。"""
+    """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous
+    共用）。"""
     from mini_infra.engine.results import ScheduleResult
 
     resolved_kv_config = (
@@ -604,7 +641,8 @@ def summarize_schedule(
 
     req_agg_metrics = compute_request_aggregated_metrics(requests, sequences)
     num_prompt_tokens = sum(state.request.prompt_len for state in states)
-    # 实际送入前向的有效 Prompt Token 数：prefix cache 命中部分不参与 Prefill 计算（未启用时等于 num_prompt_tokens）
+    # 实际送入前向的有效 Prompt Token 数：prefix cache 命中部分不参与 Prefill 计算（未启用
+    # 时等于 num_prompt_tokens）
     num_computed_prompt_tokens = int(req_agg_metrics.num_computed_prompt_tokens)
     num_padded_prompt_tokens = sum(
         e.num_prefill_tokens if e.num_prefill_tokens > 0 else e.num_scheduled_tokens
@@ -676,10 +714,20 @@ def summarize_schedule(
             if decode_events
             else 0.0
         ),
+        mean_mixed_step_ms=(
+            sum(e.step_ms for e in mixed_events) / len(mixed_events)
+            if mixed_events
+            else 0.0
+        ),
         host_submit_ms=host_submit_ms,
         mean_decode_host_submit_ms=(
             sum(e.host_submit_ms for e in decode_events) / len(decode_events)
             if decode_events
+            else 0.0
+        ),
+        mean_mixed_host_submit_ms=(
+            sum(e.host_submit_ms for e in mixed_events) / len(mixed_events)
+            if mixed_events
             else 0.0
         ),
         num_preemptions=sum(len(e.preempted_request_ids) for e in events),
@@ -710,12 +758,13 @@ def summarize_schedule(
 
 __all__ = [
     "BatchScheduleInfo",
-    "CUDAGraphCaptureProfile",
+    "CudaGraphCaptureProfile",
     "ExecutionMetrics",
     "GenerationTrace",
     "KVCacheProfile",
     "MemoryProfile",
     "PagedCacheProfile",
+    "PiecewiseCaptureProfile",
     "RequestAggregatedMetrics",
     "ScheduleEvent",
     "ScheduleMetrics",

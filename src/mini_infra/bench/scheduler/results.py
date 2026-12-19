@@ -14,7 +14,7 @@ from mini_infra.bench.stats import DistributionStats
 from mini_infra.core import collapse_uniform
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
-    CUDAGraphCaptureProfile,
+    CudaGraphCaptureProfile,
     ExecutionMetrics,
     MemoryProfile,
     RequestAggregatedMetrics,
@@ -30,7 +30,8 @@ from mini_infra.engine.results import ScheduleResult
 def _aggregate_request_metrics(
     samples: Sequence[RequestAggregatedMetrics[float]],
 ) -> RequestAggregatedMetrics[DistributionStats]:
-    """将多轮运行的 RequestAggregatedMetrics[float] 样本聚合为 DistributionStats（全量与具名组共用）。"""
+    """将多轮运行的 RequestAggregatedMetrics[float] 样本聚合为 DistributionStats（全量与具
+    名组共用）。"""
     return RequestAggregatedMetrics(
         request_count=samples[0].request_count,
         queue_ms_p50=DistributionStats.from_samples([s.queue_ms_p50 for s in samples]),
@@ -79,7 +80,7 @@ class SchedulerCaseResult:
     group_metrics: dict[str, RequestAggregatedMetrics[DistributionStats]] = field(
         default_factory=dict
     )
-    cudagraph_capture_profile: CUDAGraphCaptureProfile | None = None
+    cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
     scale: str | None = None
     seed: int | None = None
 
@@ -134,7 +135,8 @@ class SchedulerCaseResult:
         )
 
     def _format_token_budget_info(self) -> str:
-        """带 token_budget 的用例追加预算、最长连续 Prefill 步数、oversize prefill 次数与最长 Prefill 步耗时。"""
+        """带 token_budget 的用例追加预算、最长连续 Prefill 步数、oversize prefill 次数与
+        最长 Prefill 步耗时。"""
         if self.key.token_budget is None:
             return ""
         sm = self.schedule_metrics
@@ -326,11 +328,17 @@ class SchedulerCaseResult:
             mean_decode_step_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.mean_decode_step_ms for r in runs]
             ),
+            mean_mixed_step_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_mixed_step_ms for r in runs]
+            ),
             host_submit_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.host_submit_ms for r in runs]
             ),
             mean_decode_host_submit_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.mean_decode_host_submit_ms for r in runs]
+            ),
+            mean_mixed_host_submit_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_mixed_host_submit_ms for r in runs]
             ),
             num_preemptions=DistributionStats.from_samples(
                 [r.schedule_metrics.num_preemptions for r in runs]

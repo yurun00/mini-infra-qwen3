@@ -60,7 +60,8 @@ def sample_poisson_arrivals(
 def expand_length(
     spec: LengthSpec, count: int, rng: random.Random | None = None
 ) -> tuple[int, ...]:
-    """把长度分布展开为 count 个请求的逐请求长度；随机分布需要传入 rng（由 workload.seed 派生）。"""
+    """把长度分布展开为 count 个请求的逐请求长度；随机分布需要传入 rng（由 workload.seed
+    派生）。"""
     if isinstance(spec, ConstantLength):
         return (spec.value,) * count
     if isinstance(spec, ExplicitLength):

@@ -27,7 +27,8 @@ from mini_infra.model.layers import (
 
 
 class Qwen3Attention(nn.Module):
-    """现代主干 Grouped Query Attention：层内按 slot_mapping 就地写池并委托 AttentionBackend 计算。"""
+    """现代主干 Grouped Query Attention：完成 QKV 投影与 RoPE 后委托 AttentionBackend 写池
+    并计算。"""
 
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
@@ -49,26 +50,33 @@ class Qwen3Attention(nn.Module):
         self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
         self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
 
-    def _project_qkv(
-        self, hidden_states: torch.Tensor
+    def prepare_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """线性投影并完成 head 内 QK-Norm。
+        """线性投影、head 内 QK-Norm 并施加 RoPE（Attention 切分点前半段）。
 
         hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
+        cosine / sine: [num_tokens, head_dim],    model_dtype, contiguous
 
         Returns:
             query: [num_tokens, num_heads, head_dim],    model_dtype, contiguous
-            key:   [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous（未按 GQA 组展开）
+            key:   [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous（未按 GQA
+                   组展开）
             value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
         """
         num_tokens = hidden_states.shape[0]
-        # q_proj -> view: [num_tokens, num_heads, head_dim], contiguous -> q_norm: contiguous
+        # q_proj -> view: [num_tokens, num_heads, head_dim], contiguous -> q_norm:
+        # contiguous
         query = self.q_norm(
             self.q_proj(hidden_states).view(
                 num_tokens, self.num_attention_heads, self.head_dim
             )
         )
-        # k_proj -> view: [num_tokens, num_kv_heads, head_dim], contiguous -> k_norm: contiguous
+        # k_proj -> view: [num_tokens, num_kv_heads, head_dim], contiguous -> k_norm:
+        # contiguous
         key = self.k_norm(
             self.k_proj(hidden_states).view(
                 num_tokens, self.num_key_value_heads, self.head_dim
@@ -78,27 +86,16 @@ class Qwen3Attention(nn.Module):
         value = self.v_proj(hidden_states).view(
             num_tokens, self.num_key_value_heads, self.head_dim
         )
+        query, key = apply_rotary_emb(query, key, cosine, sine)
         return query, key, value
 
-    def _write_kv_pool(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_pool: PagedKVPool,
-        slot_mapping: torch.Tensor,
-    ) -> None:
-        """将本步新 Token 的 K/V 就地散写入本层 physical block pool（全程 contiguous，零隐式拷贝）。
+    def project_output(self, attention_output: torch.Tensor) -> torch.Tensor:
+        """对 Attention 输出做线性投影（Attention 切分点后半段）。
 
-        key / value:  [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
-        kv_pool:      (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]，
-                      model_dtype，contiguous，就地更新
-        slot_mapping: [num_tokens], long, contiguous
+        attention_output: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns:          [num_tokens, hidden_size],          model_dtype, contiguous
         """
-        key_pool, value_pool = kv_pool
-        pool_shape = (-1, self.num_key_value_heads, self.head_dim)
-        # view -> [num_blocks * block_size, num_kv_heads, head_dim], model_dtype, contiguous
-        key_pool.view(pool_shape).index_copy_(0, slot_mapping, key)
-        value_pool.view(pool_shape).index_copy_(0, slot_mapping, value)
+        return self.o_proj(attention_output)
 
     def forward(
         self,
@@ -109,25 +106,26 @@ class Qwen3Attention(nn.Module):
         attn_metadata: AttentionMetadataT,
         attn_backend: AttentionBackend[AttentionMetadataT],
     ) -> torch.Tensor:
-        """执行单层扁平变长自注意力（Full Prefill / Chunked Prefill / Decode / P+D 混批通用）。
+        """执行单层扁平变长自注意力（Full Prefill / Chunked Prefill / Decode / P+D 混批通
+        用）。
 
         hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
         cosine / sine: [num_tokens, head_dim],    model_dtype, contiguous
-        kv_pool:       本层 (key_pool, value_pool)，各 [num_blocks, block_size, num_kv_heads, head_dim]
-        attn_metadata: backend 专属 AttentionMetadata（含 slot_mapping）
+        kv_pool:       本层 (key_pool, value_pool)，各 [num_blocks, block_size,
+                       num_kv_heads, head_dim]
+        attn_metadata: backend 专属 AttentionMetadata（由配对 AttentionBackend 消费）
         attn_backend:  与 attn_metadata 配对的无状态 AttentionBackend
 
         Returns:
             attention_output: [num_tokens, hidden_size], model_dtype, contiguous
         """
-        query, key, value = self._project_qkv(hidden_states)
-        query, key = apply_rotary_emb(query, key, cosine, sine)
-        self._write_kv_pool(key, value, kv_pool, attn_metadata.slot_mapping)
-        # attn_backend.forward -> [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        query, key, value = self.prepare_qkv(hidden_states, cosine, sine)
+        # attn_backend.forward -> [num_tokens, num_heads * head_dim], model_dtype,
+        # contiguous
         attention_output = attn_backend.forward(
-            query, kv_pool, attn_metadata, self.scaling
+            query, key, value, kv_pool, attn_metadata, self.scaling
         )
-        return self.o_proj(attention_output)
+        return self.project_output(attention_output)
 
 
 class Qwen3DecoderLayer(nn.Module):
@@ -139,6 +137,46 @@ class Qwen3DecoderLayer(nn.Module):
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+
+    # TODO(torch-compile): pre_attention / post_attention 为当前无 torch.compile
+    # 场景下 Piecewise CUDA Graph 手动按 Attention 切分 L+1 段子图的入口（eager
+    # forward 保留 self.self_attn(...) 以维持 profiling/hooks.py 的 scope 钩子）；
+    # 后续接入 torch.compile 时，将 AttentionBackend 包装为 torch.library.custom_op
+    # 配合 FX split_gm 自动切图，即可删除本对方法与 _run_piecewise_*，回归单一 forward。
+    def pre_attention(
+        self,
+        hidden_states: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """执行注意力前路径（Input RMSNorm + QKV 投影 + QK-Norm + RoPE）。
+
+        hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
+        cosine / sine: [num_tokens, head_dim],    model_dtype, contiguous
+
+        Returns:
+            query: [num_tokens, num_heads, head_dim],    model_dtype, contiguous
+            key:   [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+            value: [num_tokens, num_kv_heads, head_dim], model_dtype, contiguous
+        """
+        return self.self_attn.prepare_qkv(
+            self.input_layernorm(hidden_states), cosine, sine
+        )
+
+    def post_attention(
+        self,
+        residual: torch.Tensor,
+        attention_output: torch.Tensor,
+    ) -> torch.Tensor:
+        """执行注意力后路径（O-Proj + 残差 + Post-Attention RMSNorm + SwiGLU MLP +
+        残差）。
+
+        residual:         [num_tokens, hidden_size],          model_dtype, contiguous
+        attention_output: [num_tokens, num_heads * head_dim], model_dtype, contiguous
+        Returns:          [num_tokens, hidden_size],          model_dtype, contiguous
+        """
+        hidden_states = residual + self.self_attn.project_output(attention_output)
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
 
     def forward(
         self,
@@ -189,7 +227,6 @@ class Qwen3Model(nn.Module):
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
-        attn_metadata: AttentionMetadataT,
         attn_backend: AttentionBackend[AttentionMetadataT],
         kv_pools: Sequence[PagedKVPool],
     ) -> None:
@@ -204,11 +241,6 @@ class Qwen3Model(nn.Module):
                 "position_ids 应为 %s，实际为 %s"
                 % ((num_tokens,), tuple(position_ids.shape))
             )
-        if tuple(attn_metadata.slot_mapping.shape) != (num_tokens,):
-            raise ValueError(
-                "slot_mapping 应为 %s，实际为 %s"
-                % ((num_tokens,), tuple(attn_metadata.slot_mapping.shape))
-            )
         if len(kv_pools) != len(self.layers):
             raise ValueError("kv_pools 层数与模型层数不一致")
 
@@ -220,21 +252,21 @@ class Qwen3Model(nn.Module):
         attn_backend: AttentionBackend[AttentionMetadataT],
         kv_pools: Sequence[PagedKVPool],
     ) -> torch.Tensor:
-        """执行扁平变长主干网络前向（层内按 slot_mapping 就地写入 kv_pools），返回归一化隐藏状态。
+        """执行扁平变长主干网络前向（层内经 AttentionBackend 就地写入 kv_pools），返回归一
+        化隐藏状态。
 
         input_ids:     [num_tokens], long, contiguous / 切片视图
         position_ids:  [num_tokens], long, contiguous / 切片视图
         attn_metadata: backend 专属 AttentionMetadata（由 AttentionMetadataBuilder 构建）
         attn_backend:  与 attn_metadata 配对的 AttentionBackend
         kv_pools:      逐层 (key_pool, value_pool)，
-                       各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype, contiguous
+                       各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype,
+                       contiguous
 
         Returns:
             hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
         """
-        self._validate_inputs(
-            input_ids, position_ids, attn_metadata, attn_backend, kv_pools
-        )
+        self._validate_inputs(input_ids, position_ids, attn_backend, kv_pools)
         # embed_tokens: [num_tokens] -> [num_tokens, hidden_size], model_dtype, contiguous
         hidden_states = self.embed_tokens(input_ids)
         # rotary_emb: [num_tokens] -> 各 [num_tokens, head_dim], model_dtype, contiguous
@@ -267,32 +299,49 @@ class Qwen3ForCausalLM(nn.Module):
         attn_metadata: AttentionMetadataT,
         attn_backend: AttentionBackend[AttentionMetadataT],
         kv_pools: Sequence[PagedKVPool],
-        logits_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """执行因果语言模型前向（层内就地写池），返回目标位词表 Logits。
+        """执行主干网络前向（层内经 AttentionBackend 就地写池），返回末层归一化隐藏状态。
 
-        input_ids:      [num_tokens], long, contiguous / 切片视图
-        position_ids:   [num_tokens], long, contiguous / 切片视图
-        attn_metadata:  backend 专属 AttentionMetadata（由 AttentionMetadataBuilder 构建）
-        attn_backend:   与 attn_metadata 配对的 AttentionBackend
-        kv_pools:       逐层 (key_pool, value_pool)，
-                        各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype, contiguous
-        logits_indices: 可选 [num_sampled], long, contiguous；提供时仅对展平 Token 流中指定位置计算 lm_head
-                        （空张量时跳过 lm_head GEMM 返回 [0, vocab_size]）；为 None 时对全部位置计算。
+        input_ids:     [num_tokens], long, contiguous / 切片视图
+        position_ids:  [num_tokens], long, contiguous / 切片视图
+        attn_metadata: backend 专属 AttentionMetadata（由 AttentionMetadataBuilder 构建）
+        attn_backend:  与 attn_metadata 配对的 AttentionBackend
+        kv_pools:      逐层 (key_pool, value_pool)，
+                       各 [num_blocks, block_size, num_kv_heads, head_dim]，model_dtype,
+                       contiguous
 
         Returns:
-            logits: 提供 logits_indices 时 [num_sampled, vocab_size]；
-                    logits_indices 为 None 时 [num_tokens, vocab_size]，model_dtype, contiguous
+            hidden_states: [num_tokens, hidden_size], model_dtype, contiguous
         """
-        hidden_states = self.model(
+        return self.model(
             input_ids,
             position_ids=position_ids,
             attn_metadata=attn_metadata,
             attn_backend=attn_backend,
             kv_pools=kv_pools,
         )
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """按可选 logits_indices 筛选隐藏状态并经 lm_head 映射为词表 Logits。
+
+        hidden_states:  [num_tokens, hidden_size], model_dtype, contiguous（支持行切片视
+                        图）
+        logits_indices: 可选 [num_sampled], long, contiguous；提供时仅对指定位置计算
+        lm_head
+                        （空张量时返回 [0, vocab_size]）；为 None 时对全部行计算。
+
+        Returns:
+            logits: 提供 logits_indices 时 [num_sampled, vocab_size]；
+                    logits_indices 为 None 时 [num_tokens, vocab_size]，model_dtype,
+                    contiguous
+        """
         if logits_indices is not None:
-            # index_select: [num_tokens, hidden_size] -> [num_sampled, hidden_size], model_dtype, contiguous
+            # index_select: [num_tokens, hidden_size] -> [num_sampled, hidden_size],
+            # model_dtype, contiguous
             hidden_states = hidden_states.index_select(0, logits_indices)
         return self.lm_head(hidden_states)
 

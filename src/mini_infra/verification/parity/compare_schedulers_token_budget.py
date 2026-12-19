@@ -96,7 +96,8 @@ def run_compare_schedulers(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """比较 prefill-first 与 token-budget 两种迭代级调度策略的输出一致性、调度轨迹与聚合指标。"""
+    """比较 prefill-first 与 token-budget 两种迭代级调度策略的输出一致性、调度轨迹与聚合指
+    标。"""
     requests = make_requests(
         sequences,
         budgets,
@@ -173,7 +174,8 @@ def execute_compare_schedulers(
     dtype: str = "float32",
     output: str | None = None,
 ) -> int:
-    """运行 prefill-first 与 token-budget 调度策略输出与轨迹一致性检查，返回退出码（0 成功，1 失败）。"""
+    """运行 prefill-first 与 token-budget 调度策略输出与轨迹一致性检查，返回退出码（0 成
+    功，1 失败）。"""
     if max_new_tokens < 2:
         raise ValueError("max_new_tokens 至少为 2")
     if max_running_requests < 1:

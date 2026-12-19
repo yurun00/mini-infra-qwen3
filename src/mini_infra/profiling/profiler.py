@@ -83,12 +83,15 @@ class BaseProfiler(abc.ABC):
     - IDLE（空闲）：初始态与 stop() 后状态，is_active=False，step() 为 no-op；
     - WAITING（等待延迟）：显式 start() 且 delay_steps > 0 时进入，is_active=False；
       每步结束后调用 step() 倒数 delay_steps，归零时触发后端 _start() 进入 ACTIVE；
-    - ACTIVE（采集中）：delay_steps == 0 时 start() 立即进入，或 WAITING 倒数归零进入，is_active=True；
+    - ACTIVE（采集中）：delay_steps == 0 时 start() 立即进入，或 WAITING 倒数归零进入，
+      is_active=True；
       每步结束后调用 step() 倒数 max_steps，归零时自动 stop() 回到 IDLE。
 
     上下文协议 `with profiler:` 等价于显式 `start()` + 退出时兜底 `stop()`：
-    - 区间模式（delay_steps=0, max_steps=None）：`with profiler:` 内直接执行，无需调 step()；
-    - 步级窗口模式：`with profiler:` 包裹循环，每步执行完毕后调用 `profiler.step()`（与 PyTorch 惯例一致）。
+    - 区间模式（delay_steps=0, max_steps=None）：`with profiler:` 内直接执行，无需调
+      step()；
+    - 步级窗口模式：`with profiler:` 包裹循环，每步执行完毕后调用 `profiler.step()`（与
+      PyTorch 惯例一致）。
     """
 
     def __init__(self, *, delay_steps: int = 0, max_steps: int | None = None) -> None:
@@ -113,7 +116,8 @@ class BaseProfiler(abc.ABC):
         self._state = _ProfilerState.ACTIVE
 
     def start(self) -> None:
-        """显式启动状态机（幂等）：delay_steps == 0 立即进入 ACTIVE，否则进入 WAITING 等待 step() 倒数。"""
+        """显式启动状态机（幂等）：delay_steps == 0 立即进入 ACTIVE，否则进入 WAITING 等待
+        step() 倒数。"""
         if self._state is not _ProfilerState.IDLE:
             return
         self._delay_remaining = self._delay_steps
@@ -136,7 +140,8 @@ class BaseProfiler(abc.ABC):
             self._active_steps_remaining = None
 
     def step(self) -> None:
-        """在每步执行完毕后调用：推进 WAITING 延迟倒数或 ACTIVE 步数上限（IDLE 态下为 no-op）。"""
+        """在每步执行完毕后调用：推进 WAITING 延迟倒数或 ACTIVE 步数上限（IDLE 态下为
+        no-op）。"""
         if self._state is _ProfilerState.IDLE:
             return
         if self._state is _ProfilerState.WAITING:
@@ -158,11 +163,13 @@ class BaseProfiler(abc.ABC):
         """子类实现具体后端的停止与清理原语。"""
 
     def get_latency_breakdown(self, top: int | None = None) -> OpLatencyBreakdown | None:
-        """解析算子分类与模块耗时归因（未采集或后端不支持时返回 None；top 为 None 时遵循配置 report_top_kernels）。"""
+        """解析算子分类与模块耗时归因（未采集或后端不支持时返回 None；top 为 None 时遵循配
+        置 report_top_kernels）。"""
         return None
 
     def get_launch_profile(self, top_cpu: int = 20) -> LaunchProfile | None:
-        """解析 Host 侧 CUDA Runtime 提交事件与 Top CPU 事件（未采集或后端不支持时返回 None）。"""
+        """解析 Host 侧 CUDA Runtime 提交事件与 Top CPU 事件（未采集或后端不支持时返回
+        None）。"""
         return None
 
     def __enter__(self) -> "BaseProfiler":
@@ -216,7 +223,8 @@ class TorchProfiler(BaseProfiler):
         self.device = device
         self._model = model
         self._handles: list[RemovableHandle] = []
-        # _active_prof 仅持有采集中的 profiler（已 __enter__ 未 __exit__）；stop() 成功结算后才转存为 prof 供外部读取，
+        # _active_prof 仅持有采集中的 profiler（已 __enter__ 未 __exit__）；stop() 成功结
+        # 算后才转存为 prof 供外部读取，
         # 避免采集未结束时误读未汇总的事件表，并保证异常退出时不会暴露半成品。
         self._active_prof: Any = None
         self.prof: Any = None
@@ -237,7 +245,8 @@ class TorchProfiler(BaseProfiler):
 
         on_trace_ready = None
         if self.config.trace_dir is not None:
-            # TODO(tensor-parallel): 引入 rank_idx 后按 rank_{rank_idx} 隔离子目录或文件前缀，避免多卡覆盖。
+            # TODO(tensor-parallel): 引入 rank_idx 后按 rank_{rank_idx} 隔离子目录或文件前
+            # 缀，避免多卡覆盖。
             trace_dir = Path(self.config.trace_dir)
             trace_dir.mkdir(parents=True, exist_ok=True)
             on_trace_ready = tensorboard_trace_handler(str(trace_dir))
@@ -294,10 +303,12 @@ def create_profiler(
     device: torch.device | None = None,
     model: torch.nn.Module | None = None,
 ) -> BaseProfiler:
-    """按 ProfilerConfig 构造对应 Profiler 实例；config 为 None 时返回无状态单例 NULL_PROFILER。"""
+    """按 ProfilerConfig 构造对应 Profiler 实例；config 为 None 时返回无状态单例
+    NULL_PROFILER。"""
     if config is None:
         return NULL_PROFILER
-    # TODO(nsys-profiler): 按 config.backend 分派 CudaProfiler(BaseProfiler)（cudaProfilerStart/Stop + NVTX range），
+    # TODO(nsys-profiler): 按 config.backend 分派 CudaProfiler(BaseProfiler)
+    # （cudaProfilerStart/Stop + NVTX range），
     # 实现面向 CUDA Graph / TP 通信重叠分析的零 Host 扰动硬件时间线采集。
     return TorchProfiler(config, device=device, model=model)
 
@@ -308,7 +319,8 @@ def profile_scope(
     device: torch.device | None = None,
     config: ProfilerConfig | None = None,
 ) -> Generator[TorchProfiler, None, None]:
-    """区间上下文语法糖：基于 TorchProfiler 在进入时 start()、退出时 stop() 并暴露解析方法。
+    """区间上下文语法糖：基于 TorchProfiler 在进入时 start()、退出时 stop() 并暴露解析方
+    法。
 
     参数:
         model:  可选，需要挂载 module scope hooks 的模型；传 None 时不挂钩子

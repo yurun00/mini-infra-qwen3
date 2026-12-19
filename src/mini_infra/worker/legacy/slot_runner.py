@@ -24,10 +24,12 @@ from mini_infra.worker.sampler import greedy_sample
 
 
 class PrefillOutput(NamedTuple):
-    """Dense Prefill 单步产出：各请求首个 Token ID 列表、逐层 present_key_values、模型耗时（ms）、Host 提交耗时与可选末位 Logits。
+    """Dense Prefill 单步产出：各请求首个 Token ID 列表、逐层 present_key_values、模型耗时
+    （ms）、Host 提交耗时与可选末位 Logits。
 
     present_key_values: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype, contiguous
-    last_logits:        [B, vocab_size], float32, cpu, contiguous（should_capture_logits=False 时为 None）
+    last_logits:        [B, vocab_size], float32, cpu, contiguous
+                        （should_capture_logits=False 时为 None）
     """
 
     next_tokens: list[int]
@@ -38,7 +40,8 @@ class PrefillOutput(NamedTuple):
 
 
 class SlotDecodeOutput(NamedTuple):
-    """一步 batch slot Decode 的产出：按 batch slot 索引排列的下一个 Token ID 列表、模型耗时与 Host 提交耗时（ms）。"""
+    """一步 batch slot Decode 的产出：按 batch slot 索引排列的下一个 Token ID 列表、模型耗
+    时与 Host 提交耗时（ms）。"""
 
     batch_slot_tokens: list[int]
     model_ms: float
@@ -54,7 +57,8 @@ def _prepare_decode_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """构造 capacity 行的单步 Decode 输入（纯组装，不 sync、不计时）。
 
-    空闲/已结束 batch slot 填 Padding 并整行 mask；先在 Host 侧组装列表再一次性传输，避免逐 batch slot 的小 kernel。
+    空闲/已结束 batch slot 填 Padding 并整行 mask；先在 Host 侧组装列表再一次性传输，避免
+    逐 batch slot 的小 kernel。
 
     Returns:
         input_ids:      [capacity, 1],            long, contiguous
@@ -86,9 +90,11 @@ def _prepare_decode_inputs(
 
 
 class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
-    """连续批处理 batch slot 调度场景专职执行器：无状态，驱动 DenseSlotCache 完成 Prefill 与 Decode。
+    """连续批处理 batch slot 调度场景专职执行器：无状态，驱动 DenseSlotCache 完成 Prefill
+    与 Decode。
 
-    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对 builder，
+    attention_backend 在构造时解析为无状态 DenseAttentionBackend 实例并实例化配对
+    builder，
     每次前向在计时区内先构建 backend 专属 DenseAttentionMetadata 再透传给模型。
     """
 
@@ -110,10 +116,13 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
         *,
         should_capture_logits: bool = False,
     ) -> PrefillOutput:
-        """对一批新入场请求做左 Padding Prefill，返回各请求首个 Token 列表、逐层 present_key_values 与模型耗时。
+        """对一批新入场请求做左 Padding Prefill，返回各请求首个 Token 列表、逐层
+        present_key_values 与模型耗时。
 
-        present_key_values: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype, contiguous
-        last_logits:        [B, vocab_size], float32, cpu, contiguous（未启用采集时为 None）
+        present_key_values: 逐层 (key, value) 均为 [B, H_kv, L, D], model_dtype,
+        contiguous
+        last_logits:        [B, vocab_size], float32, cpu, contiguous（未启用采集时为
+                            None）
         """
         input_ids, attention_mask, position_ids, _ = left_pad_sequences(
             prompt_sequences, self.pad_token_id, self.device
@@ -149,7 +158,8 @@ class SlotRunner(BaseModelRunner[DenseAttentionBackend]):
         last_tokens: Sequence[int],
         positions: Sequence[int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """构造单步 Decode 输入（纯组装，不 sync、不计时，供 engine 在测量区间边界自行计时）。
+        """构造单步 Decode 输入（纯组装，不 sync、不计时，供 engine 在测量区间边界自行计
+        时）。
 
         Returns:
             input_ids:      [capacity, 1],            long, contiguous
