@@ -40,6 +40,7 @@ from mini_infra.worker.cudagraph_dispatcher import (
     CudaGraphMode,
 )
 from mini_infra.worker.input_batch import (
+    FullCaptureInputs,
     InputBatch,
     ModelInputs,
     SeqInput,
@@ -108,7 +109,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self._block_cache: PagedBlockCache | None = None
         self._input_batch: InputBatch | None = None
         self._cudagraph_dispatcher: CudaGraphDispatcher | None = None
-        self._cudagraph_wrapper: CudaGraphWrapper | None = None
+        self._full_cudagraph_wrapper: CudaGraphWrapper | None = None
         self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
         self._step_timer = StagedStepTimer(self.device)
 
@@ -204,7 +205,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         """清空 InputBatch 中全部活跃槽位映射（不释放底层预分配静态缓冲）。"""
         self.input_batch.clear()
 
-    def _run_backbone(self, inputs: ModelInputs) -> torch.Tensor:
+    def _run_backbone(self, inputs: ModelInputs | FullCaptureInputs) -> torch.Tensor:
         """构建 backend 专属 metadata 并执行单步 Paged 骨干前向（层内经 AttentionBackend
         就地写池）。
 
@@ -289,7 +290,8 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
                 else:
                     assert full_wrapper is not None
                     full_wrapper.warmup(
-                        self._run_backbone, self.input_batch.prepare_dummy_decode(size)
+                        self._run_backbone,
+                        self.input_batch.prepare_dummy_full_decode(size),
                     )
             synchronize(self.device)
 
@@ -305,7 +307,8 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
                 else:
                     assert full_wrapper is not None
                     full_wrapper.capture(
-                        self._run_backbone, self.input_batch.prepare_dummy_decode(size)
+                        self._run_backbone,
+                        self.input_batch.prepare_dummy_full_decode(size),
                     )
             synchronize(self.device)
         capture_ms = (time.perf_counter() - capture_start) * 1000.0
@@ -316,7 +319,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             0, torch.cuda.memory_reserved(self.device) - reserved_before
         )
 
-        self._cudagraph_wrapper = full_wrapper
+        self._full_cudagraph_wrapper = full_wrapper
         self._piecewise_cudagraph_wrapper = piecewise_wrapper
         return CudaGraphCaptureProfile(
             cudagraph_mode=self.cudagraph_mode,
@@ -336,10 +339,10 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             ),
         )
 
-    def _require_cudagraph_wrapper(self) -> CudaGraphWrapper:
-        if self._cudagraph_wrapper is None:
+    def _require_full_cudagraph_wrapper(self) -> CudaGraphWrapper:
+        if self._full_cudagraph_wrapper is None:
             raise RuntimeError("CUDA Graph 尚未录制，请先调用 capture_model()")
-        return self._cudagraph_wrapper
+        return self._full_cudagraph_wrapper
 
     def _require_piecewise_cudagraph_wrapper(self) -> PiecewiseCudaGraphWrapper:
         if self._piecewise_cudagraph_wrapper is None:
@@ -378,14 +381,15 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
             # [padded_num_seqs, hidden_size] 图内静态骨干输出 -> 图外仅对真实待采样行计算
             # lm_head
-            hidden_states = self._require_cudagraph_wrapper()(step_inputs)
+            hidden_states = self._require_full_cudagraph_wrapper().replay(
+                step_inputs.input_ids.shape[0]
+            )
         elif step_inputs.cudagraph_mode is CudaGraphMode.PIECEWISE:
             attn_metadata = self.attn_metadata_builder.build(
                 step_inputs.raw_attn_metadata
             )
             hidden_states = self._require_piecewise_cudagraph_wrapper().replay(
                 step_inputs.input_ids.shape[0],
-                step_inputs.num_actual_tokens,
                 attn_metadata,
                 self.attn_backend,
                 self._require_block_cache().kv_pools,

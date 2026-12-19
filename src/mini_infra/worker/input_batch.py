@@ -98,6 +98,31 @@ class ModelInputs(NamedTuple):
     num_actual_tokens: int
 
 
+class FullCaptureInputs(NamedTuple):
+    """Full Decode 整步 CUDA Graph 预热与录制输入（全部字段均为静态 GPU buffer 切片）。
+
+    input_ids:         [num_seqs], long, contiguous（静态 input_ids_gpu 前缀切片）
+    position_ids:      [num_seqs], long, contiguous（静态 positions_gpu 前缀切片）
+    raw_attn_metadata: RawAttentionMetadata（全部张量字段补齐至 num_seqs 且
+                       block_tables 满宽 [num_seqs, max_blocks_per_req]）
+    """
+
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    raw_attn_metadata: RawAttentionMetadata
+
+
+class PiecewiseCaptureInputs(NamedTuple):
+    """Piecewise 分段 CUDA Graph 预热与录制输入（仅含静态 Token 缓冲视图）。
+
+    input_ids:    [num_tokens], long, contiguous（静态 input_ids_gpu 前缀切片）
+    position_ids: [num_tokens], long, contiguous（静态 positions_gpu 前缀切片）
+    """
+
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+
+
 class _CpuGpuBuffer:
     """成对预分配的 CPU（CUDA 下为 pinned memory）与固定地址 GPU 静态 long 张量缓冲。
 
@@ -603,9 +628,8 @@ class InputBatch:
             num_actual_tokens=num_actual_tokens,
         )
 
-    def prepare_dummy_decode(self, num_seqs: int) -> ModelInputs:
-        """构造 num_seqs 条伪序列的 padded decode 输入（供 Full Decode CUDA Graph 预热与
-        录制）。
+    def prepare_dummy_full_decode(self, num_seqs: int) -> FullCaptureInputs:
+        """构造 num_seqs 条伪序列的 Full Decode 录制输入（供预热与录制）。
 
         不触碰常驻槽位块表与 block_tables_gpu 内容，返回视图与 prepare_step 的 full 步同
         形、同 stride、同基址。
@@ -614,34 +638,35 @@ class InputBatch:
             raise ValueError(f"num_seqs={num_seqs} 必须落在 [1, {self.max_num_reqs}] 内")
         self._pad_decode_inputs(0, num_seqs)
         self._copy_meta_arena_to_device(num_seqs, num_seqs, num_seqs, 0)
-        return self._build_cudagraph_decode_inputs(num_seqs, 0, 0)
+        return FullCaptureInputs(
+            input_ids=self.input_ids_gpu[:num_seqs],
+            position_ids=self.positions_gpu[:num_seqs],
+            raw_attn_metadata=self._build_cudagraph_decode_raw_attn_metadata(num_seqs),
+        )
 
-    def prepare_dummy_piecewise(self, num_tokens: int) -> ModelInputs:
-        """构造 num_tokens 个伪 Token 的骨干输入（供 Piecewise CUDA Graph 预热与录制）。
+    def prepare_dummy_piecewise(self, num_tokens: int) -> PiecewiseCaptureInputs:
+        """构造 num_tokens 个伪 Token 的 Piecewise 录制输入（供预热与录制）。
 
-        仅初始化 input_ids / position_ids，不触碰常驻槽位块表与 block_tables_gpu，与
-        prepare_step 的 piecewise 步同形同基址。
+        仅补零并 H2D input_ids / position_ids，不触碰常驻槽位块表与其余 Attention 元数据，
+        与 prepare_step 的 piecewise 步同形同基址。
         """
         if not 1 <= num_tokens <= self.max_num_tokens:
             raise ValueError(
                 f"num_tokens={num_tokens} 必须落在 [1, {self.max_num_tokens}] 内"
             )
         self._pad_token_inputs(0, num_tokens)
-        self._copy_meta_arena_to_device(0, num_tokens, 0, 0)
-        return ModelInputs(
+        cpu_arena = self._meta_arena.cpu
+        self.input_ids_gpu[:num_tokens].copy_(
+            cpu_arena[self._input_offset : self._input_offset + num_tokens],
+            non_blocking=self.is_non_blocking,
+        )
+        self.positions_gpu[:num_tokens].copy_(
+            cpu_arena[self._pos_offset : self._pos_offset + num_tokens],
+            non_blocking=self.is_non_blocking,
+        )
+        return PiecewiseCaptureInputs(
             input_ids=self.input_ids_gpu[:num_tokens],
             position_ids=self.positions_gpu[:num_tokens],
-            raw_attn_metadata=RawAttentionMetadata(
-                slot_mapping=self.slot_mapping_gpu[:0],
-                query_start_loc=self.query_start_loc_gpu[:1],
-                block_tables=self.block_tables_gpu[:0, :0],
-                context_lens=self.context_lens_gpu[:0],
-                max_query_len=0,
-                num_decode_seqs=0,
-            ),
-            logits_indices=self.logits_indices_gpu[:0],
-            cudagraph_mode=CudaGraphMode.PIECEWISE,
-            num_actual_tokens=0,
         )
 
     def _zero_pad(self, num_pad: int) -> list[int]:
@@ -733,32 +758,39 @@ class InputBatch:
                     non_blocking=self.is_non_blocking,
                 )
 
+    def _build_cudagraph_decode_raw_attn_metadata(
+        self, padded_num_seqs: int
+    ) -> RawAttentionMetadata:
+        """构造 Full Decode padded decode 布局的静态 RawAttentionMetadata（录制与运行期
+        共用，保证同形、同 stride、同基址）。"""
+        return RawAttentionMetadata(
+            slot_mapping=self.slot_mapping_gpu[:padded_num_seqs],
+            query_start_loc=self.query_start_loc_gpu[: padded_num_seqs + 1],
+            block_tables=self.block_tables_gpu[:padded_num_seqs],
+            context_lens=self.context_lens_gpu[:padded_num_seqs],
+            max_query_len=1,
+            num_decode_seqs=padded_num_seqs,
+        )
+
     def _build_cudagraph_decode_inputs(
         self,
         padded_num_seqs: int,
         num_actual_tokens: int,
         num_sampled: int,
     ) -> ModelInputs:
-        """构造 Full Decode CUDA Graph 步的静态输入视图（padded decode 唯一构造点，保证录
-        制与重放同形、同 stride、同基址）。
+        """构造运行期 Full Decode CUDA Graph 步的静态输入视图。
 
         block_tables:   [padded_num_seqs, max_blocks_per_req], long, 满宽（与本步真实最大
-                        块数无关）；
-                        伪序列行保留旧内容，但其 context_len == 1 仅读该行首个 slot（池内
-                        恒为有限值）。
-        logits_indices: [num_sampled], long, 仅含真实待采样位（图外 compute_logits 消费；
-        录制期为空切片）。
+                        块数无关）；伪序列行保留旧内容，但其 context_len == 1 仅读该行首
+                        个 slot（池内恒为有限值）。
+        logits_indices: [num_sampled], long, 仅含真实待采样位（图外
+                        compute_logits 消费）。
         """
         return ModelInputs(
             input_ids=self.input_ids_gpu[:padded_num_seqs],
             position_ids=self.positions_gpu[:padded_num_seqs],
-            raw_attn_metadata=RawAttentionMetadata(
-                slot_mapping=self.slot_mapping_gpu[:padded_num_seqs],
-                query_start_loc=self.query_start_loc_gpu[: padded_num_seqs + 1],
-                block_tables=self.block_tables_gpu[:padded_num_seqs],
-                context_lens=self.context_lens_gpu[:padded_num_seqs],
-                max_query_len=1,
-                num_decode_seqs=padded_num_seqs,
+            raw_attn_metadata=self._build_cudagraph_decode_raw_attn_metadata(
+                padded_num_seqs
             ),
             logits_indices=self.logits_indices_gpu[:num_sampled],
             cudagraph_mode=CudaGraphMode.FULL_DECODE,
@@ -767,7 +799,9 @@ class InputBatch:
 
 
 __all__ = [
+    "FullCaptureInputs",
     "InputBatch",
     "ModelInputs",
+    "PiecewiseCaptureInputs",
     "SeqInput",
 ]

@@ -28,7 +28,7 @@ import torch
 
 from mini_infra.model.attention import AttentionBackend, AttentionMetadata, PagedKVPool
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
-from mini_infra.worker.input_batch import ModelInputs
+from mini_infra.worker.input_batch import FullCaptureInputs, PiecewiseCaptureInputs
 
 # 每个桶录制前的 eager 预热次数。
 _NUM_CUDAGRAPH_WARMUPS = 1
@@ -192,8 +192,8 @@ class CudaGraphWrapper:
 
     @staticmethod
     def warmup(
-        runnable: Callable[[ModelInputs], torch.Tensor],
-        inputs: ModelInputs,
+        runnable: Callable[[FullCaptureInputs], torch.Tensor],
+        inputs: FullCaptureInputs,
     ) -> None:
         """在录制前对指定 inputs 执行 eager 预热（触发 Triton JIT 编译与 cuBLAS workspace
         初始化）。"""
@@ -202,15 +202,14 @@ class CudaGraphWrapper:
 
     def capture(
         self,
-        runnable: Callable[[ModelInputs], torch.Tensor],
-        inputs: ModelInputs,
+        runnable: Callable[[FullCaptureInputs], torch.Tensor],
+        inputs: FullCaptureInputs,
     ) -> None:
         """在共享 graph pool 内录制 runnable(inputs)（调用方须先完成预热，并按 batch size
         降序、不重复地调用）。
 
-        runnable: ModelInputs -> [num_seqs, hidden_size] 隐藏状态（model_dtype）；inputs
-        须为 full padded decode 布局，
-                  图键为 inputs.input_ids.shape[0]。
+        runnable: FullCaptureInputs -> [num_seqs, hidden_size] 隐藏状态（model_dtype）；
+                  inputs 须为 full padded decode 布局，图键为 inputs.input_ids.shape[0]。
         """
         batch_size = inputs.input_ids.shape[0]
         capture_stream = _active_non_default_stream(inputs.input_ids.device)
@@ -223,12 +222,11 @@ class CudaGraphWrapper:
         self._graphs[batch_size] = graph
         self._outputs[batch_size] = output
 
-    def __call__(self, inputs: ModelInputs) -> torch.Tensor:
-        """重放与 inputs 批大小对应的图，返回图内静态骨干输出（下一次重放前有效）。
+    def replay(self, batch_size: int) -> torch.Tensor:
+        """重放与 batch_size 对应的图，返回图内静态骨干输出（下一次重放前有效）。
 
         Returns: [batch_size, hidden_size], model_dtype, contiguous（含右侧伪序列行）
         """
-        batch_size = inputs.input_ids.shape[0]
         self._graphs[batch_size].replay()
         return self._outputs[batch_size]
 
@@ -293,11 +291,11 @@ class _PiecewiseWorkspace:
 
 def _run_piecewise_segment_0(
     backbone: Any,
-    inputs: ModelInputs,
+    inputs: PiecewiseCaptureInputs,
     workspace: _PiecewiseWorkspace,
-    num_tokens: int,
 ) -> None:
     """Segment 0：embed_tokens + rotary_emb + layer[0].pre_attention -> 写入工作区。"""
+    num_tokens = inputs.input_ids.shape[0]
     hidden = backbone.embed_tokens(inputs.input_ids)
     cosine, sine = backbone.rotary_emb(inputs.position_ids, hidden.dtype)
     query, key, value = backbone.layers[0].pre_attention(hidden, cosine, sine)
@@ -399,18 +397,18 @@ class PiecewiseCudaGraphWrapper:
         """静态段间工作区的显存字节数。"""
         return self._workspace.size_bytes
 
-    def warmup(self, model: torch.nn.Module, inputs: ModelInputs) -> None:
+    def warmup(self, model: torch.nn.Module, inputs: PiecewiseCaptureInputs) -> None:
         """在录制前对指定 cudagraph token size 预热全部 L + 1 段非 Attention 算子。"""
         backbone = model.model  # type: ignore[attr-defined]
         num_tokens = inputs.input_ids.shape[0]
         ws = self._workspace
         for _ in range(_NUM_CUDAGRAPH_WARMUPS):
-            _run_piecewise_segment_0(backbone, inputs, ws, num_tokens)
+            _run_piecewise_segment_0(backbone, inputs, ws)
             for layer_idx in range(self._num_layers - 1):
                 _run_piecewise_middle_segment(backbone, layer_idx, ws, num_tokens)
             _run_piecewise_final_segment(backbone, ws, num_tokens)
 
-    def capture(self, model: torch.nn.Module, inputs: ModelInputs) -> None:
+    def capture(self, model: torch.nn.Module, inputs: PiecewiseCaptureInputs) -> None:
         """在共享 graph pool 内录制指定 cudagraph token size 的 L + 1 段非 Attention 图。
 
         调用方须先完成预热，并按 num_tokens 降序不重复调用；每段函数返回 None 使图内临时
@@ -425,7 +423,7 @@ class PiecewiseCudaGraphWrapper:
 
         seg0 = torch.cuda.CUDAGraph()
         with torch.cuda.graph(seg0, pool=self._pool, stream=capture_stream):
-            _run_piecewise_segment_0(backbone, inputs, ws, num_tokens)
+            _run_piecewise_segment_0(backbone, inputs, ws)
         segments.append(seg0)
 
         for layer_idx in range(self._num_layers - 1):
@@ -444,7 +442,6 @@ class PiecewiseCudaGraphWrapper:
     def replay(
         self,
         num_padded_tokens: int,
-        num_actual_tokens: int,
         attn_metadata: AttentionMetadata,
         attn_backend: AttentionBackend,
         kv_pools: Sequence[PagedKVPool],
@@ -456,6 +453,7 @@ class PiecewiseCudaGraphWrapper:
         """
         segments = self._segments_by_num_tokens[num_padded_tokens]
         ws = self._workspace
+        num_actual_tokens = attn_metadata.slot_mapping.shape[0]
         # 零拷贝切出真实 Token 前缀视图，全程复用静态工作区，零 Padding Attention 计算。
         q_view = ws.query[:num_actual_tokens]
         k_view = ws.key[:num_actual_tokens]

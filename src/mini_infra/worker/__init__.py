@@ -15,8 +15,10 @@ from mini_infra.worker.cudagraph_dispatcher import (
     compute_cudagraph_batch_sizes,
 )
 from mini_infra.worker.input_batch import (
+    FullCaptureInputs,
     InputBatch,
     ModelInputs,
+    PiecewiseCaptureInputs,
     SeqInput,
 )
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
@@ -32,12 +34,14 @@ __all__ = [
     "CudaGraphDispatcher",
     "CudaGraphMode",
     "CudaGraphWrapper",
+    "FullCaptureInputs",
     "InputBatch",
     "ModelInputs",
     "PagedBlockCache",
     "PagedBlockPoolSpec",
     "PagedRunner",
     "PagedStepOutput",
+    "PiecewiseCaptureInputs",
     "PiecewiseCaptureProfile",
     "PiecewiseCudaGraphWrapper",
     "SeqInput",

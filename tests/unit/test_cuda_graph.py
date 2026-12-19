@@ -48,8 +48,10 @@ from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import (
     CudaGraphDispatcher,
     CudaGraphMode,
+    FullCaptureInputs,
     InputBatch,
     PagedRunner,
+    PiecewiseCaptureInputs,
     SeqInput,
     compute_cudagraph_batch_sizes,
 )
@@ -127,7 +129,7 @@ def test_compute_cudagraph_batch_sizes_rejects_non_positive():
 def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
     """3 条 Decode 补齐至 4：伪序列只写 null block slot 0，context_len=1，block table 满
     宽；
-    与 prepare_dummy_decode(4) 同形、同 stride、同基址（录制 / 重放地址一致）。"""
+    与 prepare_dummy_full_decode(4) 同形、同 stride、同基址（录制 / 重放地址一致）。"""
     batch = _make_batch()
     dispatcher = CudaGraphDispatcher(batch_sizes=(1, 2, 4), max_num_reqs=4)
     _prepare_dispatched(
@@ -170,9 +172,8 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
         [5, 0, 0, 0, 0],
     ]
 
-    dummy = batch.prepare_dummy_decode(4)
-    assert dummy.cudagraph_mode is CudaGraphMode.FULL_DECODE
-    assert dummy.num_actual_tokens == 0
+    dummy = batch.prepare_dummy_full_decode(4)
+    assert isinstance(dummy, FullCaptureInputs)
     assert _backbone_static_ptrs(dummy) == _backbone_static_ptrs(decode)
     assert decode.logits_indices.data_ptr() == batch.logits_indices_gpu.data_ptr()
     assert dummy.raw_attn_metadata.block_tables.shape == meta.block_tables.shape
@@ -181,7 +182,6 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
     assert dummy.raw_attn_metadata.slot_mapping.tolist() == [0, 0, 0, 0]
     assert dummy.raw_attn_metadata.context_lens.tolist() == [1, 1, 1, 1]
     assert dummy.raw_attn_metadata.query_start_loc.tolist() == [0, 1, 2, 3, 4]
-    assert dummy.logits_indices.tolist() == []
 
     # 恰为 cudagraph batch size 时无需伪序列，仍走 cudagraph 布局
     exact = _prepare_dispatched(
@@ -269,11 +269,11 @@ def test_dispatcher_rejects_invalid_cudagraph_batch_sizes(sizes: tuple[int, ...]
         CudaGraphDispatcher(batch_sizes=sizes, max_num_reqs=4)
 
 
-def test_prepare_dummy_decode_guards_capacity():
+def test_prepare_dummy_full_decode_guards_capacity():
     with pytest.raises(ValueError, match="num_seqs"):
-        _make_batch().prepare_dummy_decode(5)
+        _make_batch().prepare_dummy_full_decode(5)
     with pytest.raises(ValueError, match="num_seqs"):
-        _make_batch().prepare_dummy_decode(0)
+        _make_batch().prepare_dummy_full_decode(0)
 
 
 def test_paged_runner_cudagraph_guards():
@@ -507,6 +507,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     class _FakeCudaGraphWrapper:
         def __init__(self, pool=None) -> None:
             self._pool = pool
+            self._captured: dict[int, tuple[object, FullCaptureInputs]] = {}
 
         def warmup(self, runnable, inputs) -> None:
             call_log.append(("warmup", inputs.input_ids.shape[0]))
@@ -516,13 +517,15 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
             runnable(inputs)
 
         def capture(self, runnable, inputs) -> None:
-            call_log.append(("capture", inputs.input_ids.shape[0]))
+            batch_size = inputs.input_ids.shape[0]
+            call_log.append(("capture", batch_size))
             mem_state["allocated"] += 2 * 1024**2
             mem_state["reserved"] += 8 * 1024**2
-            self._last_runnable = runnable
+            self._captured[batch_size] = (runnable, inputs)
 
-        def __call__(self, inputs):
-            return self._last_runnable(inputs)
+        def replay(self, batch_size: int):
+            runnable, static_inputs = self._captured[batch_size]
+            return runnable(static_inputs)  # type: ignore[operator]
 
     import mini_infra.worker.paged_runner as paged_runner_mod
 
@@ -697,6 +700,7 @@ def _enable_cpu_fake_cudagraph(
         def __init__(self, pool=None) -> None:
             if pools_seen is not None:
                 pools_seen.append(pool)
+            self._captured: dict[int, tuple[object, FullCaptureInputs]] = {}
 
         def warmup(self, runnable, inputs) -> None:
             if call_log is not None:
@@ -704,12 +708,14 @@ def _enable_cpu_fake_cudagraph(
             runnable(inputs)
 
         def capture(self, runnable, inputs) -> None:
+            batch_size = inputs.input_ids.shape[0]
             if call_log is not None:
-                call_log.append(("capture", "full", inputs.input_ids.shape[0]))
-            self._runnable = runnable
+                call_log.append(("capture", "full", batch_size))
+            self._captured[batch_size] = (runnable, inputs)
 
-        def __call__(self, inputs):
-            return self._runnable(inputs)
+        def replay(self, batch_size: int):
+            runnable, static_inputs = self._captured[batch_size]
+            return runnable(static_inputs)  # type: ignore[operator]
 
     class _FakePiecewiseCudaGraphWrapper:
         def __init__(
@@ -739,7 +745,7 @@ def _enable_cpu_fake_cudagraph(
                 dtype=dtype,
                 device=device,
             )
-            self._captured: dict[int, tuple[torch.nn.Module, object]] = {}
+            self._captured: dict[int, tuple[torch.nn.Module, PiecewiseCaptureInputs]] = {}
 
         @property
         def num_segments(self) -> int:
@@ -749,19 +755,27 @@ def _enable_cpu_fake_cudagraph(
         def workspace_bytes(self) -> int:
             return self._workspace.size_bytes
 
-        def warmup(self, model, inputs) -> None:
+        def warmup(
+            self,
+            model: torch.nn.Module,
+            inputs: PiecewiseCaptureInputs,
+        ) -> None:
             num_tokens = inputs.input_ids.shape[0]
             if call_log is not None:
                 call_log.append(("warmup", "piecewise", num_tokens))
             backbone = model.model
-            _run_piecewise_segment_0(backbone, inputs, self._workspace, num_tokens)
+            _run_piecewise_segment_0(backbone, inputs, self._workspace)
             for layer_idx in range(self._num_layers - 1):
                 _run_piecewise_middle_segment(
                     backbone, layer_idx, self._workspace, num_tokens
                 )
             _run_piecewise_final_segment(backbone, self._workspace, num_tokens)
 
-        def capture(self, model, inputs) -> None:
+        def capture(
+            self,
+            model: torch.nn.Module,
+            inputs: PiecewiseCaptureInputs,
+        ) -> None:
             num_tokens = inputs.input_ids.shape[0]
             if call_log is not None:
                 call_log.append(("capture", "piecewise", num_tokens))
@@ -771,7 +785,6 @@ def _enable_cpu_fake_cudagraph(
         def replay(
             self,
             num_padded_tokens: int,
-            num_actual_tokens: int,
             attn_metadata,
             attn_backend,
             kv_pools,
@@ -779,11 +792,12 @@ def _enable_cpu_fake_cudagraph(
             model, static_inputs = self._captured[num_padded_tokens]
             backbone = model.model
             ws = self._workspace
+            num_actual_tokens = attn_metadata.slot_mapping.shape[0]
             q_view = ws.query[:num_actual_tokens]
             k_view = ws.key[:num_actual_tokens]
             v_view = ws.value[:num_actual_tokens]
             attn_out_view = ws.attn_output[:num_actual_tokens]
-            _run_piecewise_segment_0(backbone, static_inputs, ws, num_padded_tokens)
+            _run_piecewise_segment_0(backbone, static_inputs, ws)
             for layer_idx in range(self._num_layers):
                 attn_backend.forward(
                     q_view,
@@ -1264,9 +1278,9 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
     assert mixed_step.logits_indices.tolist() == [0, 4]
 
     dummy_pw = batch.prepare_dummy_piecewise(8)
-    assert dummy_pw.cudagraph_mode is CudaGraphMode.PIECEWISE
-    assert dummy_pw.num_actual_tokens == 0
+    assert isinstance(dummy_pw, PiecewiseCaptureInputs)
     assert dummy_pw.input_ids.shape == (8,)
+    assert dummy_pw.position_ids.shape == (8,)
     assert dummy_pw.input_ids.data_ptr() == mixed_step.input_ids.data_ptr()
     assert dummy_pw.position_ids.data_ptr() == mixed_step.position_ids.data_ptr()
     assert dummy_pw.input_ids.tolist() == [0] * 8
@@ -1530,7 +1544,7 @@ def test_cudagraph_capture_stream_reuse_sync_and_passthrough(
 
     cuda_dev = torch.device("cuda", 0)
     batch = _make_batch()
-    dummy = batch.prepare_dummy_decode(1)
+    dummy = batch.prepare_dummy_full_decode(1)
     wrapper = cuda_graph_mod.CudaGraphWrapper()
 
     # 上下文内：复用同一条 capture stream，capture 透传该流

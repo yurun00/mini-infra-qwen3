@@ -117,11 +117,11 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
     assert pairwise_runner.graph_runner.cudagraph_dispatcher.batch_sizes == (1, 2, 4, 6)
 
     replayed_batch_sizes: list[int] = []
-    original_call = CudaGraphWrapper.__call__
+    original_replay = CudaGraphWrapper.replay
 
-    def spy_call(self: CudaGraphWrapper, inputs):  # type: ignore[no-untyped-def]
-        replayed_batch_sizes.append(inputs.input_ids.shape[0])
-        return original_call(self, inputs)
+    def spy_replay(self: CudaGraphWrapper, batch_size: int):  # type: ignore[no-untyped-def]
+        replayed_batch_sizes.append(batch_size)
+        return original_replay(self, batch_size)
 
     with torch.inference_mode():
         capture_profile = pairwise_runner.capture()
@@ -133,7 +133,7 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
             capture_profile.static_buffer_bytes
             == pairwise_runner.graph_runner.input_batch.static_buffer_bytes
         )
-        monkeypatch.setattr(CudaGraphWrapper, "__call__", spy_call)
+        monkeypatch.setattr(CudaGraphWrapper, "replay", spy_replay)
 
         generator = torch.Generator().manual_seed(7)
 
@@ -245,15 +245,15 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
         runner.initialize_kv_cache(_NUM_BLOCKS)
 
     replayed_batch_sizes: list[int] = []
-    original_call = CudaGraphWrapper.__call__
+    original_replay = CudaGraphWrapper.replay
 
-    def spy_call(self: CudaGraphWrapper, inputs):  # type: ignore[no-untyped-def]
-        replayed_batch_sizes.append(inputs.input_ids.shape[0])
-        return original_call(self, inputs)
+    def spy_replay(self: CudaGraphWrapper, batch_size: int):  # type: ignore[no-untyped-def]
+        replayed_batch_sizes.append(batch_size)
+        return original_replay(self, batch_size)
 
     with torch.inference_mode():
         graph_runner.capture_model()
-        monkeypatch.setattr(CudaGraphWrapper, "__call__", spy_call)
+        monkeypatch.setattr(CudaGraphWrapper, "replay", spy_replay)
 
         prefill_inputs = [
             SeqInput(0, [1, 2, 3], start_pos=0),
@@ -340,12 +340,12 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
         wrapper = CudaGraphWrapper()
         with cudagraph_capture_stream(device):
             for batch_size in reversed(batch_sizes):
-                wrapper.warmup(runnable, batch.prepare_dummy_decode(batch_size))
+                wrapper.warmup(runnable, batch.prepare_dummy_full_decode(batch_size))
             torch.cuda.synchronize()
             alloc_before_capture = torch.cuda.memory_allocated()
 
             for batch_size in reversed(batch_sizes):
-                wrapper.capture(runnable, batch.prepare_dummy_decode(batch_size))
+                wrapper.capture(runnable, batch.prepare_dummy_full_decode(batch_size))
             torch.cuda.synchronize()
         alloc_after_capture = torch.cuda.memory_allocated()
 
@@ -355,9 +355,9 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
         assert alloc_after_capture - alloc_before_capture < unshared_output_bytes // 3
 
         for batch_size in (64, 40, 8, 1):
-            step_in = batch.prepare_dummy_decode(batch_size)
+            step_in = batch.prepare_dummy_full_decode(batch_size)
             step_in.input_ids.fill_(batch_size % 16)
-            out = wrapper(step_in)
+            out = wrapper.replay(batch_size)
             torch.testing.assert_close(out, runnable(step_in), atol=0, rtol=0)
 
 
@@ -521,17 +521,16 @@ def test_piecewise_and_full_and_piecewise_match_eager_stepwise_logits(
     )
 
     dispatch_log: list[tuple[str, int]] = []
-    orig_full_call = CudaGraphWrapper.__call__
+    orig_full_replay = CudaGraphWrapper.replay
     orig_pw_replay = PiecewiseCudaGraphWrapper.replay
 
-    def spy_full(self: CudaGraphWrapper, inputs):  # type: ignore[no-untyped-def]
-        dispatch_log.append(("full", inputs.input_ids.shape[0]))
-        return orig_full_call(self, inputs)
+    def spy_full(self: CudaGraphWrapper, batch_size: int):  # type: ignore[no-untyped-def]
+        dispatch_log.append(("full", batch_size))
+        return orig_full_replay(self, batch_size)
 
     def spy_pw(
         self: PiecewiseCudaGraphWrapper,
         num_padded_tokens: int,
-        num_actual_tokens: int,
         attn_metadata,
         attn_backend,
         kv_pools,
@@ -540,7 +539,6 @@ def test_piecewise_and_full_and_piecewise_match_eager_stepwise_logits(
         return orig_pw_replay(
             self,
             num_padded_tokens,
-            num_actual_tokens,
             attn_metadata,
             attn_backend,
             kv_pools,
@@ -570,7 +568,7 @@ def test_piecewise_and_full_and_piecewise_match_eager_stepwise_logits(
         else:
             assert profile.captured_batch_sizes == ()
 
-        monkeypatch.setattr(CudaGraphWrapper, "__call__", spy_full)
+        monkeypatch.setattr(CudaGraphWrapper, "replay", spy_full)
         monkeypatch.setattr(PiecewiseCudaGraphWrapper, "replay", spy_pw)
 
         generator = torch.Generator().manual_seed(17)
