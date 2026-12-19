@@ -1,11 +1,12 @@
 # yaml-language-server: $schema=../suite.schema.json
 name: eager-vs-cuda-graph-serving
 description: >-
-  动态连续批处理与 Ragged Batch 混批服务化场景下的 CUDA Graph 受控对比实验：相同 paged-kv-cache(block_size=16)、
+  动态连续批处理与 Ragged Batch 混批服务化场景下的四模式 CUDA Graph 受控对比实验：相同 paged-kv-cache(block_size=16)、
   flash attention backend、continuous-batching 与 max_running_requests=8 下，同时覆盖 prefill-first 与
   ragged-batch(token_budget=256) 两种组批策略，在 dynamic_padded_decode（错峰变长到达、活跃并发穿越 3/5/6/7
   非桶大小以检验 padded decode 与 batch slot 退场复用）与 long_prefill_dilution（在途 Decode 插入长 Prompt，
-  量化 Prefill / MIXED 步保持 eager 对端到端加速的稀释程度）两类负载下，奇偶交替对比 eager 与 cuda-graph。
+  量化 Prefill / MIXED 步在 full-decode 下保持 eager 的稀释效应及 piecewise / full-and-piecewise 的改善幅度）两类
+  负载下，交错对比 none / full-decode / piecewise / full-and-piecewise。
 execution:
   warmup: 1
   repeats: 3
@@ -24,7 +25,7 @@ sweep:
     scheduler_spec:
       - {batching_policy: prefill-first}
       - {batching_policy: {kind: ragged-batch, token_budget: 256}}
-    cudagraph_mode: [none, full-decode]
+    cudagraph_mode: [none, full-decode, piecewise, full-and-piecewise]
   workload:
     # 1) 动态 padded decode：t=0 到达 6 条异构长度请求（首次 Decode 即触发 6 -> 8 padded decode），
     #    随短请求陆续完结与 t=120 ms 第二波到达，活跃并发持续穿越非桶批大小并复用 batch slot。
@@ -53,6 +54,8 @@ comparison:
   metrics:
     - {path: schedule_metrics.mean_decode_step_ms, kind: speedup, name: decode-step}
     - {path: schedule_metrics.mean_decode_host_submit_ms, kind: reduction, name: decode-host-submit}
+    - {path: schedule_metrics.mean_mixed_step_ms, kind: speedup, name: mixed-step}
+    - {path: schedule_metrics.mean_mixed_host_submit_ms, kind: reduction, name: mixed-host-submit}
     - {path: schedule_metrics.itl_ms_p50, kind: speedup, name: ITL-p50}
     - {path: schedule_metrics.itl_ms_p95, kind: speedup, name: ITL-p95}
     - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}

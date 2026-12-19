@@ -22,8 +22,9 @@ PyTorch Memory Snapshot 是定位 GPU 显存物理分配与生命周期最精确
    存）；
 2. `01_paged_pool_allocated`：PagedBlockCache physical block pool 分配完成（记录常驻显存定
    格点）；
-3. `01b_paged_cudagraph_captured`：启用 CUDA Graph 时，全部 cudagraph batch size 录制完成
-   （观察 graph pool 显存增量）；
+3. `01b_paged_cudagraph_captured`：启用 CUDA Graph（`full-decode` / `piecewise` /
+   `full-and-piecewise`）时，全部 cudagraph batch size / cudagraph token size 录制
+   完成（观察共享 graph pool 与工作区显存增量）；
 4. `02_paged_prefill_step`：Prefill / Chunked Prefill 前向与层内就地写池完成（观察单步激活
    值峰值，无跨层 K/V 副本）；
 5. `03_paged_decode_step`：单步增量 Decode（观察就地写池与 Paged Attention 显存轨迹）；

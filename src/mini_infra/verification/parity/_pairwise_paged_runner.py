@@ -195,16 +195,15 @@ class PairwisePagedRunner:
         )
 
     def check_kv_and_isolation(self) -> KVAndIsolationReport:
-        """直接整池比对双侧 physical block pool（排除 padded decode 伪序列独占的 slot
-        0）。
+        """直接整池比对双侧 physical block pool（full-decode 时排除伪序列独占 slot 0）。
 
-        因双侧共享同一 KVCacheManager 且输入完全同构，展平后 [1:] 同时覆盖活跃
-        Prompt/Decode、
-        退场复用块尾部、未分配块、活跃末块未写尾部及 null block 其余偏移
-        （1..block_size-1）。
+        因双侧共享同一 KVCacheManager 且输入完全同构，展平后切片同时覆盖活跃
+        Prompt/Decode、退场复用块尾部、未分配块、活跃末块未写尾部及 null block
+        其余偏移（纯 piecewise 下连 slot 0 也一并校验全零）。
         """
         baseline_pools = self.baseline_runner._require_block_cache().kv_pools
         graph_pools = self.graph_runner._require_block_cache().kv_pools
+        start_slot = 1 if self.cudagraph_mode.has_full else 0
         is_kv_finite = True
         max_kv_error = 0.0
         max_kv_rel_error = 0.0
@@ -216,9 +215,10 @@ class PairwisePagedRunner:
                 if not bool(torch.isfinite(cand_pool).all().item()):
                     is_kv_finite = False
                 num_kv_heads, head_dim = ref_pool.shape[2], ref_pool.shape[3]
-                # [num_blocks * block_size - 1, H_kv, D]：跳过 slot 0（block 0, offset 0）
-                ref_slots = ref_pool.view(-1, num_kv_heads, head_dim)[1:]
-                cand_slots = cand_pool.view(-1, num_kv_heads, head_dim)[1:]
+                # [num_blocks * block_size - start_slot, H_kv, D]：含 full-decode 时跳过
+                # 伪序列独占的 slot 0（block 0, offset 0），纯 piecewise 校验全部 slot。
+                ref_slots = ref_pool.view(-1, num_kv_heads, head_dim)[start_slot:]
+                cand_slots = cand_pool.view(-1, num_kv_heads, head_dim)[start_slot:]
                 # baseline 未写过的空白物理 slot 在 graph 侧也必须严格保持全零（低精度下同
                 # 样硬校验）。
                 unwritten_slots = ~ref_slots.any(dim=(1, 2))

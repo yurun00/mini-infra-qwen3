@@ -647,12 +647,6 @@ def test_piecewise_and_full_and_piecewise_match_eager_stepwise_logits(
     assert report.is_pool_isolated
     assert report.is_padding_rows_trimmed
     assert report.is_inactive_batch_slots_isolated
-    if cudagraph_mode == "piecewise":
-        # 纯 piecewise 全程紧凑 Attention，连 null block slot 0 也保持全零
-        graph_pools = pairwise_runner.graph_runner._require_block_cache().kv_pools
-        for key_pool, value_pool in graph_pools:
-            assert torch.count_nonzero(key_pool[0]) == 0
-            assert torch.count_nonzero(value_pool[0]) == 0
 
 
 @pytest.mark.parametrize("attention_backend", ["eager", "flash"])

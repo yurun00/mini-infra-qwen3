@@ -1188,7 +1188,7 @@ def test_cuda_graph_serving_builtin_suite():
         (wid, policy, budget, cg_mode)
         for wid in expected_wids
         for policy, budget in (("prefill-first", None), ("ragged-batch", 256))
-        for cg_mode in ("none", "full-decode")
+        for cg_mode in ("none", "full-decode", "piecewise", "full-and-piecewise")
     ]
 
     assert suite.comparison is not None
@@ -1203,4 +1203,4 @@ def test_cuda_graph_serving_builtin_suite():
         repeats=suite.repeats,
         interleave=suite.interleave,
     )
-    assert len(plan) == 4 * (2 + 6)
+    assert len(plan) == 4 * (4 + 12)

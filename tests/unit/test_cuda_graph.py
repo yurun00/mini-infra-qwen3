@@ -39,7 +39,7 @@ from mini_infra.engine.metrics import summarize_repeated_cudagraph_capture_profi
 from mini_infra.profiling import MemorySnapshotTracker
 from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
 from mini_infra.verification.parity.compare_cuda_graph import (
-    DecodeParityCase,
+    RunnerParityCase,
     SchedulerParityCase,
     _select_padded_decode_batch_sizes,
     run_compare_cuda_graph,
@@ -1083,51 +1083,74 @@ def test_pairwise_runner_check_kv_and_isolation(
     assert recycled_report.is_pool_isolated
     assert recycled_report.max_kv_error <= 1e-5
 
+    # 5. 纯 piecewise 模式下连 null block slot 0 也必须保持全零（不跳过 slot 0）
+    with torch.inference_mode():
+        pw_pairwise = PairwisePagedRunner(
+            diverse_model,
+            block_size=4,
+            num_blocks=6,
+            max_blocks_per_req=4,
+            max_num_reqs=4,
+            max_num_tokens=32,
+            attention_backend="eager",
+            cudagraph_mode=CudaGraphMode.PIECEWISE,
+        )
+        pw_pairwise.capture()
+        pw_pairwise.prefill({0: [1, 2, 3], 1: [4], 2: [5, 6]})
+        pw_pairwise.decode([0, 1, 2])
+        assert pw_pairwise.check_kv_and_isolation().is_pool_isolated
+        pw_pools = pw_pairwise.graph_runner._require_block_cache().kv_pools
+        pw_pools[0][0][0, 0, 0, 0] = 1.0
+        assert not pw_pairwise.check_kv_and_isolation().is_pool_isolated
+        pw_pools[0][0][0, 0, 0, 0] = 0.0
+
 
 def test_parity_case_pass_predicates():
-    decode_ok = DecodeParityCase(
+    runner_ok = RunnerParityCase(
         attention_backend="flash",
+        cudagraph_mode=CudaGraphMode.FULL_DECODE.value,
         active_batch_size=3,
         padded_batch_size=4,
         num_decode_steps=4,
         is_tokens_matched=True,
         is_finite=True,
+        max_step_logit_error=1e-6,
         max_decode_logit_error=1e-6,
-        max_decode_kv_error=1e-6,
-        max_decode_kv_rel_error=1e-6,
+        max_kv_error=1e-6,
+        max_kv_rel_error=1e-6,
         is_pool_isolated=True,
         is_padding_rows_trimmed=True,
         is_inactive_batch_slots_isolated=True,
         step_max_logit_errors=(1e-6,) * 4,
     )
-    assert decode_ok.is_passed("float32", 1e-4)
-    assert decode_ok.is_passed("bfloat16", 1e-4)
+    assert runner_ok.is_passed("float32", 1e-4)
+    assert runner_ok.is_passed("bfloat16", 1e-4)
     # 高幅值 Key 下纯绝对误差略超 1e-4 但归一化相对误差 <= 1e-4 应通过；归一化相对误差超标
     # 应拒绝
-    high_mag_ok = DecodeParityCase(
+    high_mag_ok = RunnerParityCase(
         **{
-            **decode_ok.__dict__,
-            "max_decode_kv_error": 1.5e-4,
-            "max_decode_kv_rel_error": 5e-5,
+            **runner_ok.__dict__,
+            "max_kv_error": 1.5e-4,
+            "max_kv_rel_error": 5e-5,
         }
     )
     assert high_mag_ok.is_passed("float32", 1e-4)
     # float32 拒绝 KV 归一化误差超标；bfloat16 容忍数值误差但仍拒绝非有限、padding row 泄
     # 漏或隔离破坏
-    kv_drift = DecodeParityCase(
+    kv_drift = RunnerParityCase(
         **{
-            **decode_ok.__dict__,
-            "max_decode_kv_error": 1e-3,
-            "max_decode_kv_rel_error": 1e-3,
+            **runner_ok.__dict__,
+            "max_kv_error": 1e-3,
+            "max_kv_rel_error": 1e-3,
         }
     )
     assert not kv_drift.is_passed("float32", 1e-4)
     assert kv_drift.is_passed("bfloat16", 1e-4)
-    pool_leak = DecodeParityCase(**{**decode_ok.__dict__, "is_pool_isolated": False})
+    pool_leak = RunnerParityCase(**{**runner_ok.__dict__, "is_pool_isolated": False})
     assert not pool_leak.is_passed("float32", 1e-4)
     assert not pool_leak.is_passed("bfloat16", 1e-4)
-    pad_leak = DecodeParityCase(
-        **{**decode_ok.__dict__, "is_padding_rows_trimmed": False}
+    pad_leak = RunnerParityCase(
+        **{**runner_ok.__dict__, "is_padding_rows_trimmed": False}
     )
     assert not pad_leak.is_passed("float32", 1e-4)
     assert not pad_leak.is_passed("bfloat16", 1e-4)
@@ -1174,17 +1197,32 @@ def test_run_compare_cuda_graph_end_to_end_on_cpu(
     assert result["is_passed_float32"]
     assert result["is_passed_low_precision"]
     assert result["tokens_match"]
-    decode_case = result["decode_case"]
-    assert decode_case["active_batch_size"] == 3
-    assert decode_case["padded_batch_size"] == 4
-    assert decode_case["num_decode_steps"] == 4
-    assert decode_case["is_pool_isolated"]
-    assert decode_case["is_padding_rows_trimmed"]
-    assert decode_case["is_inactive_batch_slots_isolated"]
-    assert decode_case["max_decode_logit_error"] <= 1e-5
-    assert decode_case["max_decode_kv_error"] <= 1e-5
-    assert result["scheduler_case"]["is_tokens_matched"]
-    assert result["scheduler_case"]["num_cudagraph_decode_steps"] > 0
+    runner_cases = result["runner_cases"]
+    assert [c["cudagraph_mode"] for c in runner_cases] == [
+        "full-decode",
+        "piecewise",
+        "full-and-piecewise",
+    ]
+    for runner_case in runner_cases:
+        assert runner_case["active_batch_size"] == 3
+        assert runner_case["padded_batch_size"] == 4
+        assert runner_case["num_decode_steps"] == 5
+        assert runner_case["is_pool_isolated"]
+        assert runner_case["is_padding_rows_trimmed"]
+        assert runner_case["is_inactive_batch_slots_isolated"]
+        assert runner_case["max_decode_logit_error"] <= 1e-5
+        assert runner_case["max_step_logit_error"] <= 1e-5
+        assert runner_case["max_kv_error"] <= 1e-5
+    scheduler_cases = result["scheduler_cases"]
+    assert [c["cudagraph_mode"] for c in scheduler_cases] == [
+        "full-decode",
+        "piecewise",
+        "full-and-piecewise",
+    ]
+    for sched_case in scheduler_cases:
+        assert sched_case["is_tokens_matched"]
+        assert sched_case["num_cudagraph_decode_steps"] > 0
+        assert sched_case["num_mixed_steps"] > 0
 
 
 def test_cudagraph_mode_and_predicates():

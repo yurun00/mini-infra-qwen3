@@ -7463,8 +7463,12 @@
       "engine_configs": [
         "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention",
         "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(full-decode)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(piecewise)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(full-and-piecewise)",
         "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention",
-        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-decode)"
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-decode)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(piecewise)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)"
       ],
       "comparison": {
         "metrics": [
@@ -7477,6 +7481,16 @@
             "path": "schedule_metrics.mean_decode_host_submit_ms",
             "kind": "reduction",
             "name": "decode-host-submit"
+          },
+          {
+            "path": "schedule_metrics.mean_mixed_step_ms",
+            "kind": "speedup",
+            "name": "mixed-step"
+          },
+          {
+            "path": "schedule_metrics.mean_mixed_host_submit_ms",
+            "kind": "reduction",
+            "name": "mixed-host-submit"
           },
           {
             "path": "schedule_metrics.itl_ms_p50",
@@ -7677,6 +7691,168 @@
         },
         {
           "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(piecewise)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(full-and-piecewise)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
           "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention",
           "max_running_requests": 8,
           "paged_cache_config": {
@@ -7759,6 +7935,168 @@
         {
           "workload_id": "dynamic_padded_decode",
           "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-decode)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(piecewise)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "cae28ea48eceac3e",
+              128,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              48,
+              0.0
+            ],
+            [
+              2,
+              "b17796ed0fdb2dcd",
+              192,
+              24,
+              0.0
+            ],
+            [
+              3,
+              "6e3eabb01ec21bbd",
+              512,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "2e8b769925d804ca",
+              128,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "9d265c1b0b3aaad7",
+              384,
+              48,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              40,
+              120.0
+            ],
+            [
+              7,
+              "7bf65eeb8b7db728",
+              128,
+              24,
+              120.0
+            ],
+            [
+              8,
+              "99ac63e53e55dc88",
+              512,
+              56,
+              120.0
+            ],
+            [
+              9,
+              "28d823b85510b094",
+              192,
+              32,
+              120.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "dynamic_padded_decode",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 8,
           "paged_cache_config": {
             "block_size": 16,
@@ -7945,6 +8283,112 @@
         },
         {
           "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(piecewise)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+flash-attention+cuda-graph(full-and-piecewise)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
           "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention",
           "max_running_requests": 8,
           "paged_cache_config": {
@@ -7999,6 +8443,112 @@
         {
           "workload_id": "long_prefill_dilution",
           "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-decode)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(piecewise)",
+          "max_running_requests": 8,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "681c6613012ed80d",
+              256,
+              64,
+              0.0
+            ],
+            [
+              1,
+              "4993a2fe373dc39f",
+              256,
+              64,
+              0.0
+            ],
+            [
+              2,
+              "f2f94e156fe63674",
+              256,
+              64,
+              0.0
+            ],
+            [
+              3,
+              "5f400fd1d4fd53b6",
+              256,
+              64,
+              0.0
+            ],
+            [
+              4,
+              "7f504c60093f5fa0",
+              2048,
+              32,
+              100.0
+            ],
+            [
+              5,
+              "826494eaf55383d4",
+              2048,
+              32,
+              100.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "long_prefill_dilution",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=8+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 8,
           "paged_cache_config": {
             "block_size": 16,
