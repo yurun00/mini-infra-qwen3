@@ -335,6 +335,11 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
             "平均 Decode 单步耗时: %.2f ms（Host 提交: %.3f ms）"
             % (sm.mean_decode_step_ms, sm.mean_decode_host_submit_ms)
         )
+    if sm.num_mixed_steps > 0:
+        print(
+            "平均 Mixed 单步耗时: %.2f ms（Host 提交: %.3f ms）"
+            % (sm.mean_mixed_step_ms, sm.mean_mixed_host_submit_ms)
+        )
     if sm.num_preemptions > 0:
         print(
             "抢占驱逐（recompute）: %d 次，重算 Token 数: %d"
@@ -422,17 +427,23 @@ def print_result(
     ):
         cg = result.cudagraph_capture_profile
         mib = 1024**2
-        print(
-            "CUDA Graph 录制: batch_sizes=%s, capture_ms=%.2f ms, "
-            "allocated_delta=%.2f MiB, reserved_delta=%.2f MiB, static_buffer=%.2f MiB"
-            % (
-                list(cg.captured_batch_sizes),
-                cg.capture_ms,
-                cg.capture_allocated_bytes / mib,
-                cg.capture_reserved_bytes / mib,
-                cg.static_buffer_bytes / mib,
-            )
+        parts = [f"mode={cg.cudagraph_mode}"]
+        if cg.captured_batch_sizes:
+            parts.append(f"batch_sizes={list(cg.captured_batch_sizes)}")
+        if cg.piecewise is not None:
+            pw = cg.piecewise
+            parts.append(f"token_sizes={list(pw.captured_token_sizes)}")
+            parts.append(f"segments={pw.num_segments}")
+            parts.append(f"workspace={pw.workspace_bytes / mib:.2f} MiB")
+        parts.extend(
+            [
+                f"capture_ms={cg.capture_ms:.2f} ms",
+                f"allocated_delta={cg.capture_allocated_bytes / mib:.2f} MiB",
+                f"reserved_delta={cg.capture_reserved_bytes / mib:.2f} MiB",
+                f"static_buffer={cg.static_buffer_bytes / mib:.2f} MiB",
+            ]
         )
+        print("CUDA Graph 录制: " + ", ".join(parts))
     if isinstance(result, LockstepResult):
         decode_times = result.trace.step_latencies_ms[1:]
         if decode_times:
@@ -610,6 +621,44 @@ def _handle_run(args: argparse.Namespace) -> int:
                         print(
                             "CUDA Graph 录制摊销步数（估算）: %.2f Decode 步" % break_even
                         )
+            baseline_mixed_ms = baseline.schedule_metrics.mean_mixed_step_ms
+            optimized_mixed_ms = optimized.schedule_metrics.mean_mixed_step_ms
+            if (
+                baseline.schedule_metrics.num_mixed_steps > 0
+                and optimized.schedule_metrics.num_mixed_steps > 0
+                and optimized_mixed_ms > 0
+            ):
+                print(
+                    "平均 Mixed 单步耗时: %.2f ms -> %.2f ms (%.2fx)"
+                    % (
+                        baseline_mixed_ms,
+                        optimized_mixed_ms,
+                        baseline_mixed_ms / optimized_mixed_ms,
+                    )
+                )
+                baseline_mixed_host_ms = (
+                    baseline.schedule_metrics.mean_mixed_host_submit_ms
+                )
+                optimized_mixed_host_ms = (
+                    optimized.schedule_metrics.mean_mixed_host_submit_ms
+                )
+                mixed_host_reduction = compute_host_submit_reduction(
+                    baseline_mixed_host_ms, optimized_mixed_host_ms
+                )
+                if mixed_host_reduction is not None:
+                    delta_label = (
+                        f"下降 {mixed_host_reduction * 100.0:.1f}%"
+                        if mixed_host_reduction >= 0.0
+                        else f"增加 {-mixed_host_reduction * 100.0:.1f}%"
+                    )
+                    print(
+                        "平均 Mixed Host 提交耗时: %.3f ms -> %.3f ms (%s)"
+                        % (
+                            baseline_mixed_host_ms,
+                            optimized_mixed_host_ms,
+                            delta_label,
+                        )
+                    )
         if baseline.metrics.e2e_wall_ms > 0 and optimized.metrics.e2e_wall_ms > 0:
             print(
                 "端到端 Wall-clock 耗时: %.2f ms -> %.2f ms"

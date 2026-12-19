@@ -469,8 +469,10 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
         ("max_prefill_step_tokens", 256.0),
         ("max_prefill_step_ms", 31.5),
         ("mean_decode_step_ms", 8.2),
+        ("mean_mixed_step_ms", 19.6),
         ("host_submit_ms", 19.4),
         ("mean_decode_host_submit_ms", 0.25),
+        ("mean_mixed_host_submit_ms", 1.8),
         ("num_preemptions", 2.0),
         ("num_recomputed_tokens", 96.0),
     ):
@@ -489,10 +491,14 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert rec_current.cases[0].schedule.max_prefill_step_ms is not None
     assert rec_legacy.cases[0].schedule.mean_decode_step_ms is None
     assert rec_current.cases[0].schedule.mean_decode_step_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_mixed_step_ms is None
+    assert rec_current.cases[0].schedule.mean_mixed_step_ms is not None
     assert rec_legacy.cases[0].schedule.host_submit_ms is None
     assert rec_current.cases[0].schedule.host_submit_ms is not None
     assert rec_legacy.cases[0].schedule.mean_decode_host_submit_ms is None
     assert rec_current.cases[0].schedule.mean_decode_host_submit_ms is not None
+    assert rec_legacy.cases[0].schedule.mean_mixed_host_submit_ms is None
+    assert rec_current.cases[0].schedule.mean_mixed_host_submit_ms is not None
     assert rec_legacy.cases[0].schedule.num_preemptions is None
     assert rec_current.cases[0].schedule.num_preemptions is not None
     assert rec_legacy.cases[0].schedule.num_recomputed_tokens is None
@@ -503,6 +509,10 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert wide_df["host_submit_ms.median"].iloc[1] == pytest.approx(19.4)
     assert wide_df["mean_decode_host_submit_ms.median"].isna().iloc[0]
     assert wide_df["mean_decode_host_submit_ms.median"].iloc[1] == pytest.approx(0.25)
+    assert wide_df["mean_mixed_step_ms.median"].isna().iloc[0]
+    assert wide_df["mean_mixed_step_ms.median"].iloc[1] == pytest.approx(19.6)
+    assert wide_df["mean_mixed_host_submit_ms.median"].isna().iloc[0]
+    assert wide_df["mean_mixed_host_submit_ms.median"].iloc[1] == pytest.approx(1.8)
     assert wide_df["num_preemptions.median"].isna().iloc[0]
     assert wide_df["num_preemptions.median"].iloc[1] == pytest.approx(2.0)
     assert wide_df["num_recomputed_tokens.median"].isna().iloc[0]
@@ -582,6 +592,21 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     cudagraph_dict["release_feature"] = "cuda graph"
     cudagraph_guidance = generate_optimization_guidance(cudagraph_dict)
     assert "Piecewise CUDA Graph" in cudagraph_guidance
+
+    for mode_suffix in ("piecewise", "full-and-piecewise"):
+        pw_dict = _make_single_case_scheduler_dict(
+            "v0.14.0",
+            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16"
+            f"+ragged-batch(token_budget=512)+flash-attention+cuda-graph({mode_suffix})",
+            750.0,
+            12.0,
+        )
+        pw_dict["release_feature"] = "piecewise cuda graph"
+        pw_dict["cases"][0]["schedule"]["itl_ms_max"] = {"median": 90.0, "mean": 90.0}
+        pw_guidance = generate_optimization_guidance(pw_dict)
+        assert "Piecewise CUDA Graph" not in pw_guidance
+        assert "异步调度流水线" in pw_guidance
+        assert "Speculative Decoding" in pw_guidance
 
 
 def test_evolution_plot_version_only_xticks_and_tag_legend_panel(

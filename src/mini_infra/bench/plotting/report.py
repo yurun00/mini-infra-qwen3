@@ -328,10 +328,16 @@ def _format_scheduler_guidance(
 
 
 def _resolve_itl_spike_advice(engine_config: str) -> str:
+    if "ragged-batch" in engine_config and "piecewise" in engine_config:
+        return (
+            "**更小的 token_budget** 以缩短单步混批（MIXED）计算量，或引入 "
+            "**异步调度流水线** 与 **算子融合** 进一步压低步间延迟。"
+        )
     if "ragged-batch" in engine_config and "cuda-graph" in engine_config:
         return (
-            "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，或演进至 "
-            "**Piecewise CUDA Graph** 捕获混批步的非 Attention 算子。"
+            "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，或开启 "
+            "**Piecewise CUDA Graph**（`--cudagraph-mode full-and-piecewise`）"
+            "捕获混批步的非 Attention 算子。"
         )
     if "ragged-batch" in engine_config:
         return (
@@ -361,6 +367,18 @@ def _resolve_scheduler_roadmap(
     engine_cfg_lower = sched_case.engine_config.lower()
     feature_lower = (target_rec.release_feature or "").lower()
 
+    has_piecewise_cuda_graph = (
+        "piecewise" in engine_cfg_lower
+        or "piecewise" in feature_lower
+        or (
+            sched_case.cudagraph_capture_profile is not None
+            and (
+                sched_case.cudagraph_capture_profile.piecewise is not None
+                or "piecewise"
+                in str(sched_case.cudagraph_capture_profile.cudagraph_mode).lower()
+            )
+        )
+    )
     has_cuda_graph = (
         "cuda-graph" in engine_cfg_lower
         or "cuda graph" in feature_lower
@@ -374,6 +392,12 @@ def _resolve_scheduler_roadmap(
     )
     is_paged = "paged" in engine_cfg_lower or "paged" in feature_lower
 
+    if has_piecewise_cuda_graph:
+        return (
+            "引入 **异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）**、"
+            "**Speculative Decoding（多 Token 并行验证）** 与 "
+            "**Tensor Parallelism / 算子融合**，进一步突破单卡延迟与吞吐上限。"
+        )
     if has_cuda_graph:
         return (
             "引入 **Piecewise CUDA Graph（分段捕获 Prefill / MIXED 步非 Attention 算子）**、"

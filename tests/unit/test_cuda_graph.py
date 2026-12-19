@@ -473,10 +473,61 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     )
     assert summary_with_decode.schedule_metrics.num_decode_steps == 2
     assert summary_with_decode.schedule_metrics.mean_decode_step_ms == pytest.approx(12.0)
+    assert summary_with_decode.schedule_metrics.mean_mixed_step_ms == 0.0
     assert summary_with_decode.schedule_metrics.host_submit_ms == pytest.approx(13.0)
     assert (
         summary_with_decode.schedule_metrics.mean_decode_host_submit_ms
         == pytest.approx(0.5)
+    )
+    assert summary_with_decode.schedule_metrics.mean_mixed_host_submit_ms == 0.0
+
+    mixed_events = [
+        events[0],
+        ScheduleEvent(
+            phase=SchedulePhase.MIXED,
+            admitted_request_ids=(),
+            finished_request_ids=(),
+            physical_batch_size=2,
+            num_active_requests=2,
+            num_generated_tokens=1,
+            num_scheduled_tokens=17,
+            step_ms=20.0,
+            model_ms=18.5,
+            cache_management_ms=1.5,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+            host_submit_ms=2.0,
+        ),
+        ScheduleEvent(
+            phase=SchedulePhase.MIXED,
+            admitted_request_ids=(),
+            finished_request_ids=(),
+            physical_batch_size=2,
+            num_active_requests=2,
+            num_generated_tokens=1,
+            num_scheduled_tokens=9,
+            step_ms=16.0,
+            model_ms=14.5,
+            cache_management_ms=1.5,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+            host_submit_ms=1.0,
+        ),
+        events[2],
+    ]
+    summary_with_mixed = summarize_schedule(
+        BatchingMethod.CONTINUOUS,
+        [state],
+        mixed_events,
+        1,
+        0.0,
+        0.0,
+        cudagraph_capture_profile=pw_agg,
+    )
+    assert summary_with_mixed.schedule_metrics.num_mixed_steps == 2
+    assert summary_with_mixed.schedule_metrics.mean_mixed_step_ms == pytest.approx(18.0)
+    assert summary_with_mixed.schedule_metrics.mean_mixed_host_submit_ms == pytest.approx(
+        1.5
     )
 
     summary_prefill_only = summarize_schedule(
@@ -484,8 +535,38 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     )
     assert summary_prefill_only.schedule_metrics.num_decode_steps == 0
     assert summary_prefill_only.schedule_metrics.mean_decode_step_ms == 0.0
+    assert summary_prefill_only.schedule_metrics.mean_mixed_step_ms == 0.0
     assert summary_prefill_only.schedule_metrics.host_submit_ms == pytest.approx(12.0)
     assert summary_prefill_only.schedule_metrics.mean_decode_host_submit_ms == 0.0
+    assert summary_prefill_only.schedule_metrics.mean_mixed_host_submit_ms == 0.0
+
+    # CLI print_result 打印 MIXED 单步指标与 full-and-piecewise 录制画像
+    import io
+    from contextlib import redirect_stdout
+
+    class _DummyTokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return str(token_ids)
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        print_result(
+            EngineConfig(
+                PagedCacheConfig(block_size=4, num_blocks=16),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(max_running_requests=4),
+                cudagraph_mode="full-and-piecewise",
+            ),
+            summary_with_mixed,
+            _DummyTokenizer(),  # type: ignore[arg-type]
+        )
+    printed = buf.getvalue()
+    assert "平均 Mixed 单步耗时: 18.00 ms（Host 提交: 1.500 ms）" in printed
+    assert "mode=full-and-piecewise" in printed
+    assert "batch_sizes=[1, 2, 4]" in printed
+    assert "token_sizes=[1, 2, 4, 8]" in printed
+    assert "segments=3" in printed
+    assert "workspace=" in printed
 
 
 def test_capture_model_engine_core_snapshot_and_schema_roundtrip(

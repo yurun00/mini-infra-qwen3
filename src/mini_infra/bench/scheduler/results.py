@@ -328,11 +328,17 @@ class SchedulerCaseResult:
             mean_decode_step_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.mean_decode_step_ms for r in runs]
             ),
+            mean_mixed_step_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_mixed_step_ms for r in runs]
+            ),
             host_submit_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.host_submit_ms for r in runs]
             ),
             mean_decode_host_submit_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.mean_decode_host_submit_ms for r in runs]
+            ),
+            mean_mixed_host_submit_ms=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_mixed_host_submit_ms for r in runs]
             ),
             num_preemptions=DistributionStats.from_samples(
                 [r.schedule_metrics.num_preemptions for r in runs]

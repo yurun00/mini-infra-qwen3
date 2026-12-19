@@ -479,9 +479,15 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     max_prefill_step_tokens: _MetricT  # 含 Prefill 的单步最大计费 token 数（chunked-prefill / ragged-batch 下 <= token_budget）
     max_prefill_step_ms: _MetricT  # 含 Prefill 的单步最长耗时：在途 Decode 延迟波动的上界
     mean_decode_step_ms: _MetricT  # 纯 Decode 步（SchedulePhase.DECODE）的平均单步耗时；无纯 Decode 步时为 0.0
+    mean_mixed_step_ms: (
+        _MetricT  # P+D 混批步（SchedulePhase.MIXED）的平均单步耗时；无混批步时为 0.0
+    )
     host_submit_ms: _MetricT  # 全部调度步累计的 Host 侧前向/采样提交耗时（CUDA 下不含同步等待 GPU 完成）
     mean_decode_host_submit_ms: (
         _MetricT  # 纯 Decode 步的平均单步 Host 提交耗时；无纯 Decode 步时为 0.0
+    )
+    mean_mixed_host_submit_ms: (
+        _MetricT  # P+D 混批步的平均单步 Host 提交耗时；无混批步时为 0.0
     )
     num_preemptions: _MetricT  # 全过程因 physical block 耗尽触发 recompute 抢占的总次数
     num_recomputed_tokens: (
@@ -512,9 +518,13 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             "max_prefill_step_tokens": _serialize_metric(self.max_prefill_step_tokens),
             "max_prefill_step_ms": _serialize_metric(self.max_prefill_step_ms),
             "mean_decode_step_ms": _serialize_metric(self.mean_decode_step_ms),
+            "mean_mixed_step_ms": _serialize_metric(self.mean_mixed_step_ms),
             "host_submit_ms": _serialize_metric(self.host_submit_ms),
             "mean_decode_host_submit_ms": _serialize_metric(
                 self.mean_decode_host_submit_ms
+            ),
+            "mean_mixed_host_submit_ms": _serialize_metric(
+                self.mean_mixed_host_submit_ms
             ),
             "num_preemptions": _serialize_metric(self.num_preemptions),
             "num_recomputed_tokens": _serialize_metric(self.num_recomputed_tokens),
@@ -704,10 +714,20 @@ def summarize_schedule(
             if decode_events
             else 0.0
         ),
+        mean_mixed_step_ms=(
+            sum(e.step_ms for e in mixed_events) / len(mixed_events)
+            if mixed_events
+            else 0.0
+        ),
         host_submit_ms=host_submit_ms,
         mean_decode_host_submit_ms=(
             sum(e.host_submit_ms for e in decode_events) / len(decode_events)
             if decode_events
+            else 0.0
+        ),
+        mean_mixed_host_submit_ms=(
+            sum(e.host_submit_ms for e in mixed_events) / len(mixed_events)
+            if mixed_events
             else 0.0
         ),
         num_preemptions=sum(len(e.preempted_request_ids) for e in events),
