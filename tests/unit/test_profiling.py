@@ -25,6 +25,7 @@ from mini_infra.profiling import (
     NULL_PROFILER,
     BaseProfiler,
     CpuEvent,
+    CudaProfiler,
     CudaRuntimeEvent,
     KernelInfo,
     LaunchProfile,
@@ -1039,3 +1040,191 @@ def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tm
     trace_files = list(trace_dir.glob("*.pt.trace.json"))
     assert len(trace_files) >= 1
     assert trace_files[0].stat().st_size > 0
+
+
+def test_profiler_config_for_cuda_and_backend_validation():
+    """验证 ProfilerConfig.for_cuda 默认值、自定义参数及非法 backend 校验。"""
+    default_cuda = ProfilerConfig.for_cuda()
+    assert default_cuda.backend == "cuda"
+    assert default_cuda.delay_steps == 0
+    assert default_cuda.max_steps is None
+    assert default_cuda.should_toggle_cuda_profiler is True
+
+    nvtx_only = ProfilerConfig.for_cuda(
+        delay_steps=2, max_steps=4, should_toggle_cuda_profiler=False
+    )
+    assert nvtx_only.backend == "cuda"
+    assert nvtx_only.delay_steps == 2
+    assert nvtx_only.max_steps == 4
+    assert nvtx_only.should_toggle_cuda_profiler is False
+
+    with pytest.raises(ValueError, match="未知 profiler backend"):
+        ProfilerConfig(backend="invalid")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="TorchProfiler 仅支持 backend='torch'"):
+        TorchProfiler(default_cuda)
+
+    with pytest.raises(ValueError, match="TorchProfiler 仅支持 backend='torch'"):
+        with profile_scope(config=default_cuda):
+            pass
+
+    with pytest.raises(ValueError, match="CudaProfiler 仅支持 backend='cuda'"):
+        CudaProfiler(ProfilerConfig())
+
+
+def test_cuda_profiler_lifecycle_nvtx_and_cleanup(monkeypatch):
+    """验证 CudaProfiler 三态窗口、cudaProfilerStart/Stop、NVTX push/pop 与异常清理。"""
+    events: list[tuple[str, object]] = []
+    target_device = torch.device("cuda:0")
+
+    class _FakeCudart:
+        def cudaProfilerStart(self) -> None:
+            events.append(("profiler_start", None))
+
+        def cudaProfilerStop(self) -> None:
+            events.append(("profiler_stop", None))
+
+    monkeypatch.setattr(
+        torch.cuda, "synchronize", lambda d=None: events.append(("sync", d))
+    )
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: _FakeCudart())
+    monkeypatch.setattr(
+        torch.cuda.nvtx, "range_push", lambda name: events.append(("nvtx_push", name))
+    )
+    monkeypatch.setattr(
+        torch.cuda.nvtx, "range_pop", lambda: events.append(("nvtx_pop", None))
+    )
+
+    # 1. delay_steps=1, max_steps=2：步 0 WAITING 不打点；步 1、2 ACTIVE 启停并打 NVTX；
+    #    步 3 IDLE 不打点
+    profiler = create_profiler(
+        ProfilerConfig.for_cuda(delay_steps=1, max_steps=2),
+        device=target_device,
+    )
+    assert isinstance(profiler, CudaProfiler)
+    with profiler:
+        for step_idx in range(4):
+            with profiler.range(f"phase:step_{step_idx}"):
+                pass
+            profiler.step()
+
+    assert events == [
+        ("sync", target_device),
+        ("profiler_start", None),
+        ("nvtx_push", "phase:step_1"),
+        ("nvtx_pop", None),
+        ("nvtx_push", "phase:step_2"),
+        ("nvtx_pop", None),
+        ("sync", target_device),
+        ("profiler_stop", None),
+    ]
+    assert profiler.get_latency_breakdown() is None
+    assert profiler.get_launch_profile() is None
+
+    # 2. should_toggle_cuda_profiler=False：仅发射 NVTX，不触发 cudaProfilerStart/Stop
+    events.clear()
+    nvtx_profiler = create_profiler(
+        ProfilerConfig.for_cuda(should_toggle_cuda_profiler=False),
+        device=target_device,
+    )
+    with nvtx_profiler:
+        with nvtx_profiler.range("phase:mixed"):
+            pass
+    assert events == [("nvtx_push", "phase:mixed"), ("nvtx_pop", None)]
+
+    # 3. 异常路径：NVTX range_pop 与 cudaProfilerStop 均须配对释放
+    events.clear()
+    err_profiler = create_profiler(ProfilerConfig.for_cuda(), device=target_device)
+    with pytest.raises(RuntimeError, match="boom"):
+        with err_profiler:
+            with err_profiler.range("phase:decode"):
+                raise RuntimeError("boom")
+    assert events == [
+        ("sync", target_device),
+        ("profiler_start", None),
+        ("nvtx_push", "phase:decode"),
+        ("nvtx_pop", None),
+        ("sync", target_device),
+        ("profiler_stop", None),
+    ]
+    assert not err_profiler.is_active
+
+    # 4. CPU 设备：全部 CUDA/NVTX 调用为安全 no-op
+    events.clear()
+    cpu_profiler = create_profiler(ProfilerConfig.for_cuda(), device=torch.device("cpu"))
+    with cpu_profiler:
+        with cpu_profiler.range("phase:prefill"):
+            pass
+    assert events == []
+
+
+def test_mini_infra_nvtx_env_toggle(monkeypatch):
+    """验证 MINI_INFRA_NVTX 环境变量零侵入开关，且显式 ProfilerConfig 优先级高于环境
+    变量。"""
+    monkeypatch.delenv("MINI_INFRA_NVTX", raising=False)
+    assert create_profiler(None, device=torch.device("cpu")) is NULL_PROFILER
+
+    monkeypatch.setenv("MINI_INFRA_NVTX", "0")
+    assert create_profiler(None, device=torch.device("cpu")) is NULL_PROFILER
+
+    monkeypatch.setenv("MINI_INFRA_NVTX", "1")
+    env_profiler = create_profiler(None, device=torch.device("cuda:0"))
+    assert isinstance(env_profiler, CudaProfiler)
+    assert env_profiler.config.backend == "cuda"
+    assert env_profiler.config.should_toggle_cuda_profiler is False
+
+    # 显式传入 TorchProfiler 配置时不受 MINI_INFRA_NVTX 劫持
+    explicit_torch = create_profiler(ProfilerConfig(), device=torch.device("cpu"))
+    assert isinstance(explicit_torch, TorchProfiler)
+
+
+def test_engine_core_emits_step_level_phase_ranges(monkeypatch):
+    """验证 EngineCore 在 ragged-batch 混批中按步准确发射 phase:prefill / phase:mixed /
+    phase:decode 标签。"""
+    model = build_tiny_model()
+    # 请求 0 为 4-token（t=0），请求 1 为 8-token（t=0，超出 token_budget=6 拆为多块，
+    # 与请求 0 的 Decode 混批触发 phase:mixed）
+    requests = [
+        Request(request_idx=0, token_ids=(1, 2, 3, 4), max_new_tokens=3, arrival_ms=0.0),
+        Request(
+            request_idx=1,
+            token_ids=(5, 6, 7, 8, 9, 10, 11, 12),
+            max_new_tokens=2,
+            arrival_ms=0.0,
+        ),
+    ]
+
+    recorded_ranges: list[str] = []
+    orig_range = CudaProfiler.range
+
+    def _spy_range(self: CudaProfiler, name: str):
+        if self.is_active:
+            recorded_ranges.append(name)
+        return orig_range(self, name)
+
+    monkeypatch.setattr(CudaProfiler, "range", _spy_range)
+
+    # 通过 MINI_INFRA_NVTX=1 零侵入激活（不传 profiler_config）
+    monkeypatch.setenv("MINI_INFRA_NVTX", "1")
+    with EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=6)
+        ),
+        batching_method=BatchingMethod.CONTINUOUS,
+    ) as engine:
+        assert isinstance(engine.profiler, CudaProfiler)
+        assert engine.profiler.config.should_toggle_cuda_profiler is False
+        res = engine.run(requests, stop_on_eos=False)
+
+    assert "phase:prefill" in recorded_ranges
+    assert "phase:mixed" in recorded_ranges
+    assert "phase:decode" in recorded_ranges
+    sm = res.schedule_metrics
+    assert recorded_ranges.count("phase:prefill") == sm.num_prefill_steps
+    assert recorded_ranges.count("phase:mixed") == sm.num_mixed_steps
+    assert recorded_ranges.count("phase:decode") == sm.num_decode_steps

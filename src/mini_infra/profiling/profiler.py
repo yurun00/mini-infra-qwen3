@@ -1,4 +1,4 @@
-"""统一 Profiler 生命周期抽象与 PyTorch Profiler 后端。
+"""统一 Profiler 生命周期抽象、PyTorch Kineto 后端与 CUDA/NVTX 后端。
 
 用法示例
 ========
@@ -13,15 +13,7 @@
     # 退出 with 块（Profiler 完成事件汇总）后再解析指标
     breakdown = profiler.get_latency_breakdown(top=10)
 
-2. 导出 Perfetto / TensorBoard Trace（*.pt.trace.json）：
-
-    from mini_infra.profiling import ProfilerConfig, profile_scope
-
-    cfg = ProfilerConfig.for_trace("./tmp/tb_trace")
-    with profile_scope(model, device=device, config=cfg) as profiler:
-        output = model(...)
-
-3. 步级延迟/窗口采样（跳过前 delay_steps 步，仅采集 max_steps 步）：
+2. 步级延迟/窗口采样（跳过前 delay_steps 步，仅采集 max_steps 步）：
 
     # 推荐：直接传给 EngineCore / run_scheduler / generate，由引擎主循环内部驱动
     from mini_infra.profiling import ProfilerConfig
@@ -38,7 +30,7 @@
             profiler.step()
     breakdown = profiler.get_latency_breakdown()
 
-4. Host 侧 CUDA Runtime Launch 提交事件统计（关闭 Scope Hooks，避免扰动 CPU 排行）：
+3. Host 侧 CUDA Runtime Launch 提交事件统计（关闭 Scope Hooks，避免扰动 CPU 排行）：
 
     from mini_infra.profiling import profile_scope
 
@@ -46,11 +38,28 @@
         runner.execute_model(...)
         synchronize(device)
     launch = profiler.get_launch_profile(top_cpu=20)
+
+4. 导出 Perfetto / TensorBoard Trace（*.pt.trace.json）：
+
+    from mini_infra.profiling import ProfilerConfig, profile_scope
+
+    cfg = ProfilerConfig.for_trace("./tmp/tb_trace")
+    with profile_scope(model, device=device, config=cfg) as profiler:
+        output = model(...)
+
+5. Nsight Systems（cudaProfilerStart/Stop + 步级 NVTX range）：
+
+    # 方式 A：显式控制 cudaProfilerApi 窗口（配合 nsys --capture-range=cudaProfilerApi）
+    cfg = ProfilerConfig.for_cuda(delay_steps=0, max_steps=None)
+
+    # 方式 B：环境变量零侵入开启步级 NVTX（不触发 cudaProfilerStart/Stop）：
+    #   MINI_INFRA_NVTX=1 nsys profile --trace=cuda,nvtx,osrt mini-infra bench ...
 """
 
 import abc
+import os
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from enum import Enum
 from pathlib import Path
 from types import TracebackType
@@ -58,6 +67,7 @@ from typing import Any
 
 import torch
 from torch.utils.hooks import RemovableHandle
+from typing_extensions import override
 
 from mini_infra.profiling.analyzer import (
     parse_launch_profile,
@@ -66,6 +76,24 @@ from mini_infra.profiling.analyzer import (
 from mini_infra.profiling.config import ProfilerConfig
 from mini_infra.profiling.hooks import install_scope_hooks
 from mini_infra.profiling.types import LaunchProfile, OpLatencyBreakdown
+
+_NVTX_ENV_VAR = "MINI_INFRA_NVTX"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_NULL_CONTEXT: AbstractContextManager[None] = nullcontext()
+
+
+def _is_nvtx_env_enabled() -> bool:
+    """判断环境变量 MINI_INFRA_NVTX 是否激活零侵入 NVTX 打点。"""
+    return os.environ.get(_NVTX_ENV_VAR, "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
+@contextmanager
+def _nvtx_range(name: str) -> Generator[None, None, None]:
+    torch.cuda.nvtx.range_push(name)
+    try:
+        yield
+    finally:
+        torch.cuda.nvtx.range_pop()
 
 
 class _ProfilerState(Enum):
@@ -162,6 +190,11 @@ class BaseProfiler(abc.ABC):
     def _stop(self) -> None:
         """子类实现具体后端的停止与清理原语。"""
 
+    def range(self, name: str) -> AbstractContextManager[None]:
+        """在活跃采集窗口内标注轻量语义区间（如步级 phase:prefill / phase:mixed /
+        phase:decode）；默认返回零分配空上下文。"""
+        return _NULL_CONTEXT
+
     def get_latency_breakdown(self, top: int | None = None) -> OpLatencyBreakdown | None:
         """解析算子分类与模块耗时归因（未采集或后端不支持时返回 None；top 为 None 时遵循配
         置 report_top_kernels）。"""
@@ -188,18 +221,23 @@ class BaseProfiler(abc.ABC):
 class NullProfiler(BaseProfiler):
     """空对象 Profiler：全部操作为无状态 no-op，用于未开启剖析时的零开销占位。"""
 
+    @override
     def start(self) -> None:
         pass
 
+    @override
     def stop(self) -> None:
         pass
 
+    @override
     def step(self) -> None:
         pass
 
+    @override
     def _start(self) -> None:
         pass
 
+    @override
     def _stop(self) -> None:
         pass
 
@@ -218,6 +256,10 @@ class TorchProfiler(BaseProfiler):
         device: torch.device | None = None,
         model: torch.nn.Module | None = None,
     ) -> None:
+        if config.backend != "torch":
+            raise ValueError(
+                f"TorchProfiler 仅支持 backend='torch'，实际为 {config.backend!r}"
+            )
         super().__init__(delay_steps=config.delay_steps, max_steps=config.max_steps)
         self.config = config
         self.device = device
@@ -229,6 +271,7 @@ class TorchProfiler(BaseProfiler):
         self._active_prof: Any = None
         self.prof: Any = None
 
+    @override
     def _start(self) -> None:
         from torch.profiler import (
             ProfilerActivity,
@@ -272,6 +315,7 @@ class TorchProfiler(BaseProfiler):
         self._handles = handles
         self._active_prof = prof
 
+    @override
     def _stop(self) -> None:
         handles = self._handles
         prof = self._active_prof
@@ -285,16 +329,72 @@ class TorchProfiler(BaseProfiler):
             for handle in handles:
                 handle.remove()
 
+    @override
     def get_latency_breakdown(self, top: int | None = None) -> OpLatencyBreakdown | None:
         if self.prof is None:
             return None
         resolved_top = self.config.report_top_kernels if top is None else top
         return parse_op_latency_breakdown(self.prof, top=resolved_top)
 
+    @override
     def get_launch_profile(self, top_cpu: int = 20) -> LaunchProfile | None:
         if self.prof is None:
             return None
         return parse_launch_profile(self.prof, top_cpu=top_cpu)
+
+
+class CudaProfiler(BaseProfiler):
+    """面向 Nsight Systems 的零 Host 扰动 CUDA Profiler 后端（cudaProfilerStart/Stop +
+    NVTX range）。
+
+    - 复用 BaseProfiler 三态窗口状态机（delay_steps / max_steps）；
+    - config.should_toggle_cuda_profiler=True 时在进入/退出 ACTIVE 态同步设备并调用
+      cudaProfilerStart/Stop（配合 `nsys profile --capture-range=cudaProfilerApi`）；
+    - config.should_toggle_cuda_profiler=False（如 MINI_INFRA_NVTX=1 零侵入激活）时仅发射
+      NVTX range，不干预外部 Profiler 启停；
+    - 非 CUDA 目标设备下所有底层 CUDA / NVTX 调用均为安全 no-op。
+    """
+
+    def __init__(
+        self,
+        config: ProfilerConfig,
+        *,
+        device: torch.device | None = None,
+    ) -> None:
+        if config.backend != "cuda":
+            raise ValueError(
+                f"CudaProfiler 仅支持 backend='cuda'，实际为 {config.backend!r}"
+            )
+        super().__init__(delay_steps=config.delay_steps, max_steps=config.max_steps)
+        self.config = config
+        self.device = device
+        self._is_cuda = (
+            device.type == "cuda" if device is not None else torch.cuda.is_available()
+        )
+
+    def _synchronize_cuda(self) -> None:
+        if self.device is not None:
+            torch.cuda.synchronize(self.device)
+        else:
+            torch.cuda.synchronize()
+
+    @override
+    def _start(self) -> None:
+        if self._is_cuda and self.config.should_toggle_cuda_profiler:
+            self._synchronize_cuda()
+            torch.cuda.cudart().cudaProfilerStart()
+
+    @override
+    def _stop(self) -> None:
+        if self._is_cuda and self.config.should_toggle_cuda_profiler:
+            self._synchronize_cuda()
+            torch.cuda.cudart().cudaProfilerStop()
+
+    @override
+    def range(self, name: str) -> AbstractContextManager[None]:
+        if not self.is_active or not self._is_cuda:
+            return _NULL_CONTEXT
+        return _nvtx_range(name)
 
 
 def create_profiler(
@@ -303,13 +403,23 @@ def create_profiler(
     device: torch.device | None = None,
     model: torch.nn.Module | None = None,
 ) -> BaseProfiler:
-    """按 ProfilerConfig 构造对应 Profiler 实例；config 为 None 时返回无状态单例
-    NULL_PROFILER。"""
+    """按 ProfilerConfig 构造对应 Profiler 实例。
+
+    - config 为 None 且未设置 MINI_INFRA_NVTX=1：返回无状态单例 NULL_PROFILER；
+    - config 为 None 且设置了 MINI_INFRA_NVTX=1：返回仅发射 NVTX range 的 CudaProfiler
+      （should_toggle_cuda_profiler=False）；
+    - config.backend == "cuda"：返回 CudaProfiler；
+    - config.backend == "torch"：返回 TorchProfiler。
+    """
     if config is None:
+        if _is_nvtx_env_enabled():
+            return CudaProfiler(
+                ProfilerConfig.for_cuda(should_toggle_cuda_profiler=False),
+                device=device,
+            )
         return NULL_PROFILER
-    # TODO(nsys-profiler): 按 config.backend 分派 CudaProfiler(BaseProfiler)
-    # （cudaProfilerStart/Stop + NVTX range），
-    # 实现面向 CUDA Graph / TP 通信重叠分析的零 Host 扰动硬件时间线采集。
+    if config.backend == "cuda":
+        return CudaProfiler(config, device=device)
     return TorchProfiler(config, device=device, model=model)
 
 
@@ -334,6 +444,7 @@ def profile_scope(
 
 __all__ = [
     "BaseProfiler",
+    "CudaProfiler",
     "NULL_PROFILER",
     "NullProfiler",
     "TorchProfiler",

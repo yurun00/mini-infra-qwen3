@@ -8,7 +8,11 @@ from mini_infra.profiling.analyzer import (
     parse_launch_profile,
     parse_op_latency_breakdown,
 )
-from mini_infra.profiling.config import ProfilerConfig
+from mini_infra.profiling.config import (
+    PROFILER_BACKENDS,
+    ProfilerBackend,
+    ProfilerConfig,
+)
 from mini_infra.profiling.hooks import (
     MODULE_SCOPES,
     install_scope_hooks,
@@ -16,6 +20,7 @@ from mini_infra.profiling.hooks import (
 from mini_infra.profiling.profiler import (
     NULL_PROFILER,
     BaseProfiler,
+    CudaProfiler,
     NullProfiler,
     TorchProfiler,
     create_profiler,
@@ -34,14 +39,17 @@ __all__ = [
     "KERNEL_CATEGORIES",
     "MODULE_SCOPES",
     "NULL_PROFILER",
+    "PROFILER_BACKENDS",
     "BaseProfiler",
     "CpuEvent",
+    "CudaProfiler",
     "CudaRuntimeEvent",
     "KernelInfo",
     "LaunchProfile",
     "MemorySnapshotTracker",
     "NullProfiler",
     "OpLatencyBreakdown",
+    "ProfilerBackend",
     "ProfilerConfig",
     "TorchProfiler",
     "create_profiler",

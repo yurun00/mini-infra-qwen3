@@ -1,0 +1,85 @@
+ ** CUDA API Summary (cuda_api_sum):
+
+ Time (%)  Total Time (ns)  Num Calls  Avg (ns)   Med (ns)   Min (ns)  Max (ns)  StdDev (ns)               Name              
+ --------  ---------------  ---------  ---------  ---------  --------  --------  -----------  -------------------------------
+     46.3        131912574         70  1884465.3  1144088.0     63589   7454197    1579299.7  cudaDeviceSynchronize          
+     23.6         67148489       1972    34051.0    33262.5     19132     72232       5408.5  cudaGraphLaunch_v10000         
+     14.1         40204493       3939    10206.8    10359.0      6218     64791       3969.5  cudaLaunchKernel               
+     12.7         36116562       3808     9484.4     8871.0      5669    119958       3847.0  cuLaunchKernelEx               
+      1.2          3371105        171    19714.1    15038.0      5056     58177      10330.7  cudaMemcpyAsync                
+      0.4          1192047        204     5843.4     5044.0      3485     24442       2957.5  cudaEventRecordWithFlags_v11010
+      0.3           973199         68    14311.8    13927.5     10525     23585       2326.5  cudaMemsetAsync                
+      0.3           928247         65    14280.7    13164.0      9827     36199       5063.9  cuLaunchKernel                 
+      0.3           853253       3939      216.6      215.0        98      9662        173.7  cuKernelGetName                
+      0.3           781035        272     2871.5     2134.0      1510     12218       1504.6  cudaEventQuery                 
+      0.2           432513        375     1153.4     1073.0       486      6743        596.8  cudaStreamIsCapturing_v10000   
+      0.1           335376         68     4932.0     4807.0      3724      6919        621.7  cudaStreamSynchronize          
+      0.1           230804          1   230804.0   230804.0    230804    230804          0.0  cuModuleLoadData               
+      0.1           151567         65     2331.8     1896.0      1279     18129       2060.1  cuKernelGetFunction            
+      0.0             5930          1     5930.0     5930.0      5930      5930          0.0  cuProfilerStart                
+
+
+ ** CUDA GPU Kernel Summary (cuda_gpu_kern_sum):
+
+ Time (%)  Total Time (ns)  Instances  Avg (ns)   Med (ns)   Min (ns)  Max (ns)  StdDev (ns)                                                  Name                                                
+ --------  ---------------  ---------  ---------  ---------  --------  --------  -----------  ----------------------------------------------------------------------------------------------------
+     37.7        102386066       1876    54576.8    57152.0     13696     93376      30254.2  _paged_flash_decode_gqa_kernel                                                                      
+     30.3         82313054         65  1266354.7  1252900.0   1238340   1312900      26150.5  void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2_tn_align8>(T1::Par…
+     24.9         67550155        616   109659.3   114976.0     12640    240865      72318.1  _paged_flash_varlen_kernel                                                                          
+      4.2         11454146       3808     3007.9     2624.0      2240      4928        752.9  void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::index_copy_kernel_impl…
+      1.4          3813359          3  1271119.7  1282277.0   1242821   1288261      24689.3  std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __n…
+      1.1          3055750       1316     2322.0     2336.0      1536      2688        228.4  _paged_flash_decode_reduce_kernel                                                                   
+      0.3           829602         68    12200.0    12368.5      7360     14112       1501.3  void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<c10::BFloat16, at::native::Ar…
+      0.1           175009         38     4605.5     4832.0      2432      5760        887.8  void at::native::<unnamed>::indexSelectSmallIndex<long, long, unsigned int, (int)2, (int)2, (int)-2…
+      0.0            79488         22     3613.1     3632.0      2176      4448        636.8  void at::native::<unnamed>::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, (int)2, (int)2…
+
+
+ ** CUDA Kernel Launch & Exec Time Summary (cuda_kern_exec_sum):
+
+  PID    TID   DevId  Count  QCount  TAvg (ns)  TMed (ns)  TMin (ns)  TMax (ns)  TStdDev (ns)  AAvg (ns)  AMed (ns)  AMin (ns)  AMax (ns)  AStdDev (ns)  QAvg (ns)  QMed (ns)  QMin (ns)  QMax (ns)  QStdDev (ns)  KAvg (ns)  KMed (ns)  KMin (ns)  KMax (ns)  KStdDev (ns)      API Name                                                  Kernel Name                                             
+ -----  -----  -----  -----  ------  ---------  ---------  ---------  ---------  ------------  ---------  ---------  ---------  ---------  ------------  ---------  ---------  ---------  ---------  ------------  ---------  ---------  ---------  ---------  ------------  ----------------  ----------------------------------------------------------------------------------------------------
+ 62371  62371      0     22      22  2594541.4  2469865.0      57478    6453524     1915143.2    15205.4    14875.5      11848      23986        2413.3  2575722.9  2451297.5      37000    6435775     1915480.6     3613.1     3632.0       2176       4448         636.8  cudaLaunchKernel  void at::native::<unnamed>::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, (int)2, (int)2…
+ 62371  62371      0      3       3  2341304.3  1911047.0    1264992    3847874     1344120.9    16315.3    16407.0      11984      20555        4286.2  1053869.3   610802.0       5764    2545042     1326353.9  1271119.7  1282277.0    1242821    1288261       24689.3  cudaLaunchKernel  std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int, __nv_bfloat16, __nv_bfloat16, __n…
+ 62371  62371      0     65      59  2086741.6  1296558.0    1252480    7628475     1595050.8    14280.7    13164.0       9827      36199        5063.9   888509.0    40277.0         20    6292177     1632847.2  1266354.7  1252900.0    1238340    1312900       26150.5  cuLaunchKernel    void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_16x16_128x2_tn_align8>(T1::Par…
+ 62371  62371      0     68      68  2035388.4  1241042.5    1131362    7552135     1575755.4    11129.7    10387.5       8806      28248        2915.9  2012058.6  1215715.5    1104782    7528331     1575244.7    12200.0    12368.5       7360      14112        1501.3  cudaLaunchKernel  void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<c10::BFloat16, at::native::Ar…
+ 62371  62371      0    616     614  1274617.9   805738.0      21022    6344602     1321179.6     8564.7     7928.5       7006      34288        2514.4  1160164.6   695866.0         43    6110940     1275910.1   109659.3   114976.0      12640     240865       72318.1  cuLaunchKernelEx  _paged_flash_varlen_kernel                                                                          
+ 62371  62371      0   3808    3807   576202.1   191929.0      21291    6345175      925439.6    10063.2    10221.5       6218      64791        3844.2   563279.3   178385.0       9732    6328971      924950.5     3007.9     2624.0       2240       4928         752.9  cudaLaunchKernel  void at::native::index_elementwise_kernel<(int)128, (int)4, void at::native::index_copy_kernel_impl…
+ 62371  62371      0   1316    1312   546884.7    60611.0       9841    6189753     1053227.0     7352.3     6748.5       5669      32827        2222.5   538849.0    51533.5         81    6180739     1054610.7     2322.0     2336.0       1536       2688         228.4  cuLaunchKernelEx  _paged_flash_decode_reduce_kernel                                                                   
+ 62371  62371      0   1876    1842   466564.0   106276.0      23875    6232474      910662.2    11282.0    10452.5       8117     119958        4220.1   408142.1    22648.5          9    6163290      922583.9    54576.8    57152.0      13696      93376       30254.2  cuLaunchKernelEx  _paged_flash_decode_gqa_kernel                                                                      
+ 62371  62371      0     38       0    23353.5    22445.0      18873      47880        4500.9    19570.4    18256.5      16511      47880        5023.4                                                       0.0     4605.5     4832.0       2432       5760         887.8  cudaLaunchKernel  void at::native::<unnamed>::indexSelectSmallIndex<long, long, unsigned int, (int)2, (int)2, (int)-2…
+
+
+ ** CUDA GPU MemOps Summary (by Time) (cuda_gpu_mem_time_sum):
+
+ Time (%)  Total Time (ns)  Count  Avg (ns)  Med (ns)  Min (ns)  Max (ns)  StdDev (ns)           Operation          
+ --------  ---------------  -----  --------  --------  --------  --------  -----------  ----------------------------
+     50.8            85728     68    1260.7    1280.0      1120      1504        100.2  [CUDA memcpy Device-to-Host]
+     33.7            56865    103     552.1     608.0       352       704        118.8  [CUDA memcpy Host-to-Device]
+     15.4            26048     68     383.1     384.0       352      1088         88.5  [CUDA memset]               
+
+
+ ** NVTX GPU Projection Summary (nvtx_gpu_proj_sum):
+
+     Range        Style   Total Proj Time (ns)  Total Range Time (ns)  Range Instances  Proj Avg (ns)  Proj Med (ns)  Proj Min (ns)  Proj Max (ns)  Proj StdDev (ns)  Total GPU Ops  Avg GPU Ops  Avg Range Lvl  Avg Num Child
+ --------------  -------  --------------------  ---------------------  ---------------  -------------  -------------  -------------  -------------  ----------------  -------------  -----------  -------------  -------------
+ :phase:decode   PushPop             493385734              504082585               46     10725776.8     11046469.0        8756414       13569454         1391719.8           4990        108.5            0.0            0.0
+ :phase:mixed    PushPop             343384908              351082661               21     16351662.3     16624472.0       11990153       20488197         2626286.8           2969        141.4            0.0            0.0
+ :phase:prefill  PushPop              11905160               12577338                1     11905160.0     11905160.0       11905160       11905160               0.0             92         92.0            0.0            0.0
+
+
+ ** SQLite Timeline Bubble Breakdown (piecewise_graph):
+
+  Overall GPU Span:    880.74 ms
+  Overall GPU Active:  756.30 ms (85.9%)
+  Overall GPU Bubble:  124.44 ms (14.1%)
+  Inter-step GPU Gaps: count=67, total=32.07 ms, mean=0.479 ms
+  GPU Op Counts:       kernels=7812, graphs=1972, memcpy=171
+  Key CUDA API Calls:  {'cudaGraphLaunch': 1972, 'cudaLaunchKernel': 3939, 'cuLaunchKernel': 65, 'cuLaunchKernelEx': 3808, 'cudaMemcpyAsync': 171, 'cudaDeviceSynchronize': 70, 'cudaStreamSynchronize': 68}
+  Key CUDA API (ms):   {'cudaGraphLaunch': 67.148, 'cudaLaunchKernel': 40.204, 'cuLaunchKernel': 0.928, 'cuLaunchKernelEx': 36.117, 'cudaMemcpyAsync': 3.371, 'cudaDeviceSynchronize': 131.913, 'cudaStreamSynchronize': 0.335}
+  Copy Kernels Share:  11.45 ms / 271.66 ms (4.2%) {'index_copy': 11.454}
+
+  Phase         Steps  CPU(ms)  GPU_Span(ms)  GPU_Active(ms)  IntraBubble(ms)  Active(%)  Ops/step
+  ------------  -----  -------  ------------  --------------  ---------------  ---------  --------
+  phase:prefill      1    12.58         11.91           10.71             1.19      90.0%     121.0
+  phase:mixed      21    16.72         16.35           14.88             1.47      91.0%     170.4
+  phase:decode     46    10.96         10.73            9.42             1.31      87.8%     137.5

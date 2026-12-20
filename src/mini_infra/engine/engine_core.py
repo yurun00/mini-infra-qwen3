@@ -266,10 +266,10 @@ class EngineCore:
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
             {} if should_capture_first_token_logits else None
         )
-        wall_start = time.perf_counter()
         pending_scheduler_ms = 0.0
 
         with self.profiler:
+            wall_start = time.perf_counter()
             while arrival_queue or self.scheduler.has_unfinished_requests:
                 # 1. 外部到达：把当前时刻已到达的请求移入等待队列
                 sched_start = time.perf_counter()
@@ -283,12 +283,14 @@ class EngineCore:
                     continue
                 pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
 
-                # 3. 执行单步前向并在步尾推进 Profiler 状态机
+                # 3. 执行单步前向（活跃 CUDA/NVTX 剖析窗口内自动打步级 phase:* 标签）并推
+                #    进 Profiler 状态机
                 num_active_requests = len(self.scheduler.running_queue)
-                step_exec = self._execute_step(
-                    output,
-                    should_capture_first_token_logits=should_capture_first_token_logits,
-                )
+                with self.profiler.range(f"phase:{output.phase.value}"):
+                    step_exec = self._execute_step(
+                        output,
+                        should_capture_first_token_logits=should_capture_first_token_logits,
+                    )
                 self.profiler.step()
                 if (
                     first_token_logits_by_request_idx is not None
@@ -344,8 +346,8 @@ class EngineCore:
                 )
 
             synchronize(self.device)
+            e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
 
-        e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
         first_token_logits = (
             tuple(
                 first_token_logits_by_request_idx[state.request.request_idx]
