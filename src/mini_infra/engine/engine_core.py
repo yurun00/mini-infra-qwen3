@@ -195,11 +195,12 @@ class EngineCore:
             should_capture_logits=should_capture,
         )
         if output.phase is SchedulePhase.DECODE:
-            self.snapshot_tracker.record_stage("03_paged_decode_step", dump=False)
+            stage_name = "03_paged_decode_step"
         elif output.phase is SchedulePhase.MIXED:
-            self.snapshot_tracker.record_stage("02_paged_mixed_step", dump=False)
+            stage_name = "02_paged_mixed_step"
         else:
-            self.snapshot_tracker.record_stage("02_paged_prefill_step")
+            stage_name = "02_paged_prefill_step"
+        self.snapshot_tracker.record_stage(stage_name, dump=False)
         # captured_logits 与 scheduled_items 中 should_sample=True 的项一一对应：
         # 仅对首次完成 Prefill（first_token_ms 尚未记录）的请求采集首 Token Logits，重算完
         # 成不覆写。

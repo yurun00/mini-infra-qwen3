@@ -933,6 +933,49 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
     assert stop_calls == [True]
 
 
+def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(monkeypatch):
+    """验证 EngineCore 仅初始化节点独立 dump，运行主循环（Prefill/MIXED/Decode）均
+    dump=False 并汇总至 snapshot_full.pickle。"""
+    recorded: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        MemorySnapshotTracker,
+        "record_stage",
+        lambda self, stage_name, dump=True, sampling_rate=None: (
+            recorded.append((stage_name, dump)) or (0.0, 0.0)
+        ),
+    )
+
+    model = build_tiny_model()
+    # token_budget=6 + 两请求 [1..4] & [5..8]：首步 Prefill(4) + 2 tokens chunk，次步
+    # MIXED（含 Decode + 剩余 chunk），随后纯 Decode。
+    requests = make_requests([[1, 2, 3, 4], [5, 6, 7, 8]], [3, 2])
+    with EngineCore(
+        model=model,
+        num_blocks=16,
+        max_blocks_per_req=4,
+        max_running_requests=2,
+        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=6)
+        ),
+        batching_method=BatchingMethod.CONTINUOUS,
+    ) as engine:
+        engine.run(requests, stop_on_eos=False)
+
+    assert recorded[:2] == [
+        ("00_paged_before_pool_init", True),
+        ("01_paged_pool_allocated", True),
+    ]
+    runtime_records = recorded[2:]
+    runtime_stages = {stage for stage, _ in runtime_records}
+    assert {
+        "02_paged_prefill_step",
+        "02_paged_mixed_step",
+        "03_paged_decode_step",
+    } <= runtime_stages
+    assert all(dump is False for _, dump in runtime_records)
+
+
 def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown():
     """验证 EngineCore 按 delay_steps / max_steps 窗口剖析主循环，并在结束后自动停止与回填
     op_breakdown。"""

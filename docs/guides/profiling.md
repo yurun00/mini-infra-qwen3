@@ -380,8 +380,7 @@ Paged 主干（[`src/mini_infra/engine/engine_core.py`](../../src/mini_infra/eng
 | `00_paged_before_pool_init` | 模型加载完成、分配 physical block pool 前 | 独立 `.pickle` | 基准模型权重常驻显存 |
 | `01_paged_pool_allocated` | `PagedBlockCache` 分配完成 | 独立 `.pickle` | physical block pool 常驻显存定格点 |
 | `01b_paged_cudagraph_captured` | 启用 CUDA Graph 时 `capture_model()` 完成 | 独立 `.pickle` | 验证共享 graph pool 增量、`capture_allocated_bytes`、`_PiecewiseWorkspace` 与 cuBLAS workspace |
-| `02_paged_prefill_step` | Prefill / Chunked Prefill 步完成 | 独立 `.pickle` | 观察大激活值峰值与无跨层 K/V 副本 |
-| `02_paged_mixed_step` / `03_paged_decode_step` | MIXED / Decode 步完成 | 打印实时显存（含于完整快照） | 观察稳态增量执行与就地写池轨迹 |
+| `02_paged_prefill_step` / `02_paged_mixed_step` / `03_paged_decode_step` | Prefill / Chunked Prefill / MIXED / Decode 步完成 | 打印实时显存（`dump=False`，完整轨迹含于 `snapshot_full.pickle`） | 观察单步激活峰值、增量执行与就地写池轨迹，避免 chunked-prefill 逐步落盘 |
 | `snapshot_full.pickle` | 引擎运行结束 `stop()` 时导出 | 完整时间线 `.pickle` | 全生命周期显存波动、峰值叠加与退出回收全貌 |
 
 ### 3. 在 Memory Viz 中可视化分析
