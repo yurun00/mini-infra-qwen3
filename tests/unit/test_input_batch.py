@@ -339,7 +339,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     assert out_0 is not None
     assert out_0.retired_batch_slots == ()
     assert out_0.new_blocks_by_batch_slot == ((0, (1, 2)), (1, (3,)))
-    finished_0 = scheduler.commit_step(out_0, [50, 60], clock_ms=1.0)
+    finished_0 = scheduler.commit_step(out_0, [(50,), (60,)], clock_ms=1.0)
     assert [s.request.request_idx for s in finished_0] == [1]
 
     # 步 1（t=1.0，Req 2 尚未到达）：仅 Req 0 做 Decode（pos=5 位于第 2 块内）->
@@ -348,7 +348,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     assert out_1 is not None
     assert out_1.retired_batch_slots == (1,)
     assert out_1.new_blocks_by_batch_slot == ()
-    scheduler.commit_step(out_1, [51], clock_ms=2.0)
+    scheduler.commit_step(out_1, [(51,)], clock_ms=2.0)
 
     # 步 2（t=10.0，Req 2 到达并复用 slot 1，命中块 1 + FIFO 取冷块 4）：Req 0 仍未跨块，
     # 仅下发 slot 1 的 (1, 4)！
@@ -357,6 +357,6 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     assert out_2 is not None
     assert out_2.retired_batch_slots == ()
     assert out_2.new_blocks_by_batch_slot == ((1, (1, 4)),)
-    finished_2 = scheduler.commit_step(out_2, [52, 70], clock_ms=11.0)
+    finished_2 = scheduler.commit_step(out_2, [(52,), (70,)], clock_ms=11.0)
     assert [s.request.request_idx for s in finished_2] == [0, 2]
-    assert scheduler.flush_retired_slots() == (0, 1)
+    assert scheduler.flush_retired_batch_slots() == (0, 1)

@@ -21,6 +21,8 @@ class NullKVCacheManager(BaseKVCacheManager):
         self,
         states: Sequence[RequestState],
         prefilling_states: Sequence[RequestState],
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> int:
         return len(states)
 
@@ -31,9 +33,22 @@ class NullKVCacheManager(BaseKVCacheManager):
         return EMPTY_COMPUTED_BLOCKS
 
     def allocate_slots(
-        self, request_idx: int, num_new_tokens: int
+        self,
+        request_idx: int,
+        num_new_tokens: int,
+        *,
+        num_lookahead_tokens: int = 0,
     ) -> tuple[int, ...] | None:
         return ()
+
+    def rollback_slots(
+        self,
+        request_idx: int,
+        new_num_tokens: int,
+        *,
+        num_lookahead_tokens: int = 0,
+    ) -> int | None:
+        return None
 
     def cache_blocks(self, state: RequestState) -> None:
         return None

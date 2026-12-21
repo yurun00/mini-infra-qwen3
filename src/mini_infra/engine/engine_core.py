@@ -306,16 +306,20 @@ class EngineCore:
                 clock_ms += step_ms
                 update_start = time.perf_counter()
                 finished = self.scheduler.commit_step(
-                    output, step_exec.next_tokens, clock_ms, eos_token_id, stop_on_eos
+                    output,
+                    tuple((token_id,) for token_id in step_exec.next_tokens),
+                    clock_ms,
+                    eos_token_id,
+                    stop_on_eos,
                 )
                 scheduler_ms = (
                     pending_scheduler_ms + (time.perf_counter() - update_start) * 1000.0
                 )
                 pending_scheduler_ms = 0.0
                 if not self.scheduler.running_queue:
-                    retired_slots = self.scheduler.flush_retired_slots()
-                    if retired_slots:
-                        self.runner.retire_batch_slots(retired_slots)
+                    retired_batch_slots = self.scheduler.flush_retired_batch_slots()
+                    if retired_batch_slots:
+                        self.runner.retire_batch_slots(retired_batch_slots)
                     self._assert_idle_blocks_released()
 
                 events.append(

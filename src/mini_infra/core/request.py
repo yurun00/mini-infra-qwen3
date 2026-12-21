@@ -71,6 +71,9 @@ class RequestState:
     )
     num_preemptions: int = 0
     num_recomputed_tokens: int = 0
+    spec_token_ids: list[int] = field(
+        default_factory=list
+    )  # 上一步 Draft 提出的待校验候选 Token（未验证，不写入 all_token_ids）
     admitted_ms: float | None = None
     first_token_ms: float | None = None
     completion_ms: float | None = None
@@ -110,6 +113,7 @@ class RequestState:
         self.status = RequestStatus.PREEMPTED
         self.batch_slot_idx = None
         self.cache_length = 0
+        self.spec_token_ids.clear()
         self.num_preemptions += 1
 
     def append_token(
@@ -134,6 +138,31 @@ class RequestState:
             self.finish_reason = "stop" if reached_eos else "max_tokens"
             return True
         return False
+
+    def append_tokens(
+        self,
+        token_ids: Sequence[int],
+        timestamp_ms: float,
+        eos_token_id: int | None = None,
+        stop_on_eos: bool = True,
+    ) -> tuple[int, bool]:
+        """批量追加单步验证通过的 Token（1..k+1 个），命中 EOS 或达到 max_new_tokens
+        时截断。
+
+        返回 (num_emitted, is_finished)：实际写入的 Token 数与是否结束。
+        """
+        if not token_ids:
+            raise ValueError("token_ids 不能为空")
+        num_emitted = 0
+        is_finished = False
+        for token_id in token_ids:
+            is_finished = self.append_token(
+                token_id, timestamp_ms, eos_token_id, stop_on_eos
+            )
+            num_emitted += 1
+            if is_finished:
+                break
+        return num_emitted, is_finished
 
     def to_sequence_output(self, completion_step: int | None = None) -> SequenceOutput:
         """导出为不可变的单请求序列输出 SequenceOutput。"""
