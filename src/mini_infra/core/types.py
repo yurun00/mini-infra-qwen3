@@ -25,8 +25,7 @@ class SpeculativeConfig:
     """Speculative Decoding 配置（纯 CPU control plane 声明，与模型权重解耦）。
 
     num_speculative_tokens: 每轮 Draft 最多提出的候选 Token 数（γ >= 1）。
-    method:                 候选生成方式（当前支持 "draft-model"，与 vLLM V1
-                            SpeculativeConfig 对齐）。
+    method:                 候选生成方式（当前支持 "draft-model"）。
     """
 
     num_speculative_tokens: int

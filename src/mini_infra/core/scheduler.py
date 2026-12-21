@@ -259,7 +259,7 @@ class SchedulePhase(str, Enum):
 
 @dataclass(frozen=True)
 class ScheduledRequest:
-    """单步迭代调度中单个请求的纯执行切片（不含阶段标签，对齐 vLLM V1 统一执行契约）。
+    """单步迭代调度中单个请求的纯执行切片（不含阶段标签，统一执行契约）。
 
     [start, end) 为本步在序列中的逻辑位置区间（end = start + num_scheduled_tokens）：
     - 普通 Decode：num_scheduled_tokens == 1、start == state.num_tokens - 1、

@@ -15,7 +15,7 @@ def _require(value: float | None, name: str, request_idx: int) -> float:
 
 
 class RequestStatus(str, Enum):
-    """请求生命周期状态（对齐 vLLM V1：WAITING / PREEMPTED / RUNNING / FINISHED）。"""
+    """请求生命周期状态（WAITING / PREEMPTED / RUNNING / FINISHED）。"""
 
     WAITING = "waiting"
     PREEMPTED = "preempted"
