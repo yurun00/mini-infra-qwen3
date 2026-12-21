@@ -360,3 +360,85 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     finished_2 = scheduler.commit_step(out_2, [(52,), (70,)], clock_ms=11.0)
     assert [s.request.request_idx for s in finished_2] == [0, 2]
     assert scheduler.flush_retired_batch_slots() == (0, 1)
+
+
+def test_input_batch_truncate_blocks_and_apply_updates():
+    """验证 InputBatch 块截断（单独截断、同一步先截断再追加、清零残留列、静态
+    地址守恒）与 apply_block_table_updates 惰性同步。"""
+    batch = InputBatch(
+        max_num_reqs=3,
+        max_num_tokens=32,
+        max_blocks_per_req=5,
+        block_size=4,
+        device=CPU,
+    )
+    expected_bt_ptr = batch.block_tables_gpu.data_ptr()
+
+    # 初始：slot 0 占 3 块 [2, 5, 8]，slot 1 占 2 块 [3, 6]
+    step_0 = batch.prepare_step(
+        [
+            SeqInput(0, list(range(10, 19)), start_pos=0),
+            SeqInput(1, [20, 21, 22, 23, 24], start_pos=0),
+        ],
+        new_blocks_by_batch_slot=[(0, [2, 5, 8]), (1, [3, 6])],
+    )
+    assert step_0.raw_attn_metadata.block_tables.tolist() == [[2, 5, 8], [3, 6, 0]]
+
+    # 1. 单独截断 slot 0 至 1 块：右侧残留 [5, 8] 必须清零为 [0, 0]
+    step_1 = batch.prepare_step(
+        [SeqInput(0, [30], start_pos=3), SeqInput(1, [31], start_pos=5)],
+        truncated_blocks_by_batch_slot=[(0, 1)],
+    )
+    assert step_1.raw_attn_metadata.block_tables.data_ptr() == expected_bt_ptr
+    assert step_1.raw_attn_metadata.block_tables.tolist() == [[2, 0], [3, 6]]
+    assert batch.block_tables_gpu[0].tolist() == [2, 0, 0, 0, 0]
+
+    # 2. 同一步内先 truncate 再 append（更短、更长两种形态）：
+    # slot 1 从 [3, 6] 截断为 [3] 再追加 [9, 10] -> [3, 9, 10]（覆盖旧第 1 列 6！）
+    # slot 0 截断至相同长度（no-op）后追加 [11] -> [2, 11]
+    step_2 = batch.prepare_step(
+        [SeqInput(0, [32], start_pos=4), SeqInput(1, [33], start_pos=8)],
+        truncated_blocks_by_batch_slot=[(0, 1), (1, 1)],
+        new_blocks_by_batch_slot=[(0, [11]), (1, [9, 10])],
+    )
+    assert step_2.raw_attn_metadata.block_tables.tolist() == [[2, 11, 0], [3, 9, 10]]
+
+    # 再将 slot 1 从 [3, 9, 10] 截断为 [3] 再追加 [12]（短于原 3 块）：第 2 列 10 须清零
+    step_3 = batch.prepare_step(
+        [SeqInput(0, [34], start_pos=5), SeqInput(1, [35], start_pos=4)],
+        truncated_blocks_by_batch_slot=[(1, 1)],
+        new_blocks_by_batch_slot=[(1, [12])],
+    )
+    assert step_3.raw_attn_metadata.block_tables.tolist() == [[2, 11], [3, 12]]
+    assert batch.block_tables_gpu[1].tolist() == [3, 12, 0, 0, 0]
+
+    # 3. apply_block_table_updates 惰性应用（零 H2D），下次 prepare_step 一并同步
+    syncs_before = batch.num_block_table_syncs
+    batch.apply_block_table_updates(
+        retired_batch_slots=[0],
+        truncated_blocks_by_batch_slot=[(1, 1)],
+        new_blocks_by_batch_slot=[(2, [7])],
+    )
+    assert batch.num_block_table_syncs == syncs_before
+    step_4 = batch.prepare_step(
+        [SeqInput(1, [36], start_pos=3), SeqInput(2, [40, 41], start_pos=0)]
+    )
+    assert batch.num_block_table_syncs == syncs_before + 1
+    assert step_4.raw_attn_metadata.block_tables.tolist() == [[3], [7]]
+    assert batch.block_tables_gpu[0].tolist() == [3, 0, 0, 0, 0]
+
+    # 4. 同步前先 append 再 truncate 回原已同步长度：无有效改动，跳过多余同步
+    syncs_before_noop = batch.num_block_table_syncs
+    batch.apply_block_table_updates(new_blocks_by_batch_slot=[(1, [13, 14])])
+    batch.apply_block_table_updates(truncated_blocks_by_batch_slot=[(1, 1)])
+    step_5 = batch.prepare_step(
+        [SeqInput(1, [37], start_pos=3), SeqInput(2, [42], start_pos=2)]
+    )
+    assert batch.num_block_table_syncs == syncs_before_noop
+    assert step_5.raw_attn_metadata.block_tables.tolist() == [[3], [7]]
+
+    # 5. 越界截断必须报错
+    with pytest.raises(ValueError, match="截断目标块数"):
+        batch.apply_block_table_updates(truncated_blocks_by_batch_slot=[(1, 2)])
+    with pytest.raises(ValueError, match="截断目标块数"):
+        batch.apply_block_table_updates(truncated_blocks_by_batch_slot=[(1, -1)])

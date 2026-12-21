@@ -26,6 +26,14 @@ from mini_infra.worker.paged_runner import (
     PagedRunner,
     PagedStepOutput,
 )
+from mini_infra.worker.rejection_sampler import (
+    PLACEHOLDER_TOKEN_ID,
+    RejectionSampleOutput,
+    extract_sampled_token_ids,
+    greedy_rejection_sample,
+    longest_matching_prefix,
+    verify_flat_target_tokens,
+)
 from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
@@ -37,6 +45,7 @@ __all__ = [
     "FullCaptureInputs",
     "InputBatch",
     "ModelInputs",
+    "PLACEHOLDER_TOKEN_ID",
     "PagedBlockCache",
     "PagedBlockPoolSpec",
     "PagedRunner",
@@ -44,8 +53,13 @@ __all__ = [
     "PiecewiseCaptureInputs",
     "PiecewiseCaptureProfile",
     "PiecewiseCudaGraphWrapper",
+    "RejectionSampleOutput",
     "SeqInput",
     "compute_cudagraph_batch_sizes",
     "cudagraph_capture_stream",
+    "extract_sampled_token_ids",
+    "greedy_rejection_sample",
     "greedy_sample",
+    "longest_matching_prefix",
+    "verify_flat_target_tokens",
 ]

@@ -253,8 +253,9 @@ class InputBatch:
         #   physical_block_id 列表（Host 真相）
         # - _synced_num_blocks_by_batch_slot: 已同步到 _block_tables_by_batch_slot 的块数
         #   水位线（退场时保留，供复用清零尾部）
-        # - _should_rewrite_blocks_by_batch_slot: 退场/清空后置 True，标记下次写入须从第 0
-        #   列全量覆写并清零残留列（而非尾部追加）
+        # - _valid_prefix_len_by_batch_slot: GPU 侧仍与 Host 保持一致的公共前缀长度
+        #   （retire/clear 置 0；truncate 缩至 min(valid_prefix, new_len)；仅同步
+        #   [valid_prefix, max(old_len, new_len)) 尾部区间）
         # - _dirty_batch_slots: 本步 block table 待同步至 _block_tables_by_batch_slot.gpu
         #   的脏槽位集合
         # - _gathered_batch_slots: 上次 index_select 写入 block_tables_gpu 的槽位序列快照
@@ -262,7 +263,7 @@ class InputBatch:
         # - _zero_blocks: 预分配全 null block 切片模板，供槽位复用变短时清零尾部列
         self._blocks_by_batch_slot: list[list[int]] = [[] for _ in range(max_num_reqs)]
         self._synced_num_blocks_by_batch_slot: list[int] = [0] * max_num_reqs
-        self._should_rewrite_blocks_by_batch_slot: list[bool] = [False] * max_num_reqs
+        self._valid_prefix_len_by_batch_slot: list[int] = [0] * max_num_reqs
         self._dirty_batch_slots: set[int] = set()
         self._gathered_batch_slots: list[int] = []
         self._zero_blocks: list[int] = [_NULL_BLOCK_ID] * max_blocks_per_req
@@ -313,9 +314,56 @@ class InputBatch:
             self._blocks_by_batch_slot[batch_slot_idx].clear()
             # 保留 _synced_num_blocks_by_batch_slot，供后续较短新请求复用该槽位时精确清零
             # 残留尾部列。
-            self._should_rewrite_blocks_by_batch_slot[batch_slot_idx] = True
+            self._valid_prefix_len_by_batch_slot[batch_slot_idx] = 0
             self._dirty_batch_slots.discard(batch_slot_idx)
         self._gathered_batch_slots = []
+
+    def _truncate_blocks(
+        self, truncated_blocks_by_batch_slot: Sequence[tuple[int, int]]
+    ) -> None:
+        """按 Speculative Decoding 回滚指令截断指定 batch_slot_idx 的尾部物理块。
+
+        缩减 Host 侧 _blocks_by_batch_slot 并将 _valid_prefix_len_by_batch_slot 截短至
+        min(valid_prefix, new_num_blocks)，使 _sync_block_tables 仅同步被截断/改动的尾部
+        列并将残留右侧列清零为 _NULL_BLOCK_ID（兼容同一步内先 truncate 再 append）。
+        """
+        if not truncated_blocks_by_batch_slot:
+            return
+        for batch_slot_idx, new_num_blocks in truncated_blocks_by_batch_slot:
+            self._validate_batch_slot_idx(batch_slot_idx)
+            block_table = self._blocks_by_batch_slot[batch_slot_idx]
+            if not 0 <= new_num_blocks <= len(block_table):
+                raise ValueError(
+                    f"batch_slot_idx={batch_slot_idx} 截断目标块数 {new_num_blocks} "
+                    f"必须落在 [0, {len(block_table)}] 内"
+                )
+            if new_num_blocks == len(block_table):
+                continue
+            del block_table[new_num_blocks:]
+            self._valid_prefix_len_by_batch_slot[batch_slot_idx] = min(
+                self._valid_prefix_len_by_batch_slot[batch_slot_idx],
+                new_num_blocks,
+            )
+            self._dirty_batch_slots.add(batch_slot_idx)
+
+    def apply_block_table_updates(
+        self,
+        *,
+        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
+        retired_batch_slots: Sequence[int] = (),
+        truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = (),
+    ) -> None:
+        """按 retire -> truncate -> append 顺序更新 Host 侧常驻 slot block table。
+
+        用于不触发前向步（如 Draft 跳过空步）时保持 block table 与调度器严格同源，
+        实际 H2D 同步延迟至下一次 prepare_step。
+        """
+        if retired_batch_slots:
+            self.retire_batch_slots(retired_batch_slots)
+        if truncated_blocks_by_batch_slot:
+            self._truncate_blocks(truncated_blocks_by_batch_slot)
+        if new_blocks_by_batch_slot:
+            self._append_blocks(new_blocks_by_batch_slot)
 
     def _append_blocks(
         self, new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]]
@@ -339,7 +387,7 @@ class InputBatch:
         """重置全部常驻槽位状态（不重新分配或清零底层 GPU 缓冲）。"""
         for batch_slot_idx in range(self.max_num_reqs):
             self._blocks_by_batch_slot[batch_slot_idx].clear()
-            self._should_rewrite_blocks_by_batch_slot[batch_slot_idx] = True
+            self._valid_prefix_len_by_batch_slot[batch_slot_idx] = 0
         self._dirty_batch_slots.clear()
         self._gathered_batch_slots = []
 
@@ -357,44 +405,37 @@ class InputBatch:
             block_table = self._blocks_by_batch_slot[batch_slot_idx]
             new_len = len(block_table)
             old_len = self._synced_num_blocks_by_batch_slot[batch_slot_idx]
-            row_base = batch_slot_idx * stride
+            dirty_start = self._valid_prefix_len_by_batch_slot[batch_slot_idx]
+            dirty_end = max(new_len, old_len)
+            if dirty_end == dirty_start:
+                continue
 
-            if self._should_rewrite_blocks_by_batch_slot[batch_slot_idx]:
-                # 槽位退场后被新请求复用：写入完整新块表并精确清零残留历史尾部列。
-                if new_len > 0:
-                    bt_view[row_base : row_base + new_len] = block_table
-                if new_len < old_len:
-                    bt_view[row_base + new_len : row_base + old_len] = self._zero_blocks[
-                        : old_len - new_len
-                    ]
-                self._should_rewrite_blocks_by_batch_slot[batch_slot_idx] = False
-                self._synced_num_blocks_by_batch_slot[batch_slot_idx] = new_len
-                changed_end = new_len if new_len >= old_len else old_len
-                dirty_spans.append((batch_slot_idx, 0, changed_end))
-            else:
-                # 同一活跃请求在原槽位追加新块：仅写入新增尾部列 [old_len, new_len)。
-                bt_view[row_base + old_len : row_base + new_len] = block_table[
-                    old_len:new_len
+            row_base = batch_slot_idx * stride
+            if new_len > dirty_start:
+                bt_view[row_base + dirty_start : row_base + new_len] = block_table[
+                    dirty_start:new_len
                 ]
-                self._synced_num_blocks_by_batch_slot[batch_slot_idx] = new_len
-                dirty_spans.append((batch_slot_idx, old_len, new_len))
+            if new_len < old_len:
+                bt_view[row_base + new_len : row_base + old_len] = self._zero_blocks[
+                    : old_len - new_len
+                ]
+            self._synced_num_blocks_by_batch_slot[batch_slot_idx] = new_len
+            self._valid_prefix_len_by_batch_slot[batch_slot_idx] = new_len
+            dirty_spans.append((batch_slot_idx, dirty_start, dirty_end))
 
         self._dirty_batch_slots.clear()
+        if not dirty_spans:
+            return False
 
         num_dirty_batch_slots = len(dirty_spans)
         first_batch_slot_idx = dirty_spans[0][0]
         end_batch_slot_idx = dirty_spans[-1][0] + 1
         if num_dirty_batch_slots == 1:
             batch_slot_idx, col_start, col_end = dirty_spans[0]
-            if col_end > col_start:
-                self._block_tables_by_batch_slot.gpu[
-                    batch_slot_idx, col_start:col_end
-                ].copy_(
-                    self._block_tables_by_batch_slot.cpu[
-                        batch_slot_idx, col_start:col_end
-                    ],
-                    non_blocking=self.is_non_blocking,
-                )
+            self._block_tables_by_batch_slot.gpu[batch_slot_idx, col_start:col_end].copy_(
+                self._block_tables_by_batch_slot.cpu[batch_slot_idx, col_start:col_end],
+                non_blocking=self.is_non_blocking,
+            )
         elif end_batch_slot_idx - first_batch_slot_idx <= num_dirty_batch_slots * 2:
             # 包围区间内脏槽位占比 >= 50%（空隙不超过脏槽位数）：合并整段区间单次 DMA 异步
             # 拷贝。
@@ -411,11 +452,10 @@ class InputBatch:
             bt_cpu = self._block_tables_by_batch_slot.cpu
             bt_gpu = self._block_tables_by_batch_slot.gpu
             for batch_slot_idx, col_start, col_end in dirty_spans:
-                if col_end > col_start:
-                    bt_gpu[batch_slot_idx, col_start:col_end].copy_(
-                        bt_cpu[batch_slot_idx, col_start:col_end],
-                        non_blocking=self.is_non_blocking,
-                    )
+                bt_gpu[batch_slot_idx, col_start:col_end].copy_(
+                    bt_cpu[batch_slot_idx, col_start:col_end],
+                    non_blocking=self.is_non_blocking,
+                )
 
         self.num_block_table_syncs += 1
         self.num_block_table_batch_slot_writes += num_dirty_batch_slots
@@ -427,15 +467,17 @@ class InputBatch:
         *,
         new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
         retired_batch_slots: Sequence[int] = (),
+        truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = (),
         cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE,
         padded_num_tokens: int | None = None,
     ) -> ModelInputs:
         """按本步 seq_inputs 与上层指定的 CUDA Graph 执行模式组装静态 GPU 输入视图（零同
         步、零新张量分配）。
 
-        - _block_tables_by_batch_slot：按 batch_slot_idx 永久定址，仅同步脏槽位（退场与
-          稳态零 H2D）；
-        - block_tables_gpu：仅当序列槽位元组或块表变动时，经设备端 index_select 原地汇聚；
+        - _block_tables_by_batch_slot：按 batch_slot_idx 永久定址，按
+          retire -> truncate -> append 仅同步脏槽位（退场与稳态零 H2D）；
+        - block_tables_gpu：仅当序列槽位元组或 block table 变动时，经设备端
+          index_select 原地汇聚；
         - 一维步级向量：原地覆写 pinned CPU arena 并单次合并异步 H2D 至固定基址 GPU 缓冲；
         - 按 cudagraph_mode 与 padded_num_tokens（由 CudaGraphDispatcher 决策）在同一次
           H2D 内完成 FULL_DECODE 伪序列补齐或 PIECEWISE Token 零补齐，或保持 NONE 紧凑。
@@ -448,10 +490,11 @@ class InputBatch:
                 f"本步序列数 {num_seqs} 超出 InputBatch max_num_reqs={self.max_num_reqs}"
             )
 
-        if retired_batch_slots:
-            self.retire_batch_slots(retired_batch_slots)
-        if new_blocks_by_batch_slot:
-            self._append_blocks(new_blocks_by_batch_slot)
+        self.apply_block_table_updates(
+            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
+            retired_batch_slots=retired_batch_slots,
+            truncated_blocks_by_batch_slot=truncated_blocks_by_batch_slot,
+        )
 
         block_size = self.block_size
         seen_batch_slots: list[bool] = [False] * self.max_num_reqs

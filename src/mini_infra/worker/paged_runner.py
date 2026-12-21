@@ -46,20 +46,27 @@ from mini_infra.worker.input_batch import (
     SeqInput,
 )
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
+from mini_infra.worker.rejection_sampler import (
+    extract_sampled_token_ids,
+    verify_flat_target_tokens,
+)
 from mini_infra.worker.sampler import greedy_sample
 
 
 class PagedStepOutput(NamedTuple):
-    """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / 混批共用）。
+    """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / Verify 混批共用）。
 
-    next_tokens:     按 logits_indices 次序采样的下一个 Token ID 列表（长度为
-                     num_sampled）
-    model_ms:        模型前向 + 就地写池 + 采样设备执行耗时（ms）
-    prepare_ms:      InputBatch 增量更新 + 异步 H2D 耗时（ms）
-    host_submit_ms:  模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾 synchronize 等
-                     待时间）
-    captured_logits: [num_sampled, vocab_size], float32, cpu, contiguous（未启用采集时为
-    None）
+    next_tokens:       按 logits_indices 次序采样的下一个 Token ID 列表（启用块验证时
+                       为各序列新采样有效 Token 的展平列表）
+    model_ms:          模型前向 + 就地写池 + 采样（及可选设备端验证）设备耗时（ms）
+    prepare_ms:        InputBatch 增量更新 + 异步 H2D 耗时（ms）
+    host_submit_ms:    模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾
+                       synchronize 等待时间）
+    captured_logits:   [num_sampled, vocab_size], float32, cpu, contiguous（未启用采
+                       集时为 None）
+    sampled_token_ids: 启用 Speculative Verify 时按待采样序列给出的新采样 Token 元组
+                       （不含上轮末位，每项长度恒为 num_accepted + 1，含已接受草稿 +
+                       Correction / Bonus）；未启用时为 None
     """
 
     next_tokens: list[int]
@@ -67,6 +74,7 @@ class PagedStepOutput(NamedTuple):
     prepare_ms: float
     host_submit_ms: float = 0.0
     captured_logits: torch.Tensor | None = None
+    sampled_token_ids: tuple[tuple[int, ...], ...] | None = None
 
 
 class PagedRunner(BaseModelRunner[AttentionBackend]):
@@ -355,16 +363,19 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         *,
         new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
         retired_batch_slots: Sequence[int] = (),
+        truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = (),
+        draft_tokens_by_sampled_seq: Sequence[Sequence[int]] | None = None,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
         """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与图外按
-        需采样。
+        需采样（及可选设备端 Speculative Verify）。
 
-        同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len ==
-        1）；仅 block_tables 按 retired_batch_slots / new_blocks_by_batch_slot 做跨步增量
-        同步，其余步级一维输入按 seq_inputs 原地覆写静态缓冲并异步 H2D；按
+        同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill、Decode（q_len ==
+        1）与 Verify（q_len = 1 + k）；仅 block_tables 按 retire -> truncate -> append
+        做跨步增量同步，其余步级一维输入按 seq_inputs 原地覆写静态缓冲并异步 H2D；按
         cudagraph_mode 分派至 Full Decode 整图、Piecewise 分段图（层间紧凑 Attention）
-        或 eager，随后在图外仅对真实待采样位执行 compute_logits 与 greedy_sample。
+        或 eager，随后在图外仅对真实待采样位执行 compute_logits、greedy_sample 与可选的
+        设备端贪心 Rejection Sampling。
         """
         self._step_timer.start_prepare()
         step_mode, padded_num_tokens = self.cudagraph_dispatcher.dispatch_seq_inputs(
@@ -374,6 +385,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             seq_inputs,
             new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
+            truncated_blocks_by_batch_slot=truncated_blocks_by_batch_slot,
             cudagraph_mode=step_mode,
             padded_num_tokens=padded_num_tokens,
         )
@@ -398,18 +410,30 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             hidden_states = self._run_backbone(step_inputs)
         logits = self._compute_logits(hidden_states, step_inputs, len(seq_inputs))
         next_token, sampled_logits = greedy_sample(logits)
+        rejection_output = (
+            verify_flat_target_tokens(next_token.squeeze(-1), draft_tokens_by_sampled_seq)
+            if draft_tokens_by_sampled_seq is not None
+            else None
+        )
         timings = self._step_timer.finish()
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
             if should_capture_logits
             else None
         )
+        if rejection_output is not None:
+            sampled_token_ids = extract_sampled_token_ids(rejection_output)
+            next_tokens = [tok for seq_toks in sampled_token_ids for tok in seq_toks]
+        else:
+            sampled_token_ids = None
+            next_tokens = next_token.squeeze(-1).tolist()
         return PagedStepOutput(
-            next_tokens=next_token.squeeze(-1).tolist(),
+            next_tokens=next_tokens,
             model_ms=timings.model_ms,
             prepare_ms=timings.prepare_ms,
             host_submit_ms=timings.host_submit_ms,
             captured_logits=captured_logits,
+            sampled_token_ids=sampled_token_ids,
         )
 
 
