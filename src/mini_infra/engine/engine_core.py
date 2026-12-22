@@ -48,7 +48,7 @@ from mini_infra.profiling import (
     ProfilerConfig,
     create_profiler,
 )
-from mini_infra.worker import CudaGraphMode, PagedRunner, SeqInput
+from mini_infra.worker import BlockTableUpdate, CudaGraphMode, PagedRunner, SeqInput
 
 __all__ = ["EngineCore"]
 
@@ -188,10 +188,14 @@ class EngineCore:
                 has_first_token_completion = True
         should_capture = should_capture_first_token_logits and has_first_token_completion
 
-        step_out = self.runner.execute_model(
-            seq_inputs,
+        block_table_update = BlockTableUpdate(
             new_blocks_by_batch_slot=output.new_blocks_by_batch_slot,
             retired_batch_slots=output.retired_batch_slots,
+            truncated_blocks_by_batch_slot=output.truncated_blocks_by_batch_slot,
+        )
+        step_out = self.runner.execute_model(
+            seq_inputs,
+            block_table_update=block_table_update,
             should_capture_logits=should_capture,
         )
         if output.phase is SchedulePhase.DECODE:

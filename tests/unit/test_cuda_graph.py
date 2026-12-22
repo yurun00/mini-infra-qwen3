@@ -47,6 +47,7 @@ from mini_infra.verification.parity.compare_cuda_graph import (
 )
 from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import (
+    BlockTableUpdate,
     CudaGraphDispatcher,
     CudaGraphMode,
     FullCaptureInputs,
@@ -141,7 +142,9 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
             SeqInput(1, [6, 7], start_pos=0),
             SeqInput(2, [8, 9, 10], start_pos=0),
         ],
-        new_blocks_by_batch_slot=[(0, [3, 7]), (1, [2]), (2, [5])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [3, 7]), (1, [2]), (2, [5])]
+        ),
     )
 
     decode = _prepare_dispatched(
@@ -189,8 +192,10 @@ def test_uniform_decode_is_padded_to_cudagraph_batch_size_with_dummy_layout():
         batch,
         dispatcher,
         [SeqInput(0, [14], start_pos=6), SeqInput(2, [15], start_pos=4)],
-        retired_batch_slots=[1],
-        new_blocks_by_batch_slot=[(2, [6])],
+        block_table_update=BlockTableUpdate(
+            retired_batch_slots=[1],
+            new_blocks_by_batch_slot=[(2, [6])],
+        ),
     )
     assert exact.cudagraph_mode is CudaGraphMode.FULL_DECODE
     assert exact.num_actual_tokens == 2
@@ -210,7 +215,9 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
         batch,
         dispatcher,
         [SeqInput(0, [1, 2], start_pos=0), SeqInput(1, [3], start_pos=0)],
-        new_blocks_by_batch_slot=[(0, [1]), (1, [2]), (2, [3])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [1]), (1, [2]), (2, [3])]
+        ),
     )
 
     mixed = _prepare_dispatched(
@@ -255,7 +262,7 @@ def test_non_uniform_decode_steps_keep_compact_eager_layout():
         disabled,
         disabled_dispatcher,
         [SeqInput(0, [1], start_pos=0)],
-        new_blocks_by_batch_slot=[(0, [1])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
     )
     step = _prepare_dispatched(
         disabled, disabled_dispatcher, [SeqInput(0, [2], start_pos=1)]
@@ -283,11 +290,17 @@ def test_paged_runner_cudagraph_guards():
         with pytest.raises(ValueError, match="CUDA"):
             PagedRunner(model, 4, cudagraph_mode=mode)
     runner = PagedRunner(model, 4)
-    runner.initialize_input_batch(max_blocks_per_req=2, max_num_reqs=2)
-    assert runner.cudagraph_dispatcher.batch_sizes == ()
-    assert runner.cudagraph_dispatcher.token_sizes == ()
+    with pytest.raises(RuntimeError, match="initialize_input_batch"):
+        runner.execute_model([SeqInput(0, (1,), start_pos=0)])
+    runner.initialize_input_batch(max_blocks_per_req=2, max_num_reqs=2, max_num_tokens=8)
+    runner.initialize_kv_cache(num_blocks=4)
     with pytest.raises(RuntimeError, match="cuda graph"):
         runner.capture_model()
+    step_out = runner.execute_model(
+        [SeqInput(0, (1, 2), start_pos=0)],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
+    )
+    assert len(step_out.next_tokens) == 1
 
 
 def test_weak_ref_tensor_rejects_cpu_tensor():
@@ -941,7 +954,9 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
     eager_runner = PagedRunner(diverse_model, block_size=4, cudagraph_mode="none")
     graph_runner = PagedRunner(diverse_model, block_size=4, cudagraph_mode="full-decode")
     for runner in (eager_runner, graph_runner):
-        runner.initialize_input_batch(max_blocks_per_req=4, max_num_reqs=4)
+        runner.initialize_input_batch(
+            max_blocks_per_req=4, max_num_reqs=4, max_num_tokens=16
+        )
         runner.initialize_kv_cache(num_blocks=12)
     graph_runner.capture_model()
 
@@ -951,9 +966,11 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
             SeqInput(1, [4, 5], start_pos=0),
             SeqInput(2, [6], start_pos=0),
         ]
-        init_blocks = [(0, [1, 2]), (1, [3, 4]), (2, [5, 6])]
-        eager_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
-        graph_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
+        init_update = BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [1, 2]), (1, [3, 4]), (2, [5, 6])]
+        )
+        eager_runner.execute_model(prefill_inputs, block_table_update=init_update)
+        graph_runner.execute_model(prefill_inputs, block_table_update=init_update)
 
         # 3 -> 4 padded decode，但仅 slot 0 与 slot 2 采样（slot 1 为不采样单 Token
         # chunk）
@@ -1372,7 +1389,9 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
             SeqInput(1, [3], start_pos=0),
             SeqInput(2, [4], start_pos=0),
         ],
-        new_blocks_by_batch_slot=[(0, [1]), (1, [2]), (2, [3])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [1]), (1, [2]), (2, [3])]
+        ),
     )
 
     # 1. 纯单 Token 且 num_seqs <= max_batch -> 优先命中 full
@@ -1428,7 +1447,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
         batch,
         dispatcher,
         [SeqInput(0, list(range(1, 10)), start_pos=0)],
-        new_blocks_by_batch_slot=[(0, [4, 5])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [4, 5])]),
     )
     assert eager_step.cudagraph_mode is CudaGraphMode.NONE
     assert eager_step.num_actual_tokens == 9
@@ -1441,7 +1460,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
         pw_only,
         pw_dispatcher,
         [SeqInput(0, [1, 2], start_pos=0)],
-        new_blocks_by_batch_slot=[(0, [1])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
     )
     pw_decode = _prepare_dispatched(
         pw_only, pw_dispatcher, [SeqInput(0, [3], start_pos=2)]
@@ -1531,12 +1550,12 @@ def test_piecewise_and_full_and_piecewise_capture_order_and_cpu_parity(
             SeqInput(0, [1, 2, 3], start_pos=0, num_sampled_tokens=0),
             SeqInput(1, [4, 5], start_pos=0, num_sampled_tokens=1),
         ]
-        blocks_1 = [(0, (1, 2)), (1, (3, 4))]
+        blocks_1 = BlockTableUpdate(new_blocks_by_batch_slot=[(0, (1, 2)), (1, (3, 4))])
         e1 = eager_runner.execute_model(
-            chunk_inputs, new_blocks_by_batch_slot=blocks_1, should_capture_logits=True
+            chunk_inputs, block_table_update=blocks_1, should_capture_logits=True
         )
         g1 = graph_runner.execute_model(
-            chunk_inputs, new_blocks_by_batch_slot=blocks_1, should_capture_logits=True
+            chunk_inputs, block_table_update=blocks_1, should_capture_logits=True
         )
         assert g1.next_tokens == e1.next_tokens
         assert e1.captured_logits is not None and g1.captured_logits is not None

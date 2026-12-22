@@ -136,7 +136,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     from mini_infra.core import KVCacheManager
     from mini_infra.model.attention import AttentionBackendKind
     from mini_infra.verification.smoke import dense_eager_forward
-    from mini_infra.worker import PagedRunner, SeqInput
+    from mini_infra.worker import BlockTableUpdate, PagedRunner, SeqInput
 
     backend_kind: AttentionBackendKind = (
         "flash" if attention_backend == "flash" else "eager"
@@ -158,7 +158,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     block_size = 16
     manager = KVCacheManager(block_size=block_size, num_blocks=64)
     runner = PagedRunner(model, block_size=block_size, attention_backend=backend_kind)
-    runner.initialize_input_batch(max_blocks_per_req=63)
+    runner.initialize_input_batch(max_blocks_per_req=63, max_num_tokens=63 * block_size)
     runner.initialize_kv_cache(num_blocks=64)
     assert runner.input_batch.is_pinned
     static_input_ptr = runner.input_batch.input_ids_gpu.data_ptr()
@@ -174,10 +174,12 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
                 SeqInput(0, prompt_0, 0, num_sampled_tokens=1),
                 SeqInput(2, prompt_2[:split_2], 0, num_sampled_tokens=0),
             ],
-            new_blocks_by_batch_slot=[
-                (0, warmup_blks_0),
-                (2, warmup_blks_2),
-            ],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[
+                    (0, warmup_blks_0),
+                    (2, warmup_blks_2),
+                ]
+            ),
         )
         tok_0 = warmup_out.next_tokens[0]
 
@@ -199,9 +201,11 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
                     num_sampled_tokens=1,
                 ),
             ],
-            new_blocks_by_batch_slot=[
-                (slot_idx, blks) for slot_idx, blks in step2_new_blocks if blks
-            ],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[
+                    (slot_idx, blks) for slot_idx, blks in step2_new_blocks if blks
+                ]
+            ),
             should_capture_logits=True,
         )
         assert mixed_out.captured_logits is not None

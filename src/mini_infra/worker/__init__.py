@@ -14,7 +14,12 @@ from mini_infra.worker.cudagraph_dispatcher import (
     CudaGraphMode,
     compute_cudagraph_batch_sizes,
 )
+from mini_infra.worker.draft_proposer import (
+    DraftModelProposer,
+    DraftProposalOutput,
+)
 from mini_infra.worker.input_batch import (
+    BlockTableUpdate,
     FullCaptureInputs,
     InputBatch,
     ModelInputs,
@@ -38,10 +43,13 @@ from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
     "BaseModelRunner",
+    "BlockTableUpdate",
     "CudaGraphCaptureProfile",
     "CudaGraphDispatcher",
     "CudaGraphMode",
     "CudaGraphWrapper",
+    "DraftModelProposer",
+    "DraftProposalOutput",
     "FullCaptureInputs",
     "InputBatch",
     "ModelInputs",

@@ -70,6 +70,21 @@ class SeqInput(NamedTuple):
     num_sampled_tokens: int = 1
 
 
+class BlockTableUpdate(NamedTuple):
+    """单步常驻 block table 增量变更（严格按 retire -> truncate -> append 顺序生效）。
+
+    new_blocks_by_batch_slot:       本步向指定 batch_slot_idx 尾部追加的新物理块 ID 序列
+    retired_batch_slots:            已退场请求的 batch_slot_idx（清空 Host 块表，留待复用
+                                    时惰性清零 GPU 残留列）
+    truncated_blocks_by_batch_slot: Speculative Decoding 回滚后的尾部截断指令
+                                    (batch_slot_idx, new_num_blocks)
+    """
+
+    new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = ()
+    retired_batch_slots: Sequence[int] = ()
+    truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = ()
+
+
 class ModelInputs(NamedTuple):
     """单步 Paged 前向就绪的静态地址 GPU 张量切片视图（全部绑定自 InputBatch 预分配静态
     buffer）。
@@ -346,24 +361,18 @@ class InputBatch:
             )
             self._dirty_batch_slots.add(batch_slot_idx)
 
-    def apply_block_table_updates(
-        self,
-        *,
-        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
-        retired_batch_slots: Sequence[int] = (),
-        truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = (),
-    ) -> None:
+    def apply_block_table_updates(self, block_table_update: BlockTableUpdate) -> None:
         """按 retire -> truncate -> append 顺序更新 Host 侧常驻 slot block table。
 
         用于不触发前向步（如 Draft 跳过空步）时保持 block table 与调度器严格同源，
         实际 H2D 同步延迟至下一次 prepare_step。
         """
-        if retired_batch_slots:
-            self.retire_batch_slots(retired_batch_slots)
-        if truncated_blocks_by_batch_slot:
-            self._truncate_blocks(truncated_blocks_by_batch_slot)
-        if new_blocks_by_batch_slot:
-            self._append_blocks(new_blocks_by_batch_slot)
+        if block_table_update.retired_batch_slots:
+            self.retire_batch_slots(block_table_update.retired_batch_slots)
+        if block_table_update.truncated_blocks_by_batch_slot:
+            self._truncate_blocks(block_table_update.truncated_blocks_by_batch_slot)
+        if block_table_update.new_blocks_by_batch_slot:
+            self._append_blocks(block_table_update.new_blocks_by_batch_slot)
 
     def _append_blocks(
         self, new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]]
@@ -465,9 +474,7 @@ class InputBatch:
         self,
         seq_inputs: Sequence[SeqInput],
         *,
-        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
-        retired_batch_slots: Sequence[int] = (),
-        truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = (),
+        block_table_update: BlockTableUpdate | None = None,
         cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE,
         padded_num_tokens: int | None = None,
     ) -> ModelInputs:
@@ -490,11 +497,8 @@ class InputBatch:
                 f"本步序列数 {num_seqs} 超出 InputBatch max_num_reqs={self.max_num_reqs}"
             )
 
-        self.apply_block_table_updates(
-            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
-            retired_batch_slots=retired_batch_slots,
-            truncated_blocks_by_batch_slot=truncated_blocks_by_batch_slot,
-        )
+        if block_table_update is not None:
+            self.apply_block_table_updates(block_table_update)
 
         block_size = self.block_size
         seen_batch_slots: list[bool] = [False] * self.max_num_reqs
@@ -842,6 +846,7 @@ class InputBatch:
 
 
 __all__ = [
+    "BlockTableUpdate",
     "FullCaptureInputs",
     "InputBatch",
     "ModelInputs",

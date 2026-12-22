@@ -40,6 +40,7 @@ from mini_infra.worker.cudagraph_dispatcher import (
     CudaGraphMode,
 )
 from mini_infra.worker.input_batch import (
+    BlockTableUpdate,
     FullCaptureInputs,
     InputBatch,
     ModelInputs,
@@ -134,8 +135,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             )
         return self._input_batch
 
-    @property
-    def cudagraph_dispatcher(self) -> CudaGraphDispatcher:
+    def _require_cudagraph_dispatcher(self) -> CudaGraphDispatcher:
         """返回已初始化的 CUDA Graph 分派与分桶查表决策器。"""
         if self._cudagraph_dispatcher is None:
             raise RuntimeError(
@@ -149,7 +149,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         max_blocks_per_req: int,
         *,
         max_num_reqs: int = 64,
-        max_num_tokens: int | None = None,
+        max_num_tokens: int,
     ) -> None:
         """预分配持久化 InputBatch（CPU pinned memory + 固定基址 GPU 静态缓冲）。
 
@@ -159,12 +159,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         """
         if max_num_reqs < 1:
             raise ValueError("max_num_reqs 必须大于 0")
-        resolved_max_tokens = max(
-            max_num_reqs,
-            max_num_tokens
-            if max_num_tokens is not None
-            else max_blocks_per_req * self.block_size,
-        )
+        resolved_max_tokens = max(max_num_reqs, max_num_tokens)
         self._input_batch = InputBatch(
             max_num_reqs=max_num_reqs,
             max_num_tokens=resolved_max_tokens,
@@ -204,6 +199,10 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
                 "physical block pool 尚未初始化，请先调用 initialize_kv_cache(num_blocks)"
             )
         return self._block_cache
+
+    def apply_block_table_updates(self, block_table_update: BlockTableUpdate) -> None:
+        """按 retire -> truncate -> append 顺序更新 InputBatch 的 Host 侧 block table。"""
+        self.input_batch.apply_block_table_updates(block_table_update)
 
     def retire_batch_slots(self, retired_batch_slots: Sequence[int]) -> None:
         """清理已完成请求的常驻 batch_slot_idx 状态。"""
@@ -263,7 +262,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         """
         if self.cudagraph_mode is CudaGraphMode.NONE:
             raise RuntimeError("未启用 cuda graph（cudagraph_mode='none'）")
-        dispatcher = self.cudagraph_dispatcher
+        dispatcher = self._require_cudagraph_dispatcher()
         graph_pool = torch.cuda.graph_pool_handle()
 
         full_wrapper = CudaGraphWrapper(pool=graph_pool) if dispatcher.has_full else None
@@ -361,9 +360,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self,
         seq_inputs: Sequence[SeqInput],
         *,
-        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
-        retired_batch_slots: Sequence[int] = (),
-        truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = (),
+        block_table_update: BlockTableUpdate | None = None,
         draft_tokens_by_sampled_seq: Sequence[Sequence[int]] | None = None,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
@@ -378,14 +375,12 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         设备端贪心 Rejection Sampling。
         """
         self._step_timer.start_prepare()
-        step_mode, padded_num_tokens = self.cudagraph_dispatcher.dispatch_seq_inputs(
-            seq_inputs
+        step_mode, padded_num_tokens = (
+            self._require_cudagraph_dispatcher().dispatch_seq_inputs(seq_inputs)
         )
         step_inputs = self.input_batch.prepare_step(
             seq_inputs,
-            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
-            retired_batch_slots=retired_batch_slots,
-            truncated_blocks_by_batch_slot=truncated_blocks_by_batch_slot,
+            block_table_update=block_table_update,
             cudagraph_mode=step_mode,
             padded_num_tokens=padded_num_tokens,
         )
@@ -438,6 +433,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
 
 
 __all__ = [
+    "BlockTableUpdate",
     "PagedRunner",
     "SeqInput",
     "ModelInputs",

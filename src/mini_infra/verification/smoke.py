@@ -33,7 +33,7 @@ from mini_infra.model.legacy import (
     RawDenseAttentionMetadata,
     ensure_dense_model,
 )
-from mini_infra.worker import PagedRunner, SeqInput
+from mini_infra.worker import BlockTableUpdate, PagedRunner, SeqInput
 from mini_infra.worker.legacy import left_pad_sequences
 
 
@@ -412,7 +412,7 @@ def check_paged_kv_cache(model):
     # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
     manager = KVCacheManager(block_size=block_size, num_blocks=4)
     runner = PagedRunner(model, block_size)
-    runner.initialize_input_batch(max_blocks_per_req=3)
+    runner.initialize_input_batch(max_blocks_per_req=3, max_num_tokens=12)
     runner.initialize_kv_cache(num_blocks=4)
 
     # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical
@@ -428,7 +428,9 @@ def check_paged_kv_cache(model):
     assert manager.num_used_blocks * block_size == 8
     runner.execute_model(
         [SeqInput(0, prompt_0, 0)],
-        new_blocks_by_batch_slot=[(0, old_block_ids)],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, old_block_ids)]
+        ),
     )
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
@@ -479,8 +481,10 @@ def check_paged_kv_cache(model):
     )
     runner.execute_model(
         [SeqInput(0, short_prompt, 0)],
-        new_blocks_by_batch_slot=[(0, reused_blocks)],
-        retired_batch_slots=[0],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, reused_blocks)],
+            retired_batch_slots=[0],
+        ),
     )
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
         # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
