@@ -20,6 +20,7 @@ from mini_infra.engine.metrics import (
     MemoryProfile,
     ScheduleEvent,
     ScheduleMetrics,
+    SpeculativeMetrics,
 )
 from mini_infra.profiling import OpLatencyBreakdown
 
@@ -123,6 +124,7 @@ class ScheduleResult(GenerationResult):
     batching_method: BatchingMethod = BatchingMethod.CONTINUOUS
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
+    speculative_metrics: SpeculativeMetrics | None = None
 
 
 __all__ = [

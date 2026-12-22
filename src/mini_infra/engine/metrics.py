@@ -347,6 +347,124 @@ def compute_execution_metrics(
 
 
 @dataclass(frozen=True)
+class RequestVerifyEvent:
+    """单条请求在一次 Speculative Verify 步中的提出—验证—接受明细（请求级事件）。"""
+
+    step_idx: int
+    request_idx: int
+    draft_token_ids: tuple[int, ...]
+    emitted_token_ids: tuple[int, ...]
+    num_accepted_tokens: int
+
+    @property
+    def num_proposed_tokens(self) -> int:
+        """本次验证送入 Target 校验的草稿 Token 数（k >= 1）。"""
+        return len(self.draft_token_ids)
+
+    @property
+    def is_all_accepted(self) -> bool:
+        """本次验证全部草稿 Token 是否均被 Target 接受。"""
+        return self.num_accepted_tokens == len(self.draft_token_ids)
+
+
+@dataclass(frozen=True)
+class SpeculativeMetrics:
+    """Greedy Speculative Decoding 聚合统计（未启用时 ScheduleResult 中为 None）。"""
+
+    num_speculative_tokens: int
+    num_request_verify_events: int
+    num_proposed_tokens: int
+    num_accepted_tokens: int
+    num_accepted_tokens_per_pos: tuple[int, ...]
+    num_proposed_tokens_per_pos: tuple[int, ...]
+    num_draft_forward_steps: int
+    num_target_verify_steps: int
+    draft_model_ms: float
+    draft_prepare_ms: float
+    draft_kv_cache_pool_bytes: int
+    request_verify_events: tuple[RequestVerifyEvent, ...] = ()
+
+    @property
+    def acceptance_rate(self) -> float:
+        """总体草稿接受率（num_accepted_tokens / num_proposed_tokens）。"""
+        return (
+            self.num_accepted_tokens / self.num_proposed_tokens
+            if self.num_proposed_tokens
+            else 0.0
+        )
+
+    @property
+    def mean_accepted_tokens_per_round(self) -> float:
+        """单次请求级验证平均接受的草稿 Token 数（不含 Correction / Bonus）。"""
+        return (
+            self.num_accepted_tokens / self.num_request_verify_events
+            if self.num_request_verify_events
+            else 0.0
+        )
+
+    @property
+    def mean_acceptance_length(self) -> float:
+        """单次请求级验证平均产出的有效 Token 数（1 +
+        mean_accepted_tokens_per_round）。"""
+        return (
+            1.0 + self.mean_accepted_tokens_per_round
+            if self.num_request_verify_events
+            else 0.0
+        )
+
+    @property
+    def acceptance_rate_per_pos(self) -> tuple[float, ...]:
+        """逐草稿位（0 .. K - 1）的接受率（接受次数 / 该位置提出次数）。"""
+        return tuple(
+            acc / prop if prop else 0.0
+            for acc, prop in zip(
+                self.num_accepted_tokens_per_pos, self.num_proposed_tokens_per_pos
+            )
+        )
+
+
+def build_speculative_metrics(
+    *,
+    num_speculative_tokens: int,
+    request_verify_events: Sequence[RequestVerifyEvent],
+    num_draft_forward_steps: int,
+    num_target_verify_steps: int,
+    draft_model_ms: float,
+    draft_prepare_ms: float,
+    draft_kv_cache_pool_bytes: int,
+) -> SpeculativeMetrics:
+    """将全过程请求级验证事件明细与 Draft 耗时/显存统计聚合为 SpeculativeMetrics。"""
+    event_tuple = tuple(request_verify_events)
+    accepted_per_pos = [0] * num_speculative_tokens
+    proposed_per_pos = [0] * num_speculative_tokens
+    num_proposed_tokens = 0
+    num_accepted_tokens = 0
+    for event in event_tuple:
+        k = event.num_proposed_tokens
+        accepted = event.num_accepted_tokens
+        num_proposed_tokens += k
+        num_accepted_tokens += accepted
+        for pos in range(k):
+            proposed_per_pos[pos] += 1
+        for pos in range(accepted):
+            accepted_per_pos[pos] += 1
+    return SpeculativeMetrics(
+        num_speculative_tokens=num_speculative_tokens,
+        num_request_verify_events=len(event_tuple),
+        num_proposed_tokens=num_proposed_tokens,
+        num_accepted_tokens=num_accepted_tokens,
+        num_accepted_tokens_per_pos=tuple(accepted_per_pos),
+        num_proposed_tokens_per_pos=tuple(proposed_per_pos),
+        num_draft_forward_steps=num_draft_forward_steps,
+        num_target_verify_steps=num_target_verify_steps,
+        draft_model_ms=draft_model_ms,
+        draft_prepare_ms=draft_prepare_ms,
+        draft_kv_cache_pool_bytes=draft_kv_cache_pool_bytes,
+        request_verify_events=event_tuple,
+    )
+
+
+@dataclass(frozen=True)
 class ScheduleEvent:
     """一次模型调用（Prefill 或 Decode）及其搬移开销的调度事件记录。"""
 
@@ -585,6 +703,7 @@ def summarize_schedule(
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None,
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
+    speculative_metrics: SpeculativeMetrics | None = None,
 ) -> Any:
     """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous
     共用）。"""
@@ -753,6 +872,7 @@ def summarize_schedule(
         kv_cache_config=resolved_kv_config,
         cudagraph_capture_profile=cudagraph_capture_profile,
         first_token_logits=first_token_logits,
+        speculative_metrics=speculative_metrics,
     )
 
 
@@ -766,9 +886,12 @@ __all__ = [
     "PagedCacheProfile",
     "PiecewiseCaptureProfile",
     "RequestAggregatedMetrics",
+    "RequestVerifyEvent",
     "ScheduleEvent",
     "ScheduleMetrics",
+    "SpeculativeMetrics",
     "build_memory_profile",
+    "build_speculative_metrics",
     "compute_execution_metrics",
     "compute_host_submit_reduction",
     "compute_request_aggregated_metrics",

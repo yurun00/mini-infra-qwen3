@@ -4,7 +4,7 @@
 - rejection_sampler：longest_matching_prefix、greedy_rejection_sample（全接受/部分
   接受/首拒/拒绝后巧合匹配/变长 k_i 含 k=0/空 batch）、verify_flat_target_tokens 与
   extract_sampled_token_ids；
-- PagedRunner.execute_model：启用 draft_tokens_by_sampled_seq 时的设备端块验证、
+- PagedRunner.execute_model：启用 draft_tokens_by_batch_slot 时的设备端块验证、
   truncated_blocks_by_batch_slot 同步与未启用时零额外字段；
 - DraftModelProposer：
   - 同构 Draft（100% 接受率，验证全接受 a==k 与 Bonus 追平）；
@@ -20,12 +20,27 @@ import torch
 
 from mini_infra.core import (
     BatchingMethod,
+    ChunkedPrefillConfig,
+    DenseCacheConfig,
     IterationScheduler,
     KVCacheManager,
+    NoCacheConfig,
+    PagedCacheConfig,
+    PrefillFirstConfig,
     RaggedBatchConfig,
     Request,
     SchedulerConfig,
+    SpeculativeConfig,
+    TokenBudgetConfig,
 )
+from mini_infra.engine import (
+    EngineConfig,
+    EngineCore,
+    ScheduleResult,
+    run_scheduler,
+    validate_engine_config,
+)
+from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.worker import (
     PLACEHOLDER_TOKEN_ID,
@@ -178,7 +193,7 @@ def _run_stage2_speculative_loop(
         sched_out = scheduler.schedule(clock_ms)
         assert sched_out is not None
         seq_inputs: list[SeqInput] = []
-        draft_tokens_by_sampled_seq: list[tuple[int, ...]] = []
+        draft_tokens_by_batch_slot: dict[int, tuple[int, ...]] = {}
         sampled_items = []
         for item in sched_out.scheduled_items:
             assert item.state.batch_slot_idx is not None
@@ -186,6 +201,9 @@ def _run_stage2_speculative_loop(
                 tokens = (
                     item.state.all_token_ids[item.start],
                     *item.scheduled_spec_token_ids,
+                )
+                draft_tokens_by_batch_slot[item.state.batch_slot_idx] = (
+                    item.scheduled_spec_token_ids
                 )
             else:
                 tokens = tuple(item.state.all_token_ids[item.start : item.end])
@@ -198,7 +216,6 @@ def _run_stage2_speculative_loop(
                 )
             )
             if item.should_sample:
-                draft_tokens_by_sampled_seq.append(item.scheduled_spec_token_ids)
                 sampled_items.append(item)
 
         block_table_update = BlockTableUpdate(
@@ -209,14 +226,12 @@ def _run_stage2_speculative_loop(
         step_out = target_runner.execute_model(
             seq_inputs,
             block_table_update=block_table_update,
-            draft_tokens_by_sampled_seq=draft_tokens_by_sampled_seq,
+            draft_tokens_by_batch_slot=draft_tokens_by_batch_slot,
         )
         assert step_out.sampled_token_ids is not None
 
-        for drafts, seq_tokens in zip(
-            draft_tokens_by_sampled_seq, step_out.sampled_token_ids
-        ):
-            total_proposed += len(drafts)
+        for item, seq_tokens in zip(sampled_items, step_out.sampled_token_ids):
+            total_proposed += len(item.scheduled_spec_token_ids)
             total_accepted += len(seq_tokens) - 1
 
         max_draft_tokens_by_sampled_seq = [
@@ -554,3 +569,236 @@ def test_draft_proposer_validation_and_empty_step0_sync(
             sampled_token_ids_by_sampled_seq=(),
             max_draft_tokens_by_sampled_seq=(),
         )
+
+
+def test_engine_config_speculative_validation_and_pairing(
+    diverse_model: Qwen3ForCausalLM,
+) -> None:
+    base = EngineConfig(
+        kv_cache_config=PagedCacheConfig(block_size=4),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=4,
+            batching_policy=RaggedBatchConfig(token_budget=16),
+        ),
+    )
+    assert "speculative" not in str(base)
+
+    spec_cfg = base.with_speculative_config(SpeculativeConfig(num_speculative_tokens=4))
+    validate_engine_config(spec_cfg)
+    assert "speculative(draft-model,k=4)" in str(spec_cfg)
+
+    # 非 paged / 非 continuous / 非 ragged-batch 必须拒绝
+    for invalid in (
+        spec_cfg.with_kv_cache_config(NoCacheConfig()),
+        spec_cfg.with_kv_cache_config(DenseCacheConfig()),
+        spec_cfg.with_batching_method(BatchingMethod.FIXED),
+        spec_cfg.with_batching_policy(PrefillFirstConfig()),
+        spec_cfg.with_batching_policy(TokenBudgetConfig(token_budget=16)),
+        spec_cfg.with_batching_policy(ChunkedPrefillConfig(token_budget=16)),
+    ):
+        with pytest.raises(ValueError):
+            validate_engine_config(invalid)
+
+    # speculative_config 与 draft_model 必须成对提供
+    with pytest.raises(ValueError, match="必须同时提供"):
+        generate(spec_cfg, diverse_model, [[1, 2, 3]], max_new_tokens=4)
+    with pytest.raises(ValueError, match="必须同时提供"):
+        generate(
+            base,
+            diverse_model,
+            [[1, 2, 3]],
+            max_new_tokens=4,
+            options=GenerationOptions(draft_model=diverse_model),
+        )
+    with pytest.raises(ValueError, match="必须同时提供"):
+        run_scheduler(spec_cfg, diverse_model, [Request(0, (1, 2, 3), max_new_tokens=4)])
+
+    # vocab_size 不一致必须在 EngineCore 初始化阶段报错
+    bad_draft = _build_heterogeneous_draft_model(
+        vocab_size=diverse_model.config.vocab_size + 5
+    )
+    with pytest.raises(ValueError, match="vocab_size"):
+        EngineCore(
+            model=diverse_model,
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=2,
+            paged_cache_config=PagedCacheConfig(block_size=4),
+            scheduler_config=spec_cfg.scheduler_config,
+            batching_method=BatchingMethod.CONTINUOUS,
+            draft_model=bad_draft,
+            speculative_config=SpeculativeConfig(num_speculative_tokens=3),
+        )
+
+
+def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
+    diverse_model: Qwen3ForCausalLM,
+) -> None:
+    """端到端 generate() / EngineCore：验证同构 100% 接受、异构混批/Chunked/EOS/
+    first_token_logits 偏移精确定位、SpeculativeMetrics 统计守恒、双池显存计量与同步步进
+    逻辑时钟对齐。"""
+    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
+    prompts = [
+        [2, 14, 29, 41, 55, 63, 71],  # prompt_len=7, token_budget=6 -> 1-Token 尾块
+        [8, 19, 33, 47],  # max_new_tokens=1
+        [12, 24, 36, 48],  # max_new_tokens=2
+        [6, 18, 30],  # max_new_tokens=3
+        [3, 11, 27, 42, 7],  # max_new_tokens=13
+    ]
+    budgets = [12, 1, 2, 3, 13]
+
+    base_cfg = EngineConfig(
+        kv_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=3,
+            batching_policy=RaggedBatchConfig(token_budget=6),
+        ),
+    )
+    ref_0 = _greedy_reference_tokens(diverse_model, tuple(prompts[0]), budgets[0])
+    eos_token_id = ref_0[5]
+
+    baseline = generate(
+        base_cfg,
+        diverse_model,
+        prompts,
+        budgets,
+        GenerationOptions(
+            eos_token_id=eos_token_id,
+            stop_on_eos=True,
+            logits_capture="first-token",
+        ),
+    )
+    assert isinstance(baseline, ScheduleResult)
+    assert baseline.speculative_metrics is None
+    assert baseline.first_token_logits is not None
+
+    spec_cfg = base_cfg.with_speculative_config(
+        SpeculativeConfig(num_speculative_tokens=4)
+    )
+
+    # 1. 同构模型：100% 接受率 + 输出与 first_token_logits 严格对齐
+    same_res = generate(
+        spec_cfg,
+        diverse_model,
+        prompts,
+        budgets,
+        GenerationOptions(
+            eos_token_id=eos_token_id,
+            stop_on_eos=True,
+            logits_capture="first-token",
+            draft_model=diverse_model,
+        ),
+    )
+    assert isinstance(same_res, ScheduleResult)
+    assert [s.token_ids for s in same_res.sequences] == [
+        s.token_ids for s in baseline.sequences
+    ]
+    assert same_res.first_token_logits is not None
+    for actual_l, ref_l in zip(same_res.first_token_logits, baseline.first_token_logits):
+        assert torch.allclose(actual_l, ref_l, atol=1e-4)
+    same_m = same_res.speculative_metrics
+    assert same_m is not None
+    assert same_m.num_request_verify_events > 0
+    assert same_m.acceptance_rate == 1.0
+    assert same_m.mean_acceptance_length == 1.0 + same_m.mean_accepted_tokens_per_round
+    assert all(rate == 1.0 for rate in same_m.acceptance_rate_per_pos)
+    assert all(event.is_all_accepted for event in same_m.request_verify_events)
+
+    # 2. 异构模型：输出与 first_token_logits 严格对齐 + SpeculativeMetrics 全量守恒
+    het_res = generate(
+        spec_cfg,
+        diverse_model,
+        prompts,
+        budgets,
+        GenerationOptions(
+            eos_token_id=eos_token_id,
+            stop_on_eos=True,
+            logits_capture="first-token",
+            draft_model=draft_model,
+        ),
+    )
+    assert isinstance(het_res, ScheduleResult)
+    assert [s.token_ids for s in het_res.sequences] == [
+        s.token_ids for s in baseline.sequences
+    ]
+    assert het_res.first_token_logits is not None
+    for actual_l, ref_l in zip(het_res.first_token_logits, baseline.first_token_logits):
+        assert torch.allclose(actual_l, ref_l, atol=1e-4)
+
+    het_m = het_res.speculative_metrics
+    assert het_m is not None
+    assert het_m.num_speculative_tokens == 4
+    assert het_m.num_request_verify_events == len(het_m.request_verify_events) > 0
+    assert het_m.num_proposed_tokens == sum(
+        e.num_proposed_tokens for e in het_m.request_verify_events
+    )
+    assert het_m.num_accepted_tokens == sum(
+        e.num_accepted_tokens for e in het_m.request_verify_events
+    )
+    assert sum(het_m.num_proposed_tokens_per_pos) == het_m.num_proposed_tokens
+    assert sum(het_m.num_accepted_tokens_per_pos) == het_m.num_accepted_tokens
+    assert het_m.num_draft_forward_steps >= het_m.num_target_verify_steps > 0
+    assert het_m.draft_model_ms > 0.0
+    assert het_m.draft_prepare_ms >= 0.0
+    assert het_m.draft_kv_cache_pool_bytes > 0
+    assert sum(e.num_generated_tokens for e in het_res.events) == sum(
+        s.output_len for s in het_res.sequences
+    )
+    # 双物理池容量等于 Target 池 + Draft 池
+    assert het_res.memory.kv_cache.paged_cache is not None
+    target_pool_bytes = (
+        het_res.memory.kv_cache.paged_cache.num_blocks
+        * het_res.memory.kv_cache.paged_cache.bytes_per_block
+    )
+    assert het_res.events[0].kv_cache_pool_bytes == (
+        target_pool_bytes + het_m.draft_kv_cache_pool_bytes
+    )
+
+    # 3. 逻辑时钟校验：同步步进下首步 TTFT 等于含 Target + Draft 的首步总耗时
+    single_res = generate(
+        spec_cfg,
+        diverse_model,
+        [[3, 11, 27, 42]],
+        max_new_tokens=6,
+        options=GenerationOptions(draft_model=draft_model),
+    )
+    assert isinstance(single_res, ScheduleResult)
+    assert single_res.request_metrics[0].ttft_ms == pytest.approx(
+        single_res.events[0].step_ms
+    )
+
+
+def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
+    diverse_model: Qwen3ForCausalLM,
+) -> None:
+    """紧缩池 recompute 抢占 + 错峰到达排空再入场：run_scheduler 与基线 100% 等价。"""
+    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
+    requests = [
+        Request(0, (1, 2, 3, 4, 5, 6), max_new_tokens=10, arrival_ms=0.0),
+        Request(1, (7, 8, 9, 10, 11, 12), max_new_tokens=10, arrival_ms=0.0),
+        Request(2, (1, 2, 3, 4, 19, 23), max_new_tokens=8, arrival_ms=500.0),
+    ]
+    base_cfg = EngineConfig(
+        kv_cache_config=PagedCacheConfig(
+            block_size=4, num_blocks=8, is_prefix_caching_enabled=True
+        ),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2,
+            batching_policy=RaggedBatchConfig(token_budget=16),
+        ),
+    )
+    spec_cfg = base_cfg.with_speculative_config(
+        SpeculativeConfig(num_speculative_tokens=4)
+    )
+
+    baseline = run_scheduler(base_cfg, diverse_model, requests)
+    spec_res = run_scheduler(spec_cfg, diverse_model, requests, draft_model=draft_model)
+    assert [s.token_ids for s in spec_res.sequences] == [
+        s.token_ids for s in baseline.sequences
+    ]
+    assert spec_res.schedule_metrics.num_preemptions > 0
+    assert spec_res.speculative_metrics is not None
+    assert spec_res.speculative_metrics.num_request_verify_events > 0

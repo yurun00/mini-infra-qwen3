@@ -42,10 +42,15 @@ def run_scheduler(
     stop_on_eos: bool = True,
     should_capture_first_token_logits: bool = False,
     profiler_config: ProfilerConfig | None = None,
+    draft_model: torch.nn.Module | None = None,
 ) -> ScheduleResult:
     """校验批处理策略并按 EngineConfig 分派至主干 EngineCore 或 legacy Dense 调度循环。"""
     if not requests:
         raise ValueError("requests 不能为空")
+    if (config.speculative_config is None) != (draft_model is None):
+        raise ValueError(
+            "config.speculative_config 与 draft_model 必须同时提供或同时省略"
+        )
     raw_mrr = config.scheduler_config.max_running_requests
     max_running_requests = raw_mrr if raw_mrr is not None else len(requests)
 
@@ -102,6 +107,8 @@ def run_scheduler(
             cudagraph_mode=config.cudagraph_mode,
             scheduler_factory=scheduler_factory,
             profiler_config=profiler_config,
+            draft_model=draft_model,
+            speculative_config=config.speculative_config,
         ) as engine:
             return engine.run(
                 requests,

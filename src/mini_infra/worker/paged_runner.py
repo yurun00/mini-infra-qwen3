@@ -16,7 +16,7 @@
 """
 
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 import torch
@@ -361,7 +361,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         seq_inputs: Sequence[SeqInput],
         *,
         block_table_update: BlockTableUpdate | None = None,
-        draft_tokens_by_sampled_seq: Sequence[Sequence[int]] | None = None,
+        draft_tokens_by_batch_slot: Mapping[int, Sequence[int]] | None = None,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
         """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与图外按
@@ -371,8 +371,9 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         1）与 Verify（q_len = 1 + k）；仅 block_tables 按 retire -> truncate -> append
         做跨步增量同步，其余步级一维输入按 seq_inputs 原地覆写静态缓冲并异步 H2D；按
         cudagraph_mode 分派至 Full Decode 整图、Piecewise 分段图（层间紧凑 Attention）
-        或 eager，随后在图外仅对真实待采样位执行 compute_logits、greedy_sample 与可选的
-        设备端贪心 Rejection Sampling。
+        或 eager，随后在图外仅对真实待采样位执行 compute_logits、greedy_sample；传入
+        draft_tokens_by_batch_slot（稀疏映射，仅需登记带候选的 batch_slot_idx；传空映射
+        {} 同样启用验证输出格式）时，在设备端执行贪心 Rejection Sampling。
         """
         self._step_timer.start_prepare()
         step_mode, padded_num_tokens = (
@@ -383,6 +384,15 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             block_table_update=block_table_update,
             cudagraph_mode=step_mode,
             padded_num_tokens=padded_num_tokens,
+        )
+        draft_tokens_by_sampled_seq = (
+            tuple(
+                draft_tokens_by_batch_slot.get(seq.batch_slot_idx, ())
+                for seq in seq_inputs
+                if seq.num_sampled_tokens > 0
+            )
+            if draft_tokens_by_batch_slot is not None
+            else None
         )
         self._step_timer.start_model()
         if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
