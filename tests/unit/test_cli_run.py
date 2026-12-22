@@ -20,7 +20,9 @@ from mini_infra.core import (
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
+    RaggedBatchConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     TokenBudgetConfig,
 )
 from mini_infra.engine import (
@@ -507,3 +509,96 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
 def test_resolve_compare_feature_rejects_invalid(compare):
     with pytest.raises((ValueError, SystemExit)):
         resolve_compare_feature(parse_run_args("--compare-feature", *compare))
+
+
+def test_run_args_speculative_flags_compare_feature_and_print_result(
+    diverse_model, capsys
+):
+    """验证 --draft-model / --draft-revision / --dtype / --no-stop-on-eos /
+    --num-speculative-tokens、--compare-feature 对比与 SpeculativeMetrics 打印。"""
+    defaults = parse_run_args()
+    assert defaults.revision is None
+    assert defaults.draft_model is None
+    assert defaults.draft_revision is None
+    assert defaults.dtype is None
+    assert defaults.stop_on_eos is True
+    assert defaults.num_speculative_tokens is None
+
+    args = parse_run_args(
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--batching-method",
+        "continuous-batching",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "16",
+        "--draft-model",
+        "Qwen/Qwen3-0.6B",
+        "--draft-revision",
+        "rev-draft",
+        "--dtype",
+        "float16",
+        "--no-stop-on-eos",
+        "--num-speculative-tokens",
+        "4",
+    )
+    assert args.draft_model == "Qwen/Qwen3-0.6B"
+    assert args.draft_revision == "rev-draft"
+    assert args.dtype == "float16"
+    assert args.stop_on_eos is False
+    cfg = build_engine_config(args)
+    assert cfg.speculative_config == SpeculativeConfig(4)
+    assert cfg.scheduler_config.batching_policy == RaggedBatchConfig(16)
+
+    # --compare-feature num-speculative-tokens none 4 自动生效
+    cmp_args = parse_run_args(
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--batching-method",
+        "continuous-batching",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "16",
+        "--compare-feature",
+        "num-speculative-tokens",
+        "none",
+        "4",
+    )
+    (base_cfg, spec_cfg), label = resolve_compare_feature(cmp_args)
+    assert label == "num-speculative-tokens: none vs 4"
+    assert base_cfg.speculative_config is None
+    assert spec_cfg.speculative_config == SpeculativeConfig(4)
+
+    with pytest.raises(ValueError, match="num_speculative_tokens"):
+        build_engine_config(parse_run_args("--num-speculative-tokens", "0"))
+
+    base_res = run_config(
+        base_cfg, diverse_model, SEQS, SEQS, [4, 3, 5, 2], make_opts(), True
+    )
+    spec_res = run_config(
+        spec_cfg,
+        diverse_model,
+        SEQS,
+        SEQS,
+        [4, 3, 5, 2],
+        make_opts(draft_model=diverse_model),
+        True,
+    )
+    assert [s.token_ids for s in spec_res.sequences] == [
+        s.token_ids for s in base_res.sequences
+    ]
+    print_result(spec_cfg, spec_res, FakeTokenizer())
+    out = capsys.readouterr().out
+    for key in (
+        "Speculative Decoding:",
+        "Speculative 接受长度:",
+        "Speculative 逐位接受率:",
+        "Speculative Draft 统计:",
+    ):
+        assert key in out
