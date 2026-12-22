@@ -16,6 +16,7 @@ from mini_infra.core import (
     RaggedBatchConfig,
     SchedulePhase,
     SchedulerConfig,
+    SpeculativeConfig,
     TokenBudgetConfig,
     make_requests,
 )
@@ -33,7 +34,7 @@ from mini_infra.model.legacy import (
     RawDenseAttentionMetadata,
     ensure_dense_model,
 )
-from mini_infra.worker import PagedRunner, SeqInput
+from mini_infra.worker import BlockTableUpdate, PagedRunner, SeqInput
 from mini_infra.worker.legacy import left_pad_sequences
 
 
@@ -412,7 +413,7 @@ def check_paged_kv_cache(model):
     # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
     manager = KVCacheManager(block_size=block_size, num_blocks=4)
     runner = PagedRunner(model, block_size)
-    runner.initialize_input_batch(max_blocks_per_req=3)
+    runner.initialize_input_batch(max_blocks_per_req=3, max_num_tokens=12)
     runner.initialize_kv_cache(num_blocks=4)
 
     # 1. Prefill 跨界分配与层内就地写池还原（6 个 token，block_size=4 -> 2 个 physical
@@ -428,7 +429,9 @@ def check_paged_kv_cache(model):
     assert manager.num_used_blocks * block_size == 8
     runner.execute_model(
         [SeqInput(0, prompt_0, 0)],
-        new_blocks_by_batch_slot=[(0, old_block_ids)],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, old_block_ids)]
+        ),
     )
 
     for layer_idx, (exp_key, exp_val) in enumerate(expected_layers):
@@ -479,8 +482,10 @@ def check_paged_kv_cache(model):
     )
     runner.execute_model(
         [SeqInput(0, short_prompt, 0)],
-        new_blocks_by_batch_slot=[(0, reused_blocks)],
-        retired_batch_slots=[0],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, reused_blocks)],
+            retired_batch_slots=[0],
+        ),
     )
     for layer_idx, (exp_key, exp_val) in enumerate(short_layers):
         # Test-only 自检：穿透 Runner 私有物理池核验落盘 K/V
@@ -798,6 +803,87 @@ def check_prefix_caching(model):
     print("prefix caching：前缀命中、末块保留、LRU 淘汰与输出一致性检查通过")
 
 
+def check_speculative_decoding(model):
+    """Greedy Speculative Decoding 快速自检：同构 100% 接受 + 异构混批回滚与输出一致。"""
+    torch.manual_seed(17)
+    draft_config = Qwen3Config(
+        vocab_size=model.config.vocab_size,
+        hidden_size=24,
+        intermediate_size=48,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=True,
+    )
+    draft_config.validate()
+    het_draft = Qwen3ForCausalLM(draft_config).eval()
+    gen = torch.Generator().manual_seed(1701)
+    het_draft.lm_head.weight = torch.nn.Parameter(
+        torch.randn(het_draft.lm_head.weight.shape, generator=gen)
+    )
+
+    requests = make_requests(
+        [
+            [2, 14, 29, 41, 55, 63, 71],  # chunked prefill 含 1-Token 末块
+            [5],  # 1-Token prompt
+            [12, 24, 36, 48],  # max_new_tokens=2 边界
+            [3, 11, 27, 42, 7],
+        ],
+        [8, 6, 2, 7],
+    )
+    base_config = EngineConfig(
+        PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=3,
+            batching_policy=RaggedBatchConfig(token_budget=6),
+        ),
+    )
+    baseline = run_scheduler(
+        base_config,
+        model,
+        requests,
+        -1,
+        stop_on_eos=False,
+        should_capture_first_token_logits=True,
+    )
+    spec_config = base_config.with_speculative_config(
+        SpeculativeConfig(num_speculative_tokens=3)
+    )
+
+    for draft_model, expect_full_accept in ((model, True), (het_draft, False)):
+        spec = run_scheduler(
+            spec_config,
+            model,
+            requests,
+            -1,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            draft_model=draft_model,
+        )
+        assert [s.token_ids for s in spec.sequences] == [
+            s.token_ids for s in baseline.sequences
+        ]
+        assert baseline.first_token_logits is not None
+        assert spec.first_token_logits is not None
+        for ref_logits, cand_logits in zip(
+            baseline.first_token_logits, spec.first_token_logits
+        ):
+            assert torch.allclose(ref_logits, cand_logits, atol=1e-4)
+        sm = spec.speculative_metrics
+        assert sm is not None and sm.num_request_verify_events > 0
+        assert sm.num_proposed_tokens > 0
+        assert sm.draft_kv_cache_pool_bytes > 0
+        if expect_full_accept:
+            assert sm.acceptance_rate == 1.0
+
+    print("speculative decoding：Draft 提议、块验证回滚、混批与输出一致性检查通过")
+
+
 def run_smoke_test():
     model = build_tiny_model()
     check_output_shape_and_tied_weights(model)
@@ -810,6 +896,7 @@ def run_smoke_test():
     check_chunked_prefill_scheduling(model)
     check_ragged_batch_scheduling(model)
     check_prefix_caching(model)
+    check_speculative_decoding(model)
 
 
 __all__ = [
@@ -823,6 +910,7 @@ __all__ = [
     "check_paged_kv_cache",
     "check_prefix_caching",
     "check_ragged_batch_scheduling",
+    "check_speculative_decoding",
     "check_token_budget_scheduling",
     "run_smoke_test",
 ]

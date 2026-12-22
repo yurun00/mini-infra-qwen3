@@ -16,7 +16,7 @@
 """
 
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 import torch
@@ -40,26 +40,34 @@ from mini_infra.worker.cudagraph_dispatcher import (
     CudaGraphMode,
 )
 from mini_infra.worker.input_batch import (
+    BlockTableUpdate,
     FullCaptureInputs,
     InputBatch,
     ModelInputs,
     SeqInput,
 )
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
+from mini_infra.worker.rejection_sampler import (
+    extract_sampled_token_ids,
+    verify_flat_target_tokens,
+)
 from mini_infra.worker.sampler import greedy_sample
 
 
 class PagedStepOutput(NamedTuple):
-    """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / 混批共用）。
+    """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / Verify 混批共用）。
 
-    next_tokens:     按 logits_indices 次序采样的下一个 Token ID 列表（长度为
-                     num_sampled）
-    model_ms:        模型前向 + 就地写池 + 采样设备执行耗时（ms）
-    prepare_ms:      InputBatch 增量更新 + 异步 H2D 耗时（ms）
-    host_submit_ms:  模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾 synchronize 等
-                     待时间）
-    captured_logits: [num_sampled, vocab_size], float32, cpu, contiguous（未启用采集时为
-    None）
+    next_tokens:       按 logits_indices 次序采样的下一个 Token ID 列表（启用块验证时
+                       为各序列新采样有效 Token 的展平列表）
+    model_ms:          模型前向 + 就地写池 + 采样（及可选设备端验证）设备耗时（ms）
+    prepare_ms:        InputBatch 增量更新 + 异步 H2D 耗时（ms）
+    host_submit_ms:    模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾
+                       synchronize 等待时间）
+    captured_logits:   [num_sampled, vocab_size], float32, cpu, contiguous（未启用采
+                       集时为 None）
+    sampled_token_ids: 启用 Speculative Verify 时按待采样序列给出的新采样 Token 元组
+                       （不含上轮末位，每项长度恒为 num_accepted + 1，含已接受草稿 +
+                       Correction / Bonus）；未启用时为 None
     """
 
     next_tokens: list[int]
@@ -67,6 +75,7 @@ class PagedStepOutput(NamedTuple):
     prepare_ms: float
     host_submit_ms: float = 0.0
     captured_logits: torch.Tensor | None = None
+    sampled_token_ids: tuple[tuple[int, ...], ...] | None = None
 
 
 class PagedRunner(BaseModelRunner[AttentionBackend]):
@@ -126,8 +135,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             )
         return self._input_batch
 
-    @property
-    def cudagraph_dispatcher(self) -> CudaGraphDispatcher:
+    def _require_cudagraph_dispatcher(self) -> CudaGraphDispatcher:
         """返回已初始化的 CUDA Graph 分派与分桶查表决策器。"""
         if self._cudagraph_dispatcher is None:
             raise RuntimeError(
@@ -141,7 +149,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         max_blocks_per_req: int,
         *,
         max_num_reqs: int = 64,
-        max_num_tokens: int | None = None,
+        max_num_tokens: int,
     ) -> None:
         """预分配持久化 InputBatch（CPU pinned memory + 固定基址 GPU 静态缓冲）。
 
@@ -151,12 +159,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         """
         if max_num_reqs < 1:
             raise ValueError("max_num_reqs 必须大于 0")
-        resolved_max_tokens = max(
-            max_num_reqs,
-            max_num_tokens
-            if max_num_tokens is not None
-            else max_blocks_per_req * self.block_size,
-        )
+        resolved_max_tokens = max(max_num_reqs, max_num_tokens)
         self._input_batch = InputBatch(
             max_num_reqs=max_num_reqs,
             max_num_tokens=resolved_max_tokens,
@@ -196,6 +199,10 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
                 "physical block pool 尚未初始化，请先调用 initialize_kv_cache(num_blocks)"
             )
         return self._block_cache
+
+    def apply_block_table_updates(self, block_table_update: BlockTableUpdate) -> None:
+        """按 retire -> truncate -> append 顺序更新 InputBatch 的 Host 侧 block table。"""
+        self.input_batch.apply_block_table_updates(block_table_update)
 
     def retire_batch_slots(self, retired_batch_slots: Sequence[int]) -> None:
         """清理已完成请求的常驻 batch_slot_idx 状态。"""
@@ -255,7 +262,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         """
         if self.cudagraph_mode is CudaGraphMode.NONE:
             raise RuntimeError("未启用 cuda graph（cudagraph_mode='none'）")
-        dispatcher = self.cudagraph_dispatcher
+        dispatcher = self._require_cudagraph_dispatcher()
         graph_pool = torch.cuda.graph_pool_handle()
 
         full_wrapper = CudaGraphWrapper(pool=graph_pool) if dispatcher.has_full else None
@@ -353,29 +360,39 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self,
         seq_inputs: Sequence[SeqInput],
         *,
-        new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = (),
-        retired_batch_slots: Sequence[int] = (),
+        block_table_update: BlockTableUpdate | None = None,
+        draft_tokens_by_batch_slot: Mapping[int, Sequence[int]] | None = None,
         should_capture_logits: bool = False,
     ) -> PagedStepOutput:
         """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与图外按
-        需采样。
+        需采样（及可选设备端 Speculative Verify）。
 
-        同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill 与 Decode（q_len ==
-        1）；仅 block_tables 按 retired_batch_slots / new_blocks_by_batch_slot 做跨步增量
-        同步，其余步级一维输入按 seq_inputs 原地覆写静态缓冲并异步 H2D；按
+        同一 batch 内可任意混合 Prefill（q_len > 1）、Chunked Prefill、Decode（q_len ==
+        1）与 Verify（q_len = 1 + k）；仅 block_tables 按 retire -> truncate -> append
+        做跨步增量同步，其余步级一维输入按 seq_inputs 原地覆写静态缓冲并异步 H2D；按
         cudagraph_mode 分派至 Full Decode 整图、Piecewise 分段图（层间紧凑 Attention）
-        或 eager，随后在图外仅对真实待采样位执行 compute_logits 与 greedy_sample。
+        或 eager，随后在图外仅对真实待采样位执行 compute_logits、greedy_sample；传入
+        draft_tokens_by_batch_slot（稀疏映射，仅需登记带候选的 batch_slot_idx；传空映射
+        {} 同样启用验证输出格式）时，在设备端执行贪心 Rejection Sampling。
         """
         self._step_timer.start_prepare()
-        step_mode, padded_num_tokens = self.cudagraph_dispatcher.dispatch_seq_inputs(
-            seq_inputs
+        step_mode, padded_num_tokens = (
+            self._require_cudagraph_dispatcher().dispatch_seq_inputs(seq_inputs)
         )
         step_inputs = self.input_batch.prepare_step(
             seq_inputs,
-            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
-            retired_batch_slots=retired_batch_slots,
+            block_table_update=block_table_update,
             cudagraph_mode=step_mode,
             padded_num_tokens=padded_num_tokens,
+        )
+        draft_tokens_by_sampled_seq = (
+            tuple(
+                draft_tokens_by_batch_slot.get(seq.batch_slot_idx, ())
+                for seq in seq_inputs
+                if seq.num_sampled_tokens > 0
+            )
+            if draft_tokens_by_batch_slot is not None
+            else None
         )
         self._step_timer.start_model()
         if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
@@ -398,22 +415,35 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             hidden_states = self._run_backbone(step_inputs)
         logits = self._compute_logits(hidden_states, step_inputs, len(seq_inputs))
         next_token, sampled_logits = greedy_sample(logits)
+        rejection_output = (
+            verify_flat_target_tokens(next_token.squeeze(-1), draft_tokens_by_sampled_seq)
+            if draft_tokens_by_sampled_seq is not None
+            else None
+        )
         timings = self._step_timer.finish()
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
             if should_capture_logits
             else None
         )
+        if rejection_output is not None:
+            sampled_token_ids = extract_sampled_token_ids(rejection_output)
+            next_tokens = [tok for seq_toks in sampled_token_ids for tok in seq_toks]
+        else:
+            sampled_token_ids = None
+            next_tokens = next_token.squeeze(-1).tolist()
         return PagedStepOutput(
-            next_tokens=next_token.squeeze(-1).tolist(),
+            next_tokens=next_tokens,
             model_ms=timings.model_ms,
             prepare_ms=timings.prepare_ms,
             host_submit_ms=timings.host_submit_ms,
             captured_logits=captured_logits,
+            sampled_token_ids=sampled_token_ids,
         )
 
 
 __all__ = [
+    "BlockTableUpdate",
     "PagedRunner",
     "SeqInput",
     "ModelInputs",

@@ -11,6 +11,7 @@ from mini_infra.core import KVCacheManager
 from mini_infra.model.legacy import PastKeyValue
 from mini_infra.verification.smoke import dense_eager_forward
 from mini_infra.worker import (
+    BlockTableUpdate,
     PagedBlockCache,
     PagedBlockPoolSpec,
     PagedRunner,
@@ -29,7 +30,10 @@ def model(diverse_model):
 
 def make_paged_runner(model, num_blocks=16, block_size=BLOCK_SIZE) -> PagedRunner:
     runner = PagedRunner(model, block_size)
-    runner.initialize_input_batch(max_blocks_per_req=num_blocks - 1)
+    runner.initialize_input_batch(
+        max_blocks_per_req=num_blocks - 1,
+        max_num_tokens=(num_blocks - 1) * block_size,
+    )
     runner.initialize_kv_cache(num_blocks)
     return runner
 
@@ -101,11 +105,17 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
     seq_inputs = [SeqInput(0, [3, 5, 7], 0)]
 
     with pytest.raises(RuntimeError, match="initialize_input_batch"):
-        runner.execute_model(seq_inputs, new_blocks_by_batch_slot=[(0, [1])])
+        runner.execute_model(
+            seq_inputs,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
+        )
 
-    runner.initialize_input_batch(max_blocks_per_req=9)
+    runner.initialize_input_batch(max_blocks_per_req=9, max_num_tokens=9 * BLOCK_SIZE)
     with pytest.raises(RuntimeError, match="initialize_kv_cache"):
-        runner.execute_model(seq_inputs, new_blocks_by_batch_slot=[(0, [1])])
+        runner.execute_model(
+            seq_inputs,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
+        )
 
     pool_spec = runner.initialize_kv_cache(num_blocks=10)
     expected_block_bytes = (
@@ -153,7 +163,8 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
             SeqInput(request_idx, prompt, 0) for request_idx, prompt in enumerate(prompts)
         ]
         step_inputs = runner.input_batch.prepare_step(
-            seq_inputs, new_blocks_by_batch_slot=new_blocks
+            seq_inputs,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=new_blocks),
         )
         assert tuple(step_inputs.input_ids.shape) == (9,)
         assert step_inputs.input_ids.is_contiguous()
@@ -186,7 +197,9 @@ def test_input_batch_builds_contiguous_flat_decode_metadata(model):
             SeqInput(0, (11,), 5),
             SeqInput(1, (22,), 2),
         ],
-        new_blocks_by_batch_slot=[(0, [9, 4]), (1, [7])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [9, 4]), (1, [7])]
+        ),
     )
 
     assert decode_inputs.input_ids.tolist() == [11, 22]
@@ -229,7 +242,7 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
                 SeqInput(request_idx, prompt, 0)
                 for request_idx, prompt in enumerate(prompts)
             ],
-            new_blocks_by_batch_slot=prefill_blocks,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=prefill_blocks),
         )
 
     dense_caches = [prefill_dense_reference(model, [p]) for p in prompts]
@@ -253,7 +266,9 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
                     )
                     for request_idx in range(len(prompts))
                 ],
-                new_blocks_by_batch_slot=delta_by_slot,
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=delta_by_slot
+                ),
                 should_capture_logits=True,
             )
             assert decode_out.captured_logits is not None
@@ -304,13 +319,19 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
         with torch.inference_mode():
             target_runner.execute_model(
                 [SeqInput(request_idx, prompt, 0)],
-                new_blocks_by_batch_slot=[(request_idx, init_blks)],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=[(request_idx, init_blks)]
+                ),
             )
             delta = target_manager.allocate_slots(request_idx, 1)
             assert delta is not None
             decode_out = target_runner.execute_model(
                 [SeqInput(request_idx, (7,), len(prompt))],
-                new_blocks_by_batch_slot=[(request_idx, delta)] if delta else (),
+                block_table_update=(
+                    BlockTableUpdate(new_blocks_by_batch_slot=[(request_idx, delta)])
+                    if delta
+                    else None
+                ),
                 should_capture_logits=True,
             )
             assert decode_out.captured_logits is not None
@@ -367,7 +388,9 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
             ]
             step_out = runner.execute_model(
                 seq_inputs,
-                new_blocks_by_batch_slot=delta_by_slot,
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=delta_by_slot
+                ),
                 should_capture_logits=True,
             )
             if round_idx == 0:
@@ -423,7 +446,9 @@ def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(model):
     with torch.inference_mode():
         paged_out = paged_runner.execute_model(
             [SeqInput(slot_idx, prompt, 0) for slot_idx, prompt in enumerate(prompts)],
-            new_blocks_by_batch_slot=list(enumerate(block_tables)),
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=list(enumerate(block_tables))
+            ),
             should_capture_logits=True,
         )
         whole_out = slot_runner.run_prefill_step(prompts, should_capture_logits=True)
@@ -474,7 +499,9 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
                 SeqInput(2, prompt_2[:3], 0, num_sampled_tokens=0),
                 SeqInput(3, prompt_3, 0, num_sampled_tokens=1),
             ],
-            new_blocks_by_batch_slot=[(0, blks_0), (2, blks_2), (3, blks_3)],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[(0, blks_0), (2, blks_2), (3, blks_3)]
+            ),
         )
         tok_0, tok_3 = warmup_out.next_tokens
 
@@ -494,7 +521,7 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
         ]
         packed_1 = runner.input_batch.prepare_step(
             mixed_1_inputs,
-            new_blocks_by_batch_slot=delta_1,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=delta_1),
         )
         assert packed_1.raw_attn_metadata.max_query_len == 4
         assert packed_1.raw_attn_metadata.query_start_loc.tolist() == [0, 1, 5, 8, 9]
@@ -538,7 +565,7 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
                 SeqInput(2, (tok_2,), len(prompt_2), num_sampled_tokens=1),
                 SeqInput(3, (tok_3_step2,), len(prompt_3) + 1, num_sampled_tokens=1),
             ],
-            new_blocks_by_batch_slot=delta_2,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=delta_2),
             should_capture_logits=True,
         )
         assert mixed_2_out.captured_logits is not None
@@ -620,7 +647,9 @@ def test_multi_logit_sampling_matches_dense_reference_per_position(model):
         assert prefill_blks_0 is not None
         runner.execute_model(
             [SeqInput(0, prompt_0, 0, num_sampled_tokens=1)],
-            new_blocks_by_batch_slot=[(0, prefill_blks_0)],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[(0, prefill_blks_0)]
+            ),
         )
 
         delta_blocks: list[tuple[int, tuple[int, ...]]] = []
@@ -642,7 +671,7 @@ def test_multi_logit_sampling_matches_dense_reference_per_position(model):
                 SeqInput(2, prompt_2, 0, num_sampled_tokens=2),
                 SeqInput(3, prompt_3, 0, num_sampled_tokens=1),
             ],
-            new_blocks_by_batch_slot=delta_blocks,
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=delta_blocks),
             should_capture_logits=True,
         )
         assert step_out.captured_logits is not None

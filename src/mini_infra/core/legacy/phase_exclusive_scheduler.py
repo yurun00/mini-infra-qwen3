@@ -83,7 +83,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
         protected: set[int] = set()
         for state in decoding:
-            item = self._try_schedule_running_item(
+            item = self._try_schedule_running(
                 state,
                 1,
                 protected=protected,
@@ -199,7 +199,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
                 num_scheduled_tokens = min(
                     state.num_tokens - state.cache_length, chunk_cap
                 )
-                item = self._try_schedule_running_item(
+                item = self._try_schedule_running(
                     state,
                     num_scheduled_tokens,
                     protected=protected,

@@ -48,6 +48,10 @@ def generate(
     """
     opts = options or GenerationOptions()
     validate_engine_config(config)
+    if (config.speculative_config is None) != (opts.draft_model is None):
+        raise ValueError(
+            "config.speculative_config 与 options.draft_model 必须同时提供或同时省略"
+        )
 
     # 1. 规约输入 Prompt 与输出预算
     token_sequences, has_uniform_prompt_len = normalize_token_sequences(
@@ -153,6 +157,7 @@ def _dispatch_continuous(
         stop_on_eos=opts.stop_on_eos,
         should_capture_first_token_logits=(opts.logits_capture == "first-token"),
         profiler_config=opts.profiler_config,
+        draft_model=opts.draft_model,
     )
 
 

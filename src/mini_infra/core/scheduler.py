@@ -39,7 +39,10 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
-from mini_infra.core.block_manager import BaseKVCacheManager
+from mini_infra.core.block_manager import (
+    BaseKVCacheManager,
+    clamped_lookahead_tokens,
+)
 from mini_infra.core.request import (
     Request,
     RequestState,
@@ -177,12 +180,13 @@ class RunningQueue:
 
     @property
     def prefilling_requests(self) -> tuple[RequestState, ...]:
-        """Prompt 尚未全部写入 KV Cache 的 chunked prefill 请求（按入场 FCFS 次序）。"""
+        """仍处于 Prefill / 抢占重算阶段（`is_prefilling`）的在途请求（按入场 FCFS
+        次序）。"""
         return tuple(s for s in self._requests if s.is_prefilling)
 
     @property
     def decoding_requests(self) -> tuple[RequestState, ...]:
-        """Prompt 已全部写入 KV Cache、逐步 Decode 的请求。"""
+        """已完成 Prefill / 重算、处于 Decode 或 Speculative Verify 阶段的在途请求。"""
         return tuple(s for s in self._requests if not s.is_prefilling)
 
     def can_admit(self) -> bool:
@@ -217,26 +221,6 @@ class RunningQueue:
         victim.mark_preempted()
         return slot_idx
 
-    def process_step_output(
-        self,
-        token_ids: Sequence[int],
-        clock_ms: float,
-        eos_token_id: int | None = None,
-        stop_on_eos: bool = True,
-        states: Sequence[RequestState] | None = None,
-    ) -> list[RequestState]:
-        """记录本步产出的 Token，返回达到结束条件的请求列表。
-
-        默认推进全部活跃请求（self._requests）；也可通过 states 指定只推进部分请求（如刚入
-        场的批次）。
-        """
-        targets = self._requests if states is None else states
-        finished: list[RequestState] = []
-        for state, token_id in zip(targets, token_ids):
-            if state.append_token(token_id, clock_ms, eos_token_id, stop_on_eos):
-                finished.append(state)
-        return finished
-
     def retire(self, finished: Sequence[RequestState]) -> None:
         """释放已结束请求的 batch slot，标记 FINISHED 状态并从活跃队列中移出。"""
         for state in finished:
@@ -262,8 +246,8 @@ def prepare_schedule(
 
 
 class SchedulePhase(str, Enum):
-    """一次调度事件所处阶段（PREFILL 仅含 Prefill chunk；DECODE 仅含 Decode；MIXED 同步混
-    批 P+D）。"""
+    """一次调度事件所处阶段（PREFILL 仅含 Prefill / 重算 chunk；DECODE 仅含 Decode /
+    Verify；MIXED 同步混批 P+D）。"""
 
     PREFILL = "prefill"
     DECODE = "decode"
@@ -275,11 +259,15 @@ class SchedulePhase(str, Enum):
 
 @dataclass(frozen=True)
 class ScheduledRequest:
-    """单步迭代调度中单个请求的纯执行切片（不含阶段标签，对齐 vLLM V1 统一执行契约）。
+    """单步迭代调度中单个请求的纯执行切片（不含阶段标签，统一执行契约）。
 
-    [start, end) 为本步在 state.all_token_ids 中的逻辑位置区间（end = start +
-    num_scheduled_tokens）：
-    - 普通 Decode：num_scheduled_tokens == 1、start == state.num_tokens - 1；
+    [start, end) 为本步在序列中的逻辑位置区间（end = start + num_scheduled_tokens）：
+    - 普通 Decode：num_scheduled_tokens == 1、start == state.num_tokens - 1、
+      scheduled_spec_token_ids 为空；
+    - Speculative Verify：num_scheduled_tokens == 1 + len(scheduled_spec_token_ids)、
+      start == state.num_tokens - 1，输入为
+      [state.all_token_ids[start], *scheduled_spec_token_ids]，
+      num_sampled_tokens == 1 + len(scheduled_spec_token_ids)；
     - 初次 Prefill / Chunked Prefill / 抢占重算：num_scheduled_tokens >= 1，
       当 end == state.num_tokens 时写满当前逻辑序列并产出下一个 Token
       （should_sample=True）。
@@ -289,10 +277,18 @@ class ScheduledRequest:
     start: int
     num_scheduled_tokens: int
     should_sample: bool = True
+    scheduled_spec_token_ids: tuple[int, ...] = ()
 
     @property
     def end(self) -> int:
         return self.start + self.num_scheduled_tokens
+
+    @property
+    def num_sampled_tokens(self) -> int:
+        """本切片需要经 lm_head 采样的尾部位置数（0 / 1 / 1 + k）。"""
+        if not self.should_sample:
+            return 0
+        return 1 + len(self.scheduled_spec_token_ids)
 
 
 def _item_recomputed_tokens(item: ScheduledRequest) -> int:
@@ -304,34 +300,34 @@ def _item_recomputed_tokens(item: ScheduledRequest) -> int:
 class SchedulerOutput:
     """单步迭代调度的决策产出：承载本步执行阶段、纯执行切片与增量状态 diff / 观测统计。
 
-    scheduled_items：按执行次序排列的全部本步切片（前 num_decode_items 项为单 Token Decode
-    项，
-      其余项为 Prefill / Chunk / 重算项，与 InputBatch / FlashAttentionBackend 的
-      num_decode_seqs
-      快路径及 commit_step 次序严格一致）。
+    scheduled_items：按执行次序排列的全部本步切片（前 num_decode_items 项为在途 Decode /
+      Speculative Verify 项——其中纯 1-Token Decode 置前以命中 InputBatch /
+      FlashAttentionBackend 的 num_decode_seqs 快路径，多 Token Verify 置后；其余项为
+      Prefill / Chunk / 重算项，与 commit_step 次序严格一致）。
     num_scheduled_tokens：
     - prefill-first / token-budget / chunked-prefill 的 PREFILL 步：左 Padding 计费 Token
-      数
-      （len(items) × max(item.num_scheduled_tokens)，prefix cache 命中部分不计费）；
+      数（len(items) × max(item.num_scheduled_tokens)，prefix cache 命中部分不计费），
+      其 DECODE 步为 Decode 请求数；
     - ragged-batch 步（PREFILL / MIXED / DECODE）：真实 Token 总数
-      sum(item.num_scheduled_tokens)（零 Padding 计费）；
-    - DECODE 步：Decode 请求数。
-    num_decode_items：scheduled_items 前导在途 Decode 切片数（0 <= num_decode_items <=
-    len(scheduled_items)）。
+      sum(item.num_scheduled_tokens)（零 Padding 计费，Verify 项计 1 + k）。
+    num_decode_items：scheduled_items 前导在途 Decode / Speculative Verify 切片数
+      （0 <= num_decode_items <= len(scheduled_items)）。
     admitted_request_ids：本步首次入场（由 WAITING 转 RUNNING，不含 PREEMPTED 恢复重算）的
-    request_idx 列表。
+      request_idx 列表。
     num_recomputed_tokens：本步因抢占恢复而重算的真实 Token 数（不含 prefix cache 命中跳过
-    部分）。
+      部分）。
     is_oversize_prefill：token-budget 下队头请求单独已超预算、被单独放行的 PREFILL
-    （oversize prefill）。
-    new_blocks_by_batch_slot：本步增量获取了物理块的 (batch_slot_idx, appended_block_ids)
-    稀疏列表
-      （新入场/重算入场含 computed + allocated 初始块；在途请求仅在跨越物理块边界时含新增
-      块）。
+      （oversize prefill）。
+    new_blocks_by_batch_slot：本步增量获取了 physical block 的
+      (batch_slot_idx, appended_block_ids) 稀疏列表（新入场/重算入场含 computed +
+      allocated 初始块；在途请求仅在跨越块边界时含新增块）。
     retired_batch_slots：自上一次 schedule() 以来已完成或被抢占退场的 batch_slot_idx 列表
-      （Runner 须在应用新入场块前先行清理）。
-    preempted_request_ids：本步因物理块耗尽而被驱逐（recompute）退回 WaitingQueue 队首的
-    request_idx 列表。
+      （Runner 须在应用截断与新入场块前先行清理）。
+    truncated_blocks_by_batch_slot：上一步 Speculative Verify 跨块回滚后 block table 缩容
+      的 (batch_slot_idx, new_num_blocks) 稀疏列表（Runner 须在应用新分配块前截断并清零
+      残留尾部列）。
+    preempted_request_ids：本步因 physical block 耗尽而被驱逐（recompute）退回
+      WaitingQueue 队首的 request_idx 列表。
     """
 
     phase: SchedulePhase
@@ -343,6 +339,7 @@ class SchedulerOutput:
     is_oversize_prefill: bool = False
     new_blocks_by_batch_slot: tuple[tuple[int, tuple[int, ...]], ...] = ()
     retired_batch_slots: tuple[int, ...] = ()
+    truncated_blocks_by_batch_slot: tuple[tuple[int, int], ...] = ()
     preempted_request_ids: tuple[int, ...] = ()
 
     @property
@@ -352,11 +349,15 @@ class SchedulerOutput:
 
     @property
     def num_prefill_tokens(self) -> int:
-        """本步计入 Prefill / 重算成本的 Token 数（纯 DECODE 为 0；MIXED 扣除 Decode 的 1
-        Token/请求）。"""
+        """本步计入 Prefill / 重算成本的 Token 数（纯 DECODE 为 0；MIXED 扣除 Decode /
+        Verify 项的 Token 数）。"""
         if self.num_decode_items == len(self.scheduled_items):
             return 0
-        return self.num_scheduled_tokens - self.num_decode_items
+        decode_tokens = sum(
+            item.num_scheduled_tokens
+            for item in self.scheduled_items[: self.num_decode_items]
+        )
+        return self.num_scheduled_tokens - decode_tokens
 
 
 class BaseIterationScheduler(abc.ABC):
@@ -382,7 +383,47 @@ class BaseIterationScheduler(abc.ABC):
         self.running_queue = RunningQueue(scheduler_config.max_running_requests)
         # 逻辑块管理器（Paged 注入 KVCacheManager，Dense 基线注入 NullKVCacheManager）
         self.kv_cache_manager = kv_cache_manager
-        self._pending_retired_slots: list[int] = []
+        self._num_speculative_tokens: int = 0
+        self._pending_retired_batch_slots: list[int] = []
+        self._pending_truncated_blocks: dict[int, int] = {}
+
+    def _num_lookahead_tokens(
+        self, state: RequestState, num_scheduled_tokens: int
+    ) -> int:
+        """计算本步写入 num_scheduled_tokens 后为 Draft 预留的 lookahead Token 数。"""
+        return clamped_lookahead_tokens(
+            state,
+            state.cache_length + num_scheduled_tokens,
+            self._num_speculative_tokens,
+        )
+
+    def _commit_surviving_draft_and_rollback(
+        self,
+        state: RequestState,
+        proposed_drafts: Sequence[int],
+        *,
+        did_reject_tokens: bool,
+    ) -> None:
+        """为未结束请求回填下一轮 spec_token_ids，并按需回滚多余物理块。"""
+        max_next_drafts = max(
+            0, state.request.max_new_tokens - state.num_output_tokens - 1
+        )
+        if self._num_speculative_tokens > 0:
+            max_next_drafts = min(self._num_speculative_tokens, max_next_drafts)
+        if proposed_drafts and max_next_drafts > 0:
+            state.spec_token_ids = list(proposed_drafts[:max_next_drafts])
+        # 即使 Target 未拒绝候选，若本轮实际保留的草稿少于预留上限（如 Draft 遇 EOS 提前
+        # 停、临近 max_new_tokens 截断或跳过提议），仍需回收 schedule() 多预留的
+        # lookahead 物理块。
+        if did_reject_tokens or len(state.spec_token_ids) < self._num_speculative_tokens:
+            new_num_blocks = self.kv_cache_manager.rollback_slots(
+                state.request.request_idx,
+                state.cache_length,
+                num_lookahead_tokens=len(state.spec_token_ids),
+            )
+            if new_num_blocks is not None:
+                assert state.batch_slot_idx is not None
+                self._pending_truncated_blocks[state.batch_slot_idx] = new_num_blocks
 
     @property
     def has_unfinished_requests(self) -> bool:
@@ -393,14 +434,22 @@ class BaseIterationScheduler(abc.ABC):
         """将已到达请求推入等待队列。"""
         self.waiting_queue.extend(states)
 
-    def flush_retired_slots(self) -> tuple[int, ...]:
+    def flush_retired_batch_slots(self) -> tuple[int, ...]:
         """取出并清空暂存的已退场 batch_slot_idx 列表（供引擎在队列排空时同步清理
         InputBatch）。"""
-        if not self._pending_retired_slots:
+        if not self._pending_retired_batch_slots:
             return ()
-        retired = tuple(self._pending_retired_slots)
-        self._pending_retired_slots.clear()
+        retired = tuple(self._pending_retired_batch_slots)
+        self._pending_retired_batch_slots.clear()
         return retired
+
+    def flush_truncated_blocks(self) -> tuple[tuple[int, int], ...]:
+        """取出并清空暂存的 block table 回滚截断指令 (batch_slot_idx, new_num_blocks)。"""
+        if not self._pending_truncated_blocks:
+            return ()
+        truncated = tuple(self._pending_truncated_blocks.items())
+        self._pending_truncated_blocks.clear()
+        return truncated
 
     @abc.abstractmethod
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
@@ -415,39 +464,85 @@ class BaseIterationScheduler(abc.ABC):
     def commit_step(
         self,
         scheduler_output: SchedulerOutput,
-        token_ids: Sequence[int],
+        sampled_token_ids: Sequence[Sequence[int]],
         clock_ms: float,
         eos_token_id: int | None = None,
         stop_on_eos: bool = True,
+        *,
+        draft_token_ids: Sequence[Sequence[int]] | None = None,
     ) -> list[RequestState]:
-        """根据本步前向产出的 Token 推进请求状态，登记新写满的 cached block，回收已完成请
-        求的逻辑块与 batch slot。
+        """根据本步前向/验证产出的逐项采样 Token 序列推进请求状态、按需回填新一轮草稿、
+        回滚被拒或未用满的 KV 块、登记新写满的 cached block，并回收已完成请求资源。
 
-        token_ids 与 scheduled_items 中 should_sample=True 的项一一对应（前导 Decode 项在
-        前，
-        写满当前逻辑序列的 Prefill / 重算项在后；中间 chunk 不产出 Token）。
+        sampled_token_ids（及可选 draft_token_ids）与 scheduled_items 中
+        should_sample=True 项一一对应（中间 Prefill chunk 不产出 Token）：
+        - 非验证项（Prefill 尾块 / 重算尾块 / 普通 1-Token Decode）：恰含 1 个 Token；
+        - Speculative Verify 项（scheduled_spec_token_ids 非空）：含 1..(k+1) 个已接受 +
+          Correction / Bonus Token；
+        - 未结束且启用 Speculative Decoding 时，按
+          `valid_cache_length + len(spec_token_ids)` 保留共享 block table（保住 Worker
+          刚写入 Draft 的新候选槽位），多余尾部块即时释放并通过
+          `_pending_truncated_blocks` 同步给双 `InputBatch`。
         """
-        sampled_states: list[RequestState] = []
+        finished: list[RequestState] = []
+        sampled_iter = iter(sampled_token_ids)
+        draft_iter = iter(draft_token_ids) if draft_token_ids is not None else None
         for item in scheduler_output.scheduled_items:
             state = item.state
-            state.num_recomputed_tokens += _item_recomputed_tokens(item)
-            state.cache_length = item.end
-            if item.end > state.max_computed_tokens:
-                state.max_computed_tokens = item.end
+            if not item.scheduled_spec_token_ids:
+                # 非 Speculative Verify 项（Prefill / Chunked Prefill / 重算 / 普通
+                # 1-Token Decode）：写入 [start, end) 均为已确认 Token，直接推进
+                # cache_length 并登记满块。
+                state.num_recomputed_tokens += _item_recomputed_tokens(item)
+                state.cache_length = item.end
+                if item.end > state.max_computed_tokens:
+                    state.max_computed_tokens = item.end
+                self.kv_cache_manager.cache_blocks(state)
+                if item.should_sample:
+                    # 即使本步因 token_budget 截断退化为 1-Token Decode，旧候选也已
+                    # 失效，须清空。
+                    state.spec_token_ids.clear()
+                    token_ids = next(sampled_iter)
+                    proposed_drafts = next(draft_iter) if draft_iter is not None else ()
+                    is_finished = state.append_token(
+                        token_ids[0], clock_ms, eos_token_id, stop_on_eos
+                    )
+                    if is_finished:
+                        finished.append(state)
+                    else:
+                        self._commit_surviving_draft_and_rollback(
+                            state, proposed_drafts, did_reject_tokens=False
+                        )
+                continue
+
+            # Speculative Verify 项：清空已消费候选，按实际提交长度回滚多余 KV 物理块。
+            state.spec_token_ids.clear()
+            token_ids = next(sampled_iter)
+            proposed_drafts = next(draft_iter) if draft_iter is not None else ()
+            num_emitted, is_finished = state.append_tokens(
+                token_ids, clock_ms, eos_token_id, stop_on_eos
+            )
+            valid_cache_length = item.start + num_emitted
+            state.cache_length = valid_cache_length
+            if valid_cache_length > state.max_computed_tokens:
+                state.max_computed_tokens = valid_cache_length
+            if is_finished:
+                self.kv_cache_manager.cache_blocks(state)
+                finished.append(state)
+                continue
+
+            self._commit_surviving_draft_and_rollback(
+                state,
+                proposed_drafts,
+                did_reject_tokens=valid_cache_length < item.end,
+            )
             self.kv_cache_manager.cache_blocks(state)
-            if item.should_sample:
-                sampled_states.append(state)
-        finished = self.running_queue.process_step_output(
-            token_ids,
-            clock_ms,
-            eos_token_id,
-            stop_on_eos,
-            states=sampled_states,
-        )
+
         if finished:
             for state in finished:
                 assert state.batch_slot_idx is not None
-                self._pending_retired_slots.append(state.batch_slot_idx)
+                self._pending_truncated_blocks.pop(state.batch_slot_idx, None)
+                self._pending_retired_batch_slots.append(state.batch_slot_idx)
                 self.kv_cache_manager.free(state.request.request_idx)
             self.running_queue.retire(finished)
         return finished
@@ -456,8 +551,9 @@ class BaseIterationScheduler(abc.ABC):
         """驱逐指定 Victim（recompute）：释放物理块与 batch slot，重置进度并插回
         WaitingQueue 队首。"""
         self.kv_cache_manager.free(victim.request.request_idx)
-        retired_slot = self.running_queue.evict_victim(victim)
-        self._pending_retired_slots.append(retired_slot)
+        retired_batch_slot_idx = self.running_queue.evict_victim(victim)
+        self._pending_truncated_blocks.pop(retired_batch_slot_idx, None)
+        self._pending_retired_batch_slots.append(retired_batch_slot_idx)
         self.waiting_queue.prepend_preempted(victim)
         preempted_ids.append(victim.request.request_idx)
 
@@ -480,16 +576,20 @@ class BaseIterationScheduler(abc.ABC):
         *,
         protected: set[int],
         preempted_ids: list[int],
+        num_lookahead_tokens: int = 0,
     ) -> tuple[int, ...] | None:
-        """为在途请求分配 num_scheduled_tokens 所需物理块；块不足时循环驱逐尾部 Victim 直
-        至分配成功或自身被驱逐。
+        """为在途请求分配 num_scheduled_tokens（及可选 num_lookahead_tokens）所需物理
+        块；块不足时循环驱逐尾部 Victim 直至分配成功或自身被驱逐。
 
         返回新增块号元组（未跨块为 ()）；若自身因优先级最低被驱逐则返回 None；
-        若全队列仅剩自身仍无法分配，抛出 RuntimeError（单请求超出物理池上限）。
+        若全队列仅剩自身仍无法分配，抛出 RuntimeError（单请求超出 physical block pool
+        上限）。
         """
         while True:
             allocated = self.kv_cache_manager.allocate_slots(
-                state.request.request_idx, num_scheduled_tokens
+                state.request.request_idx,
+                num_scheduled_tokens,
+                num_lookahead_tokens=num_lookahead_tokens,
             )
             if allocated is not None:
                 return allocated
@@ -502,7 +602,7 @@ class BaseIterationScheduler(abc.ABC):
             if victim is state:
                 return None
 
-    def _try_schedule_running_item(
+    def _try_schedule_running(
         self,
         state: RequestState,
         num_scheduled_tokens: int,
@@ -510,17 +610,28 @@ class BaseIterationScheduler(abc.ABC):
         protected: set[int],
         preempted_ids: list[int],
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]],
+        scheduled_spec_token_ids: tuple[int, ...] = (),
     ) -> ScheduledRequest | None:
         """为单个在途请求分配本步物理块并产出执行切片；若已被前序抢占或本次自我抢占则返回
         None。"""
         if state.status is not RequestStatus.RUNNING:
             return None
         start = state.cache_length
+        should_sample = (
+            bool(scheduled_spec_token_ids)
+            or start + num_scheduled_tokens == state.num_tokens
+        )
+        num_lookahead_tokens = (
+            self._num_lookahead_tokens(state, num_scheduled_tokens)
+            if should_sample
+            else 0
+        )
         allocated = self._allocate_running_slots(
             state,
             num_scheduled_tokens,
             protected=protected,
             preempted_ids=preempted_ids,
+            num_lookahead_tokens=num_lookahead_tokens,
         )
         if allocated is None:
             return None
@@ -532,7 +643,8 @@ class BaseIterationScheduler(abc.ABC):
             state=state,
             start=start,
             num_scheduled_tokens=num_scheduled_tokens,
-            should_sample=(start + num_scheduled_tokens == state.num_tokens),
+            should_sample=should_sample,
+            scheduled_spec_token_ids=scheduled_spec_token_ids,
         )
 
     def _admit_and_allocate(
@@ -570,8 +682,16 @@ class BaseIterationScheduler(abc.ABC):
 
         items: list[ScheduledRequest] = []
         for (state, num_scheduled_tokens), start in zip(admissions, starts):
+            should_sample = start + num_scheduled_tokens == state.num_tokens
+            num_lookahead_tokens = (
+                self._num_lookahead_tokens(state, num_scheduled_tokens)
+                if should_sample
+                else 0
+            )
             allocated = self.kv_cache_manager.allocate_slots(
-                state.request.request_idx, num_scheduled_tokens
+                state.request.request_idx,
+                num_scheduled_tokens,
+                num_lookahead_tokens=num_lookahead_tokens,
             )
             if allocated is None:
                 raise RuntimeError(
@@ -587,7 +707,7 @@ class BaseIterationScheduler(abc.ABC):
                     state=state,
                     start=start,
                     num_scheduled_tokens=num_scheduled_tokens,
-                    should_sample=(start + num_scheduled_tokens == state.num_tokens),
+                    should_sample=should_sample,
                 )
             )
         return items, admitted_request_ids
@@ -610,6 +730,7 @@ class BaseIterationScheduler(abc.ABC):
         num_admissible = self.kv_cache_manager.num_admissible(
             candidates,
             prefilling_states=prefilling_states,
+            num_lookahead_tokens=self._num_speculative_tokens,
         )
         return candidates[:num_admissible]
 
@@ -635,7 +756,8 @@ class BaseIterationScheduler(abc.ABC):
             num_recomputed_tokens=num_recomputed_tokens,
             is_oversize_prefill=is_oversize_prefill,
             new_blocks_by_batch_slot=tuple(new_blocks_by_batch_slot),
-            retired_batch_slots=self.flush_retired_slots(),
+            retired_batch_slots=self.flush_retired_batch_slots(),
+            truncated_blocks_by_batch_slot=self.flush_truncated_blocks(),
             preempted_request_ids=tuple(preempted_ids),
         )
 
@@ -648,6 +770,8 @@ class IterationScheduler(BaseIterationScheduler):
         scheduler_config: SchedulerConfig,
         batching_method: BatchingMethod,
         kv_cache_manager: BaseKVCacheManager,
+        *,
+        num_speculative_tokens: int = 0,
     ) -> None:
         super().__init__(scheduler_config, batching_method, kv_cache_manager)
         policy = self.scheduler_config.batching_policy
@@ -661,7 +785,10 @@ class IterationScheduler(BaseIterationScheduler):
                 "IterationScheduler 仅支持 continuous-batching，"
                 f"实际为 {batching_method.value}"
             )
+        if num_speculative_tokens < 0:
+            raise ValueError("num_speculative_tokens 不能为负数")
         self._token_budget = policy.token_budget
+        self._num_speculative_tokens = num_speculative_tokens
 
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
         return self._token_budget
@@ -679,33 +806,65 @@ class IterationScheduler(BaseIterationScheduler):
 
         单步按三段优先级分配（sum(num_scheduled_tokens) <= token_budget 恒成立，无
         oversize prefill）：
-        1. Step A：全部在途 Decode（每请求 1 Token；块不足时优先驱逐在途 Prefill 尾部，其
-           次驱逐 Decode 尾部）；
+        1. Step A：全部在途 Decode / Speculative Verify（普通 Decode 1 Token，Verify 为
+           1 + k Token，受剩余预算预留与 remaining_output_tokens - 1 约束；块不足时优先
+           驱逐在途 Prefill 尾部，其次驱逐 Decode 尾部）；
         2. Step B：剩余预算按 FCFS 贪心分配给在途未写满请求（chunked prefill / 抢占重
            算）；
         3. Step C：仅当 Step A/B 未发生任何抢占且仍有剩余预算时，按 FCFS 贪心接纳
-           WaitingQueue 请求
-           （被抢占恢复的请求位于队首优先恢复）。
+           WaitingQueue 请求（被抢占恢复的请求位于队首优先恢复）。
         """
-        decode_items: list[ScheduledRequest] = []
         prefill_items: list[ScheduledRequest] = []
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
         protected: set[int] = set()
         preempted_ids: list[int] = []
 
-        # Step A：在途 Decode 优先分配（每请求 1 Token）
-        for state in self.running_queue.decoding_requests:
-            item = self._try_schedule_running_item(
+        # Step A：在途 Decode / Speculative Verify 优先分配
+        # 纯 1-Token Decode 置前（最大化 num_decode_seqs 命中 Split-KV Decode 快路径），
+        # 多 Token Verify 置后，并为后续仍在 RUNNING 的在途 Decode 各预留 1 Token。
+        decoding_states = self.running_queue.decoding_requests
+        single_decode_items: list[ScheduledRequest] = []
+        verify_items: list[ScheduledRequest] = []
+        remaining_budget = token_budget
+        num_active_decodes = len(decoding_states)
+        for decode_idx, state in enumerate(decoding_states):
+            # 抢占恒从 decoding_states 尾部逆序发生，存活请求始终为连续前缀
+            # [0, num_active_decodes)，单调收缩尾界即可 O(1) 均摊计算预留预算。
+            while (
+                num_active_decodes > decode_idx
+                and decoding_states[num_active_decodes - 1].status
+                is not RequestStatus.RUNNING
+            ):
+                num_active_decodes -= 1
+            if decode_idx >= num_active_decodes:
+                break
+            reserved_for_rest = num_active_decodes - 1 - decode_idx
+            available_budget = remaining_budget - reserved_for_rest
+            remaining_output_tokens = (
+                state.request.max_new_tokens - state.num_output_tokens
+            )
+            num_spec_tokens = min(
+                len(state.spec_token_ids),
+                available_budget - 1,
+                remaining_output_tokens - 1,
+            )
+            scheduled_spec_token_ids = tuple(state.spec_token_ids[:num_spec_tokens])
+            num_scheduled_tokens = 1 + num_spec_tokens
+            item = self._try_schedule_running(
                 state,
-                1,
+                num_scheduled_tokens,
                 protected=protected,
                 preempted_ids=preempted_ids,
                 new_blocks_by_batch_slot=new_blocks_by_batch_slot,
+                scheduled_spec_token_ids=scheduled_spec_token_ids,
             )
             if item is not None:
-                decode_items.append(item)
-
-        remaining_budget = token_budget - len(decode_items)
+                if scheduled_spec_token_ids:
+                    verify_items.append(item)
+                else:
+                    single_decode_items.append(item)
+                remaining_budget -= num_scheduled_tokens
+        decode_items = [*single_decode_items, *verify_items]
 
         # Step B：剩余预算推进在途 Prefill / 重算 chunk
         for state in self.running_queue.prefilling_requests:
@@ -714,7 +873,7 @@ class IterationScheduler(BaseIterationScheduler):
             num_scheduled_tokens = min(
                 state.num_tokens - state.cache_length, remaining_budget
             )
-            item = self._try_schedule_running_item(
+            item = self._try_schedule_running(
                 state,
                 num_scheduled_tokens,
                 protected=protected,

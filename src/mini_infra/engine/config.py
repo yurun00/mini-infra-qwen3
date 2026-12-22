@@ -13,6 +13,7 @@ from mini_infra.core.types import (
     PrefillFirstConfig,
     RaggedBatchConfig,
     SchedulerConfig,
+    SpeculativeConfig,
 )
 from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
@@ -32,6 +33,8 @@ class EngineConfig:
       与 KV Cache、批处理、调度维度正交，由 worker 层 Runner 解析为 attn_backend 实例。
     - cudagraph_mode: CUDA Graph 录制与重放模式（none / full-decode / piecewise /
       full-and-piecewise）；非 none 仅支持 paged-kv-cache 且需 CUDA。
+    - speculative_config: 可选 Greedy Speculative Decoding 配置（None 表示关闭）；
+      启用时仅支持 paged-kv-cache + continuous-batching + ragged-batch。
     """
 
     kv_cache_config: KVCacheConfig = NoCacheConfig()
@@ -39,6 +42,7 @@ class EngineConfig:
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
+    speculative_config: SpeculativeConfig | None = None
 
     def with_kv_cache_config(self, kv_cache_config: KVCacheConfig) -> "EngineConfig":
         """返回指定 kv_cache_config 修改后的新 EngineConfig 实例。"""
@@ -80,6 +84,12 @@ class EngineConfig:
         """返回指定 cudagraph_mode 修改后的新 EngineConfig 实例。"""
         return replace(self, cudagraph_mode=cudagraph_mode)
 
+    def with_speculative_config(
+        self, speculative_config: SpeculativeConfig | None
+    ) -> "EngineConfig":
+        """返回指定 speculative_config 修改后的新 EngineConfig 实例。"""
+        return replace(self, speculative_config=speculative_config)
+
     @property
     def has_kv_cache(self) -> bool:
         """是否使用任一 KV Cache 实现（Dense 或 Paged）。"""
@@ -104,6 +114,9 @@ class EngineConfig:
         # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
         if self.cudagraph_mode != CudaGraphMode.NONE:
             parts.append(f"cuda-graph({self.cudagraph_mode})")
+        # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
+        if self.speculative_config is not None:
+            parts.append(str(self.speculative_config))
         return "+".join(parts)
 
 
@@ -164,6 +177,19 @@ def validate_engine_config(config: EngineConfig) -> None:
         raise ValueError(
             "cuda-graph 仅支持 paged-kv-cache（依赖 InputBatch 固定基址静态输入缓冲）"
         )
+    if config.speculative_config is not None:
+        if not isinstance(config.kv_cache_config, PagedCacheConfig):
+            raise ValueError("speculative decoding 仅支持 paged-kv-cache")
+        if config.batching_method is not BatchingMethod.CONTINUOUS:
+            raise ValueError(
+                "speculative decoding 仅支持 continuous-batching，"
+                f"实际为 {config.batching_method.value}"
+            )
+        if not isinstance(config.scheduler_config.batching_policy, RaggedBatchConfig):
+            policy_kind = config.scheduler_config.batching_policy.kind
+            raise ValueError(
+                f"speculative decoding 仅支持 ragged-batch 组批策略，实际为 {policy_kind}"
+            )
     _validate_scheduler_config(config.scheduler_config, config.batching_method)
 
 

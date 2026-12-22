@@ -69,7 +69,7 @@ def step(scheduler: BaseIterationScheduler, clock_ms: float) -> SchedulerOutput:
     assert out is not None
     num_tokens = sum(item.should_sample for item in out.scheduled_items)
     scheduler.commit_step(
-        out, [7] * num_tokens, clock_ms, eos_token_id=None, stop_on_eos=False
+        out, [(7,)] * num_tokens, clock_ms, eos_token_id=None, stop_on_eos=False
     )
     return out
 
@@ -125,7 +125,7 @@ def test_scheduler_prefill_first_decisions():
     assert len(scheduler.waiting_queue) == 1
     assert len(scheduler.running_queue) == 2
     assert [s.batch_slot_idx for s in states[:2]] == [0, 1]
-    scheduler.commit_step(out, [5, 5], clock_ms=0.5)
+    scheduler.commit_step(out, [(5,), (5,)], clock_ms=0.5)
 
     # 2. batch slot 用尽但存在运行中请求：生成 DECODE 计划，每个运行中请求计 1 个 Token
     out_decode = scheduler.schedule(clock_ms=1.0)
@@ -159,7 +159,7 @@ def test_scheduler_wave_barrier_blocks_admission_until_running_queue_drains(
     scheduler.add_requests(states[:1])
     first = scheduler.schedule(clock_ms=0.0)
     assert first is not None and first.phase is SchedulePhase.PREFILL
-    scheduler.commit_step(first, [5], clock_ms=0.5)
+    scheduler.commit_step(first, [(5,)], clock_ms=0.5)
     scheduler.add_requests(states[1:])
 
     # 仍有 free batch slot，但 wave barrier 要求 RunningQueue 排空后才入场下一波
@@ -231,7 +231,7 @@ def test_scheduler_commit_step_advances_cache_length_and_frees_paged_blocks():
     assert manager.num_used_blocks == 2
     finished_prefill = scheduler.commit_step(
         prefill_out,
-        [10, 11],
+        [(10,), (11,)],
         clock_ms=1.0,
         eos_token_id=None,
         stop_on_eos=False,
@@ -247,7 +247,7 @@ def test_scheduler_commit_step_advances_cache_length_and_frees_paged_blocks():
     assert decode_out is not None and decode_out.phase is SchedulePhase.DECODE
     assert manager.num_used_blocks == 2
     finished_decode = scheduler.commit_step(
-        decode_out, [12], clock_ms=2.0, eos_token_id=None, stop_on_eos=False
+        decode_out, [(12,)], clock_ms=2.0, eos_token_id=None, stop_on_eos=False
     )
     assert indices(finished_decode) == [0]
     assert states[0].cache_length == 5
@@ -266,7 +266,7 @@ def test_scheduler_prefill_first_has_no_decode_protection():
 
     first = scheduler.schedule(clock_ms=0.0)
     assert first is not None and first.phase is SchedulePhase.PREFILL
-    scheduler.commit_step(first, [5], clock_ms=0.5)
+    scheduler.commit_step(first, [(5,)], clock_ms=0.5)
     scheduler.add_requests(states[1:])
     second = scheduler.schedule(clock_ms=1.0)
     assert second is not None and second.phase is SchedulePhase.PREFILL
@@ -307,7 +307,7 @@ def test_scheduler_token_budget_decisions():
     assert item_indices(decision) == [0]
     assert decision.num_scheduled_tokens == 3
     assert not decision.is_oversize_prefill
-    budgeted.commit_step(decision, [5], clock_ms=0.5)
+    budgeted.commit_step(decision, [(5,)], clock_ms=0.5)
 
     # 上一步是 PREFILL 且 RunningQueue 非空：decode protection 强制 DECODE
     decision = budgeted.schedule(clock_ms=1.0)
@@ -549,7 +549,7 @@ def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefi
     last = scheduler.schedule(2.0)  # [4, 5)
     assert last is not None and prefill_items(last)[0].should_sample
     assert states[0].cache_length == 4 and states[0].is_prefilling
-    scheduler.commit_step(last, [9], 3.0, eos_token_id=None, stop_on_eos=False)
+    scheduler.commit_step(last, [(9,)], 3.0, eos_token_id=None, stop_on_eos=False)
     assert (
         not states[0].is_prefilling
         and states[0].output_token_ids == [9]

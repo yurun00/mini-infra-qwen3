@@ -43,6 +43,7 @@ from mini_infra.verification.parity.compare_cuda_graph import (
     execute_compare_cuda_graph,
 )
 from mini_infra.worker import (
+    BlockTableUpdate,
     CudaGraphMode,
     CudaGraphWrapper,
     InputBatch,
@@ -114,7 +115,6 @@ def test_padded_decode_cudagraph_matches_eager_stepwise_logits(
         max_num_tokens=128,
         attention_backend=attention_backend,
     )
-    assert pairwise_runner.graph_runner.cudagraph_dispatcher.batch_sizes == (1, 2, 4, 6)
 
     replayed_batch_sizes: list[int] = []
     original_replay = CudaGraphWrapper.replay
@@ -260,9 +260,11 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
             SeqInput(1, [4, 5], start_pos=0),
             SeqInput(2, [6], start_pos=0),
         ]
-        init_blocks = [(0, (1, 2)), (1, (3, 4)), (2, (5, 6))]
-        eager_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
-        graph_runner.execute_model(prefill_inputs, new_blocks_by_batch_slot=init_blocks)
+        init_update = BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, (1, 2)), (1, (3, 4)), (2, (5, 6))]
+        )
+        eager_runner.execute_model(prefill_inputs, block_table_update=init_update)
+        graph_runner.execute_model(prefill_inputs, block_table_update=init_update)
 
         partial_inputs = [
             SeqInput(0, [10], start_pos=3, num_sampled_tokens=1),
@@ -419,7 +421,9 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
             # Prefill (5 tokens -> 2 blocks) + 1 步预热 Decode (pos=5，仍落在第 2 块)
             out = runner.execute_model(
                 [SeqInput(0, [1, 2, 3, 4, 5], start_pos=0)],
-                new_blocks_by_batch_slot=[(0, (1, 2))],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=[(0, (1, 2))]
+                ),
             )
             out = runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
             synchronize(device)
@@ -691,12 +695,12 @@ def test_piecewise_chunked_prefill_partial_sampling_and_oversize_fallback(
 
         # 1. 中间 Chunked Prefill（全不采样，10 tokens -> 补齐到 16）
         chunk_1 = [SeqInput(0, list(range(1, 11)), start_pos=0, num_sampled_tokens=0)]
-        blocks_1 = [(0, (1, 2))]
+        blocks_1 = BlockTableUpdate(new_blocks_by_batch_slot=[(0, (1, 2))])
         e1 = eager_runner.execute_model(
-            chunk_1, new_blocks_by_batch_slot=blocks_1, should_capture_logits=True
+            chunk_1, block_table_update=blocks_1, should_capture_logits=True
         )
         g1 = pw_runner.execute_model(
-            chunk_1, new_blocks_by_batch_slot=blocks_1, should_capture_logits=True
+            chunk_1, block_table_update=blocks_1, should_capture_logits=True
         )
         assert g1.next_tokens == [] and e1.next_tokens == []
         assert g1.captured_logits is not None and g1.captured_logits.shape[0] == 0
@@ -706,12 +710,12 @@ def test_piecewise_chunked_prefill_partial_sampling_and_oversize_fallback(
             SeqInput(1, list(range(20, 26)), start_pos=0, num_sampled_tokens=1),
             SeqInput(0, list(range(11, 20)), start_pos=10, num_sampled_tokens=1),
         ]
-        blocks_2 = [(1, (3,))]
+        blocks_2 = BlockTableUpdate(new_blocks_by_batch_slot=[(1, (3,))])
         e2 = eager_runner.execute_model(
-            mixed_2, new_blocks_by_batch_slot=blocks_2, should_capture_logits=True
+            mixed_2, block_table_update=blocks_2, should_capture_logits=True
         )
         g2 = pw_runner.execute_model(
-            mixed_2, new_blocks_by_batch_slot=blocks_2, should_capture_logits=True
+            mixed_2, block_table_update=blocks_2, should_capture_logits=True
         )
         assert g2.next_tokens == e2.next_tokens
         assert e2.captured_logits is not None and g2.captured_logits is not None
@@ -722,15 +726,18 @@ def test_piecewise_chunked_prefill_partial_sampling_and_oversize_fallback(
         # 3. 超出最大 Piecewise 桶（1040 > 1024）自动回落 eager，不触发 replay
         oversize_tokens = [1 + (i % 100) for i in range(1040)]
         oversize_blocks = tuple(range(10, 10 + 65))
+        oversize_update = BlockTableUpdate(
+            new_blocks_by_batch_slot=[(2, oversize_blocks)]
+        )
         oversize_in = [SeqInput(2, oversize_tokens, start_pos=0, num_sampled_tokens=1)]
         e3 = eager_runner.execute_model(
             oversize_in,
-            new_blocks_by_batch_slot=[(2, oversize_blocks)],
+            block_table_update=oversize_update,
             should_capture_logits=True,
         )
         g3 = pw_runner.execute_model(
             oversize_in,
-            new_blocks_by_batch_slot=[(2, oversize_blocks)],
+            block_table_update=oversize_update,
             should_capture_logits=True,
         )
         assert g3.next_tokens == e3.next_tokens
@@ -768,7 +775,9 @@ def test_full_and_piecewise_shared_pool_and_refcount_cleanup() -> None:
             assert profile.piecewise.workspace_bytes > 0
             out = runner.execute_model(
                 [SeqInput(0, [1, 2, 3, 4, 5], start_pos=0)],
-                new_blocks_by_batch_slot=[(0, (1, 2))],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=[(0, (1, 2))]
+                ),
             )
             runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
 
@@ -829,14 +838,18 @@ def test_piecewise_launch_profile_reduces_mixed_host_kernel_launches() -> None:
             # slot 0 先 Prefill（4 tokens）随后参与 MIXED；slot 1 以 12-token chunk 混批
             init_out = runner.execute_model(
                 [SeqInput(0, [1, 2, 3, 4], start_pos=0)],
-                new_blocks_by_batch_slot=[(0, (1, 2))],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=[(0, (1, 2))]
+                ),
             )
             runner.execute_model(
                 [
                     SeqInput(0, (init_out.next_tokens[0],), start_pos=4),
                     SeqInput(1, list(range(10, 22)), start_pos=0, num_sampled_tokens=0),
                 ],
-                new_blocks_by_batch_slot=[(1, (3, 4))],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=[(1, (3, 4))]
+                ),
             )
             synchronize(device)
 

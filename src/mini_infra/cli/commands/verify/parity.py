@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
+from mini_infra.model import ATTENTION_BACKEND_KINDS
 from mini_infra.verification.parity.compare_batch_lockstep import (
     execute_compare_lockstep_batch,
 )
@@ -43,9 +44,13 @@ from mini_infra.verification.parity.compare_ragged_batch import (
 from mini_infra.verification.parity.compare_schedulers_token_budget import (
     execute_compare_schedulers,
 )
+from mini_infra.verification.parity.compare_speculative_decoding import (
+    execute_compare_speculative_decoding,
+)
 from mini_infra.verification.parity.compare_transformers import (
     execute_compare_transformers,
 )
+from mini_infra.worker import CudaGraphMode
 
 
 @dataclass(frozen=True)
@@ -77,14 +82,33 @@ class _ArgSpec:
 _ARG_SPECS: Mapping[str, _ArgSpec] = {
     "model": _ArgSpec(help="模型 ID 或本地目录（默认: %(default)s）"),
     "revision": _ArgSpec(help="Hugging Face 模型版本（默认: %(default)s）"),
+    "draft_model": _ArgSpec(
+        help="Speculative Decoding 草稿模型 ID 或本地目录（默认: %(default)s）"
+    ),
+    "draft_revision": _ArgSpec(
+        help="草稿模型 Hugging Face 版本（默认按 MODEL_REVISIONS 自动解析）"
+    ),
     "prompt": _ArgSpec(help="单条测试 prompt（默认: %(default)s）"),
     "prompts": _ArgSpec(
         nargs="+",
         help="待测试的一条或多条 prompt（默认使用内置对照集）",
     ),
+    "draft_lengths": _ArgSpec(
+        arg_type=int,
+        nargs="+",
+        help="单请求对照测试的草稿长度列表（默认: %(default)s）",
+    ),
     "dtype": _ArgSpec(
-        choices=("float32", "bfloat16"),
+        choices=("float32", "float16", "bfloat16"),
         help="正确性验证默认使用 float32，避免低精度路径差异干扰判断（默认: %(default)s）",
+    ),
+    "attention_backend": _ArgSpec(
+        choices=tuple(ATTENTION_BACKEND_KINDS),
+        help="Attention 核心计算后端（默认: %(default)s）",
+    ),
+    "cudagraph_mode": _ArgSpec(
+        choices=tuple(mode.value for mode in CudaGraphMode),
+        help="CUDA Graph 录制与重放模式（默认: %(default)s）",
     ),
     "max_new_tokens": _ArgSpec(
         arg_type=int,
@@ -212,6 +236,17 @@ _COMMANDS: tuple[_ParityCommandSpec, ...] = (
         help_overrides={
             "token_budget": "ragged-batch 单步最大真实 Token 预算（默认: %(default)s）",
             "logits_atol": "首 Token / 逐步 Logits 与落盘 K/V 的最大绝对误差阈值（默认: %(default)s）",
+        },
+    ),
+    _ParityCommandSpec(
+        name="speculative-decoding",
+        help="Greedy Speculative Decoding 与 ragged-batch 基线的逐 Prompt × draft_length 及并发混批一致性验证",
+        runner=execute_compare_speculative_decoding,
+        help_overrides={
+            "token_budget": "ragged-batch 单步最大真实 Token 预算（默认: %(default)s）",
+            "logits_atol": (
+                "首 Token Logits 最大绝对误差阈值（默认: float32 为 1e-4，float16/bfloat16 为 1.0）"
+            ),
         },
     ),
 )

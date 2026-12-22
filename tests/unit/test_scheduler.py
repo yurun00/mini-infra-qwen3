@@ -78,7 +78,7 @@ def step(scheduler: BaseIterationScheduler, clock_ms: float) -> SchedulerOutput:
     assert out is not None
     num_tokens = sum(item.should_sample for item in out.scheduled_items)
     scheduler.commit_step(
-        out, [7] * num_tokens, clock_ms, eos_token_id=None, stop_on_eos=False
+        out, [(7,)] * num_tokens, clock_ms, eos_token_id=None, stop_on_eos=False
     )
     return out
 
@@ -195,27 +195,33 @@ def test_prepare_schedule_validates_and_returns_initial_clock():
         prepare_schedule([], max_running_requests=1)
 
 
-def test_running_queue_process_step_output_prefers_eos_over_budget_and_tracks_timestamps():
-    rq = RunningQueue(capacity=3)
+def test_commit_step_prefers_eos_over_budget_and_tracks_timestamps():
+    scheduler = ragged_scheduler(token_budget=8, capacity=3)
     states = [RequestState(Request(i, (1,), 2)) for i in range(3)]
-    rq.admit(states, clock_ms=0.0)
+    scheduler.add_requests(states)
 
-    # 产出第 1 批 token
-    finished = rq.process_step_output([5, 5, 7], 1.0, eos_token_id=7, stop_on_eos=True)
+    # 产出第 1 批 token（req 2 命中 EOS 提前结束）
+    out0 = scheduler.schedule(clock_ms=0.0)
+    assert out0 is not None
+    finished = scheduler.commit_step(
+        out0, [(5,), (5,), (7,)], 1.0, eos_token_id=7, stop_on_eos=True
+    )
     assert finished == [states[2]]
     assert states[2].finish_reason == "stop"
-    rq.retire(finished)
     assert states[2].status is RequestStatus.FINISHED
     assert all(s.first_token_ms == 1.0 and s.token_times_ms == [1.0] for s in states)
 
     # 产出第 2 批 token（仅剩的前两项）
-    finished = rq.process_step_output([5, 7], 2.0, eos_token_id=7, stop_on_eos=False)
+    out1 = scheduler.schedule(clock_ms=1.0)
+    assert out1 is not None
+    finished = scheduler.commit_step(
+        out1, [(5,), (7,)], 2.0, eos_token_id=7, stop_on_eos=False
+    )
     assert (
         finished == states[:2]
     )  # 预算（2 个 Token）耗尽；stop_on_eos=False 时 EOS 不触发 stop
     assert [s.finish_reason for s in states[:2]] == ["max_tokens", "max_tokens"]
     assert states[0].first_token_ms == 1.0 and states[0].completion_ms == 2.0
-    rq.retire(finished)
     assert all(s.status is RequestStatus.FINISHED for s in states[:2])
 
     # 单请求 append_token 单元逻辑测试

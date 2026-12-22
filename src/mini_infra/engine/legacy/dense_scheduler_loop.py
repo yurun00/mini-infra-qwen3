@@ -193,7 +193,11 @@ def run_dense_scheduler(
                 clock_ms += step_ms
                 update_start = time.perf_counter()
                 finished = scheduler.commit_step(
-                    output, next_tokens, clock_ms, eos_token_id, stop_on_eos
+                    output,
+                    tuple((token_id,) for token_id in next_tokens),
+                    clock_ms,
+                    eos_token_id,
+                    stop_on_eos,
                 )
                 scheduler_ms = (
                     pending_scheduler_ms + (time.perf_counter() - update_start) * 1000.0

@@ -17,6 +17,7 @@ from mini_infra.core import (
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
+    SpeculativeConfig,
     kv_cache_config_from_str,
     make_requests,
     scheduler_config_from_str,
@@ -31,19 +32,25 @@ from mini_infra.engine import (
     compute_host_submit_reduction,
     estimate_capture_break_even_decode_steps,
     run_scheduler,
+    validate_engine_config,
 )
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     DEFAULT_MODEL_ID,
-    DEFAULT_MODEL_REVISION,
     load_model,
     parse_attention_backend_kind,
     resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
 from mini_infra.worker import CudaGraphMode
+
+_DTYPE_BY_NAME: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+}
 
 # 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可
 # 选的对比维度。
@@ -104,13 +111,46 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "piecewise 分段捕获全部步非 Attention 骨干，full-and-piecewise 两者结合；"
         "非 none 仅支持 paged-kv-cache 且需 CUDA（默认: %(default)s）",
     },
+    "--num-speculative-tokens": {
+        "type": int,
+        "default": None,
+        "help": "Speculative Decoding 每轮草稿最大 Token 数（>= 1）；"
+        "非空时仅支持 paged-kv-cache + continuous-batching + ragged-batch，"
+        "并需配合 --draft-model（默认: %(default)s，关闭）",
+    },
 }
 
 
 def add_run_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """向指定 parser 添加 run 命令的所有参数。"""
     parser.add_argument("--model", default=DEFAULT_MODEL_ID, help="模型 ID 或本地目录")
-    parser.add_argument("--revision", default=DEFAULT_MODEL_REVISION)
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help="模型版本（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    parser.add_argument(
+        "--draft-model",
+        default=None,
+        help="Speculative Decoding 草稿模型 ID 或本地目录（需配合 --num-speculative-tokens）",
+    )
+    parser.add_argument(
+        "--draft-revision",
+        default=None,
+        help="草稿模型版本（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    parser.add_argument(
+        "--dtype",
+        default=None,
+        choices=tuple(_DTYPE_BY_NAME),
+        help="模型加载精度（默认按模型 config.json 决定）",
+    )
+    parser.add_argument(
+        "--stop-on-eos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="命中 EOS Token 时是否提前停止生成（默认: True）",
+    )
     parser.add_argument(
         "--prompts",
         nargs="+",
@@ -172,6 +212,11 @@ def register_parser(
 
 def build_engine_config(args: argparse.Namespace) -> EngineConfig:
     """由扁平的 CLI 参数合成嵌套的 EngineConfig（CLI 参数到配置结构的唯一映射点）。"""
+    speculative_config = (
+        SpeculativeConfig(args.num_speculative_tokens)
+        if args.num_speculative_tokens is not None
+        else None
+    )
     return EngineConfig(
         kv_cache_config_from_str(
             args.caching_method,
@@ -187,6 +232,7 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
         ),
         attention_backend=parse_attention_backend_kind(args.attention_backend),
         cudagraph_mode=CudaGraphMode.from_str(args.cudagraph_mode),
+        speculative_config=speculative_config,
     )
 
 
@@ -297,6 +343,7 @@ def run_config(
             stop_on_eos=options.stop_on_eos,
             should_capture_first_token_logits=(options.logits_capture == "first-token"),
             profiler_config=options.profiler_config,
+            draft_model=options.draft_model,
         )
     return generate(config, model, input_ids, budgets, options=options)
 
@@ -351,6 +398,40 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
         print("并发容量利用率: %.2f%%" % (info.running_capacity_utilization * 100))
 
 
+def _print_speculative_metrics(result: ScheduleResult) -> None:
+    spec = result.speculative_metrics
+    if spec is None:
+        return
+    mib = 1024**2
+    print(
+        "Speculative Decoding: k=%d, 验证事件=%d, 提出=%d, 接受=%d, 接受率=%.2f%%"
+        % (
+            spec.num_speculative_tokens,
+            spec.num_request_verify_events,
+            spec.num_proposed_tokens,
+            spec.num_accepted_tokens,
+            spec.acceptance_rate * 100.0,
+        )
+    )
+    print(
+        "Speculative 接受长度: 平均每轮接受=%.2f Token, 平均接受长度=%.2f Token/轮"
+        % (spec.mean_accepted_tokens_per_round, spec.mean_acceptance_length)
+    )
+    pos_rates = ", ".join(f"{rate * 100.0:.1f}%" for rate in spec.acceptance_rate_per_pos)
+    print("Speculative 逐位接受率: [%s]" % pos_rates)
+    print(
+        "Speculative Draft 统计: 前向步数=%d, Verify 步数=%d, 模型耗时=%.2f ms, "
+        "准备耗时=%.2f ms, Draft KV Pool=%.2f MiB"
+        % (
+            spec.num_draft_forward_steps,
+            spec.num_target_verify_steps,
+            spec.draft_model_ms,
+            spec.draft_prepare_ms,
+            spec.draft_kv_cache_pool_bytes / mib,
+        )
+    )
+
+
 def print_result(
     config: EngineConfig,
     result,
@@ -400,6 +481,7 @@ def print_result(
         print("batch slot 利用率: %.2f%%" % (result.batch_info.slot_utilization * 100))
     if isinstance(result, ScheduleResult):
         _print_schedule_metrics(result)
+        _print_speculative_metrics(result)
     kv_profile = result.memory.kv_cache
     print("峰值显存: %.2f MiB" % result.memory.peak_allocated_mb)
     print("最终 KV Cache: %.2f MiB" % kv_profile.peak_live_kv_cache_mb)
@@ -478,16 +560,27 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise ValueError("--max-running-requests 必须大于 0")
     if args.warmup < 0:
         raise ValueError("--warmup 不能小于 0")
-    # 先合成配置再加载模型：非法参数组合在加载权重前即报错
+    # 先合成并校验配置再加载模型：非法参数组合在加载权重前即报错
     compare_feature_name = None
     if args.compare_feature:
         configs, compare_feature_name = resolve_compare_feature(args)
     else:
         configs = (build_engine_config(args),)
+    for cfg in configs:
+        validate_engine_config(cfg)
+    has_speculative = any(cfg.speculative_config is not None for cfg in configs)
+    if has_speculative and args.draft_model is None:
+        raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
+    if not has_speculative and args.draft_model is not None:
+        raise ValueError(
+            "指定 --draft-model 时必须启用 --num-speculative-tokens"
+            "（或通过 --compare-feature num-speculative-tokens 对比）"
+        )
     if not torch.cuda.is_available():
         raise RuntimeError("本实验需要可用的 NVIDIA GPU")
 
     device = torch.device("cuda")
+    model_dtype = _DTYPE_BY_NAME[args.dtype] if args.dtype is not None else None
     model_directory = resolve_model_directory(args.model, args.revision)
     tokenizer = Qwen3Tokenizer(model_directory)
 
@@ -499,7 +592,16 @@ def _handle_run(args: argparse.Namespace) -> int:
         input_ids = sequences
 
     budgets = resolve_budgets(args.max_new_tokens, len(sequences))
-    model = load_model(model_directory, device)
+    model = load_model(model_directory, device, dtype=model_dtype)
+    draft_model: torch.nn.Module | None = None
+    if has_speculative:
+        assert args.draft_model is not None
+        draft_directory = resolve_model_directory(args.draft_model, args.draft_revision)
+        draft_model = (
+            model
+            if draft_directory == model_directory
+            else load_model(draft_directory, device, dtype=model_dtype)
+        )
 
     via_scheduler = uses_scheduler(configs)
     if args.max_running_requests is not None and not via_scheduler:
@@ -510,6 +612,8 @@ def _handle_run(args: argparse.Namespace) -> int:
     for cfg in configs:
         warmup_opts = GenerationOptions(
             eos_token_id=tokenizer.eos_token_id,
+            stop_on_eos=args.stop_on_eos,
+            draft_model=draft_model if cfg.speculative_config is not None else None,
         )
         for _ in range(args.warmup):
             run_config(
@@ -555,7 +659,9 @@ def _handle_run(args: argparse.Namespace) -> int:
 
         run_opts = GenerationOptions(
             eos_token_id=tokenizer.eos_token_id,
+            stop_on_eos=args.stop_on_eos,
             profiler_config=profiler_config,
+            draft_model=draft_model if cfg.speculative_config is not None else None,
         )
         results[cfg] = run_config(
             cfg, model, input_ids, sequences, budgets, run_opts, via_scheduler
@@ -661,8 +767,21 @@ def _handle_run(args: argparse.Namespace) -> int:
                     )
         if baseline.metrics.e2e_wall_ms > 0 and optimized.metrics.e2e_wall_ms > 0:
             print(
-                "端到端 Wall-clock 耗时: %.2f ms -> %.2f ms"
-                % (baseline.metrics.e2e_wall_ms, optimized.metrics.e2e_wall_ms)
+                "端到端 Wall-clock 耗时: %.2f ms -> %.2f ms (%.2fx)"
+                % (
+                    baseline.metrics.e2e_wall_ms,
+                    optimized.metrics.e2e_wall_ms,
+                    baseline.metrics.e2e_wall_ms / optimized.metrics.e2e_wall_ms,
+                )
+            )
+        if (
+            isinstance(optimized, ScheduleResult)
+            and optimized.speculative_metrics is not None
+        ):
+            spec = optimized.speculative_metrics
+            print(
+                "Speculative 接受率: %.2f%%, 平均接受长度: %.2f Token/轮"
+                % (spec.acceptance_rate * 100.0, spec.mean_acceptance_length)
             )
     return 0
 

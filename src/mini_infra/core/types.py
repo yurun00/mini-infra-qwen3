@@ -11,11 +11,37 @@ from typing import Any, ClassVar, Literal
 
 KVCacheKind = Literal["none", "dense-kv-cache", "paged-kv-cache"]
 LogitsCaptureMode = Literal["none", "first-token", "all-steps"]
+SpeculativeMethod = Literal["draft-model"]
+SPECULATIVE_METHODS: tuple[SpeculativeMethod, ...] = ("draft-model",)
 KV_CACHE_KINDS: tuple[KVCacheKind, ...] = (
     "none",
     "dense-kv-cache",
     "paged-kv-cache",
 )
+
+
+@dataclass(frozen=True)
+class SpeculativeConfig:
+    """Speculative Decoding 配置（纯 CPU control plane 声明，与模型权重解耦）。
+
+    num_speculative_tokens: 每轮 Draft 最多提出的候选 Token 数（γ >= 1）。
+    method:                 候选生成方式（当前支持 "draft-model"）。
+    """
+
+    num_speculative_tokens: int
+    method: SpeculativeMethod = "draft-model"
+
+    def __post_init__(self) -> None:
+        if self.num_speculative_tokens < 1:
+            raise ValueError("num_speculative_tokens 必须大于 0")
+        if self.method not in SPECULATIVE_METHODS:
+            raise ValueError(
+                f"未知 speculative method: {self.method}，"
+                f"可选: {list(SPECULATIVE_METHODS)}"
+            )
+
+    def __str__(self) -> str:
+        return f"speculative({self.method},k={self.num_speculative_tokens})"
 
 
 def parse_kv_cache_kind(value: str | None) -> KVCacheKind:
@@ -439,8 +465,11 @@ __all__ = [
     "PrefillFirstConfig",
     "RaggedBatchConfig",
     "RequestMetrics",
+    "SPECULATIVE_METHODS",
     "SchedulerConfig",
     "SequenceOutput",
+    "SpeculativeConfig",
+    "SpeculativeMethod",
     "TokenBudgetConfig",
     "batching_policy_from_str",
     "collapse_uniform",

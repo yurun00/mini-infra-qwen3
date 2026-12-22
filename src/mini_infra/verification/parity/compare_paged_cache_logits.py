@@ -20,7 +20,7 @@ from mini_infra.verification.parity._common import (
     prepare_cuda_model,
 )
 from mini_infra.verification.smoke import dense_eager_forward
-from mini_infra.worker import PagedRunner, SeqInput
+from mini_infra.worker import BlockTableUpdate, PagedRunner, SeqInput
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -57,11 +57,17 @@ def compare_paged_prompt(
         raise RuntimeError("分配 Prefill 物理块失败")
 
     runner = PagedRunner(model, block_size)
-    runner.initialize_input_batch(max_blocks_per_req=blocks_needed, max_num_reqs=1)
+    runner.initialize_input_batch(
+        max_blocks_per_req=blocks_needed,
+        max_num_reqs=1,
+        max_num_tokens=len(token_ids),
+    )
     runner.initialize_kv_cache(num_blocks)
     prefill_out = runner.execute_model(
         [SeqInput(0, token_ids, 0)],
-        new_blocks_by_batch_slot=[(0, prefill_blocks)],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, prefill_blocks)]
+        ),
         should_capture_logits=True,
     )
     assert prefill_out.captured_logits is not None
@@ -86,7 +92,11 @@ def compare_paged_prompt(
 
         decode_out = runner.execute_model(
             [SeqInput(0, (next_token,), position)],
-            new_blocks_by_batch_slot=[(0, delta_blocks)] if delta_blocks else (),
+            block_table_update=(
+                BlockTableUpdate(new_blocks_by_batch_slot=[(0, delta_blocks)])
+                if delta_blocks
+                else None
+            ),
             should_capture_logits=True,
         )
         assert decode_out.captured_logits is not None

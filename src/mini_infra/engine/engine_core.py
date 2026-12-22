@@ -26,6 +26,7 @@ from mini_infra.core import (
     SchedulePhase,
     SchedulerConfig,
     SchedulerOutput,
+    SpeculativeConfig,
     prepare_schedule,
 )
 from mini_infra.device import (
@@ -37,7 +38,9 @@ from mini_infra.device import (
 from mini_infra.engine.metrics import (
     CudaGraphCaptureProfile,
     PagedCacheProfile,
+    RequestVerifyEvent,
     ScheduleEvent,
+    build_speculative_metrics,
     summarize_schedule,
 )
 from mini_infra.engine.results import ScheduleResult
@@ -48,15 +51,24 @@ from mini_infra.profiling import (
     ProfilerConfig,
     create_profiler,
 )
-from mini_infra.worker import CudaGraphMode, PagedRunner, SeqInput
+from mini_infra.worker import (
+    BlockTableUpdate,
+    CudaGraphMode,
+    DraftModelProposer,
+    PagedBlockPoolSpec,
+    PagedRunner,
+    SeqInput,
+)
 
 __all__ = ["EngineCore"]
 
 
 class _StepExecution(NamedTuple):
-    """EngineCore 单步执行的内部度量与产出契约。"""
+    """EngineCore 单步 Target 执行的内部度量与产出契约。"""
 
-    next_tokens: list[int]
+    seq_inputs: list[SeqInput]
+    block_table_update: BlockTableUpdate
+    sampled_token_ids: tuple[tuple[int, ...], ...]
     model_ms: float
     cache_ms: float
     host_submit_ms: float
@@ -87,6 +99,8 @@ class EngineCore:
         scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler]
         | None = None,
         profiler_config: ProfilerConfig | None = None,
+        draft_model: torch.nn.Module | None = None,
+        speculative_config: SpeculativeConfig | None = None,
     ) -> None:
         """num_blocks: physical block pool 大小（含 null block）；
         max_blocks_per_req: 单请求生命周期内最多持有的 logical block 数（<= num_blocks -
@@ -98,13 +112,39 @@ class EngineCore:
         BaseIterationScheduler；None 时默认构造主干 IterationScheduler，供薄路由按配置
         注入 legacy 或自定义调度器而不耦合子类构造签名）；
         profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开销；
-        录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）。
+        录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）；
+        draft_model / speculative_config: 可选 Speculative Decoding 草稿模型与配置（须
+        成对提供，且与 target model 同设备、同 vocab_size）。
         """
+        if (draft_model is None) != (speculative_config is None):
+            raise ValueError("draft_model 与 speculative_config 必须同时提供或同时省略")
         self.model = model
         self.device = next(model.parameters()).device
         self.max_running_requests = max_running_requests
         self.batching_method = batching_method
         self.paged_cache_config = paged_cache_config
+        self.speculative_config = speculative_config
+
+        if speculative_config is not None:
+            assert draft_model is not None
+            if scheduler_factory is not None:
+                raise ValueError(
+                    "speculative decoding 仅支持主干 IterationScheduler，"
+                    "不可注入自定义 scheduler_factory"
+                )
+            draft_device = next(draft_model.parameters()).device
+            if draft_device != self.device:
+                raise ValueError(
+                    f"draft_model 设备 {draft_device} 必须与 target model "
+                    f"设备 {self.device} 一致"
+                )
+            target_vocab_size = model.config.vocab_size  # type: ignore[attr-defined]
+            draft_vocab_size = draft_model.config.vocab_size  # type: ignore[attr-defined]
+            if draft_vocab_size != target_vocab_size:
+                raise ValueError(
+                    f"draft_model vocab_size={draft_vocab_size} 必须与 "
+                    f"target model vocab_size={target_vocab_size} 一致"
+                )
 
         synchronize(self.device)
         self.baseline_mb = allocated_memory_mb(self.device)
@@ -123,6 +163,11 @@ class EngineCore:
             num_blocks,
             is_prefix_caching_enabled=paged_cache_config.is_prefix_caching_enabled,
         )
+        num_speculative_tokens = (
+            speculative_config.num_speculative_tokens
+            if speculative_config is not None
+            else 0
+        )
         self.scheduler: BaseIterationScheduler = (
             scheduler_factory(self.kv_cache_manager)
             if scheduler_factory is not None
@@ -130,6 +175,7 @@ class EngineCore:
                 scheduler_config.with_max_running_requests(max_running_requests),
                 batching_method,
                 self.kv_cache_manager,
+                num_speculative_tokens=num_speculative_tokens,
             )
         )
         self.runner = PagedRunner(
@@ -147,12 +193,43 @@ class EngineCore:
             max_num_reqs=max_running_requests,
             max_num_tokens=max_step_tokens,
         )
+        self.draft_proposer: DraftModelProposer | None = None
+        if speculative_config is not None:
+            assert draft_model is not None
+            self.draft_proposer = DraftModelProposer(
+                draft_model,
+                paged_cache_config.block_size,
+                speculative_config.num_speculative_tokens,
+                pad_token_id,
+                attention_backend,
+                cudagraph_mode=cudagraph_mode,
+            )
+            self.draft_proposer.initialize_input_batch(
+                max_blocks_per_req,
+                max_num_reqs=max_running_requests,
+                max_num_tokens=max_step_tokens,
+            )
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
+        self.draft_pool_spec: PagedBlockPoolSpec | None = (
+            self.draft_proposer.initialize_kv_cache(num_blocks)
+            if self.draft_proposer is not None
+            else None
+        )
+        self._total_bytes_per_block = self.pool_spec.bytes_per_block + (
+            self.draft_pool_spec.bytes_per_block
+            if self.draft_pool_spec is not None
+            else 0
+        )
+        self._total_kv_cache_pool_bytes = self.pool_spec.total_bytes + (
+            self.draft_pool_spec.total_bytes if self.draft_pool_spec is not None else 0
+        )
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
         if self.runner.cudagraph_mode is not CudaGraphMode.NONE:
             self.cudagraph_capture_profile = self.runner.capture_model()
+            if self.draft_proposer is not None:
+                self.draft_proposer.capture_model()
             self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
 
     def _execute_step(
@@ -170,17 +247,29 @@ class EngineCore:
         序严格一致。
         """
         seq_inputs: list[SeqInput] = []
+        draft_tokens_by_batch_slot: dict[int, tuple[int, ...]] = {}
         accessed_kv_cache_tokens = 0
         has_first_token_completion = False
         for item in output.scheduled_items:
             state = item.state
             assert state.batch_slot_idx is not None
+            if item.scheduled_spec_token_ids:
+                token_ids: Sequence[int] = (
+                    state.all_token_ids[item.start],
+                    *item.scheduled_spec_token_ids,
+                )
+                if self.draft_proposer is not None:
+                    draft_tokens_by_batch_slot[state.batch_slot_idx] = (
+                        item.scheduled_spec_token_ids
+                    )
+            else:
+                token_ids = state.all_token_ids[item.start : item.end]
             seq_inputs.append(
                 SeqInput(
                     batch_slot_idx=state.batch_slot_idx,
-                    token_ids=state.all_token_ids[item.start : item.end],
+                    token_ids=token_ids,
                     start_pos=item.start,
-                    num_sampled_tokens=1 if item.should_sample else 0,
+                    num_sampled_tokens=item.num_sampled_tokens,
                 )
             )
             accessed_kv_cache_tokens += item.start
@@ -188,10 +277,17 @@ class EngineCore:
                 has_first_token_completion = True
         should_capture = should_capture_first_token_logits and has_first_token_completion
 
-        step_out = self.runner.execute_model(
-            seq_inputs,
+        block_table_update = BlockTableUpdate(
             new_blocks_by_batch_slot=output.new_blocks_by_batch_slot,
             retired_batch_slots=output.retired_batch_slots,
+            truncated_blocks_by_batch_slot=output.truncated_blocks_by_batch_slot,
+        )
+        step_out = self.runner.execute_model(
+            seq_inputs,
+            block_table_update=block_table_update,
+            draft_tokens_by_batch_slot=(
+                draft_tokens_by_batch_slot if self.draft_proposer is not None else None
+            ),
             should_capture_logits=should_capture,
         )
         if output.phase is SchedulePhase.DECODE:
@@ -201,28 +297,42 @@ class EngineCore:
         else:
             stage_name = "02_paged_prefill_step"
         self.snapshot_tracker.record_stage(stage_name, dump=False)
-        # captured_logits 与 scheduled_items 中 should_sample=True 的项一一对应：
-        # 仅对首次完成 Prefill（first_token_ms 尚未记录）的请求采集首 Token Logits，重算完
-        # 成不覆写。
+        # captured_logits 按 logits_indices 展平排列（Verify 项占 1 + k 行，Prefill
+        # 尾块占 1 行）：按 num_sampled_tokens 累加偏移定位首次 Prefill 完成的首 Token
+        # Logits，重算完成不覆写。
         first_token_logits: list[tuple[int, torch.Tensor]] | None = None
         if step_out.captured_logits is not None:
-            sampled_items = (
-                item for item in output.scheduled_items if item.should_sample
-            )
-            first_token_logits = [
-                (item.state.request.request_idx, req_logits)
-                for item, req_logits in zip(sampled_items, step_out.captured_logits)
-                if item.state.first_token_ms is None
-            ]
+            first_token_logits = []
+            logits_row_idx = 0
+            for item in output.scheduled_items:
+                num_sampled = item.num_sampled_tokens
+                if num_sampled == 0:
+                    continue
+                if item.state.first_token_ms is None:
+                    assert num_sampled == 1
+                    first_token_logits.append(
+                        (
+                            item.state.request.request_idx,
+                            step_out.captured_logits[logits_row_idx],
+                        )
+                    )
+                logits_row_idx += num_sampled
+        if self.draft_proposer is not None:
+            assert step_out.sampled_token_ids is not None
+            sampled_token_ids = step_out.sampled_token_ids
+        else:
+            sampled_token_ids = tuple((token_id,) for token_id in step_out.next_tokens)
         return _StepExecution(
-            next_tokens=step_out.next_tokens,
+            seq_inputs=seq_inputs,
+            block_table_update=block_table_update,
+            sampled_token_ids=sampled_token_ids,
             model_ms=step_out.model_ms,
             cache_ms=step_out.prepare_ms,
             host_submit_ms=step_out.host_submit_ms,
             physical_batch_size=len(seq_inputs),
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
-            * self.pool_spec.bytes_per_block,
-            kv_cache_pool_bytes=self.pool_spec.total_bytes,
+            * self._total_bytes_per_block,
+            kv_cache_pool_bytes=self._total_kv_cache_pool_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
             first_token_logits=first_token_logits,
         )
@@ -263,11 +373,18 @@ class EngineCore:
             requests, self.max_running_requests
         )
         self.runner.clear_batch()
+        if self.draft_proposer is not None:
+            self.draft_proposer.clear_batch()
         events: list[ScheduleEvent] = []
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
             {} if should_capture_first_token_logits else None
         )
         pending_scheduler_ms = 0.0
+        request_verify_events: list[RequestVerifyEvent] = []
+        num_draft_forward_steps = 0
+        num_target_verify_steps = 0
+        total_draft_model_ms = 0.0
+        total_draft_prepare_ms = 0.0
 
         with self.profiler:
             wall_start = time.perf_counter()
@@ -284,15 +401,13 @@ class EngineCore:
                     continue
                 pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
 
-                # 3. 执行单步前向（活跃 CUDA/NVTX 剖析窗口内自动打步级 phase:* 标签）并推
-                #    进 Profiler 状态机
+                # 3. 执行单步 Target 前向（活跃 CUDA/NVTX 剖析窗口内打步级 phase:* 标签）
                 num_active_requests = len(self.scheduler.running_queue)
                 with self.profiler.range(f"phase:{output.phase.value}"):
                     step_exec = self._execute_step(
                         output,
                         should_capture_first_token_logits=should_capture_first_token_logits,
                     )
-                self.profiler.step()
                 if (
                     first_token_logits_by_request_idx is not None
                     and step_exec.first_token_logits is not None
@@ -300,22 +415,102 @@ class EngineCore:
                     for request_idx, req_logits in step_exec.first_token_logits:
                         first_token_logits_by_request_idx[request_idx] = req_logits
 
-                # 4. 推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、逻辑块与 batch
-                #    slot 释放）
-                step_ms = step_exec.model_ms + step_exec.cache_ms
-                clock_ms += step_ms
+                # 4. 启用 Speculative Decoding 时在 Worker 侧连续完成 Draft 提议，
+                #    随后统一推进本步逻辑时钟（Target + Draft 总耗时）
+                draft_model_ms = 0.0
+                draft_prepare_ms = 0.0
+                draft_token_ids: tuple[tuple[int, ...], ...] | None = None
+                sampled_items = [
+                    item for item in output.scheduled_items if item.should_sample
+                ]
+                sampled_output_lens_before_commit = [
+                    item.state.num_output_tokens for item in sampled_items
+                ]
+
+                if self.draft_proposer is not None:
+                    if any(item.scheduled_spec_token_ids for item in sampled_items):
+                        num_target_verify_steps += 1
+                    max_draft_tokens_by_sampled_seq = [
+                        max(
+                            0,
+                            item.state.request.max_new_tokens
+                            - (item.state.num_output_tokens + len(tokens))
+                            - 1,
+                        )
+                        for item, tokens in zip(
+                            sampled_items, step_exec.sampled_token_ids
+                        )
+                    ]
+                    with self.profiler.range("phase:draft"):
+                        proposal = self.draft_proposer.propose(
+                            step_exec.seq_inputs,
+                            step_exec.sampled_token_ids,
+                            max_draft_tokens_by_sampled_seq=(
+                                max_draft_tokens_by_sampled_seq
+                            ),
+                            block_table_update=step_exec.block_table_update,
+                            eos_token_id=eos_token_id if stop_on_eos else None,
+                            should_populate_prefix_cache=(
+                                self.paged_cache_config.is_prefix_caching_enabled
+                            ),
+                        )
+                    draft_model_ms = proposal.draft_model_ms
+                    draft_prepare_ms = proposal.draft_prepare_ms
+                    total_draft_model_ms += draft_model_ms
+                    total_draft_prepare_ms += draft_prepare_ms
+                    num_draft_forward_steps += proposal.num_forward_steps
+                    draft_token_ids = proposal.draft_tokens_by_sampled_seq
+                self.profiler.step()
+
+                # 5. 统一推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、
+                #    草稿回填与块回收）
+                total_model_ms = step_exec.model_ms + draft_model_ms
+                total_cache_ms = step_exec.cache_ms + draft_prepare_ms
+                total_step_ms = total_model_ms + total_cache_ms
+                clock_ms += total_step_ms
                 update_start = time.perf_counter()
                 finished = self.scheduler.commit_step(
-                    output, step_exec.next_tokens, clock_ms, eos_token_id, stop_on_eos
+                    output,
+                    step_exec.sampled_token_ids,
+                    clock_ms,
+                    eos_token_id,
+                    stop_on_eos,
+                    draft_token_ids=draft_token_ids,
                 )
                 scheduler_ms = (
                     pending_scheduler_ms + (time.perf_counter() - update_start) * 1000.0
                 )
                 pending_scheduler_ms = 0.0
+
+                step_idx = len(events)
+                num_generated_tokens = 0
+                for item, output_len_before_commit, sampled_tokens in zip(
+                    sampled_items,
+                    sampled_output_lens_before_commit,
+                    step_exec.sampled_token_ids,
+                ):
+                    emitted = tuple(
+                        item.state.output_token_ids[output_len_before_commit:]
+                    )
+                    num_generated_tokens += len(emitted)
+                    if self.draft_proposer is not None and item.scheduled_spec_token_ids:
+                        num_accepted = min(len(sampled_tokens) - 1, len(emitted))
+                        request_verify_events.append(
+                            RequestVerifyEvent(
+                                step_idx=step_idx,
+                                request_idx=item.state.request.request_idx,
+                                draft_token_ids=item.scheduled_spec_token_ids,
+                                emitted_token_ids=emitted,
+                                num_accepted_tokens=num_accepted,
+                            )
+                        )
+
                 if not self.scheduler.running_queue:
-                    retired_slots = self.scheduler.flush_retired_slots()
-                    if retired_slots:
-                        self.runner.retire_batch_slots(retired_slots)
+                    retired_batch_slots = self.scheduler.flush_retired_batch_slots()
+                    if retired_batch_slots:
+                        self.runner.retire_batch_slots(retired_batch_slots)
+                        if self.draft_proposer is not None:
+                            self.draft_proposer.retire_batch_slots(retired_batch_slots)
                     self._assert_idle_blocks_released()
 
                 events.append(
@@ -327,11 +522,11 @@ class EngineCore:
                         ),
                         physical_batch_size=step_exec.physical_batch_size,
                         num_active_requests=num_active_requests,
-                        num_generated_tokens=len(step_exec.next_tokens),
+                        num_generated_tokens=num_generated_tokens,
                         num_scheduled_tokens=output.num_scheduled_tokens,
-                        step_ms=step_ms,
-                        model_ms=step_exec.model_ms,
-                        cache_management_ms=step_exec.cache_ms,
+                        step_ms=total_step_ms,
+                        model_ms=total_model_ms,
+                        cache_management_ms=total_cache_ms,
                         scheduler_ms=scheduler_ms,
                         live_kv_cache_bytes=step_exec.live_kv_cache_bytes,
                         kv_cache_pool_bytes=step_exec.kv_cache_pool_bytes,
@@ -357,6 +552,23 @@ class EngineCore:
             if first_token_logits_by_request_idx is not None
             else None
         )
+        speculative_metrics = (
+            build_speculative_metrics(
+                num_speculative_tokens=self.speculative_config.num_speculative_tokens,
+                request_verify_events=request_verify_events,
+                num_draft_forward_steps=num_draft_forward_steps,
+                num_target_verify_steps=num_target_verify_steps,
+                draft_model_ms=total_draft_model_ms,
+                draft_prepare_ms=total_draft_prepare_ms,
+                draft_kv_cache_pool_bytes=(
+                    self.draft_pool_spec.total_bytes
+                    if self.draft_pool_spec is not None
+                    else 0
+                ),
+            )
+            if self.speculative_config is not None
+            else None
+        )
 
         return summarize_schedule(
             self.batching_method,
@@ -372,6 +584,7 @@ class EngineCore:
             cudagraph_capture_profile=self.cudagraph_capture_profile,
             op_breakdown=self.profiler.get_latency_breakdown(),
             first_token_logits=first_token_logits,
+            speculative_metrics=speculative_metrics,
         )
 
     def _close(self) -> None:

@@ -38,7 +38,7 @@ from mini_infra.model.legacy import (
     get_dense_attn_backend,
 )
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import PagedBlockCache, PagedRunner, SeqInput
+from mini_infra.worker import BlockTableUpdate, PagedBlockCache, PagedRunner, SeqInput
 from mini_infra.worker.legacy import LockstepRunner, SlotRunner
 
 
@@ -180,12 +180,14 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     计算严格一致。"""
     model = build_tiny_model()
     runner = PagedRunner(model, block_size=4)
-    runner.initialize_input_batch(max_blocks_per_req=7)
+    runner.initialize_input_batch(max_blocks_per_req=7, max_num_tokens=28)
     batch = runner.input_batch
     assert (
         batch.prepare_step(
             [SeqInput(0, [1], 3), SeqInput(1, [2], 1)],
-            new_blocks_by_batch_slot=[(0, [1]), (1, [2])],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[(0, [1]), (1, [2])]
+            ),
         ).raw_attn_metadata.num_decode_seqs
         == 2
     )
@@ -202,7 +204,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
                 SeqInput(1, [2, 3, 4], 0),
                 SeqInput(2, [5], 1),
             ],
-            new_blocks_by_batch_slot=[(2, [3])],
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(2, [3])]),
         ).raw_attn_metadata.num_decode_seqs
         == 1
     )
@@ -227,13 +229,15 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     ]
     mixed_inputs = batch.prepare_step(
         seq_inputs,
-        new_blocks_by_batch_slot=[
-            (0, [2, 5]),
-            (1, [1]),
-            (2, [3, 6]),
-            (3, [4, 7]),
-            (4, [8]),
-        ],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[
+                (0, [2, 5]),
+                (1, [1]),
+                (2, [3, 6]),
+                (3, [4, 7]),
+                (4, [8]),
+            ]
+        ),
     )
     assert mixed_inputs.raw_attn_metadata.num_decode_seqs == 2
     total_tokens = mixed_inputs.input_ids.shape[0]
@@ -283,10 +287,12 @@ def test_decoder_layer_pre_and_post_attention_match_forward():
     model = build_tiny_model()
     layer = model.model.layers[0]
     runner = PagedRunner(model, block_size=4)
-    runner.initialize_input_batch(max_blocks_per_req=4)
+    runner.initialize_input_batch(max_blocks_per_req=4, max_num_tokens=16)
     step_inputs = runner.input_batch.prepare_step(
         [SeqInput(0, [1], start_pos=2), SeqInput(1, [2, 3, 4], start_pos=0)],
-        new_blocks_by_batch_slot=[(0, [1]), (1, [2])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [1]), (1, [2])]
+        ),
     )
     attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
 
@@ -367,9 +373,10 @@ def test_eager_attention_backend_out_buffer_in_place_and_sentinel_isolation(
     哨兵。"""
     model = build_tiny_model()
     runner = PagedRunner(model, block_size=4)
-    runner.initialize_input_batch(max_blocks_per_req=4)
+    runner.initialize_input_batch(max_blocks_per_req=4, max_num_tokens=16)
     step_inputs = runner.input_batch.prepare_step(
-        seq_inputs, new_blocks_by_batch_slot=new_blocks
+        seq_inputs,
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=new_blocks),
     )
     attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
 
@@ -411,9 +418,10 @@ def test_eager_attention_backend_rejects_invalid_out_without_polluting_kv_pool()
     """非法 out 在写池前即拒绝，physical block pool 保持全零不变。"""
     model = build_tiny_model()
     runner = PagedRunner(model, block_size=4)
-    runner.initialize_input_batch(max_blocks_per_req=2)
+    runner.initialize_input_batch(max_blocks_per_req=2, max_num_tokens=8)
     step_inputs = runner.input_batch.prepare_step(
-        [SeqInput(0, [1, 2], start_pos=0)], new_blocks_by_batch_slot=[(0, [1])]
+        [SeqInput(0, [1, 2], start_pos=0)],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
     )
     attn_metadata = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
     num_tokens = step_inputs.input_ids.shape[0]
@@ -490,10 +498,10 @@ def test_model_and_dense_wrapper_reject_mismatched_backend():
         device=torch.device("cpu"),
     )
     runner = PagedRunner(model, 4)
-    runner.initialize_input_batch(max_blocks_per_req=2)
+    runner.initialize_input_batch(max_blocks_per_req=2, max_num_tokens=8)
     step_inputs = runner.input_batch.prepare_step(
         [SeqInput(0, [1, 2, 3], 0)],
-        new_blocks_by_batch_slot=[(0, [1])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
     )
     paged_meta = runner.attn_metadata_builder.build(step_inputs.raw_attn_metadata)
     # 主干 forward 拒绝非 AttentionBackend、非一维 input_ids 及层数不匹配的 kv_pools。

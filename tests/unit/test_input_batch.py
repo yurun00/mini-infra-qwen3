@@ -13,7 +13,7 @@ from mini_infra.core import (
     SchedulerConfig,
     prepare_schedule,
 )
-from mini_infra.worker import InputBatch, SeqInput
+from mini_infra.worker import BlockTableUpdate, InputBatch, SeqInput
 
 CPU = torch.device("cpu")
 
@@ -62,7 +62,9 @@ def test_input_batch_preserves_static_gpu_addresses_and_skips_redundant_block_ta
             SeqInput(0, list(range(10, 19)), start_pos=0),
             SeqInput(1, [20, 21], start_pos=0),
         ],
-        new_blocks_by_batch_slot=[(0, [2, 5, 8]), (1, [3])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [2, 5, 8]), (1, [3])]
+        ),
     )
     assert_static_ptrs(step_0)
     assert batch.num_block_table_syncs == 1
@@ -96,7 +98,7 @@ def test_input_batch_preserves_static_gpu_addresses_and_skips_redundant_block_ta
     assert batch.num_block_table_gathers == 1
     step_2 = batch.prepare_step(
         [SeqInput(0, [34], start_pos=11), SeqInput(1, [35], start_pos=4)],
-        new_blocks_by_batch_slot=[(1, [9])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(1, [9])]),
     )
     assert_static_ptrs(step_2)
     assert batch.num_block_table_syncs == 2
@@ -113,8 +115,10 @@ def test_input_batch_preserves_static_gpu_addresses_and_skips_redundant_block_ta
             SeqInput(0, [40, 41], start_pos=0),
             SeqInput(1, [36], start_pos=5),
         ],
-        new_blocks_by_batch_slot=[(0, [12])],
-        retired_batch_slots=[0],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [12])],
+            retired_batch_slots=[0],
+        ),
     )
     assert_static_ptrs(step_3)
     assert batch.num_block_table_syncs == 3
@@ -144,7 +148,9 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     # 7 个并发请求入场（slot 0..6）
     batch.prepare_step(
         [SeqInput(slot_idx, [10 + slot_idx], start_pos=0) for slot_idx in range(7)],
-        new_blocks_by_batch_slot=[(slot_idx, [slot_idx + 1]) for slot_idx in range(7)],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(slot_idx, [slot_idx + 1]) for slot_idx in range(7)]
+        ),
     )
     assert batch.num_block_table_syncs == 1
     assert batch.num_block_table_batch_slot_writes == 7
@@ -154,7 +160,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     #    步！
     step_after_head_retire = batch.prepare_step(
         [SeqInput(slot_idx, [20 + slot_idx], start_pos=1) for slot_idx in range(1, 7)],
-        retired_batch_slots=[0],
+        block_table_update=BlockTableUpdate(retired_batch_slots=[0]),
     )
     assert batch.num_block_table_syncs == 1  # 零块表 H2D！
     assert batch.num_block_table_batch_slot_writes == 7  # 零槽位重写！
@@ -179,7 +185,7 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
     #    DECODE
     sub_prefill = batch.prepare_step(
         [SeqInput(7, [80, 81], start_pos=0)],
-        new_blocks_by_batch_slot=[(7, [8])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(7, [8])]),
     )
     assert sub_prefill.raw_attn_metadata.block_tables.tolist() == [[8]]
     assert batch.num_block_table_syncs == 2
@@ -216,7 +222,9 @@ def test_input_batch_head_retire_and_phase_switch_incur_zero_block_table_h2d():
             ],
             SeqInput(6, [56], start_pos=4),
         ],
-        new_blocks_by_batch_slot=[(6, [15]), (1, [14])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(6, [15]), (1, [14])]
+        ),
     )
     assert batch.num_block_table_syncs == 3
     assert batch.num_block_table_batch_slot_writes == 8 + 2
@@ -244,7 +252,9 @@ def test_input_batch_multi_logit_sampling_exceeds_max_num_reqs_and_guards():
             SeqInput(0, [10, 11, 12, 13, 14], start_pos=0, num_sampled_tokens=5),
             SeqInput(1, [20, 21, 22, 23], start_pos=0, num_sampled_tokens=3),
         ],
-        new_blocks_by_batch_slot=[(0, [1, 2]), (1, [3])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [1, 2]), (1, [3])]
+        ),
     )
     # 5 + 3 = 8 > max_num_reqs (2)，按时间正序取各序列尾部连续位置且基址保持静态
     assert verify_step.logits_indices.tolist() == [0, 1, 2, 3, 4, 6, 7, 8]
@@ -268,7 +278,7 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
     )
     chunk_step = batch.prepare_step(
         [SeqInput(1, [7, 8], start_pos=0, num_sampled_tokens=0)],
-        new_blocks_by_batch_slot=[(1, [2])],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(1, [2])]),
     )
     assert chunk_step.input_ids.tolist() == [7, 8]
     assert chunk_step.position_ids.tolist() == [0, 1]
@@ -288,7 +298,9 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
             SeqInput(0, [1, 2, 3], start_pos=0, num_sampled_tokens=3),
             SeqInput(1, [10, 11], start_pos=3, num_sampled_tokens=2),
         ],
-        new_blocks_by_batch_slot=[(0, [3]), (1, [4])],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [3]), (1, [4])]
+        ),
     )
     assert multi_step.logits_indices.tolist() == [0, 1, 2, 3, 4]
     assert multi_step.raw_attn_metadata.context_lens.tolist() == [3, 5]
@@ -306,7 +318,9 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
     with pytest.raises(ValueError, match="max_blocks_per_req"):
         batch.prepare_step(
             [SeqInput(1, [9], start_pos=2)],
-            new_blocks_by_batch_slot=[(1, [5, 6, 7])],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[(1, [5, 6, 7])]
+            ),
         )
 
 
@@ -339,7 +353,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     assert out_0 is not None
     assert out_0.retired_batch_slots == ()
     assert out_0.new_blocks_by_batch_slot == ((0, (1, 2)), (1, (3,)))
-    finished_0 = scheduler.commit_step(out_0, [50, 60], clock_ms=1.0)
+    finished_0 = scheduler.commit_step(out_0, [(50,), (60,)], clock_ms=1.0)
     assert [s.request.request_idx for s in finished_0] == [1]
 
     # 步 1（t=1.0，Req 2 尚未到达）：仅 Req 0 做 Decode（pos=5 位于第 2 块内）->
@@ -348,7 +362,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     assert out_1 is not None
     assert out_1.retired_batch_slots == (1,)
     assert out_1.new_blocks_by_batch_slot == ()
-    scheduler.commit_step(out_1, [51], clock_ms=2.0)
+    scheduler.commit_step(out_1, [(51,)], clock_ms=2.0)
 
     # 步 2（t=10.0，Req 2 到达并复用 slot 1，命中块 1 + FIFO 取冷块 4）：Req 0 仍未跨块，
     # 仅下发 slot 1 的 (1, 4)！
@@ -357,6 +371,104 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     assert out_2 is not None
     assert out_2.retired_batch_slots == ()
     assert out_2.new_blocks_by_batch_slot == ((1, (1, 4)),)
-    finished_2 = scheduler.commit_step(out_2, [52, 70], clock_ms=11.0)
+    finished_2 = scheduler.commit_step(out_2, [(52,), (70,)], clock_ms=11.0)
     assert [s.request.request_idx for s in finished_2] == [0, 2]
-    assert scheduler.flush_retired_slots() == (0, 1)
+    assert scheduler.flush_retired_batch_slots() == (0, 1)
+
+
+def test_input_batch_truncate_blocks_and_apply_updates():
+    """验证 InputBatch 块截断（单独截断、同一步先截断再追加、清零残留列、静态
+    地址守恒）与 apply_block_table_updates 惰性同步。"""
+    batch = InputBatch(
+        max_num_reqs=3,
+        max_num_tokens=32,
+        max_blocks_per_req=5,
+        block_size=4,
+        device=CPU,
+    )
+    expected_bt_ptr = batch.block_tables_gpu.data_ptr()
+
+    # 初始：slot 0 占 3 块 [2, 5, 8]，slot 1 占 2 块 [3, 6]
+    step_0 = batch.prepare_step(
+        [
+            SeqInput(0, list(range(10, 19)), start_pos=0),
+            SeqInput(1, [20, 21, 22, 23, 24], start_pos=0),
+        ],
+        block_table_update=BlockTableUpdate(
+            new_blocks_by_batch_slot=[(0, [2, 5, 8]), (1, [3, 6])]
+        ),
+    )
+    assert step_0.raw_attn_metadata.block_tables.tolist() == [[2, 5, 8], [3, 6, 0]]
+
+    # 1. 单独截断 slot 0 至 1 块：右侧残留 [5, 8] 必须清零为 [0, 0]
+    step_1 = batch.prepare_step(
+        [SeqInput(0, [30], start_pos=3), SeqInput(1, [31], start_pos=5)],
+        block_table_update=BlockTableUpdate(truncated_blocks_by_batch_slot=[(0, 1)]),
+    )
+    assert step_1.raw_attn_metadata.block_tables.data_ptr() == expected_bt_ptr
+    assert step_1.raw_attn_metadata.block_tables.tolist() == [[2, 0], [3, 6]]
+    assert batch.block_tables_gpu[0].tolist() == [2, 0, 0, 0, 0]
+
+    # 2. 同一步内先 truncate 再 append（更短、更长两种形态）：
+    # slot 1 从 [3, 6] 截断为 [3] 再追加 [9, 10] -> [3, 9, 10]（覆盖旧第 1 列 6！）
+    # slot 0 截断至相同长度（no-op）后追加 [11] -> [2, 11]
+    step_2 = batch.prepare_step(
+        [SeqInput(0, [32], start_pos=4), SeqInput(1, [33], start_pos=8)],
+        block_table_update=BlockTableUpdate(
+            truncated_blocks_by_batch_slot=[(0, 1), (1, 1)],
+            new_blocks_by_batch_slot=[(0, [11]), (1, [9, 10])],
+        ),
+    )
+    assert step_2.raw_attn_metadata.block_tables.tolist() == [[2, 11, 0], [3, 9, 10]]
+
+    # 再将 slot 1 从 [3, 9, 10] 截断为 [3] 再追加 [12]（短于原 3 块）：第 2 列 10 须清零
+    step_3 = batch.prepare_step(
+        [SeqInput(0, [34], start_pos=5), SeqInput(1, [35], start_pos=4)],
+        block_table_update=BlockTableUpdate(
+            truncated_blocks_by_batch_slot=[(1, 1)],
+            new_blocks_by_batch_slot=[(1, [12])],
+        ),
+    )
+    assert step_3.raw_attn_metadata.block_tables.tolist() == [[2, 11], [3, 12]]
+    assert batch.block_tables_gpu[1].tolist() == [3, 12, 0, 0, 0]
+
+    # 3. apply_block_table_updates 惰性应用（零 H2D），下次 prepare_step 一并同步
+    syncs_before = batch.num_block_table_syncs
+    batch.apply_block_table_updates(
+        BlockTableUpdate(
+            retired_batch_slots=[0],
+            truncated_blocks_by_batch_slot=[(1, 1)],
+            new_blocks_by_batch_slot=[(2, [7])],
+        )
+    )
+    assert batch.num_block_table_syncs == syncs_before
+    step_4 = batch.prepare_step(
+        [SeqInput(1, [36], start_pos=3), SeqInput(2, [40, 41], start_pos=0)]
+    )
+    assert batch.num_block_table_syncs == syncs_before + 1
+    assert step_4.raw_attn_metadata.block_tables.tolist() == [[3], [7]]
+    assert batch.block_tables_gpu[0].tolist() == [3, 0, 0, 0, 0]
+
+    # 4. 同步前先 append 再 truncate 回原已同步长度：无有效改动，跳过多余同步
+    syncs_before_noop = batch.num_block_table_syncs
+    batch.apply_block_table_updates(
+        BlockTableUpdate(new_blocks_by_batch_slot=[(1, [13, 14])])
+    )
+    batch.apply_block_table_updates(
+        BlockTableUpdate(truncated_blocks_by_batch_slot=[(1, 1)])
+    )
+    step_5 = batch.prepare_step(
+        [SeqInput(1, [37], start_pos=3), SeqInput(2, [42], start_pos=2)]
+    )
+    assert batch.num_block_table_syncs == syncs_before_noop
+    assert step_5.raw_attn_metadata.block_tables.tolist() == [[3], [7]]
+
+    # 5. 越界截断必须报错
+    with pytest.raises(ValueError, match="截断目标块数"):
+        batch.apply_block_table_updates(
+            BlockTableUpdate(truncated_blocks_by_batch_slot=[(1, 2)])
+        )
+    with pytest.raises(ValueError, match="截断目标块数"):
+        batch.apply_block_table_updates(
+            BlockTableUpdate(truncated_blocks_by_batch_slot=[(1, -1)])
+        )

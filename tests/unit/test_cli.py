@@ -54,6 +54,8 @@ def test_cli_subcommand_helps():
         ["verify", "paged-cache-logits", "--help"],
         ["verify", "paged-cache-scheduler", "--help"],
         ["verify", "flash-attention", "--help"],
+        ["verify", "cuda-graph", "--help"],
+        ["verify", "speculative-decoding", "--help"],
         ["bench", "lockstep", "case", "--help"],
         ["bench", "scheduler", "case", "--help"],
         ["bench", "sweep", "--help"],

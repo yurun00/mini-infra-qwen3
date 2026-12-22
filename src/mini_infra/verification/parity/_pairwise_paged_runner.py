@@ -17,6 +17,7 @@ from mini_infra.core import KVCacheManager
 from mini_infra.model import AttentionBackendKind
 from mini_infra.verification.numerics import are_tensors_finite, logits_abs_error
 from mini_infra.worker import (
+    BlockTableUpdate,
     CudaGraphCaptureProfile,
     CudaGraphMode,
     PagedRunner,
@@ -142,16 +143,18 @@ class PairwisePagedRunner:
             new_blocks_by_batch_slot.append((batch_slot_idx, allocated))
             seq_inputs.append(SeqInput(batch_slot_idx, tokens, 0))
 
-        baseline_out = self.baseline_runner.execute_model(
-            seq_inputs,
+        block_table_update = BlockTableUpdate(
             new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             retired_batch_slots=retired_batch_slots,
+        )
+        baseline_out = self.baseline_runner.execute_model(
+            seq_inputs,
+            block_table_update=block_table_update,
             should_capture_logits=True,
         )
         graph_out = self.graph_runner.execute_model(
             seq_inputs,
-            new_blocks_by_batch_slot=new_blocks_by_batch_slot,
-            retired_batch_slots=retired_batch_slots,
+            block_table_update=block_table_update,
             should_capture_logits=True,
         )
         assert baseline_out.captured_logits is not None

@@ -2,7 +2,7 @@
 name: chunked-prefill-vs-ragged-batch
 description: >-
   相同 Paged KV Cache（block_size=16）、FlashAttention 后端、连续批处理与硬预算（token_budget=256）下，
-  奇偶交替对比 P/D 相位互斥的 chunked-prefill 与 vLLM V1 统一混批的 ragged-batch，
+  奇偶交替对比 P/D 相位互斥的 chunked-prefill 与统一混批的 ragged-batch，
   在两类代表性负载下量化 P+D 同一步混批（消除 Decode 停顿与重复权重加载）及零 Padding 贪心 FCFS 填充的端到端收益。
 execution:
   warmup: 1
