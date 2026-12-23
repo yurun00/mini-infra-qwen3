@@ -126,6 +126,18 @@ class CaseKey:
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     num_speculative_tokens: int | None = None
+    draft_model: str | None = None
+    draft_revision: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.draft_model is not None or self.draft_revision is not None
+        ) and self.num_speculative_tokens is None:
+            raise ValueError(
+                "指定 draft_model / draft_revision 时必须同时指定 num_speculative_tokens"
+            )
+        if self.draft_revision is not None and self.draft_model is None:
+            raise ValueError("指定 draft_revision 时必须同时提供 draft_model")
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -146,7 +158,11 @@ class CaseKey:
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
             speculative_config=(
-                SpeculativeConfig(self.num_speculative_tokens)
+                SpeculativeConfig(
+                    self.num_speculative_tokens,
+                    model=self.draft_model,
+                    revision=self.draft_revision,
+                )
                 if self.num_speculative_tokens is not None
                 else None
             ),
@@ -203,6 +219,10 @@ class CaseKey:
             parts.append(f"attn={self.attention_backend}")
         if not self._is_default_cudagraph_mode:
             parts.append(f"cudagraph_mode={self.cudagraph_mode}")
+        if self.draft_model is not None:
+            parts.append(f"draft={self.draft_model.replace('/', '_')}")
+        if self.draft_revision is not None:
+            parts.append(f"draft_rev={self.draft_revision}")
         if self.num_speculative_tokens is not None:
             parts.append(f"spec_k={self.num_speculative_tokens}")
         return "/".join(parts)
@@ -263,6 +283,9 @@ class CaseKey:
             parts.append(f"blk-sz={self.block_size}")
         if self.token_budget is not None:
             parts.append(f"budget={self.token_budget}")
+        if self.draft_model is not None:
+            short_draft = self.draft_model.rstrip("/").rsplit("/", 1)[-1]
+            parts.append(f"draft={short_draft}")
         if self.num_speculative_tokens is not None:
             parts.append(f"spec_k={self.num_speculative_tokens}")
         return " | ".join(parts)
@@ -296,6 +319,10 @@ class CaseKey:
             data["cudagraph_mode"] = CudaGraphMode.from_str(self.cudagraph_mode).value
         if self.num_speculative_tokens is not None:
             data["num_speculative_tokens"] = self.num_speculative_tokens
+        if self.draft_model is not None:
+            data["draft_model"] = self.draft_model
+        if self.draft_revision is not None:
+            data["draft_revision"] = self.draft_revision
         return data
 
     @classmethod
@@ -334,6 +361,14 @@ class CaseKey:
             num_speculative_tokens=(
                 int(data["num_speculative_tokens"])
                 if data.get("num_speculative_tokens") is not None
+                else None
+            ),
+            draft_model=(
+                str(data["draft_model"]) if data.get("draft_model") is not None else None
+            ),
+            draft_revision=(
+                str(data["draft_revision"])
+                if data.get("draft_revision") is not None
                 else None
             ),
         )
@@ -508,6 +543,16 @@ class BenchmarkCase:
             cudagraph_mode=self.cudagraph_mode,
             num_speculative_tokens=(
                 self.speculative_config.num_speculative_tokens
+                if self.speculative_config is not None
+                else None
+            ),
+            draft_model=(
+                self.speculative_config.model
+                if self.speculative_config is not None
+                else None
+            ),
+            draft_revision=(
+                self.speculative_config.revision
                 if self.speculative_config is not None
                 else None
             ),

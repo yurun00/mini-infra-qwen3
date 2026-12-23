@@ -1,6 +1,7 @@
 """队列调度器（Scheduler）基准测试终端展示与表格格式化（format.py）。"""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from mini_infra.bench.scheduler.results import SchedulerCaseResult
 
@@ -14,51 +15,121 @@ def _abbreviate_suite_name(name: str) -> str:
     return "-".join(p if p.isdigit() else p[:3] for p in parts)
 
 
-def _format_case_row(
-    res: SchedulerCaseResult,
-    suite_name: str,
-    *,
-    should_include_speculative: bool = False,
-) -> list[str]:
-    """渲染单个 Scheduler 用例的一行表格字段。"""
-    slot_util = res.packing.slot_utilization.mean if res.packing is not None else 0.0
-    block_size_str = str(res.key.block_size) if res.key.block_size is not None else ""
-    token_budget_str = (
-        str(res.key.token_budget) if res.key.token_budget is not None else ""
-    )
-    row = [
-        _abbreviate_suite_name(suite_name),
-        res.key.abbreviated_workload_id,
-        res.key.abbreviated_engine_config,
-        str(res.key.max_running_requests),
-        block_size_str,
-        token_budget_str,
-        f"{res.schedule_metrics.makespan_ms.mean:.3f}",
-        f"{res.metrics.throughput_req_s.mean:.3f}",
-        f"{res.metrics.throughput_tok_s.mean:.3f}",
-        f"{slot_util * 100:.2f}%",
-        f"{res.schedule_metrics.ttft_ms_p95.mean:.3f}",
-        f"{res.schedule_metrics.itl_ms_p95.mean:.3f}",
-        f"{res.schedule_metrics.itl_ms_max.mean:.3f}",
-        f"{res.schedule_metrics.max_consecutive_prefill_steps.median:.0f}",
-        f"{res.schedule_metrics.cache_management_fraction.mean * 100:.2f}%",
-        f"{res.memory.kv_cache.peak_kv_cache_pool_mb:.2f}",
-        str(res.memory.kv_cache.accessed_kv_cache_tokens),
-    ]
-    if should_include_speculative:
-        sm = res.speculative_metrics
-        row.extend(
-            [
-                str(res.key.num_speculative_tokens)
-                if res.key.num_speculative_tokens is not None
-                else "-",
-                f"{res.schedule_metrics.decode_tpot_ms_p50.mean:.3f}",
-                f"{sm.acceptance_rate.mean * 100:.1f}%" if sm is not None else "-",
-                f"{sm.mean_acceptance_length.mean:.2f}" if sm is not None else "-",
-                f"{sm.draft_model_ms.mean:.3f}" if sm is not None else "-",
-            ]
-        )
-    return row
+@dataclass(frozen=True)
+class _ColumnSpec:
+    """终端表格单列声明（表头、渲染函数与对齐方式统一收口）。"""
+
+    header: str
+    render: Callable[[SchedulerCaseResult, str], str]
+    is_left_aligned: bool = False
+
+
+def _short_draft_model(res: SchedulerCaseResult) -> str:
+    if res.key.draft_model is None:
+        return "-"
+    return res.key.draft_model.rstrip("/").rsplit("/", 1)[-1]
+
+
+_BASE_COLUMNS: tuple[_ColumnSpec, ...] = (
+    _ColumnSpec("suite", lambda _r, s: _abbreviate_suite_name(s), is_left_aligned=True),
+    _ColumnSpec(
+        "workload_id", lambda r, _s: r.key.abbreviated_workload_id, is_left_aligned=True
+    ),
+    _ColumnSpec(
+        "engine_config",
+        lambda r, _s: r.key.abbreviated_engine_config,
+        is_left_aligned=True,
+    ),
+    _ColumnSpec("max_running_requests", lambda r, _s: str(r.key.max_running_requests)),
+    _ColumnSpec(
+        "block_size",
+        lambda r, _s: str(r.key.block_size) if r.key.block_size is not None else "",
+    ),
+    _ColumnSpec(
+        "token_budget",
+        lambda r, _s: str(r.key.token_budget) if r.key.token_budget is not None else "",
+    ),
+    _ColumnSpec(
+        "makespan_ms_mean", lambda r, _s: f"{r.schedule_metrics.makespan_ms.mean:.3f}"
+    ),
+    _ColumnSpec(
+        "throughput_req_s_mean", lambda r, _s: f"{r.metrics.throughput_req_s.mean:.3f}"
+    ),
+    _ColumnSpec(
+        "throughput_tok_s_mean", lambda r, _s: f"{r.metrics.throughput_tok_s.mean:.3f}"
+    ),
+    _ColumnSpec(
+        "slot_utilization_mean",
+        lambda r, _s: (
+            f"{(r.packing.slot_utilization.mean if r.packing is not None else 0.0) * 100:.2f}%"
+        ),
+    ),
+    _ColumnSpec(
+        "ttft_ms_p95_mean", lambda r, _s: f"{r.schedule_metrics.ttft_ms_p95.mean:.3f}"
+    ),
+    _ColumnSpec(
+        "itl_ms_p95_mean", lambda r, _s: f"{r.schedule_metrics.itl_ms_p95.mean:.3f}"
+    ),
+    _ColumnSpec(
+        "itl_ms_max_mean", lambda r, _s: f"{r.schedule_metrics.itl_ms_max.mean:.3f}"
+    ),
+    _ColumnSpec(
+        "max_consecutive_prefill_steps",
+        lambda r, _s: f"{r.schedule_metrics.max_consecutive_prefill_steps.median:.0f}",
+    ),
+    _ColumnSpec(
+        "cache_management_fraction_mean",
+        lambda r, _s: f"{r.schedule_metrics.cache_management_fraction.mean * 100:.2f}%",
+    ),
+    _ColumnSpec(
+        "peak_kv_cache_pool_mb",
+        lambda r, _s: f"{r.memory.kv_cache.peak_kv_cache_pool_mb:.2f}",
+    ),
+    _ColumnSpec(
+        "accessed_kv_cache_tokens",
+        lambda r, _s: str(r.memory.kv_cache.accessed_kv_cache_tokens),
+    ),
+)
+
+_SPECULATIVE_COLUMNS: tuple[_ColumnSpec, ...] = (
+    _ColumnSpec("draft_model", lambda r, _s: _short_draft_model(r)),
+    _ColumnSpec(
+        "spec_k",
+        lambda r, _s: (
+            str(r.key.num_speculative_tokens)
+            if r.key.num_speculative_tokens is not None
+            else "-"
+        ),
+    ),
+    _ColumnSpec(
+        "decode_tpot_ms_p50_mean",
+        lambda r, _s: f"{r.schedule_metrics.decode_tpot_ms_p50.mean:.3f}",
+    ),
+    _ColumnSpec(
+        "acceptance_rate",
+        lambda r, _s: (
+            f"{r.speculative_metrics.acceptance_rate.mean * 100:.1f}%"
+            if r.speculative_metrics is not None
+            else "-"
+        ),
+    ),
+    _ColumnSpec(
+        "mean_acc_len",
+        lambda r, _s: (
+            f"{r.speculative_metrics.mean_acceptance_length.mean:.2f}"
+            if r.speculative_metrics is not None
+            else "-"
+        ),
+    ),
+    _ColumnSpec(
+        "draft_model_ms_mean",
+        lambda r, _s: (
+            f"{r.speculative_metrics.draft_model_ms.mean:.3f}"
+            if r.speculative_metrics is not None
+            else "-"
+        ),
+    ),
+)
 
 
 def format_table(
@@ -66,47 +137,23 @@ def format_table(
 ) -> str:
     """将 Scheduler 用例结果列表格式化为列对齐的终端展示表格。"""
     has_speculative = any(res.speculative_metrics is not None for res in case_results)
-    header = [
-        "suite",
-        "workload_id",
-        "engine_config",
-        "max_running_requests",
-        "block_size",
-        "token_budget",
-        "makespan_ms_mean",
-        "throughput_req_s_mean",
-        "throughput_tok_s_mean",
-        "slot_utilization_mean",
-        "ttft_ms_p95_mean",
-        "itl_ms_p95_mean",
-        "itl_ms_max_mean",
-        "max_consecutive_prefill_steps",
-        "cache_management_fraction_mean",
-        "peak_kv_cache_pool_mb",
-        "accessed_kv_cache_tokens",
-    ]
-    if has_speculative:
-        header.extend(
-            [
-                "spec_k",
-                "decode_tpot_ms_p50_mean",
-                "acceptance_rate",
-                "mean_acc_len",
-                "draft_model_ms_mean",
-            ]
-        )
-    rows = [
-        _format_case_row(res, suite_name, should_include_speculative=has_speculative)
-        for res in case_results
-    ]
+    columns = (
+        (*_BASE_COLUMNS, *_SPECULATIVE_COLUMNS) if has_speculative else _BASE_COLUMNS
+    )
+    header = [col.header for col in columns]
+    rows = [[col.render(res, suite_name) for col in columns] for res in case_results]
     all_rows = [header, *rows]
-    col_widths = [max(len(row[i]) for row in all_rows) for i in range(len(header))]
+    col_widths = [max(len(row[i]) for row in all_rows) for i in range(len(columns))]
 
-    def align(cell: str, i: int) -> str:
-        return cell.ljust(col_widths[i]) if i < 3 else cell.rjust(col_widths[i])
+    def align(cell: str, col_idx: int) -> str:
+        return (
+            cell.ljust(col_widths[col_idx])
+            if columns[col_idx].is_left_aligned
+            else cell.rjust(col_widths[col_idx])
+        )
 
     header_line = " | ".join(align(h, i) for i, h in enumerate(header))
-    sep_line = "-+-".join("-" * col_widths[i] for i in range(len(header)))
+    sep_line = "-+-".join("-" * w for w in col_widths)
     data_lines = [" | ".join(align(val, i) for i, val in enumerate(r)) for r in rows]
     return "\n".join([header_line, sep_line, *data_lines])
 

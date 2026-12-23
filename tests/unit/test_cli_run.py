@@ -550,8 +550,34 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
     assert args.dtype == "float16"
     assert args.stop_on_eos is False
     cfg = build_engine_config(args)
-    assert cfg.speculative_config == SpeculativeConfig(4)
+    assert cfg.speculative_config == SpeculativeConfig(
+        4, model="Qwen/Qwen3-0.6B", revision="rev-draft"
+    )
     assert cfg.scheduler_config.batching_policy == RaggedBatchConfig(16)
+
+    # --compare-feature draft-model A B 支持跨草稿模型对比
+    draft_cmp_args = parse_run_args(
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--batching-method",
+        "continuous-batching",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "16",
+        "--num-speculative-tokens",
+        "4",
+        "--compare-feature",
+        "draft-model",
+        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen3-1.7B",
+    )
+    (draft_cfg1, draft_cfg2), draft_label = resolve_compare_feature(draft_cmp_args)
+    assert draft_label == "draft-model: Qwen/Qwen3-0.6B vs Qwen/Qwen3-1.7B"
+    assert draft_cfg1.speculative_config == SpeculativeConfig(4, model="Qwen/Qwen3-0.6B")
+    assert draft_cfg2.speculative_config == SpeculativeConfig(4, model="Qwen/Qwen3-1.7B")
 
     # --compare-feature num-speculative-tokens none 4 自动生效
     cmp_args = parse_run_args(

@@ -146,6 +146,52 @@ def test_case_key_and_benchmark_case_for_speculative():
     assert case.key == spec_key
     assert case.engine_config == spec_key.engine_config
 
+    # 携带 draft_model / draft_revision 描述符时 CaseKey 与 CaseKeyRecord 完整往返
+    from mini_infra.bench.result import CaseKeyRecord
+
+    draft_key = CaseKey(
+        workload_id="demo_workload",
+        caching_method="paged-kv-cache",
+        batching_method=BatchingMethod.CONTINUOUS,
+        max_running_requests=1,
+        block_size=16,
+        batching_policy="ragged-batch",
+        token_budget=256,
+        attention_backend="flash",
+        num_speculative_tokens=4,
+        draft_model="Qwen/Qwen3-0.6B",
+        draft_revision="rev-draft",
+    )
+    assert "/draft=Qwen_Qwen3-0.6B/draft_rev=rev-draft/spec_k=4" in draft_key.canonical_id
+    assert "draft=Qwen3-0.6B" in draft_key.abbreviated_display_name
+    assert draft_key.engine_config.speculative_config == SpeculativeConfig(
+        4, model="Qwen/Qwen3-0.6B", revision="rev-draft"
+    )
+    assert CaseKey.from_dict(draft_key.to_dict()) == draft_key
+    rec = CaseKeyRecord.model_validate(draft_key.to_dict())
+    assert rec.draft_model == "Qwen/Qwen3-0.6B"
+    assert rec.draft_revision == "rev-draft"
+
+    draft_case = BenchmarkCase(
+        profile=WorkloadProfile("demo_workload", 1, (8,), (6,), (0.0,)),
+        batching_method=BatchingMethod.CONTINUOUS,
+        kv_cache_config=PagedCacheConfig(block_size=16),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=1,
+            batching_policy=RaggedBatchConfig(256),
+        ),
+        attention_backend="flash",
+        speculative_config=SpeculativeConfig(
+            4, model="Qwen/Qwen3-0.6B", revision="rev-draft"
+        ),
+    )
+    assert draft_case.key == draft_key
+
+    with pytest.raises(ValueError, match="必须同时指定 num_speculative_tokens"):
+        CaseKey(workload_id="w", draft_model="Qwen/Qwen3-0.6B")
+    with pytest.raises(ValueError, match="必须同时提供 draft_model"):
+        CaseKey(workload_id="w", num_speculative_tokens=4, draft_revision="rev")
+
 
 def test_speculative_metrics_end_to_end_results_schema_and_report(diverse_model):
     draft_model = _build_small_draft_model(diverse_model.config.vocab_size)
@@ -238,14 +284,30 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(diverse_model)
     assert "acc" in spec_res.format_summary()
     assert all("decode_tpot_ms_p50" in s for s in spec_res.repeat_samples)
 
-    # 非 speculative 表格不追加新列；含 speculative 时自动追加 5 列
+    # 非 speculative 表格不追加新列；含 speculative 时统一追加 6 列（含 draft_model）
     base_table = format_table([base_res], suite_name="demo")
     assert "spec_k" not in base_table
     mixed_table = format_table([base_res, spec_res], suite_name="demo")
-    assert "spec_k" in mixed_table
-    assert "decode_tpot_ms_p50_mean" in mixed_table
-    assert "acceptance_rate" in mixed_table
-    assert "draft_model_ms_mean" in mixed_table
+    mixed_headers = [c.strip() for c in mixed_table.splitlines()[0].split("|")]
+    assert "draft_model" in mixed_headers
+    assert "spec_k" in mixed_headers
+    assert "decode_tpot_ms_p50_mean" in mixed_headers
+    assert "acceptance_rate" in mixed_headers
+    assert "draft_model_ms_mean" in mixed_headers
+
+    # 含 draft_model 描述符时展示短名
+    spec_with_model_case = BenchmarkCase(
+        profile=workload,
+        batching_method=BatchingMethod.CONTINUOUS,
+        kv_cache_config=PagedCacheConfig(block_size=4),
+        scheduler_config=base_cfg.scheduler_config,
+        speculative_config=SpeculativeConfig(2, model="Qwen/Qwen3-0.6B"),
+    )
+    spec_with_model_res = SchedulerCaseResult.from_runs(
+        spec_with_model_case.key, spec_runs, workload=workload
+    )
+    model_table = format_table([base_res, spec_with_model_res], suite_name="demo")
+    assert "Qwen3-0.6B" in model_table
 
     # 混合 None / 非 None speculative_metrics 报错
     with pytest.raises(ValueError, match="必须全部存在或全部为 None"):

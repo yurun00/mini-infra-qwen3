@@ -118,6 +118,14 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "非空时仅支持 paged-kv-cache + continuous-batching + ragged-batch，"
         "并需配合 --draft-model（默认: %(default)s，关闭）",
     },
+    "--draft-model": {
+        "default": None,
+        "help": "Speculative Decoding 草稿模型 ID 或本地目录（需配合 --num-speculative-tokens）",
+    },
+    "--draft-revision": {
+        "default": None,
+        "help": "草稿模型版本（默认按 MODEL_REVISIONS 自动解析）",
+    },
 }
 
 
@@ -128,16 +136,6 @@ def add_run_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--revision",
         default=None,
         help="模型版本（默认按 MODEL_REVISIONS 自动解析）",
-    )
-    parser.add_argument(
-        "--draft-model",
-        default=None,
-        help="Speculative Decoding 草稿模型 ID 或本地目录（需配合 --num-speculative-tokens）",
-    )
-    parser.add_argument(
-        "--draft-revision",
-        default=None,
-        help="草稿模型版本（默认按 MODEL_REVISIONS 自动解析）",
     )
     parser.add_argument(
         "--dtype",
@@ -213,7 +211,11 @@ def register_parser(
 def build_engine_config(args: argparse.Namespace) -> EngineConfig:
     """由扁平的 CLI 参数合成嵌套的 EngineConfig（CLI 参数到配置结构的唯一映射点）。"""
     speculative_config = (
-        SpeculativeConfig(args.num_speculative_tokens)
+        SpeculativeConfig(
+            args.num_speculative_tokens,
+            model=args.draft_model,
+            revision=args.draft_revision,
+        )
         if args.num_speculative_tokens is not None
         else None
     )
@@ -568,12 +570,16 @@ def _handle_run(args: argparse.Namespace) -> int:
         configs = (build_engine_config(args),)
     for cfg in configs:
         validate_engine_config(cfg)
-    has_speculative = any(cfg.speculative_config is not None for cfg in configs)
-    if has_speculative and args.draft_model is None:
+    speculative_configs = [
+        cfg.speculative_config for cfg in configs if cfg.speculative_config is not None
+    ]
+    if any(spec.model is None for spec in speculative_configs):
         raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
-    if not has_speculative and args.draft_model is not None:
+    if not speculative_configs and (
+        args.draft_model is not None or args.draft_revision is not None
+    ):
         raise ValueError(
-            "指定 --draft-model 时必须启用 --num-speculative-tokens"
+            "指定 --draft-model / --draft-revision 时必须启用 --num-speculative-tokens"
             "（或通过 --compare-feature num-speculative-tokens 对比）"
         )
     if not torch.cuda.is_available():
@@ -593,15 +599,26 @@ def _handle_run(args: argparse.Namespace) -> int:
 
     budgets = resolve_budgets(args.max_new_tokens, len(sequences))
     model = load_model(model_directory, device, dtype=model_dtype)
-    draft_model: torch.nn.Module | None = None
-    if has_speculative:
-        assert args.draft_model is not None
-        draft_directory = resolve_model_directory(args.draft_model, args.draft_revision)
-        draft_model = (
-            model
-            if draft_directory == model_directory
-            else load_model(draft_directory, device, dtype=model_dtype)
-        )
+    draft_models_by_key: dict[tuple[str, str | None], torch.nn.Module] = {}
+    loaded_by_dir: dict[str, torch.nn.Module] = {model_directory: model}
+    for spec in speculative_configs:
+        assert spec.model is not None
+        draft_key = (spec.model, spec.revision)
+        if draft_key in draft_models_by_key:
+            continue
+        draft_directory = resolve_model_directory(spec.model, spec.revision)
+        if draft_directory not in loaded_by_dir:
+            loaded_by_dir[draft_directory] = load_model(
+                draft_directory, device, dtype=model_dtype
+            )
+        draft_models_by_key[draft_key] = loaded_by_dir[draft_directory]
+
+    def _draft_model_for(cfg: EngineConfig) -> torch.nn.Module | None:
+        spec = cfg.speculative_config
+        if spec is None:
+            return None
+        assert spec.model is not None
+        return draft_models_by_key[(spec.model, spec.revision)]
 
     via_scheduler = uses_scheduler(configs)
     if args.max_running_requests is not None and not via_scheduler:
@@ -613,7 +630,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         warmup_opts = GenerationOptions(
             eos_token_id=tokenizer.eos_token_id,
             stop_on_eos=args.stop_on_eos,
-            draft_model=draft_model if cfg.speculative_config is not None else None,
+            draft_model=_draft_model_for(cfg),
         )
         for _ in range(args.warmup):
             run_config(
@@ -643,7 +660,7 @@ def _handle_run(args: argparse.Namespace) -> int:
         tb_dir = None
         if args.profile and args.tensorboard_dir is not None:
             tb_dir = (
-                args.tensorboard_dir / str(cfg)
+                args.tensorboard_dir / str(cfg).replace("/", "_")
                 if args.compare_feature
                 else args.tensorboard_dir
             )
@@ -661,7 +678,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             eos_token_id=tokenizer.eos_token_id,
             stop_on_eos=args.stop_on_eos,
             profiler_config=profiler_config,
-            draft_model=draft_model if cfg.speculative_config is not None else None,
+            draft_model=_draft_model_for(cfg),
         )
         results[cfg] = run_config(
             cfg, model, input_ids, sequences, budgets, run_opts, via_scheduler

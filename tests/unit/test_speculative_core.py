@@ -63,7 +63,18 @@ def test_speculative_config_validation_and_str() -> None:
     cfg = SpeculativeConfig(num_speculative_tokens=4)
     assert cfg.num_speculative_tokens == 4
     assert cfg.method == "draft-model"
+    assert cfg.model is None
+    assert cfg.revision is None
     assert str(cfg) == "speculative(draft-model,k=4)"
+
+    cfg_with_model = SpeculativeConfig(
+        num_speculative_tokens=4,
+        model="Qwen/Qwen3-0.6B",
+        revision="rev-draft",
+    )
+    assert cfg_with_model.model == "Qwen/Qwen3-0.6B"
+    assert cfg_with_model.revision == "rev-draft"
+    assert str(cfg_with_model) == "speculative(draft-model,model=Qwen/Qwen3-0.6B,k=4)"
 
     with pytest.raises(ValueError, match="num_speculative_tokens"):
         SpeculativeConfig(num_speculative_tokens=0)
@@ -71,6 +82,12 @@ def test_speculative_config_validation_and_str() -> None:
         SpeculativeConfig(num_speculative_tokens=-2)
     with pytest.raises(ValueError, match="speculative method"):
         SpeculativeConfig(num_speculative_tokens=2, method="ngram")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="speculative model"):
+        SpeculativeConfig(num_speculative_tokens=2, model="   ")
+    with pytest.raises(ValueError, match="speculative revision"):
+        SpeculativeConfig(num_speculative_tokens=2, model="Qwen/Qwen3-0.6B", revision="")
+    with pytest.raises(ValueError, match="必须同时提供 model"):
+        SpeculativeConfig(num_speculative_tokens=2, revision="rev-only")
 
 
 def test_request_state_append_tokens_eos_budget_and_preemption() -> None:

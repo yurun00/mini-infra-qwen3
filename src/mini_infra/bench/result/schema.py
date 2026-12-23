@@ -319,6 +319,8 @@ class CaseKeyRecord(_RecordModel):
     attention_backend: str | None = None  # 缺省即默认 eager
     cudagraph_mode: str | None = None  # 缺省即默认 none
     num_speculative_tokens: int | None = None  # 缺省即关闭 speculative decoding
+    draft_model: str | None = None
+    draft_revision: str | None = None
     canonical_id: str | None = None
 
 
