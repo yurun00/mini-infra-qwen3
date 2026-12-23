@@ -1,0 +1,409 @@
+"""Speculative Decoding 单步开销微基准
+（拆分 Target q=1、Draft q=1 与 Target 块验证 q=k+1）。
+
+直接复用 PagedRunner + physical block pool 在固定 Prompt KV 上下文位置原地测量各原子步：
+- Prompt 仅在初始化阶段 Prefill 一次，并一次性为 batch slot 0 预分配覆盖
+  `prompt_len + max(draft_lengths) + 1` 的全部 physical block；
+- 后续每次 repeat 均从 `start_pos = prompt_len` 覆写 `[prompt_len .. prompt_len + q - 1]`
+  的 KV slot，跨 repeat 零 KV 位置漂移、计时区内零回滚开销；
+- 原生支持 `eager` / `flash` attention backend 与全部 `CudaGraphMode`（Full/Piecewise），
+  并在 CPU 与 CUDA 上均可执行验证。
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from mini_infra.bench.stats import DistributionStats
+from mini_infra.core import (
+    PagedCacheConfig,
+    RaggedBatchConfig,
+    SchedulerConfig,
+    make_requests,
+)
+from mini_infra.device import synchronize
+from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.model import AttentionBackendKind, parse_attention_backend_kind
+from mini_infra.worker import (
+    BlockTableUpdate,
+    CudaGraphMode,
+    PagedRunner,
+    SeqInput,
+)
+
+
+@dataclass(frozen=True)
+class StepLatencyStats:
+    """单个前向步的端到端墙钟、模型设备与输入准备延迟统计分布（ms）。"""
+
+    wall_ms: DistributionStats
+    model_ms: DistributionStats
+    prepare_ms: DistributionStats
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wall_ms": self.wall_ms.to_dict(),
+            "model_ms": self.model_ms.to_dict(),
+            "prepare_ms": self.prepare_ms.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class VerifyStepCost:
+    """单个 draft_length（γ）对应的 Target 块验证（q = γ + 1）延迟与理论盈亏平衡分析。
+
+    estimated_draft_proposal_ms 按本地 vLLM V1 架构 DraftModelProposer 的每轮 γ 步前向估算
+    （1 步追平 + γ - 1 步纯 1-Token 续步）；break_even_acceptance_rate 超过 1.0 表示即使
+    100% 接受，该 γ 的纯模型开销也高于 target-only。
+    """
+
+    draft_length: int
+    target_query_tokens: int
+    target_block_ms: StepLatencyStats
+    target_block_to_single_ratio: float
+    estimated_draft_proposal_ms: float
+    estimated_round_ms_without_control: float
+    break_even_tokens_per_round: float
+    break_even_accepted_tokens: float
+    break_even_acceptance_rate: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "draft_length": self.draft_length,
+            "target_query_tokens": self.target_query_tokens,
+            "target_block_ms": self.target_block_ms.to_dict(),
+            "target_block_to_single_ratio": self.target_block_to_single_ratio,
+            "estimated_draft_proposal_ms": self.estimated_draft_proposal_ms,
+            "estimated_round_ms_without_control": (
+                self.estimated_round_ms_without_control
+            ),
+            "break_even_tokens_per_round": self.break_even_tokens_per_round,
+            "break_even_accepted_tokens": self.break_even_accepted_tokens,
+            "break_even_acceptance_rate": self.break_even_acceptance_rate,
+        }
+
+
+@dataclass(frozen=True)
+class SpeculativeStepCostResult:
+    """Speculative Decoding 单步开销微基准完整结果。"""
+
+    prompt_tokens: int
+    draft_lengths: tuple[int, ...]
+    block_size: int
+    attention_backend: AttentionBackendKind
+    cudagraph_mode: CudaGraphMode
+    warmup: int
+    repeats: int
+    target_single_token: StepLatencyStats
+    draft_single_token: StepLatencyStats
+    draft_to_target_ratio: float
+    verification: tuple[VerifyStepCost, ...]
+    prompt_text: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "config": {
+                "prompt_tokens": self.prompt_tokens,
+                "draft_lengths": list(self.draft_lengths),
+                "block_size": self.block_size,
+                "attention_backend": self.attention_backend,
+                "cudagraph_mode": self.cudagraph_mode.value,
+                "warmup": self.warmup,
+                "repeats": self.repeats,
+                "draft_proposal_steps_per_round": (
+                    "gamma (vLLM V1 catch-up + gamma-1 decode)"
+                ),
+            },
+            "target_single_token": self.target_single_token.to_dict(),
+            "draft_single_token": self.draft_single_token.to_dict(),
+            "draft_to_target_ratio": self.draft_to_target_ratio,
+            "verification": [entry.to_dict() for entry in self.verification],
+        }
+        if self.prompt_text is not None:
+            data["config"]["prompt"] = self.prompt_text
+        return data
+
+
+def _measure_runner_step(
+    runner: PagedRunner,
+    seq_input: SeqInput,
+    device: torch.device,
+    *,
+    warmup: int,
+    repeats: int,
+) -> StepLatencyStats:
+    """在恒定 KV 上下文位置预热并重复测量单步 PagedRunner.execute_model 延迟。"""
+    for _ in range(warmup):
+        runner.execute_model([seq_input])
+
+    wall_samples: list[float] = []
+    model_samples: list[float] = []
+    prepare_samples: list[float] = []
+    for _ in range(repeats):
+        synchronize(device)
+        start = time.perf_counter()
+        step_out = runner.execute_model([seq_input])
+        synchronize(device)
+        wall_samples.append((time.perf_counter() - start) * 1000.0)
+        model_samples.append(step_out.model_ms)
+        prepare_samples.append(step_out.prepare_ms)
+
+    return StepLatencyStats(
+        wall_ms=DistributionStats.from_samples(wall_samples),
+        model_ms=DistributionStats.from_samples(model_samples),
+        prepare_ms=DistributionStats.from_samples(prepare_samples),
+    )
+
+
+def _setup_prefilled_runner(
+    model: torch.nn.Module,
+    prompt_ids: tuple[int, ...],
+    *,
+    num_req_blocks: int,
+    max_num_tokens: int,
+    block_size: int,
+    attention_backend: AttentionBackendKind,
+    cudagraph_mode: CudaGraphMode,
+) -> PagedRunner:
+    """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt。"""
+    runner = PagedRunner(
+        model,
+        block_size=block_size,
+        attention_backend=attention_backend,
+        cudagraph_mode=cudagraph_mode,
+    )
+    runner.initialize_input_batch(
+        max_blocks_per_req=num_req_blocks,
+        max_num_reqs=1,
+        max_num_tokens=max_num_tokens,
+    )
+    # block 0 固定为 null block，blocks 1..num_req_blocks 供 batch slot 0 独占
+    runner.initialize_kv_cache(num_blocks=num_req_blocks + 1)
+    if cudagraph_mode is not CudaGraphMode.NONE:
+        runner.capture_model()
+    block_ids = tuple(range(1, num_req_blocks + 1))
+    runner.execute_model(
+        [
+            SeqInput(
+                batch_slot_idx=0,
+                token_ids=prompt_ids,
+                start_pos=0,
+                num_sampled_tokens=1,
+            )
+        ],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=((0, block_ids),)),
+    )
+    return runner
+
+
+@torch.inference_mode()
+def run_speculative_step_cost_benchmark(
+    target_model: torch.nn.Module,
+    draft_model: torch.nn.Module,
+    prompt_ids: Sequence[int],
+    *,
+    draft_lengths: Sequence[int] = (1, 2, 4, 8),
+    warmup: int = 3,
+    repeats: int = 10,
+    block_size: int = 16,
+    attention_backend: AttentionBackendKind = "eager",
+    cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+    prompt_text: str | None = None,
+) -> SpeculativeStepCostResult:
+    """运行 Speculative Decoding 单步开销微基准，拆分 Target/Draft 单步与块验证成本。"""
+    prompt_tuple = tuple(int(tok) for tok in prompt_ids)
+    if not prompt_tuple:
+        raise ValueError("prompt_ids 不能为空")
+    draft_len_tuple = tuple(int(k) for k in draft_lengths)
+    if not draft_len_tuple or any(k < 1 for k in draft_len_tuple):
+        raise ValueError("draft_lengths 必须非空且每项 >= 1")
+    if warmup < 0:
+        raise ValueError(f"warmup 不能小于 0，实际为 {warmup}")
+    if repeats < 1:
+        raise ValueError(f"repeats 必须 >= 1，实际为 {repeats}")
+    if block_size < 1:
+        raise ValueError(f"block_size 必须 >= 1，实际为 {block_size}")
+
+    target_vocab = target_model.config.vocab_size  # type: ignore[attr-defined]
+    draft_vocab = draft_model.config.vocab_size  # type: ignore[attr-defined]
+    if target_vocab != draft_vocab:
+        raise ValueError(
+            f"Target 与 Draft 词表大小不一致：{target_vocab} != {draft_vocab}"
+        )
+
+    resolved_backend = parse_attention_backend_kind(attention_backend)
+    resolved_cg_mode = CudaGraphMode.from_str(cudagraph_mode)
+    target_device = next(target_model.parameters()).device
+    draft_device = next(draft_model.parameters()).device
+
+    prompt_len = len(prompt_tuple)
+    max_query = max(draft_len_tuple) + 1
+
+    # 先用真实 Target 贪心生成 max_query 个参考 Token，确保块验证输入与真实续写分布一致
+    ref_config = EngineConfig(
+        PagedCacheConfig(block_size=block_size),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=1,
+            batching_policy=RaggedBatchConfig(max(prompt_len, max_query)),
+        ),
+        attention_backend=resolved_backend,
+        cudagraph_mode=CudaGraphMode.NONE,
+    )
+    ref_result = run_scheduler(
+        ref_config,
+        target_model,
+        make_requests([prompt_tuple], [max_query]),
+        eos_token_id=-1,
+        stop_on_eos=False,
+    )
+    reference_tokens = ref_result.sequences[0].token_ids
+    assert len(reference_tokens) == max_query
+
+    total_tokens = prompt_len + max_query
+    num_req_blocks = (total_tokens + block_size - 1) // block_size
+    max_num_tokens = max(prompt_len, max_query)
+
+    target_runner = _setup_prefilled_runner(
+        target_model,
+        prompt_tuple,
+        num_req_blocks=num_req_blocks,
+        max_num_tokens=max_num_tokens,
+        block_size=block_size,
+        attention_backend=resolved_backend,
+        cudagraph_mode=resolved_cg_mode,
+    )
+    draft_runner = _setup_prefilled_runner(
+        draft_model,
+        prompt_tuple,
+        num_req_blocks=num_req_blocks,
+        max_num_tokens=max(prompt_len, 1),
+        block_size=block_size,
+        attention_backend=resolved_backend,
+        cudagraph_mode=resolved_cg_mode,
+    )
+
+    single_seq = SeqInput(
+        batch_slot_idx=0,
+        token_ids=(reference_tokens[0],),
+        start_pos=prompt_len,
+        num_sampled_tokens=1,
+    )
+    target_single = _measure_runner_step(
+        target_runner, single_seq, target_device, warmup=warmup, repeats=repeats
+    )
+    draft_single = _measure_runner_step(
+        draft_runner, single_seq, draft_device, warmup=warmup, repeats=repeats
+    )
+
+    t_target_mean = target_single.wall_ms.mean
+    t_draft_mean = draft_single.wall_ms.mean
+    draft_to_target_ratio = t_draft_mean / t_target_mean if t_target_mean > 0 else 0.0
+
+    verification_entries: list[VerifyStepCost] = []
+    for draft_length in draft_len_tuple:
+        query_len = draft_length + 1
+        verify_seq = SeqInput(
+            batch_slot_idx=0,
+            token_ids=tuple(reference_tokens[:query_len]),
+            start_pos=prompt_len,
+            num_sampled_tokens=query_len,
+        )
+        target_block = _measure_runner_step(
+            target_runner, verify_seq, target_device, warmup=warmup, repeats=repeats
+        )
+        t_verify_mean = target_block.wall_ms.mean
+        block_ratio = t_verify_mean / t_target_mean if t_target_mean > 0 else 0.0
+        est_draft_ms = draft_length * t_draft_mean
+        est_round_ms = est_draft_ms + t_verify_mean
+        break_even_tokens = est_round_ms / t_target_mean if t_target_mean > 0 else 0.0
+        break_even_accepted = max(0.0, break_even_tokens - 1.0)
+        break_even_rate = break_even_accepted / draft_length
+        verification_entries.append(
+            VerifyStepCost(
+                draft_length=draft_length,
+                target_query_tokens=query_len,
+                target_block_ms=target_block,
+                target_block_to_single_ratio=block_ratio,
+                estimated_draft_proposal_ms=est_draft_ms,
+                estimated_round_ms_without_control=est_round_ms,
+                break_even_tokens_per_round=break_even_tokens,
+                break_even_accepted_tokens=break_even_accepted,
+                break_even_acceptance_rate=break_even_rate,
+            )
+        )
+
+    return SpeculativeStepCostResult(
+        prompt_tokens=prompt_len,
+        draft_lengths=draft_len_tuple,
+        block_size=block_size,
+        attention_backend=resolved_backend,
+        cudagraph_mode=resolved_cg_mode,
+        warmup=warmup,
+        repeats=repeats,
+        target_single_token=target_single,
+        draft_single_token=draft_single,
+        draft_to_target_ratio=draft_to_target_ratio,
+        verification=tuple(verification_entries),
+        prompt_text=prompt_text,
+    )
+
+
+def format_speculative_step_cost_table(result: SpeculativeStepCostResult) -> str:
+    """将单步开销微基准结果格式化为列对齐终端表格。"""
+    lines = [
+        f"Speculative Step Cost Microbenchmark "
+        f"(prompt_tokens={result.prompt_tokens}, backend={result.attention_backend}, "
+        f"cudagraph={result.cudagraph_mode.value}, warmup={result.warmup}, repeats={result.repeats})",
+        f"  Target q=1 : wall {result.target_single_token.wall_ms.mean:.3f} ms "
+        f"(median {result.target_single_token.wall_ms.median:.3f} ms, "
+        f"model {result.target_single_token.model_ms.mean:.3f} ms)",
+        f"  Draft  q=1 : wall {result.draft_single_token.wall_ms.mean:.3f} ms "
+        f"(median {result.draft_single_token.wall_ms.median:.3f} ms, "
+        f"model {result.draft_single_token.model_ms.mean:.3f} ms) | "
+        f"draft/target = {result.draft_to_target_ratio:.3f}x",
+        "",
+    ]
+    header = [
+        "gamma",
+        "q_len",
+        "target_block_ms",
+        "block/q1",
+        "est_draft_ms",
+        "est_round_ms",
+        "be_tokens",
+        "be_acc_rate",
+    ]
+    rows = [
+        [
+            str(e.draft_length),
+            str(e.target_query_tokens),
+            f"{e.target_block_ms.wall_ms.mean:.3f}",
+            f"{e.target_block_to_single_ratio:.3f}x",
+            f"{e.estimated_draft_proposal_ms:.3f}",
+            f"{e.estimated_round_ms_without_control:.3f}",
+            f"{e.break_even_tokens_per_round:.2f}",
+            f"{e.break_even_acceptance_rate * 100:.1f}%",
+        ]
+        for e in result.verification
+    ]
+    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
+    lines.append(" | ".join(h.rjust(widths[i]) for i, h in enumerate(header)))
+    lines.append("-+-".join("-" * w for w in widths))
+    for row in rows:
+        lines.append(" | ".join(val.rjust(widths[i]) for i, val in enumerate(row)))
+    return "\n".join(lines)
+
+
+__all__ = [
+    "SpeculativeStepCostResult",
+    "StepLatencyStats",
+    "VerifyStepCost",
+    "format_speculative_step_cost_table",
+    "run_speculative_step_cost_benchmark",
+]
