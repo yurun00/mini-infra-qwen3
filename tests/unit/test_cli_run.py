@@ -630,11 +630,8 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
         assert key in out
 
 
-def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
-    tmp_path, monkeypatch, capsys
-):
-    """单配置 Paged CLI 路径不调用外部 load_model，单常驻 EngineCore 复用 warmup 与
-    实测。"""
+def _setup_cli_run_cpu_env(tmp_path, monkeypatch):
+    """构造临时 tiny Target/Draft 目录并将 _handle_run 重定向至 CPU 的测试辅助。"""
     import dataclasses
     import json
 
@@ -642,37 +639,38 @@ def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
     from safetensors.torch import save_file
 
     import mini_infra.cli.commands.run as cli_run_mod
-    from mini_infra.engine import EngineCore
     from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 
-    model_dir = tmp_path / "tiny_model"
-    model_dir.mkdir()
-    torch.manual_seed(7)
-    cfg = Qwen3Config(
-        vocab_size=64,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        torch_dtype="float32",
-        tie_word_embeddings=True,
-    )
-    model = Qwen3ForCausalLM(cfg).eval()
-    (model_dir / "config.json").write_text(
-        json.dumps(dataclasses.asdict(cfg)), encoding="utf-8"
-    )
-    save_file(
-        {
-            k: v.detach().cpu().contiguous()
-            for k, v in model.state_dict().items()
-            if k != "lm_head.weight"
-        },
-        str(model_dir / "model.safetensors"),
-    )
+    def _write_dir(name: str, num_layers: int, seed: int):
+        model_dir = tmp_path / name
+        model_dir.mkdir()
+        torch.manual_seed(seed)
+        cfg = Qwen3Config(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=num_layers,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            rms_norm_eps=1e-6,
+            rope_theta=10000.0,
+            torch_dtype="float32",
+            tie_word_embeddings=True,
+        )
+        model = Qwen3ForCausalLM(cfg).eval()
+        (model_dir / "config.json").write_text(
+            json.dumps(dataclasses.asdict(cfg)), encoding="utf-8"
+        )
+        save_file(
+            {
+                k: v.detach().cpu().contiguous()
+                for k, v in model.state_dict().items()
+                if k != "lm_head.weight"
+            },
+            str(model_dir / "model.safetensors"),
+        )
+        return model_dir
 
     class _StubTokenizer:
         eos_token_id = 63
@@ -686,8 +684,37 @@ def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
         def decode(self, token_ids, skip_special_tokens=True) -> str:
             return " ".join(str(t) for t in token_ids)
 
-    def _forbid_external_load(*_args, **_kwargs):
-        raise AssertionError("单配置 Paged 路径不应在 CLI 侧调用 load_model")
+    real_device = torch.device
+
+    def _cpu_device(spec):
+        return real_device("cpu") if spec == "cuda" else real_device(spec)
+
+    monkeypatch.setattr(cli_run_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cli_run_mod.torch, "device", _cpu_device)
+    monkeypatch.setattr(cli_run_mod, "Qwen3Tokenizer", _StubTokenizer)
+
+    target_dir = _write_dir("tiny_target", num_layers=2, seed=7)
+    draft_dir = _write_dir("tiny_draft", num_layers=1, seed=19)
+    return cli_run_mod, target_dir, draft_dir
+
+
+def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
+    tmp_path, monkeypatch, capsys
+):
+    """单配置 Paged CLI 路径不直接加载模型，单常驻 EngineCore 复用 warmup 与实测。"""
+    import mini_infra.worker.resource_pool as resource_pool_mod
+    from mini_infra.engine import EngineCore
+
+    cli_run_mod, model_dir, _ = _setup_cli_run_cpu_env(tmp_path, monkeypatch)
+    assert not hasattr(cli_run_mod, "load_model")
+
+    load_calls = 0
+    orig_load = resource_pool_mod.load_model
+
+    def _counted_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)
 
     engine_init_count = 0
     orig_init_runtime = EngineCore._init_runtime
@@ -697,16 +724,7 @@ def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
         engine_init_count += 1
         return orig_init_runtime(self, *args, **kwargs)
 
-    # 在 CPU 环境下以 cpu 替代 cuda 设备驱动 _handle_run 闭环
-    real_device = torch.device
-
-    def _cpu_device(spec):
-        return real_device("cpu") if spec == "cuda" else real_device(spec)
-
-    monkeypatch.setattr(cli_run_mod.torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(cli_run_mod.torch, "device", _cpu_device)
-    monkeypatch.setattr(cli_run_mod, "Qwen3Tokenizer", _StubTokenizer)
-    monkeypatch.setattr(cli_run_mod, "load_model", _forbid_external_load)
+    monkeypatch.setattr(resource_pool_mod, "load_model", _counted_load)
     monkeypatch.setattr(EngineCore, "_init_runtime", _counted_init_runtime)
 
     args = parse_run_args(
@@ -738,6 +756,114 @@ def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
     exit_code = cli_run_mod._handle_run(args)
     assert exit_code == 0
     assert engine_init_count == 1
+    assert load_calls == 1
     stdout = capsys.readouterr().out
     assert "Speculative Decoding:" in stdout
     assert "算子与模块耗时分析 (Profiler)" in stdout
+
+
+def test_handle_run_compare_feature_shares_worker_resource_pool(
+    tmp_path, monkeypatch, capsys
+):
+    """--compare-feature 双 Paged 与 Dense vs Paged 统一经 WorkerResourcePool 复用权重
+    （各常驻 EngineCore 独占自身 KV 池）。"""
+    import mini_infra.worker.resource_pool as resource_pool_mod
+    from mini_infra.engine import EngineCore
+    from mini_infra.worker import PagedBlockCache
+
+    cli_run_mod, target_dir, draft_dir = _setup_cli_run_cpu_env(tmp_path, monkeypatch)
+
+    load_calls = 0
+    orig_load = resource_pool_mod.load_model
+
+    def _counted_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)
+
+    kv_cache_calls = 0
+    orig_kv_init = PagedBlockCache.__init__
+
+    def _counted_kv_init(self, *args, **kwargs):
+        nonlocal kv_cache_calls
+        kv_cache_calls += 1
+        return orig_kv_init(self, *args, **kwargs)
+
+    engine_init_count = 0
+    orig_init_runtime = EngineCore._init_runtime
+
+    def _counted_init_runtime(self, *args, **kwargs):
+        nonlocal engine_init_count
+        engine_init_count += 1
+        return orig_init_runtime(self, *args, **kwargs)
+
+    monkeypatch.setattr(resource_pool_mod, "load_model", _counted_load)
+    monkeypatch.setattr(PagedBlockCache, "__init__", _counted_kv_init)
+    monkeypatch.setattr(EngineCore, "_init_runtime", _counted_init_runtime)
+
+    # 1. 双 Paged 对比（none vs speculative k=3）：两个常驻 EngineCore 复用 Target 权重并
+    #    各自独占 KV 池
+    args = parse_run_args(
+        "--model",
+        str(target_dir),
+        "--dtype",
+        "float32",
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--batching-method",
+        "continuous-batching",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "16",
+        "--draft-model",
+        str(draft_dir),
+        "--compare-feature",
+        "num-speculative-tokens",
+        "none",
+        "3",
+        "--warmup",
+        "1",
+        "--max-new-tokens",
+        "4",
+        "--no-stop-on-eos",
+    )
+    assert cli_run_mod._handle_run(args) == 0
+    assert engine_init_count == 2
+    assert load_calls == 2  # Target 1 次 + Draft 1 次（绝不重复加载 Target）
+    assert kv_cache_calls == 3  # 引擎 1 Target 池 + 引擎 2 Target 池 + 引擎 2 Draft 池
+    stdout = capsys.readouterr().out
+    assert "逐请求 Token 一致: True" in stdout
+    assert "Speculative 接受率:" in stdout
+
+    # 2. 混合对比（dense vs paged）：Dense 路径同样复用同一份 Target 权重
+    load_calls = 0
+    kv_cache_calls = 0
+    engine_init_count = 0
+    mixed_args = parse_run_args(
+        "--model",
+        str(target_dir),
+        "--dtype",
+        "float32",
+        "--batching-method",
+        "continuous-batching",
+        "--compare-feature",
+        "caching-method",
+        "dense-kv-cache",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--warmup",
+        "1",
+        "--max-new-tokens",
+        "3",
+        "--no-stop-on-eos",
+    )
+    assert cli_run_mod._handle_run(mixed_args) == 0
+    assert engine_init_count == 1
+    assert load_calls == 1
+    assert kv_cache_calls == 1
+    mixed_stdout = capsys.readouterr().out
+    assert "逐请求 Token 一致: True" in mixed_stdout

@@ -25,7 +25,7 @@ from mini_infra.engine import (
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import DraftModelProposer, PagedRunner
+from mini_infra.worker import PagedRunner, WorkerResourcePool
 
 
 def _save_tiny_model_dir(
@@ -122,8 +122,8 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
             num_speculative_tokens=3,
         )
 
-    # 2. load_model() 前 drafter.runner 已构造，但访问 model / dtype /
-    #    attn_metadata_builder 均报错
+    # 2. 异构 Target + Draft 在 __init__ 即加载完成，各自独立权重；close() 后释放自有
+    #    资源池并拒绝访问已释放属性
     runner = PagedRunner(
         target_cfg,
         "cpu",
@@ -133,27 +133,23 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         draft_model_config=draft_cfg,
     )
     assert runner.has_drafter and runner.drafter is not None
-    assert runner.drafter.runner is not None
-    with pytest.raises(RuntimeError, match="尚未加载"):
-        _ = runner.model
-    with pytest.raises(RuntimeError, match="尚未加载"):
-        _ = runner.dtype
-    with pytest.raises(RuntimeError, match="尚未加载"):
-        _ = runner.attn_metadata_builder
-    with pytest.raises(RuntimeError, match="尚未加载"):
-        _ = runner.drafter.runner.model
-    with pytest.raises(RuntimeError, match="尚未加载"):
-        _ = runner.drafter.runner.dtype
-
-    # 3. 异构 Target + Draft 正常加载且各自独立权重
-    runner.load_model()
     assert runner.dtype is torch.float32
     assert runner.drafter.runner.model is not runner.model
     assert runner.drafter.runner.model.config.num_hidden_layers == 1
     assert runner.model.config.num_hidden_layers == 2
+    assert runner.drafter.runner._resource_pool is runner._resource_pool
     runner.close()
+    assert not runner._resource_pool._models
+    with pytest.raises(RuntimeError, match="已关闭"):
+        _ = runner.model
+    with pytest.raises(RuntimeError, match="已关闭"):
+        _ = runner.dtype
+    with pytest.raises(RuntimeError, match="已关闭"):
+        _ = runner.attn_metadata_builder
+    with pytest.raises(RuntimeError, match="已关闭"):
+        _ = runner.drafter.runner.model
 
-    # 4. 自草稿（同目录同精度）：零拷贝复用 target_model，不重复加载
+    # 3. 自草稿（同目录同精度）：无需外部 pool 也通过自有 WorkerResourcePool 零拷贝复用
     self_draft_runner = PagedRunner(
         target_cfg,
         "cpu",
@@ -162,12 +158,11 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         num_speculative_tokens=3,
         draft_model_config=target_cfg,
     )
-    self_draft_runner.load_model()
     assert self_draft_runner.drafter is not None
     assert self_draft_runner.drafter.runner.model is self_draft_runner.model
     self_draft_runner.close()
 
-    # 4b. 同目录但目标覆盖了 dtype、草稿沿用 config.json 默认精度不同步时不得误复用
+    # 3b. 同目录但目标覆盖了 dtype、草稿沿用 config.json 默认精度不同步时不得误复用
     bf16_dir = _save_tiny_model_dir(
         tmp_path / "bf16_model", vocab_size=64, seed=44, torch_dtype="bfloat16"
     )
@@ -179,40 +174,31 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         num_speculative_tokens=2,
         draft_model_config=ModelConfig(str(bf16_dir), dtype=None),
     )
-    mixed_dtype_runner.load_model()
     assert mixed_dtype_runner.drafter is not None
     assert mixed_dtype_runner.dtype is torch.float32
     assert mixed_dtype_runner.drafter.runner.dtype is torch.bfloat16
     assert mixed_dtype_runner.drafter.runner.model is not mixed_dtype_runner.model
     mixed_dtype_runner.close()
 
-    # 5. Draft 与 Target vocab_size 不一致在 load_model() 阶段报错且不残留半加载状态
-    bad_runner = PagedRunner(
-        target_cfg,
-        "cpu",
-        block_size=4,
-        speculative_method="draft-model",
-        num_speculative_tokens=2,
-        draft_model_config=bad_vocab_cfg,
-    )
+    # 4. Draft 与 Target vocab_size 不一致在构造期即报错
     with pytest.raises(ValueError, match="vocab_size"):
-        bad_runner.load_model()
-    assert bad_runner.drafter is not None
-    with pytest.raises(RuntimeError, match="尚未加载"):
-        _ = bad_runner.drafter.runner.model
+        PagedRunner(
+            target_cfg,
+            "cpu",
+            block_size=4,
+            speculative_method="draft-model",
+            num_speculative_tokens=2,
+            draft_model_config=bad_vocab_cfg,
+        )
 
-    # 6. from_models / from_model 内存注入实例不支持调用 load_model()
-    mem_runner = PagedRunner.from_models(
-        Qwen3ForCausalLM(Qwen3Config.from_model_directory(target_dir)).eval(),
-        block_size=4,
-    )
-    with pytest.raises(RuntimeError, match="内存模型注入"):
-        mem_runner.load_model()
-    mem_proposer = DraftModelProposer.from_model(
-        mem_runner.model, block_size=4, num_speculative_tokens=2
-    )
-    with pytest.raises(RuntimeError, match="内存模型注入"):
-        mem_proposer.load_model(mem_runner.model)
+    # 5. 外部注入的共享 WorkerResourcePool 不因单个 Runner close() 被清空
+    with WorkerResourcePool() as shared_pool:
+        pooled_runner = PagedRunner(
+            target_cfg, "cpu", block_size=4, resource_pool=shared_pool
+        )
+        pooled_runner.close()
+        assert len(shared_pool._models) == 1
+    assert not shared_pool._models
 
 
 def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(

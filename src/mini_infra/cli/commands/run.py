@@ -5,6 +5,7 @@
 
 import argparse
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from mini_infra.device import synchronize
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
+    EngineCore,
     GenerationResult,
     Qwen3Tokenizer,
     ScheduleResult,
@@ -41,18 +43,13 @@ from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     DEFAULT_MODEL_ID,
     ModelConfig,
-    load_model,
     parse_attention_backend_kind,
     resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import CudaGraphMode
+from mini_infra.worker import CudaGraphMode, WorkerResourcePool
 
-_DTYPE_BY_NAME: dict[str, torch.dtype] = {
-    "float32": torch.float32,
-    "float16": torch.float16,
-    "bfloat16": torch.bfloat16,
-}
+_DTYPE_CHOICES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 
 # 合成 EngineConfig 的全部 CLI 参数（flag -> argparse kwargs），也是 --compare-feature 可
 # 选的对比维度。
@@ -142,7 +139,7 @@ def add_run_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--dtype",
         default=None,
-        choices=tuple(_DTYPE_BY_NAME),
+        choices=_DTYPE_CHOICES,
         help="模型加载精度（默认按模型 config.json 决定）",
     )
     parser.add_argument(
@@ -566,20 +563,16 @@ def _print_prompt_summary(sequences: Sequence[Sequence[int]]) -> None:
         print(f"Prompt 数量: {len(sequences)}，各请求 Token 数: {prompt_lens}")
 
 
-def _run_single_paged_config(
-    args: argparse.Namespace,
-    cfg: EngineConfig,
-    device: torch.device,
-    tokenizer: Qwen3Tokenizer,
-    sequences: Sequence[Sequence[int]],
-    budgets: int | list[int],
-) -> int:
-    """单配置 Paged 路径：由 Worker 内部按 ModelConfig 加载权重，单常驻 EngineCore 复用
-    warmup 与实测。"""
-    model_config = ModelConfig(args.model, revision=args.revision, dtype=args.dtype)
-    requests = make_requests(sequences, budgets)
-    warmup_requests = make_requests(sequences, shrink_budgets(budgets, 2))
-    tb_dir = args.tensorboard_dir if args.profile else None
+def _build_profiler_config(
+    args: argparse.Namespace, cfg: EngineConfig
+) -> tuple[ProfilerConfig | None, Path | None]:
+    tb_dir = None
+    if args.profile and args.tensorboard_dir is not None:
+        tb_dir = (
+            args.tensorboard_dir / str(cfg).replace("/", "_")
+            if args.compare_feature
+            else args.tensorboard_dir
+        )
     profiler_config: ProfilerConfig | None = (
         ProfilerConfig.for_trace(tb_dir, report_top_kernels=args.top_kernels)
         if tb_dir is not None
@@ -587,40 +580,11 @@ def _run_single_paged_config(
             ProfilerConfig(report_top_kernels=args.top_kernels) if args.profile else None
         )
     )
-    with create_paged_engine_core(
-        cfg,
-        model_config,
-        device,
-        requests,
-        profiler_config=profiler_config,
-    ) as engine:
-        for _ in range(args.warmup):
-            engine.run(
-                warmup_requests,
-                eos_token_id=tokenizer.eos_token_id,
-                stop_on_eos=args.stop_on_eos,
-                should_reset_prefix_cache=True,
-                should_profile=False,
-            )
-        synchronize(device)
-        _print_prompt_summary(sequences)
-        if args.tensorboard_dir is not None and not args.profile:
-            print(
-                "[warn] 指定了 --tensorboard-dir 但未开启 --profile，将不会采集并导出 TensorBoard 日志。"
-            )
-        result = engine.run(
-            requests,
-            eos_token_id=tokenizer.eos_token_id,
-            stop_on_eos=args.stop_on_eos,
-            should_reset_prefix_cache=True,
-            should_profile=True,
-        )
-    print_result(cfg, result, tokenizer, tensorboard_dir=tb_dir)
-    return 0
+    return profiler_config, tb_dir
 
 
 def _handle_run(args: argparse.Namespace) -> int:
-    """执行 run 命令。"""
+    """执行 run 命令（单配置与 --compare-feature 统一经 WorkerResourcePool 复用资源）。"""
     if args.max_running_requests is not None and args.max_running_requests < 1:
         raise ValueError("--max-running-requests 必须大于 0")
     if args.warmup < 0:
@@ -655,100 +619,113 @@ def _handle_run(args: argparse.Namespace) -> int:
     prompts = args.prompts
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts]
     budgets = resolve_budgets(args.max_new_tokens, len(sequences))
-
-    if len(configs) == 1 and isinstance(configs[0].kv_cache_config, PagedCacheConfig):
-        return _run_single_paged_config(
-            args, configs[0], device, tokenizer, sequences, budgets
-        )
-
-    model_dtype = _DTYPE_BY_NAME[args.dtype] if args.dtype is not None else None
-    if len(sequences) == 1:
-        input_ids = torch.tensor(sequences, dtype=torch.long, device=device)
-    else:
-        input_ids = sequences
-
-    model = load_model(model_directory, device, dtype=model_dtype)
-    draft_models_by_key: dict[tuple[str, str | None], torch.nn.Module] = {}
-    loaded_by_dir: dict[str, torch.nn.Module] = {model_directory: model}
-    for spec in speculative_configs:
-        assert spec.model is not None
-        draft_key = (spec.model, spec.revision)
-        if draft_key in draft_models_by_key:
-            continue
-        draft_directory = resolve_model_directory(spec.model, spec.revision)
-        if draft_directory not in loaded_by_dir:
-            loaded_by_dir[draft_directory] = load_model(
-                draft_directory, device, dtype=model_dtype
-            )
-        draft_models_by_key[draft_key] = loaded_by_dir[draft_directory]
-
-    def _draft_model_for(cfg: EngineConfig) -> torch.nn.Module | None:
-        spec = cfg.speculative_config
-        if spec is None:
-            return None
-        assert spec.model is not None
-        return draft_models_by_key[(spec.model, spec.revision)]
-
+    model_config = ModelConfig(args.model, revision=args.revision, dtype=args.dtype)
     via_scheduler = uses_scheduler(configs)
     if args.max_running_requests is not None and not via_scheduler:
         print(
             "[warn] --max-running-requests 仅对调度路径（含 continuous-batching）生效，当前对比未启用，将被忽略。"
         )
 
-    for cfg in configs:
-        warmup_opts = GenerationOptions(
-            eos_token_id=tokenizer.eos_token_id,
-            stop_on_eos=args.stop_on_eos,
-            draft_model=_draft_model_for(cfg),
-        )
-        for _ in range(args.warmup):
-            run_config(
-                cfg,
-                model,
-                input_ids,
-                sequences,
-                shrink_budgets(budgets, 2),
-                warmup_opts,
-                via_scheduler,
+    requests = make_requests(sequences, budgets)
+    warmup_budgets = shrink_budgets(budgets, 2)
+    warmup_requests = make_requests(sequences, warmup_budgets)
+    profiler_info_by_cfg = {cfg: _build_profiler_config(args, cfg) for cfg in configs}
+
+    results: dict[EngineConfig, GenerationResult] = {}
+    with ExitStack() as stack:
+        resource_pool = stack.enter_context(WorkerResourcePool())
+        paged_engines: dict[EngineConfig, EngineCore] = {}
+        for cfg in configs:
+            if isinstance(cfg.kv_cache_config, PagedCacheConfig):
+                profiler_config, _ = profiler_info_by_cfg[cfg]
+                paged_engines[cfg] = stack.enter_context(
+                    create_paged_engine_core(
+                        cfg,
+                        model_config,
+                        device,
+                        requests,
+                        profiler_config=profiler_config,
+                        resource_pool=resource_pool,
+                    )
+                )
+
+        # 存在至少一个非 Paged 配置（DenseCacheConfig / NoCacheConfig）时触发：
+        # 1) 纯 legacy 单跑或对比（如默认 dense-kv-cache、none vs dense）：首次加载权重；
+        # 2) legacy vs paged 混合对比（如 dense vs paged）：从 resource_pool 零拷贝复用
+        #    paged_engines 已加载的 Target 权重，供 run_config() 执行非 Paged 路径。
+        legacy_model: torch.nn.Module | None = None
+        input_ids: Any = None
+        if len(paged_engines) < len(configs):
+            legacy_model = resource_pool.acquire_model(model_config, device)
+            input_ids = (
+                torch.tensor(sequences, dtype=torch.long, device=device)
+                if len(sequences) == 1
+                else sequences
             )
-        synchronize(device)
 
-    _print_prompt_summary(sequences)
+        for cfg in configs:
+            engine = paged_engines.get(cfg)
+            if engine is not None:
+                for _ in range(args.warmup):
+                    engine.run(
+                        warmup_requests,
+                        eos_token_id=tokenizer.eos_token_id,
+                        stop_on_eos=args.stop_on_eos,
+                        should_reset_prefix_cache=True,
+                        should_profile=False,
+                    )
+            else:
+                assert legacy_model is not None
+                warmup_opts = GenerationOptions(
+                    eos_token_id=tokenizer.eos_token_id,
+                    stop_on_eos=args.stop_on_eos,
+                )
+                for _ in range(args.warmup):
+                    run_config(
+                        cfg,
+                        legacy_model,
+                        input_ids,
+                        sequences,
+                        warmup_budgets,
+                        warmup_opts,
+                        via_scheduler,
+                    )
+            synchronize(device)
 
-    if args.tensorboard_dir is not None and not args.profile:
-        print(
-            "[warn] 指定了 --tensorboard-dir 但未开启 --profile，将不会采集并导出 TensorBoard 日志。"
-        )
-
-    results = {}
-    for cfg in configs:
-        tb_dir = None
-        if args.profile and args.tensorboard_dir is not None:
-            tb_dir = (
-                args.tensorboard_dir / str(cfg).replace("/", "_")
-                if args.compare_feature
-                else args.tensorboard_dir
+        _print_prompt_summary(sequences)
+        if args.tensorboard_dir is not None and not args.profile:
+            print(
+                "[warn] 指定了 --tensorboard-dir 但未开启 --profile，将不会采集并导出 TensorBoard 日志。"
             )
-        profiler_config: ProfilerConfig | None = (
-            ProfilerConfig.for_trace(tb_dir, report_top_kernels=args.top_kernels)
-            if tb_dir is not None
-            else (
-                ProfilerConfig(report_top_kernels=args.top_kernels)
-                if args.profile
-                else None
-            )
-        )
 
-        run_opts = GenerationOptions(
-            eos_token_id=tokenizer.eos_token_id,
-            stop_on_eos=args.stop_on_eos,
-            profiler_config=profiler_config,
-            draft_model=_draft_model_for(cfg),
-        )
-        results[cfg] = run_config(
-            cfg, model, input_ids, sequences, budgets, run_opts, via_scheduler
-        )
-        print_result(cfg, results[cfg], tokenizer, tensorboard_dir=tb_dir)
+        for cfg in configs:
+            profiler_config, tb_dir = profiler_info_by_cfg[cfg]
+            engine = paged_engines.get(cfg)
+            if engine is not None:
+                results[cfg] = engine.run(
+                    requests,
+                    eos_token_id=tokenizer.eos_token_id,
+                    stop_on_eos=args.stop_on_eos,
+                    should_reset_prefix_cache=True,
+                    should_profile=True,
+                )
+            else:
+                assert legacy_model is not None
+                run_opts = GenerationOptions(
+                    eos_token_id=tokenizer.eos_token_id,
+                    stop_on_eos=args.stop_on_eos,
+                    profiler_config=profiler_config,
+                )
+                results[cfg] = run_config(
+                    cfg,
+                    legacy_model,
+                    input_ids,
+                    sequences,
+                    budgets,
+                    run_opts,
+                    via_scheduler,
+                )
+            print_result(cfg, results[cfg], tokenizer, tensorboard_dir=tb_dir)
 
     if len(configs) == 2:
         baseline = results[configs[0]]

@@ -33,7 +33,6 @@ from mini_infra.model.attention import (
     get_attn_backend,
 )
 from mini_infra.model.config import ModelConfig
-from mini_infra.model.loader import load_model, resolve_model_directory
 from mini_infra.profiling import (
     NULL_PROFILER,
     BaseProfiler,
@@ -64,6 +63,7 @@ from mini_infra.worker.rejection_sampler import (
     extract_sampled_token_ids,
     verify_flat_target_tokens,
 )
+from mini_infra.worker.resource_pool import WorkerResourcePool
 from mini_infra.worker.sampler import greedy_sample
 
 if TYPE_CHECKING:
@@ -125,9 +125,9 @@ class PagedRunner:
     """Paged KV Cache 场景专职执行器：持有 Target/Draft 模型、drafter、physical block
     pool 与持久化 InputBatch，驱动任意变长混批前向。
 
-    - 主路径接收 ModelConfig 与 device（及可选 speculative 配置）构造，在 __init__ 内按
-      speculative_method 创建内部 drafter，再由 load_model() 依次加载 Target 权重与
-      drafter.load_model(self.model)；
+    - 主路径接收 ModelConfig 与 device（及可选 speculative 配置与共享
+      WorkerResourcePool）构造，在 __init__ 内校验参数并经非空成员 self._resource_pool
+      完成 Target 与内部 drafter 权重加载（构造即完备，无未加载中间态）；
     - 内存模型注入（Test-only / legacy-bridge）请使用 PagedRunner.from_models(...)；
     - 有状态 InputBatch 由 initialize_input_batch(max_blocks_per_req) 预分配并持有，
       physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 独立分配并
@@ -153,7 +153,13 @@ class PagedRunner:
         num_speculative_tokens: int | None = None,
         draft_model_config: ModelConfig | None = None,
         profiler_config: ProfilerConfig | None = None,
+        resource_pool: WorkerResourcePool | None = None,
     ):
+        is_speculative = self._validate_speculative_args(
+            speculative_method=speculative_method,
+            num_speculative_tokens=num_speculative_tokens,
+            draft_model_config=draft_model_config,
+        )
         self._init_common(
             model_config=model_config,
             device=resolve_device(device),
@@ -162,13 +168,46 @@ class PagedRunner:
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
             profiler_config=profiler_config,
+            resource_pool=resource_pool,
         )
-        self.drafter: DraftModelProposer | None = self._create_drafter(
-            speculative_method=speculative_method,
-            num_speculative_tokens=num_speculative_tokens,
-            draft_model_config=draft_model_config,
-            attention_backend=attention_backend,
-        )
+        loaded_model = self._resource_pool.acquire_model(model_config, self.device)
+        self._bind_model(loaded_model)
+        if is_speculative:
+            assert num_speculative_tokens is not None
+            assert draft_model_config is not None
+            try:
+                self.drafter = self._create_drafter(
+                    loaded_model,
+                    num_speculative_tokens=num_speculative_tokens,
+                    draft_model_config=draft_model_config,
+                    attention_backend=attention_backend,
+                )
+            except Exception:
+                self.close()
+                raise
+
+    @staticmethod
+    def _validate_speculative_args(
+        *,
+        speculative_method: Literal["draft-model"] | None,
+        num_speculative_tokens: int | None,
+        draft_model_config: ModelConfig | None,
+    ) -> bool:
+        """在读盘加载权重前校验 speculative 参数组合，返回是否启用 drafter。"""
+        if (
+            speculative_method is None
+            and num_speculative_tokens is None
+            and draft_model_config is None
+        ):
+            return False
+        if speculative_method != "draft-model":
+            raise ValueError(f"不支持的 speculative method: {speculative_method!r}")
+        if num_speculative_tokens is None or draft_model_config is None:
+            raise ValueError(
+                "speculative_method='draft-model' 必须同时提供 "
+                "num_speculative_tokens 与 draft_model_config"
+            )
+        return True
 
     def _init_common(
         self,
@@ -180,6 +219,7 @@ class PagedRunner:
         attention_backend: AttentionBackendKind,
         cudagraph_mode: CudaGraphMode | str,
         profiler_config: ProfilerConfig | None = None,
+        resource_pool: WorkerResourcePool | None = None,
     ) -> None:
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
         if resolved_mode is not CudaGraphMode.NONE and device.type != "cuda":
@@ -192,6 +232,11 @@ class PagedRunner:
         self.attn_backend: AttentionBackend = get_attn_backend(attention_backend)
         self._profiler_config: ProfilerConfig | None = profiler_config
         self.profiler: BaseProfiler = NULL_PROFILER
+        self._is_resource_pool_owned = resource_pool is None
+        self._resource_pool: WorkerResourcePool = (
+            resource_pool if resource_pool is not None else WorkerResourcePool()
+        )
+        self.drafter: DraftModelProposer | None = None
         self._model: torch.nn.Module | None = None
         self._dtype: torch.dtype | None = None
         self._attn_metadata_builder: AttentionMetadataBuilder | None = None
@@ -202,7 +247,7 @@ class PagedRunner:
         self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
         self._step_timer = StagedStepTimer(self.device)
 
-    def bind_model(self, model: torch.nn.Module) -> None:
+    def _bind_model(self, model: torch.nn.Module) -> None:
         """将已加载权重绑定至当前 Runner 并构建配对 attention metadata builder。"""
         param = next(model.parameters())
         if param.device != self.device:
@@ -230,6 +275,7 @@ class PagedRunner:
         draft_model: torch.nn.Module | None = None,
         num_speculative_tokens: int | None = None,
         profiler_config: ProfilerConfig | None = None,
+        resource_pool: WorkerResourcePool | None = None,
     ) -> PagedRunner:
         """Test-only / legacy-bridge：直接绑定内存中已加载的 Target（与可选 Draft）
         模型。"""
@@ -246,8 +292,9 @@ class PagedRunner:
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
             profiler_config=profiler_config,
+            resource_pool=resource_pool,
         )
-        obj.bind_model(model)
+        obj._bind_model(model)
         obj.drafter = (
             obj._create_drafter_from_model(
                 draft_model,
@@ -262,26 +309,14 @@ class PagedRunner:
 
     def _create_drafter(
         self,
+        target_model: torch.nn.Module,
         *,
-        speculative_method: Literal["draft-model"] | None,
-        num_speculative_tokens: int | None,
-        draft_model_config: ModelConfig | None,
+        num_speculative_tokens: int,
+        draft_model_config: ModelConfig,
         attention_backend: AttentionBackendKind,
-    ) -> DraftModelProposer | None:
-        """按 speculative_method 构造对应的内部 drafter（尚未加载权重）。"""
-        if (
-            speculative_method is None
-            and num_speculative_tokens is None
-            and draft_model_config is None
-        ):
-            return None
-        if speculative_method != "draft-model":
-            raise ValueError(f"不支持的 speculative method: {speculative_method!r}")
-        if num_speculative_tokens is None or draft_model_config is None:
-            raise ValueError(
-                "speculative_method='draft-model' 必须同时提供 "
-                "num_speculative_tokens 与 draft_model_config"
-            )
+    ) -> DraftModelProposer:
+        """构造并加载与 Target 配对的内部 DraftModelProposer（共享
+        self._resource_pool）。"""
         from mini_infra.worker.draft_proposer import DraftModelProposer
 
         return DraftModelProposer(
@@ -292,6 +327,8 @@ class PagedRunner:
             self.pad_token_id,
             attention_backend,
             cudagraph_mode=self.cudagraph_mode,
+            resource_pool=self._resource_pool,
+            target_model=target_model,
         )
 
     def _create_drafter_from_model(
@@ -325,47 +362,29 @@ class PagedRunner:
             pad_token_id,
             attention_backend,
             cudagraph_mode=self.cudagraph_mode,
+            resource_pool=self._resource_pool,
         )
 
     @property
     def model(self) -> torch.nn.Module:
-        """返回已加载的 Target 模型（未调用 load_model() 时报错）。"""
+        """返回已加载的 Target 模型（close() 后访问报错）。"""
         if self._model is None:
-            raise RuntimeError("模型尚未加载，请先调用 load_model()")
+            raise RuntimeError("PagedRunner 已关闭，无法访问 model")
         return self._model
 
     @property
     def dtype(self) -> torch.dtype:
-        """返回已加载 Target 模型的权重精度。"""
+        """返回已加载 Target 模型的权重精度（close() 后访问报错）。"""
         if self._dtype is None:
-            raise RuntimeError("模型尚未加载，请先调用 load_model()")
+            raise RuntimeError("PagedRunner 已关闭，无法访问 dtype")
         return self._dtype
 
     @property
     def attn_metadata_builder(self) -> AttentionMetadataBuilder:
-        """返回与 Target 模型精度配对的 attention metadata builder。"""
+        """返回与 Target 模型精度配对的 attention metadata builder（close() 后报错）。"""
         if self._attn_metadata_builder is None:
-            raise RuntimeError("模型尚未加载，请先调用 load_model()")
+            raise RuntimeError("PagedRunner 已关闭，无法访问 attn_metadata_builder")
         return self._attn_metadata_builder
-
-    def load_model(self) -> None:
-        """按 model_config 加载 Target 权重；若配置了 drafter 则紧接着调用
-        drafter.load_model(self.model)。"""
-        if self.model_config is None:
-            raise RuntimeError(
-                "当前 PagedRunner 为内存模型注入实例，不支持调用 load_model()"
-            )
-        target_dir = resolve_model_directory(
-            self.model_config.model, self.model_config.revision
-        )
-        loaded_model = load_model(
-            target_dir,
-            self.device,
-            dtype=self.model_config.torch_dtype,
-        )
-        self.bind_model(loaded_model)
-        if self.drafter is not None:
-            self.drafter.load_model(loaded_model, target_dir=target_dir)
 
     def start_profile(self) -> None:
         """启动本 Worker 持有的 Profiler 采集状态机（幂等）。"""
@@ -451,7 +470,8 @@ class PagedRunner:
         """按上层下发的物理块数分配并持有 Target（及可选 Draft）physical block pool，
         返回不含张量的纯元数据规格。
 
-        物理张量生命周期归 Runner，Engine 仅持返回的 PagedKVCachePoolSpecs 做显存计量。
+        物理张量生命周期归 Runner 独占，Engine 仅持返回的 PagedKVCachePoolSpecs 做显存
+        计量。
         """
         config = self.model.config  # type: ignore[attr-defined]
         self._block_cache = PagedBlockCache(
@@ -505,6 +525,8 @@ class PagedRunner:
         self._full_cudagraph_wrapper = None
         self._piecewise_cudagraph_wrapper = None
         self._block_cache = None
+        if self._is_resource_pool_owned:
+            self._resource_pool.close()
         self._input_batch = None
         self._cudagraph_dispatcher = None
         self._model = None
@@ -562,7 +584,7 @@ class PagedRunner:
         if self.cudagraph_mode is CudaGraphMode.NONE:
             raise RuntimeError("未启用 cuda graph（cudagraph_mode='none'）")
         dispatcher = self._require_cudagraph_dispatcher()
-        graph_pool = torch.cuda.graph_pool_handle()
+        graph_pool = self._resource_pool.get_graph_pool(self.device)
 
         full_wrapper = CudaGraphWrapper(pool=graph_pool) if dispatcher.has_full else None
         piecewise_wrapper: PiecewiseCudaGraphWrapper | None = None

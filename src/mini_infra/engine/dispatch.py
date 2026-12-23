@@ -28,6 +28,7 @@ from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import ProfilerConfig
+from mini_infra.worker import WorkerResourcePool
 
 __all__ = [
     "create_paged_engine_core",
@@ -105,9 +106,10 @@ def create_paged_engine_core(
     *,
     pad_token_id: int = 0,
     profiler_config: ProfilerConfig | None = None,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> EngineCore:
     """按纯配置与工作负载构造可常驻复用的 EngineCore（由 Worker 负责加载 Target/Draft
-    权重）。"""
+    权重，可选经 WorkerResourcePool 跨常驻实例共享显存大头）。"""
     (
         max_running_requests,
         num_blocks,
@@ -130,6 +132,7 @@ def create_paged_engine_core(
         scheduler_factory=scheduler_factory,
         profiler_config=profiler_config,
         speculative_config=config.speculative_config,
+        resource_pool=resource_pool,
     )
 
 

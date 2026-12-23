@@ -19,14 +19,15 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.device import resolve_device
 from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.model.config import ModelConfig, model_dtype_from_config
-from mini_infra.model.loader import resolve_model_directory
+from mini_infra.model.config import ModelConfig
 from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
 from mini_infra.worker.paged_runner import PagedRunner
+from mini_infra.worker.resource_pool import WorkerResourcePool
 
 
 class DraftProposalOutput(NamedTuple):
@@ -71,8 +72,9 @@ class DraftModelProposer:
     """驻留 data plane（worker/）的 Draft Model 提议执行器。
 
     不感知 control plane 请求对象或排队策略，仅接收物理 batch_slot_idx、Token ID 与
-    同源 block table 增量 diff。主路径按 ModelConfig 构造并在 load_model(target_model)
-    中加载权重（同目录同精度自动复用 Target 权重）；内存模型注入请使用 from_model()。
+    同源 block table 增量 diff。主路径按 ModelConfig 构造并立即经 WorkerResourcePool
+    加载 Draft 权重（同目录同精度自动复用 Target 权重）；内存模型注入请使用
+    from_model()。
     """
 
     def __init__(
@@ -85,18 +87,38 @@ class DraftModelProposer:
         attention_backend: AttentionBackendKind = "eager",
         *,
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+        resource_pool: WorkerResourcePool | None = None,
+        target_model: torch.nn.Module | None = None,
     ) -> None:
         if num_speculative_tokens < 1:
             raise ValueError("num_speculative_tokens 必须大于 0")
+        resolved_device = resolve_device(device)
+        if target_model is not None:
+            target_device = next(target_model.parameters()).device
+            if resolved_device != target_device:
+                raise ValueError(
+                    f"draft_model 设备 {resolved_device} 必须与 target model "
+                    f"设备 {target_device} 一致"
+                )
         self.num_speculative_tokens = num_speculative_tokens
         self.runner = PagedRunner(
             model_config,
-            device,
+            resolved_device,
             block_size,
             pad_token_id,
             attention_backend,
             cudagraph_mode=cudagraph_mode,
+            resource_pool=resource_pool,
         )
+        if target_model is not None:
+            target_vocab_size = target_model.config.vocab_size  # type: ignore[attr-defined]
+            draft_vocab_size = self.runner.model.config.vocab_size  # type: ignore[attr-defined]
+            if draft_vocab_size != target_vocab_size:
+                self.runner.close()
+                raise ValueError(
+                    f"draft_model vocab_size={draft_vocab_size} 必须与 "
+                    f"target model vocab_size={target_vocab_size} 一致"
+                )
 
     @classmethod
     def from_model(
@@ -108,9 +130,9 @@ class DraftModelProposer:
         attention_backend: AttentionBackendKind = "eager",
         *,
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+        resource_pool: WorkerResourcePool | None = None,
     ) -> DraftModelProposer:
-        """Test-only / legacy-bridge：直接绑定内存中已加载的 Draft Model（跳过磁盘
-        load_model）。"""
+        """Test-only / legacy-bridge：直接绑定内存中已加载的 Draft Model。"""
         if num_speculative_tokens < 1:
             raise ValueError("num_speculative_tokens 必须大于 0")
         obj = cls.__new__(cls)
@@ -121,56 +143,9 @@ class DraftModelProposer:
             pad_token_id=pad_token_id,
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
+            resource_pool=resource_pool,
         )
         return obj
-
-    def load_model(
-        self,
-        target_model: torch.nn.Module,
-        *,
-        target_dir: str | None = None,
-    ) -> None:
-        """按内部 runner.model_config 加载 Draft 权重并校验与 Target 同设备、同
-        vocab_size。
-
-        当 Draft 解析目录与 target_dir 相同且目标精度一致时，直接零拷贝复用
-        target_model（自草稿场景不翻倍权重显存）。
-        """
-        model_config = self.runner.model_config
-        if model_config is None:
-            raise RuntimeError(
-                "当前 DraftModelProposer 为内存模型注入实例，不支持调用 load_model()"
-            )
-        target_param = next(target_model.parameters())
-        if self.runner.device != target_param.device:
-            raise ValueError(
-                f"draft_model 设备 {self.runner.device} 必须与 target model "
-                f"设备 {target_param.device} 一致"
-            )
-        draft_dir = resolve_model_directory(model_config.model, model_config.revision)
-        desired_dtype = model_config.torch_dtype
-        if (
-            target_dir is not None
-            and draft_dir == target_dir
-            and (
-                desired_dtype
-                if desired_dtype is not None
-                else model_dtype_from_config(target_model.config)  # type: ignore[arg-type]
-            )
-            == target_param.dtype
-        ):
-            self.runner.bind_model(target_model)
-        else:
-            self.runner.load_model()
-
-        target_vocab_size = target_model.config.vocab_size  # type: ignore[attr-defined]
-        draft_vocab_size = self.runner.model.config.vocab_size  # type: ignore[attr-defined]
-        if draft_vocab_size != target_vocab_size:
-            self.runner.close()
-            raise ValueError(
-                f"draft_model vocab_size={draft_vocab_size} 必须与 "
-                f"target model vocab_size={target_vocab_size} 一致"
-            )
 
     def initialize_input_batch(
         self,

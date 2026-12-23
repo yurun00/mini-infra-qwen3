@@ -40,6 +40,7 @@ from mini_infra.worker.rejection_sampler import (
     longest_matching_prefix,
     verify_flat_target_tokens,
 )
+from mini_infra.worker.resource_pool import WorkerResourcePool
 from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
@@ -65,6 +66,7 @@ __all__ = [
     "PiecewiseCudaGraphWrapper",
     "RejectionSampleOutput",
     "SeqInput",
+    "WorkerResourcePool",
     "compute_cudagraph_batch_sizes",
     "cudagraph_capture_stream",
     "extract_sampled_token_ids",
