@@ -12,8 +12,13 @@ from mini_infra.bench.cases import BenchmarkCase
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
+from mini_infra.core import PagedCacheConfig
 from mini_infra.core.request import Request
-from mini_infra.engine import ScheduleResult, run_scheduler
+from mini_infra.engine import (
+    ScheduleResult,
+    create_paged_engine_core,
+    run_scheduler,
+)
 
 
 def run_case_once(
@@ -46,18 +51,47 @@ def run_case(
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
 ) -> SchedulerCaseResult:
-    """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。"""
-    reqs = requests or case.profile.to_payload(model.config.vocab_size)
-    for i in range(1, warmup + 1):
-        if on_step_progress is not None:
-            on_step_progress("warmup", i, warmup)
-        run_case_once(model, device, case, requests=reqs)
+    """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
 
+    Paged 用例复用单个常驻 EngineCore 完成全部 warmup 与 repeats（KV 池与 CUDA Graph
+    仅初始化一次，每轮入口复位统计与 prefix cache）；legacy Dense 用例保持逐轮执行。
+    """
+    reqs = requests or case.profile.to_payload(model.config.vocab_size)
     runs: list[ScheduleResult] = []
-    for i in range(1, repeats + 1):
-        if on_step_progress is not None:
-            on_step_progress("measure", i, repeats)
-        runs.append(run_case_once(model, device, case, requests=reqs))
+    if isinstance(case.kv_cache_config, PagedCacheConfig):
+        with create_paged_engine_core(case.engine_config, model, reqs) as engine:
+            for i in range(1, warmup + 1):
+                if on_step_progress is not None:
+                    on_step_progress("warmup", i, warmup)
+                engine.run(
+                    reqs,
+                    eos_token_id=-1,
+                    stop_on_eos=False,
+                    should_reset_prefix_cache=True,
+                )
+            for i in range(1, repeats + 1):
+                if on_step_progress is not None:
+                    on_step_progress("measure", i, repeats)
+                runs.append(
+                    engine.run(
+                        reqs,
+                        eos_token_id=-1,
+                        stop_on_eos=False,
+                        should_reset_prefix_cache=True,
+                    )
+                )
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    else:
+        for i in range(1, warmup + 1):
+            if on_step_progress is not None:
+                on_step_progress("warmup", i, warmup)
+            run_case_once(model, device, case, requests=reqs)
+        for i in range(1, repeats + 1):
+            if on_step_progress is not None:
+                on_step_progress("measure", i, repeats)
+            runs.append(run_case_once(model, device, case, requests=reqs))
     return SchedulerCaseResult.from_runs(
         case.key, runs, workload=case.profile, warmup=warmup
     )

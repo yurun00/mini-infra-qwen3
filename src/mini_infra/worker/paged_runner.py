@@ -314,6 +314,16 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         if self.drafter is not None:
             self.drafter.clear_batch()
 
+    def close(self) -> None:
+        """确定性释放 physical block pool、CUDA Graph 与内部 drafter 显存句柄，幂等。"""
+        if self.drafter is not None:
+            self.drafter.close()
+        self._full_cudagraph_wrapper = None
+        self._piecewise_cudagraph_wrapper = None
+        self._block_cache = None
+        self._input_batch = None
+        self._cudagraph_dispatcher = None
+
     def _run_backbone(self, inputs: ModelInputs | FullCaptureInputs) -> torch.Tensor:
         """构建 backend 专属 metadata 并执行单步 Paged 骨干前向（层内经 AttentionBackend
         就地写池）。

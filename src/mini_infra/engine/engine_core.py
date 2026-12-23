@@ -27,6 +27,7 @@ from mini_infra.core import (
     SchedulerConfig,
     SchedulerOutput,
     SpeculativeConfig,
+    num_blocks_for_tokens,
     prepare_schedule,
 )
 from mini_infra.device import (
@@ -118,10 +119,13 @@ class EngineCore:
             raise ValueError("draft_model 与 speculative_config 必须同时提供或同时省略")
         self.model = model
         self.device = next(model.parameters()).device
+        self.num_blocks = num_blocks
+        self.max_blocks_per_req = max_blocks_per_req
         self.max_running_requests = max_running_requests
         self.batching_method = batching_method
         self.paged_cache_config = paged_cache_config
         self.speculative_config = speculative_config
+        self._is_closed = False
 
         if speculative_config is not None and scheduler_factory is not None:
             raise ValueError(
@@ -325,12 +329,45 @@ class EngineCore:
         *,
         stop_on_eos: bool = True,
         should_capture_first_token_logits: bool = False,
+        should_reset_prefix_cache: bool = False,
     ) -> ScheduleResult:
-        """驱动三级队列（ArrivalQueue -> WaitingQueue -> RunningQueue）迭代调度主循环。"""
+        """驱动三级队列（ArrivalQueue -> WaitingQueue -> RunningQueue）迭代调度主循环。
+
+        支持常驻多轮重入：每轮入口校验空闲态与请求容量上限、复位每轮统计与峰值显存；
+        传 should_reset_prefix_cache=True 时清空 prefix cache 以隔离重复测量。
+        """
+        if self._is_closed:
+            raise RuntimeError("EngineCore 已关闭，无法继续执行 run()")
+        if not requests:
+            raise ValueError("requests 不能为空")
+        if (
+            self.scheduler.has_unfinished_requests
+            or self.kv_cache_manager.num_used_blocks != 0
+        ):
+            raise RuntimeError(
+                "EngineCore 仍存在未完成请求或未释放物理块，无法开启新一轮 run()"
+            )
+        block_size = self.paged_cache_config.block_size
+        largest_request_blocks = max(
+            num_blocks_for_tokens(req.prompt_len + req.max_new_tokens - 1, block_size)
+            for req in requests
+        )
+        if largest_request_blocks > self.max_blocks_per_req:
+            raise ValueError(
+                f"单请求所需物理块数 ({largest_request_blocks}) 超过常驻 EngineCore "
+                f"上限 max_blocks_per_req={self.max_blocks_per_req}"
+            )
+
         states, arrival_queue, clock_ms = prepare_schedule(
             requests, self.max_running_requests
         )
+        self.scheduler.reset()
+        self.kv_cache_manager.reset_stats()
+        if should_reset_prefix_cache:
+            self.kv_cache_manager.reset_prefix_cache()
         self.runner.clear_batch()
+        synchronize(self.device)
+        reset_peak_memory(self.device)
         events: list[ScheduleEvent] = []
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
             {} if should_capture_first_token_logits else None
@@ -537,10 +574,17 @@ class EngineCore:
             speculative_metrics=speculative_metrics,
         )
 
-    def _close(self) -> None:
-        """确定性释放引擎持有的诊断追踪资源（Profiler 与显存快照记录器），幂等可重入。"""
-        self.profiler.stop()
-        self.snapshot_tracker.stop()
+    def close(self) -> None:
+        """确定性释放引擎持有的运行期与诊断资源（Profiler、显存快照与 Runner），幂等。"""
+        if self._is_closed:
+            return
+        self._is_closed = True
+        if hasattr(self, "profiler"):
+            self.profiler.stop()
+        if hasattr(self, "snapshot_tracker"):
+            self.snapshot_tracker.stop()
+        if hasattr(self, "runner"):
+            self.runner.close()
 
     def __enter__(self) -> "EngineCore":
         return self
@@ -551,8 +595,8 @@ class EngineCore:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self._close()
+        self.close()
 
     def __del__(self) -> None:
-        if hasattr(self, "snapshot_tracker"):
-            self._close()
+        if hasattr(self, "_is_closed"):
+            self.close()

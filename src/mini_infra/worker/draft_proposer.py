@@ -125,6 +125,10 @@ class DraftModelProposer:
         """清理已完成请求的常驻 batch_slot_idx。"""
         self.runner.retire_batch_slots(retired_batch_slots)
 
+    def close(self) -> None:
+        """释放 Draft Runner 持有的显存句柄，幂等可重入。"""
+        self.runner.close()
+
     @staticmethod
     def _build_sampled_step0_seq_input(
         seq: SeqInput,

@@ -451,6 +451,13 @@ class BaseIterationScheduler(abc.ABC):
         self._pending_truncated_blocks.clear()
         return truncated
 
+    def reset(self) -> None:
+        """空闲态下复位步级暂存状态，供常驻 EngineCore 开启新一轮隔离 run()。"""
+        if self.has_unfinished_requests:
+            raise RuntimeError("调度器仍存在未完成请求，不可复位")
+        self._pending_retired_batch_slots.clear()
+        self._pending_truncated_blocks.clear()
+
     @abc.abstractmethod
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
         """返回本调度器在给定 physical block pool 容量下的单步最大展平 Token 数（供

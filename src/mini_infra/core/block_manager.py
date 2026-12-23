@@ -143,6 +143,17 @@ class KVCacheStats:
         default_factory=set, repr=False, compare=False
     )
 
+    def reset(self) -> None:
+        """原地清零全部运行期统计计数（保持多方共享的 KVCacheStats 引用不变）。"""
+        self.peak_used_blocks = 0
+        self.block_cold_allocation_count = 0
+        self.block_reuse_count = 0
+        self.block_release_count = 0
+        self.prefix_cache_block_eviction_count = 0
+        self.prefix_cache_prompt_tokens = 0
+        self.prefix_cache_hit_tokens = 0
+        self._ever_allocated_block_ids.clear()
+
 
 class FreeKVCacheBlockQueue:
     """物理块 ID 的空闲队列（FIFO：先释放的先复用；prefix caching 下队首即 LRU 淘汰候
@@ -292,6 +303,17 @@ class BlockPool:
         self.blocks[block_id].block_hash = block_hash
         self._cached_block_id_by_hash[block_hash] = block_id
 
+    def reset_prefix_cache(self) -> None:
+        """清空全部空闲 cached block 的 block hash 与哈希索引（不重分配任何块对象）。"""
+        if self.free_block_queue.num_used_blocks != 0:
+            raise RuntimeError(
+                "存在活跃引用块时不可清空 prefix cache："
+                f"num_used_blocks={self.free_block_queue.num_used_blocks}"
+            )
+        for block_id in self._cached_block_id_by_hash.values():
+            self.blocks[block_id].block_hash = None
+        self._cached_block_id_by_hash.clear()
+
 
 class BaseKVCacheManager(abc.ABC):
     """IterationScheduler 依赖的逻辑块管理抽象契约（Paged 实际管理与 Dense 空对象共
@@ -407,6 +429,24 @@ class KVCacheManager(BaseKVCacheManager):
     def num_used_blocks(self) -> int:
         """被至少一个请求引用的块数（不含 null block 与空闲 cached block）。"""
         return self.block_pool.free_block_queue.num_used_blocks
+
+    def reset_stats(self) -> None:
+        """空闲态下清零每轮运行统计（供常驻 EngineCore 隔离多轮 run() 指标）。"""
+        if self.num_used_blocks != 0:
+            raise RuntimeError(
+                f"存在活跃引用块时不可复位统计：num_used_blocks={self.num_used_blocks}"
+            )
+        self.stats.reset()
+
+    def reset_prefix_cache(self) -> None:
+        """空闲态下清空全部 prefix cache 登记，复现冷启动状态（零物理显存重分配）。"""
+        if self.num_used_blocks != 0:
+            raise RuntimeError(
+                "存在活跃引用块时不可清空 prefix cache："
+                f"num_used_blocks={self.num_used_blocks}"
+            )
+        self.block_pool.reset_prefix_cache()
+        self._block_hashes_by_request_idx.clear()
 
     def block_table(self, request_idx: int) -> list[int]:
         """Test-only：返回请求当前的 Block Table（逻辑块号 -> 物理块号），仅供单测与等价性

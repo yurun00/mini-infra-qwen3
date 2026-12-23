@@ -45,6 +45,10 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
             )
         self._last_phase: SchedulePhase | None = None
 
+    def reset(self) -> None:
+        super().reset()
+        self._last_phase = None
+
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
         policy = self.scheduler_config.batching_policy
         if isinstance(policy, ChunkedPrefillConfig):
