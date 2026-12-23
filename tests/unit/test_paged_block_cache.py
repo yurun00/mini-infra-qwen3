@@ -14,6 +14,7 @@ from mini_infra.worker import (
     BlockTableUpdate,
     PagedBlockCache,
     PagedBlockPoolSpec,
+    PagedKVCachePoolSpecs,
     PagedRunner,
     SeqInput,
 )
@@ -117,7 +118,7 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
             block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, [1])]),
         )
 
-    pool_spec = runner.initialize_kv_cache(num_blocks=10)
+    pool_specs = runner.initialize_kv_cache(num_blocks=10)
     expected_block_bytes = (
         2
         * config.num_hidden_layers
@@ -126,6 +127,10 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
         * config.head_dim
         * 4
     )
+    assert isinstance(pool_specs, PagedKVCachePoolSpecs)
+    assert pool_specs.draft is None
+    assert pool_specs.draft_total_bytes == 0
+    pool_spec = pool_specs.target
     assert isinstance(pool_spec, PagedBlockPoolSpec)
     block_cache = runner._require_block_cache()
     assert pool_spec == block_cache.spec
@@ -133,6 +138,8 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
     assert pool_spec.block_size == BLOCK_SIZE
     assert pool_spec.bytes_per_block == expected_block_bytes
     assert pool_spec.total_bytes == 10 * expected_block_bytes
+    assert pool_specs.total_bytes_per_block == expected_block_bytes
+    assert pool_specs.total_bytes == 10 * expected_block_bytes
     assert isinstance(block_cache.kv_pools, tuple)
     assert len(block_cache.kv_pools) == config.num_hidden_layers
     assert tuple(block_cache.kv_pools[0][0].shape) == (

@@ -54,8 +54,6 @@ from mini_infra.profiling import (
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphMode,
-    DraftModelProposer,
-    PagedBlockPoolSpec,
     PagedRunner,
     SeqInput,
 )
@@ -125,26 +123,11 @@ class EngineCore:
         self.paged_cache_config = paged_cache_config
         self.speculative_config = speculative_config
 
-        if speculative_config is not None:
-            assert draft_model is not None
-            if scheduler_factory is not None:
-                raise ValueError(
-                    "speculative decoding 仅支持主干 IterationScheduler，"
-                    "不可注入自定义 scheduler_factory"
-                )
-            draft_device = next(draft_model.parameters()).device
-            if draft_device != self.device:
-                raise ValueError(
-                    f"draft_model 设备 {draft_device} 必须与 target model "
-                    f"设备 {self.device} 一致"
-                )
-            target_vocab_size = model.config.vocab_size  # type: ignore[attr-defined]
-            draft_vocab_size = draft_model.config.vocab_size  # type: ignore[attr-defined]
-            if draft_vocab_size != target_vocab_size:
-                raise ValueError(
-                    f"draft_model vocab_size={draft_vocab_size} 必须与 "
-                    f"target model vocab_size={target_vocab_size} 一致"
-                )
+        if speculative_config is not None and scheduler_factory is not None:
+            raise ValueError(
+                "speculative decoding 仅支持主干 IterationScheduler，"
+                "不可注入自定义 scheduler_factory"
+            )
 
         synchronize(self.device)
         self.baseline_mb = allocated_memory_mb(self.device)
@@ -184,6 +167,12 @@ class EngineCore:
             pad_token_id,
             attention_backend,
             cudagraph_mode=cudagraph_mode,
+            draft_model=draft_model,
+            num_speculative_tokens=(
+                speculative_config.num_speculative_tokens
+                if speculative_config is not None
+                else None
+            ),
         )
         max_step_tokens = self.scheduler.max_step_tokens(
             num_blocks, paged_cache_config.block_size
@@ -193,43 +182,12 @@ class EngineCore:
             max_num_reqs=max_running_requests,
             max_num_tokens=max_step_tokens,
         )
-        self.draft_proposer: DraftModelProposer | None = None
-        if speculative_config is not None:
-            assert draft_model is not None
-            self.draft_proposer = DraftModelProposer(
-                draft_model,
-                paged_cache_config.block_size,
-                speculative_config.num_speculative_tokens,
-                pad_token_id,
-                attention_backend,
-                cudagraph_mode=cudagraph_mode,
-            )
-            self.draft_proposer.initialize_input_batch(
-                max_blocks_per_req,
-                max_num_reqs=max_running_requests,
-                max_num_tokens=max_step_tokens,
-            )
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
-        self.pool_spec = self.runner.initialize_kv_cache(num_blocks)
-        self.draft_pool_spec: PagedBlockPoolSpec | None = (
-            self.draft_proposer.initialize_kv_cache(num_blocks)
-            if self.draft_proposer is not None
-            else None
-        )
-        self._total_bytes_per_block = self.pool_spec.bytes_per_block + (
-            self.draft_pool_spec.bytes_per_block
-            if self.draft_pool_spec is not None
-            else 0
-        )
-        self._total_kv_cache_pool_bytes = self.pool_spec.total_bytes + (
-            self.draft_pool_spec.total_bytes if self.draft_pool_spec is not None else 0
-        )
+        self.pool_specs = self.runner.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
         if self.runner.cudagraph_mode is not CudaGraphMode.NONE:
             self.cudagraph_capture_profile = self.runner.capture_model()
-            if self.draft_proposer is not None:
-                self.draft_proposer.capture_model()
             self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
 
     def _execute_step(
@@ -258,7 +216,7 @@ class EngineCore:
                     state.all_token_ids[item.start],
                     *item.scheduled_spec_token_ids,
                 )
-                if self.draft_proposer is not None:
+                if self.runner.has_drafter:
                     draft_tokens_by_batch_slot[state.batch_slot_idx] = (
                         item.scheduled_spec_token_ids
                     )
@@ -286,7 +244,7 @@ class EngineCore:
             seq_inputs,
             block_table_update=block_table_update,
             draft_tokens_by_batch_slot=(
-                draft_tokens_by_batch_slot if self.draft_proposer is not None else None
+                draft_tokens_by_batch_slot if self.runner.has_drafter else None
             ),
             should_capture_logits=should_capture,
         )
@@ -317,7 +275,7 @@ class EngineCore:
                         )
                     )
                 logits_row_idx += num_sampled
-        if self.draft_proposer is not None:
+        if self.runner.has_drafter:
             assert step_out.sampled_token_ids is not None
             sampled_token_ids = step_out.sampled_token_ids
         else:
@@ -331,8 +289,8 @@ class EngineCore:
             host_submit_ms=step_out.host_submit_ms,
             physical_batch_size=len(seq_inputs),
             live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
-            * self._total_bytes_per_block,
-            kv_cache_pool_bytes=self._total_kv_cache_pool_bytes,
+            * self.pool_specs.total_bytes_per_block,
+            kv_cache_pool_bytes=self.pool_specs.total_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
             first_token_logits=first_token_logits,
         )
@@ -347,9 +305,9 @@ class EngineCore:
     def _collect_paged_cache_profile(self) -> PagedCacheProfile:
         stats = self.kv_cache_manager.stats
         return PagedCacheProfile(
-            block_size=self.pool_spec.block_size,
-            bytes_per_block=self.pool_spec.bytes_per_block,
-            num_blocks=self.pool_spec.num_blocks,
+            block_size=self.pool_specs.target.block_size,
+            bytes_per_block=self.pool_specs.target.bytes_per_block,
+            num_blocks=self.pool_specs.target.num_blocks,
             peak_used_blocks=stats.peak_used_blocks,
             block_cold_allocation_count=stats.block_cold_allocation_count,
             block_reuse_count=stats.block_reuse_count,
@@ -373,8 +331,6 @@ class EngineCore:
             requests, self.max_running_requests
         )
         self.runner.clear_batch()
-        if self.draft_proposer is not None:
-            self.draft_proposer.clear_batch()
         events: list[ScheduleEvent] = []
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
             {} if should_capture_first_token_logits else None
@@ -427,7 +383,7 @@ class EngineCore:
                     item.state.num_output_tokens for item in sampled_items
                 ]
 
-                if self.draft_proposer is not None:
+                if self.runner.has_drafter:
                     if any(item.scheduled_spec_token_ids for item in sampled_items):
                         num_target_verify_steps += 1
                     max_draft_tokens_by_sampled_seq = [
@@ -442,7 +398,7 @@ class EngineCore:
                         )
                     ]
                     with self.profiler.range("phase:draft"):
-                        proposal = self.draft_proposer.propose(
+                        proposal = self.runner.propose_draft_tokens(
                             step_exec.seq_inputs,
                             step_exec.sampled_token_ids,
                             max_draft_tokens_by_sampled_seq=(
@@ -493,7 +449,7 @@ class EngineCore:
                         item.state.output_token_ids[output_len_before_commit:]
                     )
                     num_generated_tokens += len(emitted)
-                    if self.draft_proposer is not None and item.scheduled_spec_token_ids:
+                    if self.runner.has_drafter and item.scheduled_spec_token_ids:
                         num_accepted = min(len(sampled_tokens) - 1, len(emitted))
                         request_verify_events.append(
                             RequestVerifyEvent(
@@ -509,8 +465,6 @@ class EngineCore:
                     retired_batch_slots = self.scheduler.flush_retired_batch_slots()
                     if retired_batch_slots:
                         self.runner.retire_batch_slots(retired_batch_slots)
-                        if self.draft_proposer is not None:
-                            self.draft_proposer.retire_batch_slots(retired_batch_slots)
                     self._assert_idle_blocks_released()
 
                 events.append(
@@ -560,11 +514,7 @@ class EngineCore:
                 num_target_verify_steps=num_target_verify_steps,
                 draft_model_ms=total_draft_model_ms,
                 draft_prepare_ms=total_draft_prepare_ms,
-                draft_kv_cache_pool_bytes=(
-                    self.draft_pool_spec.total_bytes
-                    if self.draft_pool_spec is not None
-                    else 0
-                ),
+                draft_kv_cache_pool_bytes=self.pool_specs.draft_total_bytes,
             )
             if self.speculative_config is not None
             else None

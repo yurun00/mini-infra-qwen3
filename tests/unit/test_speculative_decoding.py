@@ -802,3 +802,78 @@ def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
     assert spec_res.schedule_metrics.num_preemptions > 0
     assert spec_res.speculative_metrics is not None
     assert spec_res.speculative_metrics.num_request_verify_events > 0
+
+
+def test_paged_runner_owns_drafter_lifecycle_and_validation(
+    diverse_model: Qwen3ForCausalLM,
+) -> None:
+    """PagedRunner 统一托管 drafter：校验成对参数、词表一致性、双池规格与草稿提议代理。"""
+    from mini_infra.worker import PagedKVCachePoolSpecs
+
+    with pytest.raises(ValueError, match="必须同时提供"):
+        PagedRunner(diverse_model, block_size=4, draft_model=diverse_model)
+    with pytest.raises(ValueError, match="必须同时提供"):
+        PagedRunner(diverse_model, block_size=4, num_speculative_tokens=2)
+
+    bad_draft = _build_heterogeneous_draft_model(
+        vocab_size=diverse_model.config.vocab_size + 3
+    )
+    with pytest.raises(ValueError, match="vocab_size"):
+        PagedRunner(
+            diverse_model,
+            block_size=4,
+            draft_model=bad_draft,
+            num_speculative_tokens=2,
+        )
+
+    plain_runner = PagedRunner(diverse_model, block_size=4)
+    assert not plain_runner.has_drafter
+    plain_runner.initialize_input_batch(
+        max_blocks_per_req=4, max_num_reqs=1, max_num_tokens=8
+    )
+    plain_specs = plain_runner.initialize_kv_cache(num_blocks=8)
+    assert plain_specs.draft is None
+    assert plain_specs.draft_total_bytes == 0
+    with pytest.raises(RuntimeError, match="未配置 drafter"):
+        plain_runner.propose_draft_tokens(
+            [SeqInput(0, (1, 2), start_pos=0, num_sampled_tokens=1)],
+            sampled_token_ids_by_sampled_seq=((3,),),
+            max_draft_tokens_by_sampled_seq=(2,),
+        )
+
+    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
+    runner = PagedRunner(
+        diverse_model,
+        block_size=4,
+        draft_model=draft_model,
+        num_speculative_tokens=3,
+    )
+    assert runner.has_drafter
+    assert runner.drafter is not None
+    runner.initialize_input_batch(max_blocks_per_req=4, max_num_reqs=2, max_num_tokens=8)
+    specs = runner.initialize_kv_cache(num_blocks=10)
+    assert isinstance(specs, PagedKVCachePoolSpecs)
+    assert specs.draft is not None
+    assert specs.draft.num_blocks == 10
+    assert specs.draft_total_bytes == specs.draft.total_bytes
+    assert specs.total_bytes == specs.target.total_bytes + specs.draft.total_bytes
+    assert specs.total_bytes_per_block == (
+        specs.target.bytes_per_block + specs.draft.bytes_per_block
+    )
+
+    update = BlockTableUpdate(new_blocks_by_batch_slot=((0, (1, 2)),))
+    seq_inputs = [SeqInput(0, (1, 2, 3), start_pos=0, num_sampled_tokens=1)]
+    step_out = runner.execute_model(
+        seq_inputs, block_table_update=update, draft_tokens_by_batch_slot={}
+    )
+    assert step_out.sampled_token_ids is not None
+    proposal = runner.propose_draft_tokens(
+        seq_inputs,
+        step_out.sampled_token_ids,
+        max_draft_tokens_by_sampled_seq=(3,),
+        block_table_update=update,
+    )
+    assert len(proposal.draft_tokens_by_sampled_seq) == 1
+    assert len(proposal.draft_tokens_by_sampled_seq[0]) == 3
+    runner.retire_batch_slots((0,))
+    runner.clear_batch()

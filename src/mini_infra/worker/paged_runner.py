@@ -15,9 +15,12 @@
   compute_logits 并采样，其余步 eager 执行。
 """
 
+from __future__ import annotations
+
 import time
 from collections.abc import Mapping, Sequence
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -52,6 +55,36 @@ from mini_infra.worker.rejection_sampler import (
     verify_flat_target_tokens,
 )
 from mini_infra.worker.sampler import greedy_sample
+
+if TYPE_CHECKING:
+    from mini_infra.worker.draft_proposer import (
+        DraftModelProposer,
+        DraftProposalOutput,
+    )
+
+
+@dataclass(frozen=True)
+class PagedKVCachePoolSpecs:
+    """PagedRunner 持有的 Target（及可选 Draft）physical block pool 纯元数据规格。"""
+
+    target: PagedBlockPoolSpec
+    draft: PagedBlockPoolSpec | None = None
+
+    @property
+    def total_bytes_per_block(self) -> int:
+        return self.target.bytes_per_block + (
+            self.draft.bytes_per_block if self.draft is not None else 0
+        )
+
+    @property
+    def total_bytes(self) -> int:
+        return self.target.total_bytes + (
+            self.draft.total_bytes if self.draft is not None else 0
+        )
+
+    @property
+    def draft_total_bytes(self) -> int:
+        return self.draft.total_bytes if self.draft is not None else 0
 
 
 class PagedStepOutput(NamedTuple):
@@ -105,11 +138,17 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         attention_backend: AttentionBackendKind = "eager",
         *,
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+        draft_model: torch.nn.Module | None = None,
+        num_speculative_tokens: int | None = None,
     ):
         super().__init__(model, pad_token_id, attention_backend)
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
         if resolved_mode is not CudaGraphMode.NONE and self.device.type != "cuda":
             raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {self.device}")
+        if (draft_model is None) != (num_speculative_tokens is None):
+            raise ValueError(
+                "draft_model 与 num_speculative_tokens 必须同时提供或同时省略"
+            )
         self.block_size = block_size
         self.cudagraph_mode: CudaGraphMode = resolved_mode
         self.attn_metadata_builder = self.attn_backend.get_builder_cls()(
@@ -121,6 +160,54 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self._full_cudagraph_wrapper: CudaGraphWrapper | None = None
         self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
         self._step_timer = StagedStepTimer(self.device)
+        self.drafter: DraftModelProposer | None = (
+            self._create_drafter(
+                draft_model,
+                num_speculative_tokens,
+                pad_token_id,
+                attention_backend,
+            )
+            if draft_model is not None
+            else None
+        )
+
+    def _create_drafter(
+        self,
+        draft_model: torch.nn.Module,
+        num_speculative_tokens: int | None,
+        pad_token_id: int,
+        attention_backend: AttentionBackendKind,
+    ) -> DraftModelProposer:
+        """校验 Draft Model 设备与词表并实例化内部 DraftModelProposer。"""
+        assert num_speculative_tokens is not None
+        draft_device = next(draft_model.parameters()).device
+        if draft_device != self.device:
+            raise ValueError(
+                f"draft_model 设备 {draft_device} 必须与 target model "
+                f"设备 {self.device} 一致"
+            )
+        target_vocab_size = self.model.config.vocab_size  # type: ignore[attr-defined]
+        draft_vocab_size = draft_model.config.vocab_size  # type: ignore[attr-defined]
+        if draft_vocab_size != target_vocab_size:
+            raise ValueError(
+                f"draft_model vocab_size={draft_vocab_size} 必须与 "
+                f"target model vocab_size={target_vocab_size} 一致"
+            )
+        from mini_infra.worker.draft_proposer import DraftModelProposer
+
+        return DraftModelProposer(
+            draft_model,
+            self.block_size,
+            num_speculative_tokens,
+            pad_token_id,
+            attention_backend,
+            cudagraph_mode=self.cudagraph_mode,
+        )
+
+    @property
+    def has_drafter(self) -> bool:
+        """当前 PagedRunner 是否配置了内部 drafter。"""
+        return self.drafter is not None
 
     def _resolve_attn_backend(self, kind: AttentionBackendKind) -> AttentionBackend:
         return get_attn_backend(kind)
@@ -172,12 +259,18 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             max_num_reqs=max_num_reqs,
             max_num_tokens=resolved_max_tokens,
         )
+        if self.drafter is not None:
+            self.drafter.initialize_input_batch(
+                max_blocks_per_req,
+                max_num_reqs=max_num_reqs,
+                max_num_tokens=resolved_max_tokens,
+            )
 
-    def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
-        """按上层下发的物理块数分配并持有 physical block pool，返回不含张量的纯元数据规
-        格。
+    def initialize_kv_cache(self, num_blocks: int) -> PagedKVCachePoolSpecs:
+        """按上层下发的物理块数分配并持有 Target（及可选 Draft）physical block pool，
+        返回不含张量的纯元数据规格。
 
-        物理张量生命周期归 Runner，Engine 仅持返回的 PagedBlockPoolSpec 做显存计量。
+        物理张量生命周期归 Runner，Engine 仅持返回的 PagedKVCachePoolSpecs 做显存计量。
         """
         config = self.model.config  # type: ignore[attr-defined]
         self._block_cache = PagedBlockCache(
@@ -189,7 +282,12 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             dtype=self.dtype,
             device=self.device,
         )
-        return self._block_cache.spec
+        draft_spec = (
+            self.drafter.initialize_kv_cache(num_blocks)
+            if self.drafter is not None
+            else None
+        )
+        return PagedKVCachePoolSpecs(target=self._block_cache.spec, draft=draft_spec)
 
     def _require_block_cache(self) -> PagedBlockCache:
         """返回私有持有的 physical block pool（内部前向用；外部仅限 Test-only 验证落盘
@@ -205,12 +303,16 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
         self.input_batch.apply_block_table_updates(block_table_update)
 
     def retire_batch_slots(self, retired_batch_slots: Sequence[int]) -> None:
-        """清理已完成请求的常驻 batch_slot_idx 状态。"""
+        """清理已完成请求的常驻 batch_slot_idx 状态（同步清理内部 drafter）。"""
         self.input_batch.retire_batch_slots(retired_batch_slots)
+        if self.drafter is not None:
+            self.drafter.retire_batch_slots(retired_batch_slots)
 
     def clear_batch(self) -> None:
-        """清空 InputBatch 中全部活跃槽位映射（不释放底层预分配静态缓冲）。"""
+        """清空 InputBatch 中全部活跃槽位映射（同步清空内部 drafter，不释放静态缓冲）。"""
         self.input_batch.clear()
+        if self.drafter is not None:
+            self.drafter.clear_batch()
 
     def _run_backbone(self, inputs: ModelInputs | FullCaptureInputs) -> torch.Tensor:
         """构建 backend 专属 metadata 并执行单步 Paged 骨干前向（层内经 AttentionBackend
@@ -328,7 +430,7 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
 
         self._full_cudagraph_wrapper = full_wrapper
         self._piecewise_cudagraph_wrapper = piecewise_wrapper
-        return CudaGraphCaptureProfile(
+        profile = CudaGraphCaptureProfile(
             cudagraph_mode=self.cudagraph_mode,
             captured_batch_sizes=dispatcher.batch_sizes,
             capture_ms=capture_ms,
@@ -345,6 +447,9 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
                 else None
             ),
         )
+        if self.drafter is not None:
+            self.drafter.capture_model()
+        return profile
 
     def _require_full_cudagraph_wrapper(self) -> CudaGraphWrapper:
         if self._full_cudagraph_wrapper is None:
@@ -441,11 +546,34 @@ class PagedRunner(BaseModelRunner[AttentionBackend]):
             sampled_token_ids=sampled_token_ids,
         )
 
+    def propose_draft_tokens(
+        self,
+        seq_inputs: Sequence[SeqInput],
+        sampled_token_ids_by_sampled_seq: Sequence[Sequence[int]],
+        *,
+        max_draft_tokens_by_sampled_seq: Sequence[int],
+        block_table_update: BlockTableUpdate | None = None,
+        eos_token_id: int | None = None,
+        should_populate_prefix_cache: bool = False,
+    ) -> DraftProposalOutput:
+        """调用内部 drafter 在 Target 验证后连续完成新一轮候选 Token 提议。"""
+        if self.drafter is None:
+            raise RuntimeError("当前 PagedRunner 未配置 drafter，无法执行草稿提议")
+        return self.drafter.propose(
+            seq_inputs,
+            sampled_token_ids_by_sampled_seq,
+            max_draft_tokens_by_sampled_seq=max_draft_tokens_by_sampled_seq,
+            block_table_update=block_table_update,
+            eos_token_id=eos_token_id,
+            should_populate_prefix_cache=should_populate_prefix_cache,
+        )
+
 
 __all__ = [
     "BlockTableUpdate",
-    "PagedRunner",
-    "SeqInput",
     "ModelInputs",
+    "PagedKVCachePoolSpecs",
+    "PagedRunner",
     "PagedStepOutput",
+    "SeqInput",
 ]

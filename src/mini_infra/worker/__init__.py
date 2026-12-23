@@ -28,6 +28,7 @@ from mini_infra.worker.input_batch import (
 )
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
 from mini_infra.worker.paged_runner import (
+    PagedKVCachePoolSpecs,
     PagedRunner,
     PagedStepOutput,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "PLACEHOLDER_TOKEN_ID",
     "PagedBlockCache",
     "PagedBlockPoolSpec",
+    "PagedKVCachePoolSpecs",
     "PagedRunner",
     "PagedStepOutput",
     "PiecewiseCaptureInputs",

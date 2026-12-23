@@ -643,6 +643,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         attention_backend="eager",
         *,
         cudagraph_mode="none",
+        **kwargs,
     ):
         orig_init(
             self,
@@ -651,6 +652,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
             pad_token_id,
             attention_backend,
             cudagraph_mode="none",
+            **kwargs,
         )
         self.cudagraph_mode = cudagraph_mode
 
@@ -923,6 +925,7 @@ def _enable_cpu_fake_cudagraph(
         attention_backend="eager",
         *,
         cudagraph_mode="none",
+        **kwargs,
     ):
         orig_init(
             self,
@@ -931,6 +934,7 @@ def _enable_cpu_fake_cudagraph(
             pad_token_id,
             attention_backend,
             cudagraph_mode="none",
+            **kwargs,
         )
         self.cudagraph_mode = cudagraph_mode
 
