@@ -383,6 +383,8 @@ def test_compute_comparisons():
             ttft_ms_p95=dist(25.0),
             end_to_end_ms_p50=dist(makespan),
             end_to_end_ms_p95=dist(makespan),
+            decode_tpot_ms_p50=dist(10.0),
+            decode_tpot_ms_p95=dist(12.0),
             itl_ms_p50=dist(10.0),
             itl_ms_p95=dist(12.0),
             itl_ms_max=dist(15.0),

@@ -23,6 +23,7 @@ from mini_infra.core import (
     PrefillFirstConfig,
     Request,
     SchedulerConfig,
+    SpeculativeConfig,
     kv_cache_config_from_str,
     make_requests,
     parse_batching_policy_kind,
@@ -124,6 +125,7 @@ class CaseKey:
     token_budget: int | None = None
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
+    num_speculative_tokens: int | None = None
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -143,6 +145,11 @@ class CaseKey:
             ),
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
+            speculative_config=(
+                SpeculativeConfig(self.num_speculative_tokens)
+                if self.num_speculative_tokens is not None
+                else None
+            ),
         )
 
     @property
@@ -196,6 +203,8 @@ class CaseKey:
             parts.append(f"attn={self.attention_backend}")
         if not self._is_default_cudagraph_mode:
             parts.append(f"cudagraph_mode={self.cudagraph_mode}")
+        if self.num_speculative_tokens is not None:
+            parts.append(f"spec_k={self.num_speculative_tokens}")
         return "/".join(parts)
 
     @property
@@ -230,6 +239,8 @@ class CaseKey:
             parts.append(f"{self.attention_backend}-attention")
         if not self._is_default_cudagraph_mode:
             parts.append(f"cuda-graph-{self.cudagraph_mode}")
+        if self.num_speculative_tokens is not None:
+            parts.append("speculative")
         return "+".join(
             "".join(w[0] for w in part.replace("_", "-").split("-") if w)
             for part in parts
@@ -252,6 +263,8 @@ class CaseKey:
             parts.append(f"blk-sz={self.block_size}")
         if self.token_budget is not None:
             parts.append(f"budget={self.token_budget}")
+        if self.num_speculative_tokens is not None:
+            parts.append(f"spec_k={self.num_speculative_tokens}")
         return " | ".join(parts)
 
     def __str__(self) -> str:
@@ -281,6 +294,8 @@ class CaseKey:
             data["attention_backend"] = self.attention_backend
         if not self._is_default_cudagraph_mode:
             data["cudagraph_mode"] = CudaGraphMode.from_str(self.cudagraph_mode).value
+        if self.num_speculative_tokens is not None:
+            data["num_speculative_tokens"] = self.num_speculative_tokens
         return data
 
     @classmethod
@@ -315,6 +330,11 @@ class CaseKey:
                 CudaGraphMode.from_str(str(data["cudagraph_mode"]))
                 if data.get("cudagraph_mode") is not None
                 else CudaGraphMode.NONE
+            ),
+            num_speculative_tokens=(
+                int(data["num_speculative_tokens"])
+                if data.get("num_speculative_tokens") is not None
+                else None
             ),
         )
 
@@ -433,6 +453,7 @@ class BenchmarkCase:
     scheduler_config: SchedulerConfig = SchedulerConfig()
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
+    speculative_config: SpeculativeConfig | None = None
     suite_name: str | None = None
     engine: Literal["scheduler", "lockstep"] = "scheduler"
 
@@ -457,6 +478,7 @@ class BenchmarkCase:
             scheduler_config=self.scheduler_config,
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
+            speculative_config=self.speculative_config,
         )
 
     @property
@@ -484,6 +506,11 @@ class BenchmarkCase:
             token_budget=budget.token_budget if budget is not None else None,
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
+            num_speculative_tokens=(
+                self.speculative_config.num_speculative_tokens
+                if self.speculative_config is not None
+                else None
+            ),
         )
 
     def format_summary(self) -> str:

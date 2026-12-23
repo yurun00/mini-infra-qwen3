@@ -20,6 +20,7 @@ from mini_infra.engine.metrics import (
     RequestAggregatedMetrics,
     ScheduleEvent,
     ScheduleMetrics,
+    SpeculativeMetrics,
     compute_request_aggregated_metrics,
     summarize_repeated_cudagraph_capture_profiles,
     summarize_repeated_kv_cache_profiles,
@@ -50,12 +51,81 @@ def _aggregate_request_metrics(
         end_to_end_ms_p95=DistributionStats.from_samples(
             [s.end_to_end_ms_p95 for s in samples]
         ),
+        decode_tpot_ms_p50=DistributionStats.from_samples(
+            [s.decode_tpot_ms_p50 for s in samples]
+        ),
+        decode_tpot_ms_p95=DistributionStats.from_samples(
+            [s.decode_tpot_ms_p95 for s in samples]
+        ),
         itl_ms_p50=DistributionStats.from_samples([s.itl_ms_p50 for s in samples]),
         itl_ms_p95=DistributionStats.from_samples([s.itl_ms_p95 for s in samples]),
         itl_ms_max=DistributionStats.from_samples([s.itl_ms_max for s in samples]),
         num_computed_prompt_tokens=DistributionStats.from_samples(
             [s.num_computed_prompt_tokens for s in samples]
         ),
+    )
+
+
+def _aggregate_speculative_metrics(
+    samples: Sequence[SpeculativeMetrics[float]],
+) -> SpeculativeMetrics[DistributionStats]:
+    """将多轮运行的 SpeculativeMetrics[float] 样本聚合为
+    SpeculativeMetrics[DistributionStats]（全部计数、步数、比率与耗时保留分布，池占用取
+    峰值）。"""
+    k = samples[0].num_speculative_tokens
+    if any(s.num_speculative_tokens != k for s in samples):
+        raise ValueError("所有 repeat 的 num_speculative_tokens 必须一致")
+    return SpeculativeMetrics(
+        num_speculative_tokens=k,
+        num_request_verify_events=DistributionStats.from_samples(
+            [s.num_request_verify_events for s in samples]
+        ),
+        num_proposed_tokens=DistributionStats.from_samples(
+            [s.num_proposed_tokens for s in samples]
+        ),
+        num_accepted_tokens=DistributionStats.from_samples(
+            [s.num_accepted_tokens for s in samples]
+        ),
+        acceptance_rate=DistributionStats.from_samples(
+            [s.acceptance_rate for s in samples]
+        ),
+        mean_accepted_tokens_per_round=DistributionStats.from_samples(
+            [s.mean_accepted_tokens_per_round for s in samples]
+        ),
+        mean_acceptance_length=DistributionStats.from_samples(
+            [s.mean_acceptance_length for s in samples]
+        ),
+        num_accepted_tokens_per_pos=tuple(
+            DistributionStats.from_samples(
+                [s.num_accepted_tokens_per_pos[pos] for s in samples]
+            )
+            for pos in range(k)
+        ),
+        num_proposed_tokens_per_pos=tuple(
+            DistributionStats.from_samples(
+                [s.num_proposed_tokens_per_pos[pos] for s in samples]
+            )
+            for pos in range(k)
+        ),
+        acceptance_rate_per_pos=tuple(
+            DistributionStats.from_samples(
+                [s.acceptance_rate_per_pos[pos] for s in samples]
+            )
+            for pos in range(k)
+        ),
+        num_draft_forward_steps=DistributionStats.from_samples(
+            [s.num_draft_forward_steps for s in samples]
+        ),
+        num_target_verify_steps=DistributionStats.from_samples(
+            [s.num_target_verify_steps for s in samples]
+        ),
+        draft_model_ms=DistributionStats.from_samples(
+            [s.draft_model_ms for s in samples]
+        ),
+        draft_prepare_ms=DistributionStats.from_samples(
+            [s.draft_prepare_ms for s in samples]
+        ),
+        draft_kv_cache_pool_bytes=max(s.draft_kv_cache_pool_bytes for s in samples),
     )
 
 
@@ -81,6 +151,7 @@ class SchedulerCaseResult:
         default_factory=dict
     )
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
+    speculative_metrics: SpeculativeMetrics[DistributionStats] | None = None
     scale: str | None = None
     seed: int | None = None
 
@@ -105,7 +176,19 @@ class SchedulerCaseResult:
             f"itl_p95 {self.schedule_metrics.itl_ms_p95.mean:.2f} ms"
             f"{cache_info}{pool_info}{self._format_token_budget_info()}"
             f"{self._format_prefix_caching_info()}{self._format_cudagraph_info()}"
-            f"{self._format_group_info()}"
+            f"{self._format_speculative_info()}{self._format_group_info()}"
+        )
+
+    def _format_speculative_info(self) -> str:
+        """启用 speculative decoding 的用例追加 TPOT、接受率与 Draft 耗时摘要。"""
+        sm = self.speculative_metrics
+        if sm is None:
+            return ""
+        return (
+            f" | tpot_p50 {self.schedule_metrics.decode_tpot_ms_p50.mean:.2f} ms"
+            f" | acc {sm.acceptance_rate.mean * 100:.1f}%"
+            f" | mean_len {sm.mean_acceptance_length.mean:.2f}"
+            f" | draft {sm.draft_model_ms.mean:.2f} ms"
         )
 
     def _format_cudagraph_info(self) -> str:
@@ -188,6 +271,8 @@ class SchedulerCaseResult:
                 rec["paged_cache_config"]["prefix_caching"] = True
         if self.cudagraph_capture_profile is not None:
             rec["cudagraph_capture_profile"] = self.cudagraph_capture_profile.to_dict()
+        if self.speculative_metrics is not None:
+            rec["speculative_metrics"] = self.speculative_metrics.to_dict()
         if self.group_metrics:
             rec["group_metrics"] = {
                 name: gm.to_dict() for name, gm in self.group_metrics.items()
@@ -260,6 +345,7 @@ class SchedulerCaseResult:
                 ),
                 "prefill_ms_p50": r.schedule_metrics.prefill_ms_p50,
                 "ttft_ms_p95": r.schedule_metrics.ttft_ms_p95,
+                "decode_tpot_ms_p50": r.schedule_metrics.decode_tpot_ms_p50,
                 "itl_ms_p95": r.schedule_metrics.itl_ms_p95,
                 "cache_management_fraction": r.schedule_metrics.cache_management_fraction,
                 "peak_allocated_mb": r.memory.peak_allocated_mb,
@@ -389,6 +475,17 @@ class SchedulerCaseResult:
             ]
         )
 
+        spec_samples = [
+            r.speculative_metrics for r in runs if r.speculative_metrics is not None
+        ]
+        if spec_samples and len(spec_samples) != len(runs):
+            raise ValueError(
+                "SchedulerCaseResult.from_runs 中的 speculative_metrics 必须全部存在或全部为 None"
+            )
+        speculative_metrics = (
+            _aggregate_speculative_metrics(spec_samples) if spec_samples else None
+        )
+
         return cls(
             key=case_key,
             workload=workload,
@@ -402,6 +499,7 @@ class SchedulerCaseResult:
             sample_events=list(runs[0].events),
             group_metrics=group_metrics,
             cudagraph_capture_profile=cudagraph_capture_profile,
+            speculative_metrics=speculative_metrics,
             scale=scale,
             seed=seed,
         )

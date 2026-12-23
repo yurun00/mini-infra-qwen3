@@ -49,6 +49,8 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "ttft_ms_p95",
     "end_to_end_ms_p50",
     "end_to_end_ms_p95",
+    "decode_tpot_ms_p50",
+    "decode_tpot_ms_p95",
     "itl_ms_p50",
     "itl_ms_p95",
     "itl_ms_max",

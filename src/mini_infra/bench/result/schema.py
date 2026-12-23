@@ -155,6 +155,10 @@ class RequestAggregatedMetricsRecord(_RecordModel):
     ttft_ms_p95: DistributionStatsRecord
     end_to_end_ms_p50: DistributionStatsRecord
     end_to_end_ms_p95: DistributionStatsRecord
+    # 请求级 Decode TPOT（(completion_ms - first_token_ms) / (output_tokens - 1)）：
+    # 早于 speculative-decoding 的历史记录无此字段，缺省为 None
+    decode_tpot_ms_p50: DistributionStatsRecord | None = None
+    decode_tpot_ms_p95: DistributionStatsRecord | None = None
     itl_ms_p50: DistributionStatsRecord
     itl_ms_p95: DistributionStatsRecord
     itl_ms_max: DistributionStatsRecord
@@ -275,6 +279,31 @@ class CudaGraphCaptureRecord(_RecordModel):
     piecewise: PiecewiseCaptureRecord | None = None
 
 
+class SpeculativeMetricsRecord(_RecordModel):
+    """Speculative Decoding 多轮聚合统计 Schema（对应
+    `engine.metrics.SpeculativeMetrics[DistributionStats].to_dict()`）。"""
+
+    num_speculative_tokens: int
+    num_request_verify_events: DistributionStatsRecord
+    num_proposed_tokens: DistributionStatsRecord
+    num_accepted_tokens: DistributionStatsRecord
+    acceptance_rate: DistributionStatsRecord
+    mean_accepted_tokens_per_round: DistributionStatsRecord
+    mean_acceptance_length: DistributionStatsRecord
+    num_accepted_tokens_per_pos: list[DistributionStatsRecord] = Field(
+        default_factory=list
+    )
+    num_proposed_tokens_per_pos: list[DistributionStatsRecord] = Field(
+        default_factory=list
+    )
+    acceptance_rate_per_pos: list[DistributionStatsRecord] = Field(default_factory=list)
+    num_draft_forward_steps: DistributionStatsRecord
+    num_target_verify_steps: DistributionStatsRecord
+    draft_model_ms: DistributionStatsRecord
+    draft_prepare_ms: DistributionStatsRecord
+    draft_kv_cache_pool_bytes: int = 0
+
+
 class CaseKeyRecord(_RecordModel):
     """用例身份键记录（对应 `bench.cases.CaseKey.to_dict()`）。"""
 
@@ -289,6 +318,7 @@ class CaseKeyRecord(_RecordModel):
     token_budget: int | None = None
     attention_backend: str | None = None  # 缺省即默认 eager
     cudagraph_mode: str | None = None  # 缺省即默认 none
+    num_speculative_tokens: int | None = None  # 缺省即关闭 speculative decoding
     canonical_id: str | None = None
 
 
@@ -304,6 +334,7 @@ class SchedulerCaseRecord(BaseCaseRecord):
     sample_event_trace: list[dict[str, Any]] = Field(default_factory=list)
     paged_cache_config: PagedCacheConfigRecord | None = None
     cudagraph_capture_profile: CudaGraphCaptureRecord | None = None
+    speculative_metrics: SpeculativeMetricsRecord | None = None
     group_metrics: dict[str, RequestAggregatedMetricsRecord] | None = None
 
 
@@ -390,4 +421,5 @@ __all__ = [
     "ScheduleMetricsRecord",
     "SchedulerBenchmarkRecord",
     "SchedulerCaseRecord",
+    "SpeculativeMetricsRecord",
 ]

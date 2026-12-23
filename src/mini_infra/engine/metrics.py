@@ -346,6 +346,10 @@ def compute_execution_metrics(
     )
 
 
+def _serialize_metric(val: Any) -> Any:
+    return val.to_dict() if hasattr(val, "to_dict") else val
+
+
 @dataclass(frozen=True)
 class RequestVerifyEvent:
     """单条请求在一次 Speculative Verify 步中的提出—验证—接受明细（请求级事件）。"""
@@ -368,59 +372,69 @@ class RequestVerifyEvent:
 
 
 @dataclass(frozen=True)
-class SpeculativeMetrics:
-    """Greedy Speculative Decoding 聚合统计（未启用时 ScheduleResult 中为 None）。"""
+class SpeculativeMetrics(Generic[_MetricT]):
+    """Greedy Speculative Decoding 聚合统计（支持标量 float 或统计分布
+    DistributionStats；未启用时为 None）。"""
 
     num_speculative_tokens: int
-    num_request_verify_events: int
-    num_proposed_tokens: int
-    num_accepted_tokens: int
-    num_accepted_tokens_per_pos: tuple[int, ...]
-    num_proposed_tokens_per_pos: tuple[int, ...]
-    num_draft_forward_steps: int
-    num_target_verify_steps: int
-    draft_model_ms: float
-    draft_prepare_ms: float
+    num_request_verify_events: _MetricT
+    num_proposed_tokens: _MetricT
+    num_accepted_tokens: _MetricT
+    acceptance_rate: _MetricT
+    mean_accepted_tokens_per_round: _MetricT
+    mean_acceptance_length: _MetricT
+    num_accepted_tokens_per_pos: tuple[_MetricT, ...]
+    num_proposed_tokens_per_pos: tuple[_MetricT, ...]
+    acceptance_rate_per_pos: tuple[_MetricT, ...]
+    num_draft_forward_steps: _MetricT
+    num_target_verify_steps: _MetricT
+    draft_model_ms: _MetricT
+    draft_prepare_ms: _MetricT
     draft_kv_cache_pool_bytes: int
     request_verify_events: tuple[RequestVerifyEvent, ...] = ()
 
-    @property
-    def acceptance_rate(self) -> float:
-        """总体草稿接受率（num_accepted_tokens / num_proposed_tokens）。"""
-        return (
-            self.num_accepted_tokens / self.num_proposed_tokens
-            if self.num_proposed_tokens
-            else 0.0
-        )
-
-    @property
-    def mean_accepted_tokens_per_round(self) -> float:
-        """单次请求级验证平均接受的草稿 Token 数（不含 Correction / Bonus）。"""
-        return (
-            self.num_accepted_tokens / self.num_request_verify_events
-            if self.num_request_verify_events
-            else 0.0
-        )
-
-    @property
-    def mean_acceptance_length(self) -> float:
-        """单次请求级验证平均产出的有效 Token 数（1 +
-        mean_accepted_tokens_per_round）。"""
-        return (
-            1.0 + self.mean_accepted_tokens_per_round
-            if self.num_request_verify_events
-            else 0.0
-        )
-
-    @property
-    def acceptance_rate_per_pos(self) -> tuple[float, ...]:
-        """逐草稿位（0 .. K - 1）的接受率（接受次数 / 该位置提出次数）。"""
-        return tuple(
-            acc / prop if prop else 0.0
-            for acc, prop in zip(
-                self.num_accepted_tokens_per_pos, self.num_proposed_tokens_per_pos
-            )
-        )
+    def to_dict(self, *, should_include_events: bool = False) -> dict[str, Any]:
+        """导出为标准评测记录字典结构。"""
+        data: dict[str, Any] = {
+            "num_speculative_tokens": self.num_speculative_tokens,
+            "num_request_verify_events": _serialize_metric(
+                self.num_request_verify_events
+            ),
+            "num_proposed_tokens": _serialize_metric(self.num_proposed_tokens),
+            "num_accepted_tokens": _serialize_metric(self.num_accepted_tokens),
+            "acceptance_rate": _serialize_metric(self.acceptance_rate),
+            "mean_accepted_tokens_per_round": _serialize_metric(
+                self.mean_accepted_tokens_per_round
+            ),
+            "mean_acceptance_length": _serialize_metric(self.mean_acceptance_length),
+            "num_accepted_tokens_per_pos": [
+                _serialize_metric(v) for v in self.num_accepted_tokens_per_pos
+            ],
+            "num_proposed_tokens_per_pos": [
+                _serialize_metric(v) for v in self.num_proposed_tokens_per_pos
+            ],
+            "acceptance_rate_per_pos": [
+                _serialize_metric(v) for v in self.acceptance_rate_per_pos
+            ],
+            "num_draft_forward_steps": _serialize_metric(self.num_draft_forward_steps),
+            "num_target_verify_steps": _serialize_metric(self.num_target_verify_steps),
+            "draft_model_ms": _serialize_metric(self.draft_model_ms),
+            "draft_prepare_ms": _serialize_metric(self.draft_prepare_ms),
+            "draft_kv_cache_pool_bytes": self.draft_kv_cache_pool_bytes,
+        }
+        if should_include_events:
+            data["request_verify_events"] = [
+                {
+                    "step_idx": ev.step_idx,
+                    "request_idx": ev.request_idx,
+                    "draft_token_ids": list(ev.draft_token_ids),
+                    "emitted_token_ids": list(ev.emitted_token_ids),
+                    "num_accepted_tokens": ev.num_accepted_tokens,
+                    "is_all_accepted": ev.is_all_accepted,
+                }
+                for ev in self.request_verify_events
+            ]
+        return data
 
 
 def build_speculative_metrics(
@@ -432,7 +446,7 @@ def build_speculative_metrics(
     draft_model_ms: float,
     draft_prepare_ms: float,
     draft_kv_cache_pool_bytes: int,
-) -> SpeculativeMetrics:
+) -> SpeculativeMetrics[float]:
     """将全过程请求级验证事件明细与 Draft 耗时/显存统计聚合为 SpeculativeMetrics。"""
     event_tuple = tuple(request_verify_events)
     accepted_per_pos = [0] * num_speculative_tokens
@@ -448,13 +462,27 @@ def build_speculative_metrics(
             proposed_per_pos[pos] += 1
         for pos in range(accepted):
             accepted_per_pos[pos] += 1
+    num_events = len(event_tuple)
+    acceptance_rate = (
+        num_accepted_tokens / num_proposed_tokens if num_proposed_tokens else 0.0
+    )
+    mean_accepted_per_round = num_accepted_tokens / num_events if num_events else 0.0
+    mean_acceptance_length = 1.0 + mean_accepted_per_round if num_events else 0.0
+    acc_rate_per_pos = tuple(
+        acc / prop if prop else 0.0
+        for acc, prop in zip(accepted_per_pos, proposed_per_pos)
+    )
     return SpeculativeMetrics(
         num_speculative_tokens=num_speculative_tokens,
-        num_request_verify_events=len(event_tuple),
+        num_request_verify_events=num_events,
         num_proposed_tokens=num_proposed_tokens,
         num_accepted_tokens=num_accepted_tokens,
+        acceptance_rate=acceptance_rate,
+        mean_accepted_tokens_per_round=mean_accepted_per_round,
+        mean_acceptance_length=mean_acceptance_length,
         num_accepted_tokens_per_pos=tuple(accepted_per_pos),
         num_proposed_tokens_per_pos=tuple(proposed_per_pos),
+        acceptance_rate_per_pos=acc_rate_per_pos,
         num_draft_forward_steps=num_draft_forward_steps,
         num_target_verify_steps=num_target_verify_steps,
         draft_model_ms=draft_model_ms,
@@ -503,10 +531,6 @@ class ScheduleEvent:
     )
 
 
-def _serialize_metric(val: Any) -> Any:
-    return val.to_dict() if hasattr(val, "to_dict") else val
-
-
 @dataclass(frozen=True)
 class RequestAggregatedMetrics(Generic[_MetricT]):
     """请求级聚合指标：仅由一组请求的 RequestMetrics 与 SequenceOutput 决定（支持标量或
@@ -521,6 +545,8 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
     ttft_ms_p95: _MetricT
     end_to_end_ms_p50: _MetricT
     end_to_end_ms_p95: _MetricT
+    decode_tpot_ms_p50: _MetricT
+    decode_tpot_ms_p95: _MetricT
     itl_ms_p50: _MetricT
     itl_ms_p95: _MetricT
     itl_ms_max: _MetricT
@@ -539,6 +565,8 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
             "ttft_ms_p95": _serialize_metric(self.ttft_ms_p95),
             "end_to_end_ms_p50": _serialize_metric(self.end_to_end_ms_p50),
             "end_to_end_ms_p95": _serialize_metric(self.end_to_end_ms_p95),
+            "decode_tpot_ms_p50": _serialize_metric(self.decode_tpot_ms_p50),
+            "decode_tpot_ms_p95": _serialize_metric(self.decode_tpot_ms_p95),
             "itl_ms_p50": _serialize_metric(self.itl_ms_p50),
             "itl_ms_p95": _serialize_metric(self.itl_ms_p95),
             "itl_ms_max": _serialize_metric(self.itl_ms_max),
@@ -554,6 +582,7 @@ def compute_request_aggregated_metrics(
 ) -> RequestAggregatedMetrics[float]:
     """计算一组请求的延迟分位数与实际计算 Prompt Token 数（全量与具名请求组共用）。"""
     itls = [itl for r in requests for itl in r.inter_token_latencies_ms]
+    decode_tpots = [r.decode_tpot_ms for r in requests]
     num_computed_prompt_tokens = sum(
         s.prompt_len - s.prefix_cache_hit_tokens for s in sequences
     )
@@ -567,6 +596,8 @@ def compute_request_aggregated_metrics(
         ttft_ms_p95=percentile([r.ttft_ms for r in requests], 95),
         end_to_end_ms_p50=percentile([r.end_to_end_ms for r in requests], 50),
         end_to_end_ms_p95=percentile([r.end_to_end_ms for r in requests], 95),
+        decode_tpot_ms_p50=percentile(decode_tpots, 50),
+        decode_tpot_ms_p95=percentile(decode_tpots, 95),
         itl_ms_p50=percentile(itls, 50),
         itl_ms_p95=percentile(itls, 95),
         itl_ms_max=max(itls, default=0.0),
@@ -703,7 +734,7 @@ def summarize_schedule(
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None,
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
-    speculative_metrics: SpeculativeMetrics | None = None,
+    speculative_metrics: SpeculativeMetrics[float] | None = None,
 ) -> Any:
     """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous
     共用）。"""

@@ -431,6 +431,17 @@ class RequestMetrics:
         return self.completion_ms - self.arrival_ms
 
     @property
+    def decode_tpot_ms(self) -> float:
+        """单请求平均 Decode TPOT：`(completion_ms - first_token_ms) / (output - 1)`。
+
+        Speculative Decoding 单步产出多个 Token 时，itl_ms_p50 会因批内零间隔坍塌；
+        decode_tpot_ms 衡量首 Token 后的真实平均 Decode 延迟（单 Token 为 0.0）。
+        """
+        if self.num_output_tokens <= 1:
+            return 0.0
+        return (self.completion_ms - self.first_token_ms) / (self.num_output_tokens - 1)
+
+    @property
     def inter_token_latencies_ms(self) -> list[float]:
         return [
             right - left

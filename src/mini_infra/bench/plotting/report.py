@@ -306,6 +306,22 @@ def _format_scheduler_guidance(
             f"重算 Token `{recomputed:.0f}` 个。"
         )
 
+    if sched_case.speculative_metrics is not None:
+        sm = sched_case.speculative_metrics
+        tpot_text = (
+            f"Decode TPOT P50 = `{sched.decode_tpot_ms_p50.median:.2f} ms`，"
+            if sched.decode_tpot_ms_p50 is not None
+            else ""
+        )
+        lines.append(
+            f"- 🔹 **Speculative Decoding（k={sm.num_speculative_tokens}）**："
+            f"{tpot_text}草稿接受率 `{sm.acceptance_rate.median * 100:.1f}%`，"
+            f"平均单轮有效产出 `{sm.mean_acceptance_length.median:.2f}` Token，"
+            f"Draft 前向耗时 `{sm.draft_model_ms.median:.2f} ms`"
+            f"（Draft `{sm.num_draft_forward_steps.median:.0f}` 步 / "
+            f"Target 验证 `{sm.num_target_verify_steps.median:.0f}` 步）。"
+        )
+
     if itl_max > itl_p50 * 1.4:
         lines.append(
             "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："
@@ -367,6 +383,11 @@ def _resolve_scheduler_roadmap(
     engine_cfg_lower = sched_case.engine_config.lower()
     feature_lower = (target_rec.release_feature or "").lower()
 
+    has_speculative = (
+        "speculative(" in engine_cfg_lower
+        or "speculative" in feature_lower
+        or sched_case.speculative_metrics is not None
+    )
     has_piecewise_cuda_graph = (
         "piecewise" in engine_cfg_lower
         or "piecewise" in feature_lower
@@ -392,6 +413,12 @@ def _resolve_scheduler_roadmap(
     )
     is_paged = "paged" in engine_cfg_lower or "paged" in feature_lower
 
+    if has_speculative:
+        return (
+            "引入 **CUDA Graph（捕获 Draft 单步提议与 Target 分桶验证步以压低每轮 Launch 墙）**、"
+            "**异步调度流水线（消除每步验证后的 D2H 同步）** 与 "
+            "**轻量级 Draft Head（如 EAGLE / Medusa）或动态调整 Draft Length**，进一步降低验证轮开销并提升有效加速比。"
+        )
     if has_piecewise_cuda_graph:
         return (
             "引入 **异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）**、"

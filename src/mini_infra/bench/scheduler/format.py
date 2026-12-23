@@ -14,14 +14,19 @@ def _abbreviate_suite_name(name: str) -> str:
     return "-".join(p if p.isdigit() else p[:3] for p in parts)
 
 
-def _format_case_row(res: SchedulerCaseResult, suite_name: str) -> list[str]:
+def _format_case_row(
+    res: SchedulerCaseResult,
+    suite_name: str,
+    *,
+    should_include_speculative: bool = False,
+) -> list[str]:
     """渲染单个 Scheduler 用例的一行表格字段。"""
     slot_util = res.packing.slot_utilization.mean if res.packing is not None else 0.0
     block_size_str = str(res.key.block_size) if res.key.block_size is not None else ""
     token_budget_str = (
         str(res.key.token_budget) if res.key.token_budget is not None else ""
     )
-    return [
+    row = [
         _abbreviate_suite_name(suite_name),
         res.key.abbreviated_workload_id,
         res.key.abbreviated_engine_config,
@@ -40,12 +45,27 @@ def _format_case_row(res: SchedulerCaseResult, suite_name: str) -> list[str]:
         f"{res.memory.kv_cache.peak_kv_cache_pool_mb:.2f}",
         str(res.memory.kv_cache.accessed_kv_cache_tokens),
     ]
+    if should_include_speculative:
+        sm = res.speculative_metrics
+        row.extend(
+            [
+                str(res.key.num_speculative_tokens)
+                if res.key.num_speculative_tokens is not None
+                else "-",
+                f"{res.schedule_metrics.decode_tpot_ms_p50.mean:.3f}",
+                f"{sm.acceptance_rate.mean * 100:.1f}%" if sm is not None else "-",
+                f"{sm.mean_acceptance_length.mean:.2f}" if sm is not None else "-",
+                f"{sm.draft_model_ms.mean:.3f}" if sm is not None else "-",
+            ]
+        )
+    return row
 
 
 def format_table(
     case_results: Sequence[SchedulerCaseResult], suite_name: str = "custom"
 ) -> str:
     """将 Scheduler 用例结果列表格式化为列对齐的终端展示表格。"""
+    has_speculative = any(res.speculative_metrics is not None for res in case_results)
     header = [
         "suite",
         "workload_id",
@@ -65,7 +85,20 @@ def format_table(
         "peak_kv_cache_pool_mb",
         "accessed_kv_cache_tokens",
     ]
-    rows = [_format_case_row(res, suite_name) for res in case_results]
+    if has_speculative:
+        header.extend(
+            [
+                "spec_k",
+                "decode_tpot_ms_p50_mean",
+                "acceptance_rate",
+                "mean_acc_len",
+                "draft_model_ms_mean",
+            ]
+        )
+    rows = [
+        _format_case_row(res, suite_name, should_include_speculative=has_speculative)
+        for res in case_results
+    ]
     all_rows = [header, *rows]
     col_widths = [max(len(row[i]) for row in all_rows) for i in range(len(header))]
 
