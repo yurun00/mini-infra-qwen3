@@ -157,7 +157,9 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
 
     block_size = 16
     manager = KVCacheManager(block_size=block_size, num_blocks=64)
-    runner = PagedRunner(model, block_size=block_size, attention_backend=backend_kind)
+    runner = PagedRunner.from_models(
+        model, block_size=block_size, attention_backend=backend_kind
+    )
     runner.initialize_input_batch(max_blocks_per_req=63, max_num_tokens=63 * block_size)
     runner.initialize_kv_cache(num_blocks=64)
     assert runner.input_batch.is_pinned

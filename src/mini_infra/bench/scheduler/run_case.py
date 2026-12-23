@@ -16,7 +16,7 @@ from mini_infra.core import PagedCacheConfig
 from mini_infra.core.request import Request
 from mini_infra.engine import (
     ScheduleResult,
-    create_paged_engine_core,
+    create_paged_engine_core_from_models,
     run_scheduler,
 )
 
@@ -59,7 +59,9 @@ def run_case(
     reqs = requests or case.profile.to_payload(model.config.vocab_size)
     runs: list[ScheduleResult] = []
     if isinstance(case.kv_cache_config, PagedCacheConfig):
-        with create_paged_engine_core(case.engine_config, model, reqs) as engine:
+        with create_paged_engine_core_from_models(
+            case.engine_config, model, reqs
+        ) as engine:
             for i in range(1, warmup + 1):
                 if on_step_progress is not None:
                     on_step_progress("warmup", i, warmup)

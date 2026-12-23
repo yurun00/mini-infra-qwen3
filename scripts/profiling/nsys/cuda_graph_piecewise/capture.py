@@ -281,7 +281,7 @@ def _run_workload(args: argparse.Namespace) -> int:
         parse_attention_backend_kind,
         resolve_model_directory,
     )
-    from mini_infra.profiling import ProfilerConfig, create_profiler
+    from mini_infra.profiling import ProfilerConfig
     from mini_infra.worker import CudaGraphMode
 
     if not torch.cuda.is_available():
@@ -325,7 +325,7 @@ def _run_workload(args: argparse.Namespace) -> int:
     cudagraph_mode = CudaGraphMode.from_str(args.cudagraph_mode)
     attention_backend = parse_attention_backend_kind(args.attention_backend)
 
-    with EngineCore(
+    with EngineCore.from_models(
         model=model,
         num_blocks=num_blocks,
         max_blocks_per_req=max_blocks_per_req,
@@ -335,16 +335,16 @@ def _run_workload(args: argparse.Namespace) -> int:
         batching_method=BatchingMethod.CONTINUOUS,
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
+        profiler_config=ProfilerConfig.for_cuda(),
     ) as engine:
         # 1. Warmup（在 cudaProfilerStart 之外，吸收 Triton JIT 与 Allocator 冷启动）
         for _ in range(args.warmup):
-            engine.run(requests, stop_on_eos=False)
+            engine.run(requests, stop_on_eos=False, should_profile=False)
         synchronize(device)
 
         # 2. Measured Run（使用生产 CudaProfiler 自动管理 cudaProfilerStart/Stop 与步级
         #    phase:* NVTX range）
-        engine.profiler = create_profiler(ProfilerConfig.for_cuda(), device=device)
-        result = engine.run(requests, stop_on_eos=False)
+        result = engine.run(requests, stop_on_eos=False, should_profile=True)
 
     sm = result.schedule_metrics
     payload: dict[str, Any] = {

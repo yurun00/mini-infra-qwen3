@@ -22,7 +22,7 @@ from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
     EngineCore,
-    create_paged_engine_core,
+    create_paged_engine_core_from_models,
 )
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.worker import PagedRunner
@@ -100,7 +100,7 @@ def test_resident_engine_core_multi_run_stats_prefix_cache_and_close(
     )
     requests = make_requests([[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 7, 8]], [4, 4])
 
-    with create_paged_engine_core(config, diverse_model, requests) as engine:
+    with create_paged_engine_core_from_models(config, diverse_model, requests) as engine:
         res_cold_1 = engine.run(requests, stop_on_eos=False)
         # 第二轮不清空 prefix cache：首条请求也命中前轮留下的 cached block
         res_warm = engine.run(
@@ -157,7 +157,7 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
         ),
         speculative_config=SpeculativeConfig(num_speculative_tokens=3),
     )
-    with create_paged_engine_core(
+    with create_paged_engine_core_from_models(
         spec_cfg, diverse_model, requests, draft_model=draft_model
     ) as engine:
         r1 = engine.run(requests, stop_on_eos=False, should_reset_prefix_cache=True)
@@ -180,7 +180,9 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
             batching_policy=PrefillFirstConfig(),
         ),
     )
-    with create_paged_engine_core(legacy_cfg, diverse_model, requests) as engine:
+    with create_paged_engine_core_from_models(
+        legacy_cfg, diverse_model, requests
+    ) as engine:
         l1 = engine.run(requests, stop_on_eos=False)
         l2 = engine.run(requests, stop_on_eos=False)
     assert [s.token_ids for s in l1.sequences] == [s.token_ids for s in l2.sequences]
@@ -191,12 +193,12 @@ def test_run_case_paged_reuses_single_resident_engine_core(
     monkeypatch: pytest.MonkeyPatch,
 ):
     init_count = 0
-    orig_init = EngineCore.__init__
+    orig_init_runtime = EngineCore._init_runtime
 
-    def _counted_init(self, *args, **kwargs):
+    def _counted_init_runtime(self, *args, **kwargs):
         nonlocal init_count
         init_count += 1
-        return orig_init(self, *args, **kwargs)
+        return orig_init_runtime(self, *args, **kwargs)
 
     kv_init_count = 0
     orig_kv_init = PagedRunner.initialize_kv_cache
@@ -206,7 +208,7 @@ def test_run_case_paged_reuses_single_resident_engine_core(
         kv_init_count += 1
         return orig_kv_init(self, num_blocks)
 
-    monkeypatch.setattr(EngineCore, "__init__", _counted_init)
+    monkeypatch.setattr(EngineCore, "_init_runtime", _counted_init_runtime)
     monkeypatch.setattr(PagedRunner, "initialize_kv_cache", _counted_kv_init)
 
     reqs = tuple(make_requests([[1, 2, 3, 4, 5], [1, 2, 3, 4, 6]], [3, 3]))

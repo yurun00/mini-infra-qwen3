@@ -171,7 +171,7 @@ def _setup_prefilled_runner(
     cudagraph_mode: CudaGraphMode,
 ) -> PagedRunner:
     """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt。"""
-    runner = PagedRunner(
+    runner = PagedRunner.from_models(
         model,
         block_size=block_size,
         attention_backend=attention_backend,

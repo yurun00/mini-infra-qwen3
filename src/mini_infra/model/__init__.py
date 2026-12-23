@@ -18,6 +18,7 @@ from mini_infra.model.config import (
     DEFAULT_MODEL_REVISION,
     DEFAULT_TARGET_MODEL_ID,
     MODEL_REVISIONS,
+    ModelConfig,
     Qwen3Config,
     model_dtype_from_config,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "DEFAULT_TARGET_MODEL_ID",
     "EAGER_ATTENTION_BACKEND",
     "MODEL_REVISIONS",
+    "ModelConfig",
     "AttentionBackend",
     "AttentionBackendKind",
     "AttentionMetadata",

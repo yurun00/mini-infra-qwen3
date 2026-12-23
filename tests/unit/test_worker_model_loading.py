@@ -1,0 +1,296 @@
+"""Phase 3 单元测试：ModelConfig、Worker load_model() 与纯配置 EngineCore（纯 CPU）。"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from mini_infra.core import (
+    PagedCacheConfig,
+    RaggedBatchConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+    make_requests,
+)
+from mini_infra.engine import (
+    BatchingMethod,
+    EngineConfig,
+    EngineCore,
+    create_paged_engine_core,
+)
+from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
+from mini_infra.profiling import ProfilerConfig
+from mini_infra.worker import DraftModelProposer, PagedRunner
+
+
+def _save_tiny_model_dir(
+    directory: Path,
+    *,
+    vocab_size: int = 64,
+    num_hidden_layers: int = 2,
+    seed: int = 123,
+    torch_dtype: str = "float32",
+) -> Path:
+    """在临时目录落盘真实 config.json 与 model.safetensors 供 load_model() 端到端加载。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(seed)
+    cfg = Qwen3Config(
+        vocab_size=vocab_size,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype=torch_dtype,
+        tie_word_embeddings=True,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    (directory / "config.json").write_text(
+        json.dumps(dataclasses.asdict(cfg)), encoding="utf-8"
+    )
+    weights = {
+        key: tensor.detach().cpu().contiguous()
+        for key, tensor in model.state_dict().items()
+        if key != "lm_head.weight"
+    }
+    save_file(weights, str(directory / "model.safetensors"))
+    return directory
+
+
+def test_model_config_validation_and_dtype_resolution():
+    cfg = ModelConfig("Qwen/Qwen3-0.6B")
+    assert cfg.torch_dtype is None
+    assert ModelConfig("Qwen/Qwen3-0.6B", dtype="float32").torch_dtype is torch.float32
+    assert ModelConfig("Qwen/Qwen3-0.6B", dtype="bfloat16").torch_dtype is torch.bfloat16
+    assert ModelConfig("Qwen/Qwen3-0.6B", dtype="float16").torch_dtype is torch.float16
+    with pytest.raises(ValueError, match="model 不能为空"):
+        ModelConfig("   ")
+    with pytest.raises(ValueError, match="revision 不能为空"):
+        ModelConfig("Qwen/Qwen3-0.6B", revision=" ")
+    with pytest.raises(ValueError, match="不支持的模型 dtype"):
+        ModelConfig("Qwen/Qwen3-0.6B", dtype="int8")
+
+
+def test_resolve_device_normalizes_unindexed_cuda(monkeypatch: pytest.MonkeyPatch):
+    from mini_infra.device import resolve_device
+
+    assert resolve_device("cpu") == torch.device("cpu")
+    assert resolve_device(torch.device("cuda", 1)) == torch.device("cuda", 1)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    assert resolve_device("cuda") == torch.device("cuda", 0)
+    assert resolve_device(torch.device("cuda")) == torch.device("cuda", 0)
+
+
+def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
+    target_dir = _save_tiny_model_dir(tmp_path / "target", vocab_size=64, seed=11)
+    draft_dir = _save_tiny_model_dir(
+        tmp_path / "draft", vocab_size=64, num_hidden_layers=1, seed=22
+    )
+    bad_vocab_dir = _save_tiny_model_dir(
+        tmp_path / "bad_vocab", vocab_size=72, num_hidden_layers=1, seed=33
+    )
+
+    target_cfg = ModelConfig(str(target_dir), dtype="float32")
+    draft_cfg = ModelConfig(str(draft_dir), dtype="float32")
+    bad_vocab_cfg = ModelConfig(str(bad_vocab_dir), dtype="float32")
+
+    # 1. 未知 speculative_method / 缺失成对参数必须报错
+    with pytest.raises(ValueError, match="不支持的 speculative method"):
+        PagedRunner(
+            target_cfg,
+            "cpu",
+            block_size=4,
+            speculative_method="eagle",
+            num_speculative_tokens=3,
+            draft_model_config=draft_cfg,
+        )
+    with pytest.raises(ValueError, match="必须同时提供"):
+        PagedRunner(
+            target_cfg,
+            "cpu",
+            block_size=4,
+            speculative_method="draft-model",
+            num_speculative_tokens=3,
+        )
+
+    # 2. load_model() 前 drafter.runner 已构造，但访问 model / dtype /
+    #    attn_metadata_builder 均报错
+    runner = PagedRunner(
+        target_cfg,
+        "cpu",
+        block_size=4,
+        speculative_method="draft-model",
+        num_speculative_tokens=3,
+        draft_model_config=draft_cfg,
+    )
+    assert runner.has_drafter and runner.drafter is not None
+    assert runner.drafter.runner is not None
+    with pytest.raises(RuntimeError, match="尚未加载"):
+        _ = runner.model
+    with pytest.raises(RuntimeError, match="尚未加载"):
+        _ = runner.dtype
+    with pytest.raises(RuntimeError, match="尚未加载"):
+        _ = runner.attn_metadata_builder
+    with pytest.raises(RuntimeError, match="尚未加载"):
+        _ = runner.drafter.runner.model
+    with pytest.raises(RuntimeError, match="尚未加载"):
+        _ = runner.drafter.runner.dtype
+
+    # 3. 异构 Target + Draft 正常加载且各自独立权重
+    runner.load_model()
+    assert runner.dtype is torch.float32
+    assert runner.drafter.runner.model is not runner.model
+    assert runner.drafter.runner.model.config.num_hidden_layers == 1
+    assert runner.model.config.num_hidden_layers == 2
+    runner.close()
+
+    # 4. 自草稿（同目录同精度）：零拷贝复用 target_model，不重复加载
+    self_draft_runner = PagedRunner(
+        target_cfg,
+        "cpu",
+        block_size=4,
+        speculative_method="draft-model",
+        num_speculative_tokens=3,
+        draft_model_config=target_cfg,
+    )
+    self_draft_runner.load_model()
+    assert self_draft_runner.drafter is not None
+    assert self_draft_runner.drafter.runner.model is self_draft_runner.model
+    self_draft_runner.close()
+
+    # 4b. 同目录但目标覆盖了 dtype、草稿沿用 config.json 默认精度不同步时不得误复用
+    bf16_dir = _save_tiny_model_dir(
+        tmp_path / "bf16_model", vocab_size=64, seed=44, torch_dtype="bfloat16"
+    )
+    mixed_dtype_runner = PagedRunner(
+        ModelConfig(str(bf16_dir), dtype="float32"),
+        "cpu",
+        block_size=4,
+        speculative_method="draft-model",
+        num_speculative_tokens=2,
+        draft_model_config=ModelConfig(str(bf16_dir), dtype=None),
+    )
+    mixed_dtype_runner.load_model()
+    assert mixed_dtype_runner.drafter is not None
+    assert mixed_dtype_runner.dtype is torch.float32
+    assert mixed_dtype_runner.drafter.runner.dtype is torch.bfloat16
+    assert mixed_dtype_runner.drafter.runner.model is not mixed_dtype_runner.model
+    mixed_dtype_runner.close()
+
+    # 5. Draft 与 Target vocab_size 不一致在 load_model() 阶段报错且不残留半加载状态
+    bad_runner = PagedRunner(
+        target_cfg,
+        "cpu",
+        block_size=4,
+        speculative_method="draft-model",
+        num_speculative_tokens=2,
+        draft_model_config=bad_vocab_cfg,
+    )
+    with pytest.raises(ValueError, match="vocab_size"):
+        bad_runner.load_model()
+    assert bad_runner.drafter is not None
+    with pytest.raises(RuntimeError, match="尚未加载"):
+        _ = bad_runner.drafter.runner.model
+
+    # 6. from_models / from_model 内存注入实例不支持调用 load_model()
+    mem_runner = PagedRunner.from_models(
+        Qwen3ForCausalLM(Qwen3Config.from_model_directory(target_dir)).eval(),
+        block_size=4,
+    )
+    with pytest.raises(RuntimeError, match="内存模型注入"):
+        mem_runner.load_model()
+    mem_proposer = DraftModelProposer.from_model(
+        mem_runner.model, block_size=4, num_speculative_tokens=2
+    )
+    with pytest.raises(RuntimeError, match="内存模型注入"):
+        mem_proposer.load_model(mem_runner.model)
+
+
+def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
+    tmp_path: Path,
+):
+    target_dir = _save_tiny_model_dir(tmp_path / "target", vocab_size=64, seed=101)
+    draft_dir = _save_tiny_model_dir(
+        tmp_path / "draft", vocab_size=64, num_hidden_layers=1, seed=202
+    )
+    model_cfg = ModelConfig(str(target_dir), dtype="float32")
+    requests = make_requests([[1, 2, 3, 4, 5], [6, 7, 8, 9]], [5, 4])
+
+    base_cfg = EngineConfig(
+        PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=2,
+            batching_policy=RaggedBatchConfig(token_budget=16),
+        ),
+    )
+
+    # 1. 纯配置 EngineCore 无 self.model / self.profiler 属性；warmup should_profile=False
+    #    跳过 Profiler
+    with create_paged_engine_core(
+        base_cfg,
+        model_cfg,
+        "cpu",
+        requests,
+        profiler_config=ProfilerConfig(report_top_kernels=5),
+    ) as engine:
+        assert not hasattr(engine, "model")
+        assert not hasattr(engine, "profiler")
+        warmup_res = engine.run(
+            requests,
+            stop_on_eos=False,
+            should_reset_prefix_cache=True,
+            should_profile=False,
+        )
+        assert warmup_res.op_breakdown is None
+        measured_res = engine.run(
+            requests,
+            stop_on_eos=False,
+            should_reset_prefix_cache=True,
+            should_profile=True,
+        )
+        assert measured_res.op_breakdown is not None
+        assert measured_res.op_breakdown.total_ms > 0
+    # close() 后由 Worker (PagedRunner.close()) 统一释放 Profiler 持有的模型引用
+    from mini_infra.profiling import NULL_PROFILER
+
+    assert engine.runner.profiler is NULL_PROFILER
+
+    # 2. 纯配置 Speculative Decoding：仅由 speculative_config.model 驱动，输出与基线一致
+    spec_cfg = base_cfg.with_speculative_config(
+        SpeculativeConfig(num_speculative_tokens=3, model=str(draft_dir))
+    )
+    with create_paged_engine_core(spec_cfg, model_cfg, "cpu", requests) as spec_engine:
+        assert not hasattr(spec_engine, "model")
+        assert spec_engine.runner.has_drafter
+        spec_res = spec_engine.run(
+            requests, stop_on_eos=False, should_reset_prefix_cache=True
+        )
+    assert [s.token_ids for s in spec_res.sequences] == [
+        s.token_ids for s in measured_res.sequences
+    ]
+    assert spec_res.speculative_metrics is not None
+    assert spec_res.speculative_metrics.num_proposed_tokens > 0
+
+    # 3. 纯配置 EngineCore 启用 speculative_config 但未指定 model 时必须报错
+    missing_model_spec = SpeculativeConfig(num_speculative_tokens=3)
+    with pytest.raises(ValueError, match="speculative_config.model"):
+        EngineCore(
+            model_config=model_cfg,
+            device="cpu",
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=2,
+            paged_cache_config=PagedCacheConfig(block_size=4),
+            scheduler_config=base_cfg.scheduler_config,
+            speculative_config=missing_model_spec,
+        )

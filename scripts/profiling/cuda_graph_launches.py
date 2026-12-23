@@ -178,7 +178,7 @@ def profile_single_decode_step(
     num_blocks = 1 + batch_size * max_blocks_per_req
 
     manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
-    runner = PagedRunner(
+    runner = PagedRunner.from_models(
         model,
         block_size=block_size,
         attention_backend=attention_backend,

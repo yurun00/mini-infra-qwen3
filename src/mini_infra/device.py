@@ -16,8 +16,18 @@ __all__ = [
     "allocated_memory_mb",
     "peak_memory_mb",
     "reset_peak_memory",
+    "resolve_device",
     "synchronize",
 ]
+
+
+def resolve_device(device: torch.device | str) -> torch.device:
+    """规范化设备标识：CUDA 可用时将无索引的 cuda 解析为具体设备索引（如 cuda:0），
+    确保与张量 .device 等值可比。"""
+    resolved = torch.device(device)
+    if resolved.type == "cuda" and resolved.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return resolved
 
 
 def synchronize(device: torch.device) -> None:

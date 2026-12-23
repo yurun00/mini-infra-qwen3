@@ -30,6 +30,7 @@ from mini_infra.engine import (
     Qwen3Tokenizer,
     ScheduleResult,
     compute_host_submit_reduction,
+    create_paged_engine_core,
     estimate_capture_break_even_decode_steps,
     run_scheduler,
     validate_engine_config,
@@ -39,6 +40,7 @@ from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     DEFAULT_MODEL_ID,
+    ModelConfig,
     load_model,
     parse_attention_backend_kind,
     resolve_model_directory,
@@ -556,6 +558,67 @@ def print_result(
         print("TensorBoard Trace 目录: %s" % tensorboard_dir)
 
 
+def _print_prompt_summary(sequences: Sequence[Sequence[int]]) -> None:
+    if len(sequences) == 1:
+        print(f"Prompt 数量: 1，Token 数: {len(sequences[0])}")
+    else:
+        prompt_lens = [len(s) for s in sequences]
+        print(f"Prompt 数量: {len(sequences)}，各请求 Token 数: {prompt_lens}")
+
+
+def _run_single_paged_config(
+    args: argparse.Namespace,
+    cfg: EngineConfig,
+    device: torch.device,
+    tokenizer: Qwen3Tokenizer,
+    sequences: Sequence[Sequence[int]],
+    budgets: int | list[int],
+) -> int:
+    """单配置 Paged 路径：由 Worker 内部按 ModelConfig 加载权重，单常驻 EngineCore 复用
+    warmup 与实测。"""
+    model_config = ModelConfig(args.model, revision=args.revision, dtype=args.dtype)
+    requests = make_requests(sequences, budgets)
+    warmup_requests = make_requests(sequences, shrink_budgets(budgets, 2))
+    tb_dir = args.tensorboard_dir if args.profile else None
+    profiler_config: ProfilerConfig | None = (
+        ProfilerConfig.for_trace(tb_dir, report_top_kernels=args.top_kernels)
+        if tb_dir is not None
+        else (
+            ProfilerConfig(report_top_kernels=args.top_kernels) if args.profile else None
+        )
+    )
+    with create_paged_engine_core(
+        cfg,
+        model_config,
+        device,
+        requests,
+        profiler_config=profiler_config,
+    ) as engine:
+        for _ in range(args.warmup):
+            engine.run(
+                warmup_requests,
+                eos_token_id=tokenizer.eos_token_id,
+                stop_on_eos=args.stop_on_eos,
+                should_reset_prefix_cache=True,
+                should_profile=False,
+            )
+        synchronize(device)
+        _print_prompt_summary(sequences)
+        if args.tensorboard_dir is not None and not args.profile:
+            print(
+                "[warn] 指定了 --tensorboard-dir 但未开启 --profile，将不会采集并导出 TensorBoard 日志。"
+            )
+        result = engine.run(
+            requests,
+            eos_token_id=tokenizer.eos_token_id,
+            stop_on_eos=args.stop_on_eos,
+            should_reset_prefix_cache=True,
+            should_profile=True,
+        )
+    print_result(cfg, result, tokenizer, tensorboard_dir=tb_dir)
+    return 0
+
+
 def _handle_run(args: argparse.Namespace) -> int:
     """执行 run 命令。"""
     if args.max_running_requests is not None and args.max_running_requests < 1:
@@ -586,18 +649,24 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise RuntimeError("本实验需要可用的 NVIDIA GPU")
 
     device = torch.device("cuda")
-    model_dtype = _DTYPE_BY_NAME[args.dtype] if args.dtype is not None else None
     model_directory = resolve_model_directory(args.model, args.revision)
     tokenizer = Qwen3Tokenizer(model_directory)
 
     prompts = args.prompts
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts]
+    budgets = resolve_budgets(args.max_new_tokens, len(sequences))
+
+    if len(configs) == 1 and isinstance(configs[0].kv_cache_config, PagedCacheConfig):
+        return _run_single_paged_config(
+            args, configs[0], device, tokenizer, sequences, budgets
+        )
+
+    model_dtype = _DTYPE_BY_NAME[args.dtype] if args.dtype is not None else None
     if len(sequences) == 1:
         input_ids = torch.tensor(sequences, dtype=torch.long, device=device)
     else:
         input_ids = sequences
 
-    budgets = resolve_budgets(args.max_new_tokens, len(sequences))
     model = load_model(model_directory, device, dtype=model_dtype)
     draft_models_by_key: dict[tuple[str, str | None], torch.nn.Module] = {}
     loaded_by_dir: dict[str, torch.nn.Module] = {model_directory: model}
@@ -644,11 +713,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             )
         synchronize(device)
 
-    if isinstance(input_ids, torch.Tensor):
-        print(f"Prompt 数量: {input_ids.shape[0]}，Token 数: {input_ids.shape[1]}")
-    else:
-        prompt_lens = [len(s) for s in sequences]
-        print(f"Prompt 数量: {len(sequences)}，各请求 Token 数: {prompt_lens}")
+    _print_prompt_summary(sequences)
 
     if args.tensorboard_dir is not None and not args.profile:
         print(

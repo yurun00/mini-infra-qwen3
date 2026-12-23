@@ -30,7 +30,7 @@ def model(diverse_model):
 
 
 def make_paged_runner(model, num_blocks=16, block_size=BLOCK_SIZE) -> PagedRunner:
-    runner = PagedRunner(model, block_size)
+    runner = PagedRunner.from_models(model, block_size)
     runner.initialize_input_batch(
         max_blocks_per_req=num_blocks - 1,
         max_num_tokens=(num_blocks - 1) * block_size,
@@ -100,7 +100,7 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
     """PagedRunner 私有持有物理池（不暴露公开访问入口），初始化前拒绝前向，初始化返回纯元
     数据 PagedBlockPoolSpec。"""
     config = model.config
-    runner = PagedRunner(model, BLOCK_SIZE)
+    runner = PagedRunner.from_models(model, BLOCK_SIZE)
     assert not hasattr(runner, "block_cache")
     assert not hasattr(runner, "kv_pools")
     seq_inputs = [SeqInput(0, [3, 5, 7], 0)]
@@ -644,7 +644,7 @@ def test_multi_logit_sampling_matches_dense_reference_per_position(model):
     prompt_3 = [67, 71]  # 常规单点采样（1 位）
 
     manager = KVCacheManager(block_size, num_blocks=32)
-    runner = PagedRunner(model, block_size)
+    runner = PagedRunner.from_models(model, block_size)
     # 故意收紧 max_num_reqs=4，使本步 num_sampled = 4 + 0 + 2 + 1 = 7 > max_num_reqs
     runner.initialize_input_batch(max_blocks_per_req=8, max_num_reqs=4, max_num_tokens=32)
     runner.initialize_kv_cache(num_blocks=32)

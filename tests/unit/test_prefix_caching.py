@@ -483,7 +483,7 @@ def test_same_middle_block_under_different_prefix_never_hits(model):
 def test_engine_core_rejects_unreleased_blocks_when_idle(model):
     from mini_infra.engine import EngineCore
 
-    engine = EngineCore(
+    engine = EngineCore.from_models(
         model=model,
         num_blocks=4,
         max_blocks_per_req=3,

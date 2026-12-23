@@ -17,6 +17,42 @@ MODEL_REVISIONS: dict[str, str] = {
 }
 
 
+_MODEL_DTYPES: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+}
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """模型加载配置（纯描述信息，不含权重张量）。
+
+    model:    Hugging Face repo ID 或本地模型目录路径。
+    revision: 可选固定 revision（None 时由 MODEL_REVISIONS 自动解析）。
+    dtype:    可选加载精度名称（float16 / bfloat16 / float32；None 沿用 config.json）。
+    """
+
+    model: str
+    revision: str | None = None
+    dtype: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.model.strip():
+            raise ValueError("ModelConfig.model 不能为空字符串")
+        if self.revision is not None and not self.revision.strip():
+            raise ValueError("ModelConfig.revision 不能为空字符串")
+        if self.dtype is not None and self.dtype not in _MODEL_DTYPES:
+            raise ValueError(
+                f"不支持的模型 dtype: {self.dtype!r}，可选: {sorted(_MODEL_DTYPES)}"
+            )
+
+    @property
+    def torch_dtype(self) -> torch.dtype | None:
+        """配置的 PyTorch 精度类型（None 表示沿用模型 config.json 默认精度）。"""
+        return _MODEL_DTYPES[self.dtype] if self.dtype is not None else None
+
+
 @dataclass
 class Qwen3Config:
     """Qwen3 模型结构配置参数。"""
@@ -65,11 +101,6 @@ class Qwen3Config:
 
 def model_dtype_from_config(config: Qwen3Config) -> torch.dtype:
     """把配置文件中的 dtype 名称转换为 PyTorch dtype。"""
-    supported_dtypes = {
-        "bfloat16": torch.bfloat16,
-        "float16": torch.float16,
-        "float32": torch.float32,
-    }
-    if config.torch_dtype not in supported_dtypes:
+    if config.torch_dtype not in _MODEL_DTYPES:
         raise ValueError("不支持的模型 dtype: " + config.torch_dtype)
-    return supported_dtypes[config.torch_dtype]
+    return _MODEL_DTYPES[config.torch_dtype]

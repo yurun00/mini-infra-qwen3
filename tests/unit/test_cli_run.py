@@ -628,3 +628,116 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
         "Speculative Draft 统计:",
     ):
         assert key in out
+
+
+def test_handle_run_single_paged_config_uses_worker_loading_and_resident_engine(
+    tmp_path, monkeypatch, capsys
+):
+    """单配置 Paged CLI 路径不调用外部 load_model，单常驻 EngineCore 复用 warmup 与
+    实测。"""
+    import dataclasses
+    import json
+
+    import torch
+    from safetensors.torch import save_file
+
+    import mini_infra.cli.commands.run as cli_run_mod
+    from mini_infra.engine import EngineCore
+    from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+
+    model_dir = tmp_path / "tiny_model"
+    model_dir.mkdir()
+    torch.manual_seed(7)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=True,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    (model_dir / "config.json").write_text(
+        json.dumps(dataclasses.asdict(cfg)), encoding="utf-8"
+    )
+    save_file(
+        {
+            k: v.detach().cpu().contiguous()
+            for k, v in model.state_dict().items()
+            if k != "lm_head.weight"
+        },
+        str(model_dir / "model.safetensors"),
+    )
+
+    class _StubTokenizer:
+        eos_token_id = 63
+
+        def __init__(self, _model_dir: str) -> None:
+            pass
+
+        def encode_chat_prompt(self, prompt: str) -> list[int]:
+            return [1, 2, 3, 4, (len(prompt) % 20) + 5]
+
+        def decode(self, token_ids, skip_special_tokens=True) -> str:
+            return " ".join(str(t) for t in token_ids)
+
+    def _forbid_external_load(*_args, **_kwargs):
+        raise AssertionError("单配置 Paged 路径不应在 CLI 侧调用 load_model")
+
+    engine_init_count = 0
+    orig_init_runtime = EngineCore._init_runtime
+
+    def _counted_init_runtime(self, *args, **kwargs):
+        nonlocal engine_init_count
+        engine_init_count += 1
+        return orig_init_runtime(self, *args, **kwargs)
+
+    # 在 CPU 环境下以 cpu 替代 cuda 设备驱动 _handle_run 闭环
+    real_device = torch.device
+
+    def _cpu_device(spec):
+        return real_device("cpu") if spec == "cuda" else real_device(spec)
+
+    monkeypatch.setattr(cli_run_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cli_run_mod.torch, "device", _cpu_device)
+    monkeypatch.setattr(cli_run_mod, "Qwen3Tokenizer", _StubTokenizer)
+    monkeypatch.setattr(cli_run_mod, "load_model", _forbid_external_load)
+    monkeypatch.setattr(EngineCore, "_init_runtime", _counted_init_runtime)
+
+    args = parse_run_args(
+        "--model",
+        str(model_dir),
+        "--dtype",
+        "float32",
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--batching-method",
+        "continuous-batching",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "16",
+        "--num-speculative-tokens",
+        "2",
+        "--draft-model",
+        str(model_dir),
+        "--warmup",
+        "2",
+        "--max-new-tokens",
+        "4",
+        "--no-stop-on-eos",
+        "--profile",
+    )
+    exit_code = cli_run_mod._handle_run(args)
+    assert exit_code == 0
+    assert engine_init_count == 1
+    stdout = capsys.readouterr().out
+    assert "Speculative Decoding:" in stdout
+    assert "算子与模块耗时分析 (Profiler)" in stdout

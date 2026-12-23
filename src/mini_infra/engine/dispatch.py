@@ -26,30 +26,29 @@ from mini_infra.engine.config import EngineConfig, validate_engine_config
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult
+from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import ProfilerConfig
 
 __all__ = [
     "create_paged_engine_core",
+    "create_paged_engine_core_from_models",
     "run_scheduler",
 ]
 
 
-def create_paged_engine_core(
+def _resolve_paged_engine_layout(
     config: EngineConfig,
-    model: torch.nn.Module,
     requests: Sequence[Request],
-    *,
-    pad_token_id: int = 0,
-    profiler_config: ProfilerConfig | None = None,
-    draft_model: torch.nn.Module | None = None,
-) -> EngineCore:
-    """校验 Paged 配置并按工作负载推导容量，构造可常驻复用的 EngineCore。"""
+) -> tuple[
+    int,
+    int,
+    int,
+    PagedCacheConfig,
+    Callable[[KVCacheManager], BaseIterationScheduler] | None,
+]:
+    """校验 Paged EngineConfig 并按工作负载推导容量与可选 legacy 调度器工厂。"""
     if not requests:
         raise ValueError("requests 不能为空")
-    if (config.speculative_config is None) != (draft_model is None):
-        raise ValueError(
-            "config.speculative_config 与 draft_model 必须同时提供或同时省略"
-        )
     kv_cache_config = config.kv_cache_config
     if not isinstance(kv_cache_config, PagedCacheConfig):
         raise ValueError(
@@ -89,14 +88,83 @@ def create_paged_engine_core(
             batching_method,
         )
     )
+    return (
+        max_running_requests,
+        num_blocks,
+        largest_request_blocks,
+        kv_cache_config,
+        scheduler_factory,
+    )
+
+
+def create_paged_engine_core(
+    config: EngineConfig,
+    model_config: ModelConfig,
+    device: torch.device | str,
+    requests: Sequence[Request],
+    *,
+    pad_token_id: int = 0,
+    profiler_config: ProfilerConfig | None = None,
+) -> EngineCore:
+    """按纯配置与工作负载构造可常驻复用的 EngineCore（由 Worker 负责加载 Target/Draft
+    权重）。"""
+    (
+        max_running_requests,
+        num_blocks,
+        largest_request_blocks,
+        kv_cache_config,
+        scheduler_factory,
+    ) = _resolve_paged_engine_layout(config, requests)
     return EngineCore(
+        model_config=model_config,
+        device=device,
+        num_blocks=num_blocks,
+        max_blocks_per_req=largest_request_blocks,
+        max_running_requests=max_running_requests,
+        paged_cache_config=kv_cache_config,
+        scheduler_config=config.scheduler_config,
+        batching_method=config.batching_method,
+        pad_token_id=pad_token_id,
+        attention_backend=config.attention_backend,
+        cudagraph_mode=config.cudagraph_mode,
+        scheduler_factory=scheduler_factory,
+        profiler_config=profiler_config,
+        speculative_config=config.speculative_config,
+    )
+
+
+def create_paged_engine_core_from_models(
+    config: EngineConfig,
+    model: torch.nn.Module,
+    requests: Sequence[Request],
+    *,
+    pad_token_id: int = 0,
+    profiler_config: ProfilerConfig | None = None,
+    draft_model: torch.nn.Module | None = None,
+) -> EngineCore:
+    """Test-only / legacy-bridge：绑定内存中已加载模型，按工作负载构造可常驻复用的
+    EngineCore。"""
+    if not requests:
+        raise ValueError("requests 不能为空")
+    if (config.speculative_config is None) != (draft_model is None):
+        raise ValueError(
+            "config.speculative_config 与 draft_model 必须同时提供或同时省略"
+        )
+    (
+        max_running_requests,
+        num_blocks,
+        largest_request_blocks,
+        kv_cache_config,
+        scheduler_factory,
+    ) = _resolve_paged_engine_layout(config, requests)
+    return EngineCore.from_models(
         model=model,
         num_blocks=num_blocks,
         max_blocks_per_req=largest_request_blocks,
         max_running_requests=max_running_requests,
         paged_cache_config=kv_cache_config,
         scheduler_config=config.scheduler_config,
-        batching_method=batching_method,
+        batching_method=config.batching_method,
         pad_token_id=pad_token_id,
         attention_backend=config.attention_backend,
         cudagraph_mode=config.cudagraph_mode,
@@ -133,7 +201,7 @@ def run_scheduler(
             "scheduler 不支持无 KV Cache，请改用 DenseCacheConfig 或 PagedCacheConfig"
         )
     if isinstance(kv_cache_config, PagedCacheConfig):
-        with create_paged_engine_core(
+        with create_paged_engine_core_from_models(
             config,
             model,
             requests,

@@ -63,13 +63,13 @@ class PairwisePagedRunner:
         self.max_num_reqs = max_num_reqs
         self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
         self.manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
-        self.baseline_runner = PagedRunner(
+        self.baseline_runner = PagedRunner.from_models(
             model,
             block_size=block_size,
             attention_backend=attention_backend,
             cudagraph_mode=CudaGraphMode.NONE,
         )
-        self.graph_runner = PagedRunner(
+        self.graph_runner = PagedRunner.from_models(
             model,
             block_size=block_size,
             attention_backend=attention_backend,

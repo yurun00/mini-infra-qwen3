@@ -95,7 +95,7 @@ def _greedy_reference_tokens(
     block_size = 4
     total_kv = len(prompt_ids) + max_new_tokens - 1
     num_blocks = (total_kv + block_size - 1) // block_size
-    runner = PagedRunner(model, block_size=block_size)
+    runner = PagedRunner.from_models(model, block_size=block_size)
     runner.initialize_input_batch(
         max_blocks_per_req=max(1, num_blocks),
         max_num_reqs=1,
@@ -163,7 +163,7 @@ def _run_stage2_speculative_loop(
     max_kv = max(req.prompt_len + req.max_new_tokens - 1 for req in requests)
     max_blocks_per_req = max(1, (max_kv + block_size - 1) // block_size)
 
-    target_runner = PagedRunner(target_model, block_size=block_size)
+    target_runner = PagedRunner.from_models(target_model, block_size=block_size)
     target_runner.initialize_input_batch(
         max_blocks_per_req,
         max_num_reqs=max_running_requests,
@@ -171,7 +171,7 @@ def _run_stage2_speculative_loop(
     )
     target_runner.initialize_kv_cache(num_blocks)
 
-    proposer = DraftModelProposer(
+    proposer = DraftModelProposer.from_model(
         draft_model,
         block_size=block_size,
         num_speculative_tokens=num_speculative_tokens,
@@ -461,7 +461,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
         hash_block_tokens(None, cached_4_prefix)
     )
     assert cached_block_id is not None
-    ref_draft_runner = PagedRunner(diverse_model, block_size=4)
+    ref_draft_runner = PagedRunner.from_models(diverse_model, block_size=4)
     ref_draft_runner.initialize_input_batch(1, max_num_reqs=1, max_num_tokens=4)
     ref_draft_runner.initialize_kv_cache(2)
     with torch.inference_mode():
@@ -530,9 +530,13 @@ def test_draft_proposer_validation_and_empty_step0_sync(
     diverse_model: Qwen3ForCausalLM,
 ) -> None:
     with pytest.raises(ValueError, match="num_speculative_tokens"):
-        DraftModelProposer(diverse_model, block_size=4, num_speculative_tokens=0)
+        DraftModelProposer.from_model(
+            diverse_model, block_size=4, num_speculative_tokens=0
+        )
 
-    proposer = DraftModelProposer(diverse_model, block_size=4, num_speculative_tokens=3)
+    proposer = DraftModelProposer.from_model(
+        diverse_model, block_size=4, num_speculative_tokens=3
+    )
     proposer.initialize_input_batch(
         max_blocks_per_req=4, max_num_reqs=2, max_num_tokens=8
     )
@@ -619,7 +623,7 @@ def test_engine_config_speculative_validation_and_pairing(
         vocab_size=diverse_model.config.vocab_size + 5
     )
     with pytest.raises(ValueError, match="vocab_size"):
-        EngineCore(
+        EngineCore.from_models(
             model=diverse_model,
             num_blocks=16,
             max_blocks_per_req=4,
@@ -811,22 +815,22 @@ def test_paged_runner_owns_drafter_lifecycle_and_validation(
     from mini_infra.worker import PagedKVCachePoolSpecs
 
     with pytest.raises(ValueError, match="必须同时提供"):
-        PagedRunner(diverse_model, block_size=4, draft_model=diverse_model)
+        PagedRunner.from_models(diverse_model, block_size=4, draft_model=diverse_model)
     with pytest.raises(ValueError, match="必须同时提供"):
-        PagedRunner(diverse_model, block_size=4, num_speculative_tokens=2)
+        PagedRunner.from_models(diverse_model, block_size=4, num_speculative_tokens=2)
 
     bad_draft = _build_heterogeneous_draft_model(
         vocab_size=diverse_model.config.vocab_size + 3
     )
     with pytest.raises(ValueError, match="vocab_size"):
-        PagedRunner(
+        PagedRunner.from_models(
             diverse_model,
             block_size=4,
             draft_model=bad_draft,
             num_speculative_tokens=2,
         )
 
-    plain_runner = PagedRunner(diverse_model, block_size=4)
+    plain_runner = PagedRunner.from_models(diverse_model, block_size=4)
     assert not plain_runner.has_drafter
     plain_runner.initialize_input_batch(
         max_blocks_per_req=4, max_num_reqs=1, max_num_tokens=8
@@ -842,7 +846,7 @@ def test_paged_runner_owns_drafter_lifecycle_and_validation(
         )
 
     draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
-    runner = PagedRunner(
+    runner = PagedRunner.from_models(
         diverse_model,
         block_size=4,
         draft_model=draft_model,

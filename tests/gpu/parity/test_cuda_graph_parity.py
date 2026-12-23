@@ -226,13 +226,13 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
     eager 数值一致。"""
     device = torch.device("cuda")
     model = _build_random_model(device)
-    eager_runner = PagedRunner(
+    eager_runner = PagedRunner.from_models(
         model,
         block_size=_BLOCK_SIZE,
         attention_backend=attention_backend,
         cudagraph_mode="none",
     )
-    graph_runner = PagedRunner(
+    graph_runner = PagedRunner.from_models(
         model,
         block_size=_BLOCK_SIZE,
         attention_backend=attention_backend,
@@ -405,7 +405,7 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
         ("cuda_graph", "full-decode"),
     )
     for mode, cudagraph_mode in mode_pairs:
-        runner = PagedRunner(
+        runner = PagedRunner.from_models(
             model,
             _BLOCK_SIZE,
             attention_backend="flash",
@@ -662,13 +662,13 @@ def test_piecewise_chunked_prefill_partial_sampling_and_oversize_fallback(
     的数值等价性。"""
     device = torch.device("cuda")
     model = _build_random_model(device)
-    eager_runner = PagedRunner(
+    eager_runner = PagedRunner.from_models(
         model,
         block_size=16,
         attention_backend=attention_backend,  # type: ignore[arg-type]
         cudagraph_mode="none",
     )
-    pw_runner = PagedRunner(
+    pw_runner = PagedRunner.from_models(
         model,
         block_size=16,
         attention_backend=attention_backend,  # type: ignore[arg-type]
@@ -756,7 +756,7 @@ def test_full_and_piecewise_shared_pool_and_refcount_cleanup() -> None:
     model = _build_random_model(device)
 
     def _run_once() -> None:
-        runner = PagedRunner(
+        runner = PagedRunner.from_models(
             model,
             block_size=_BLOCK_SIZE,
             attention_backend="flash",
@@ -822,7 +822,7 @@ def test_piecewise_launch_profile_reduces_mixed_host_kernel_launches() -> None:
         ("piecewise", "piecewise"),
     )
     for label, cg_mode in mode_pairs:
-        runner = PagedRunner(
+        runner = PagedRunner.from_models(
             model,
             block_size=16,
             attention_backend="flash",

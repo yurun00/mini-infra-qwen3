@@ -18,7 +18,11 @@ from mini_infra.engine.config import (
     EngineConfig,
     validate_engine_config,
 )
-from mini_infra.engine.dispatch import create_paged_engine_core, run_scheduler
+from mini_infra.engine.dispatch import (
+    create_paged_engine_core,
+    create_paged_engine_core_from_models,
+    run_scheduler,
+)
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
@@ -94,6 +98,7 @@ __all__ = [
     "compute_host_submit_reduction",
     "compute_request_aggregated_metrics",
     "create_paged_engine_core",
+    "create_paged_engine_core_from_models",
     "estimate_capture_break_even_decode_steps",
     "normalize_budgets",
     "normalize_token_sequences",

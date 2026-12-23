@@ -916,7 +916,7 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
     monkeypatch.setattr(
         MemorySnapshotTracker, "stop", lambda self, *a, **kw: stop_calls.append(True)
     )
-    with EngineCore(
+    with EngineCore.from_models(
         model=build_tiny_model(),
         num_blocks=8,
         max_blocks_per_req=4,
@@ -928,7 +928,7 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
         batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         assert engine.snapshot_tracker.device == torch.device("cpu")
-        assert engine.profiler is NULL_PROFILER
+        assert engine.runner.profiler is NULL_PROFILER
         assert stop_calls == []
     assert stop_calls == [True]
 
@@ -949,7 +949,7 @@ def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(monkeyp
     # token_budget=6 + 两请求 [1..4] & [5..8]：首步 Prefill(4) + 2 tokens chunk，次步
     # MIXED（含 Decode + 剩余 chunk），随后纯 Decode。
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7, 8]], [3, 2])
-    with EngineCore(
+    with EngineCore.from_models(
         model=model,
         num_blocks=16,
         max_blocks_per_req=4,
@@ -983,7 +983,7 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [4, 4])
 
     # 1. 未配置 profiler_config：注入 NULL_PROFILER，op_breakdown 为 None
-    with EngineCore(
+    with EngineCore.from_models(
         model=model,
         num_blocks=16,
         max_blocks_per_req=4,
@@ -994,14 +994,14 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         ),
         batching_method=BatchingMethod.CONTINUOUS,
     ) as baseline_engine:
-        assert baseline_engine.profiler is NULL_PROFILER
+        assert baseline_engine.runner.profiler is NULL_PROFILER
         baseline = baseline_engine.run(requests, stop_on_eos=False)
     assert baseline.op_breakdown is None
 
     # 2. delay_steps=1, max_steps=2：跳过步 0（Prefill），仅采集步 1、2（Decode），步 3 自
     #    动停止
     active_trace: list[bool] = []
-    with EngineCore(
+    with EngineCore.from_models(
         model=model,
         num_blocks=16,
         max_blocks_per_req=4,
@@ -1016,13 +1016,13 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         orig_execute = profiled_engine._execute_step
 
         def _spy_execute(*args, **kwargs):
-            active_trace.append(profiled_engine.profiler.is_active)
+            active_trace.append(profiled_engine.runner.profiler.is_active)
             return orig_execute(*args, **kwargs)
 
         profiled_engine._execute_step = _spy_execute  # type: ignore[method-assign]
         profiled = profiled_engine.run(requests, stop_on_eos=False)
-        assert not profiled_engine.profiler.is_active
-        launch_profile = profiled_engine.profiler.get_launch_profile(top_cpu=5)
+        assert not profiled_engine.runner.profiler.is_active
+        launch_profile = profiled_engine.runner.profiler.get_launch_profile(top_cpu=5)
 
     # 共 4 步（1 Prefill + 3 Decode）：仅步 1、2 处于活跃采集窗口
     assert active_trace == [False, True, True, False]
@@ -1249,7 +1249,7 @@ def test_engine_core_emits_step_level_phase_ranges(monkeypatch):
 
     # 通过 MINI_INFRA_NVTX=1 零侵入激活（不传 profiler_config）
     monkeypatch.setenv("MINI_INFRA_NVTX", "1")
-    with EngineCore(
+    with EngineCore.from_models(
         model=model,
         num_blocks=16,
         max_blocks_per_req=4,
@@ -1260,8 +1260,8 @@ def test_engine_core_emits_step_level_phase_ranges(monkeypatch):
         ),
         batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
-        assert isinstance(engine.profiler, CudaProfiler)
-        assert engine.profiler.config.should_toggle_cuda_profiler is False
+        assert isinstance(engine.runner.profiler, CudaProfiler)
+        assert engine.runner.profiler.config.should_toggle_cuda_profiler is False
         res = engine.run(requests, stop_on_eos=False)
 
     assert "phase:prefill" in recorded_ranges

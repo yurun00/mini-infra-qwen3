@@ -179,7 +179,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial():
     """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立
     计算严格一致。"""
     model = build_tiny_model()
-    runner = PagedRunner(model, block_size=4)
+    runner = PagedRunner.from_models(model, block_size=4)
     runner.initialize_input_batch(max_blocks_per_req=7, max_num_tokens=28)
     batch = runner.input_batch
     assert (
@@ -286,7 +286,7 @@ def test_decoder_layer_pre_and_post_attention_match_forward():
     forward 严格等价。"""
     model = build_tiny_model()
     layer = model.model.layers[0]
-    runner = PagedRunner(model, block_size=4)
+    runner = PagedRunner.from_models(model, block_size=4)
     runner.initialize_input_batch(max_blocks_per_req=4, max_num_tokens=16)
     step_inputs = runner.input_batch.prepare_step(
         [SeqInput(0, [1], start_pos=2), SeqInput(1, [2, 3, 4], start_pos=0)],
@@ -372,7 +372,7 @@ def test_eager_attention_backend_out_buffer_in_place_and_sentinel_isolation(
     """EagerAttentionBackend.forward(..., out=) 在 Decode/Prefill/MIXED 原地写回并隔离
     哨兵。"""
     model = build_tiny_model()
-    runner = PagedRunner(model, block_size=4)
+    runner = PagedRunner.from_models(model, block_size=4)
     runner.initialize_input_batch(max_blocks_per_req=4, max_num_tokens=16)
     step_inputs = runner.input_batch.prepare_step(
         seq_inputs,
@@ -417,7 +417,7 @@ def test_eager_attention_backend_out_buffer_in_place_and_sentinel_isolation(
 def test_eager_attention_backend_rejects_invalid_out_without_polluting_kv_pool():
     """非法 out 在写池前即拒绝，physical block pool 保持全零不变。"""
     model = build_tiny_model()
-    runner = PagedRunner(model, block_size=4)
+    runner = PagedRunner.from_models(model, block_size=4)
     runner.initialize_input_batch(max_blocks_per_req=2, max_num_tokens=8)
     step_inputs = runner.input_batch.prepare_step(
         [SeqInput(0, [1, 2], start_pos=0)],
@@ -497,7 +497,7 @@ def test_model_and_dense_wrapper_reject_mismatched_backend():
         dtype=torch.float32,
         device=torch.device("cpu"),
     )
-    runner = PagedRunner(model, 4)
+    runner = PagedRunner.from_models(model, 4)
     runner.initialize_input_batch(max_blocks_per_req=2, max_num_tokens=8)
     step_inputs = runner.input_batch.prepare_step(
         [SeqInput(0, [1, 2, 3], 0)],
@@ -533,11 +533,14 @@ def test_model_and_dense_wrapper_reject_mismatched_backend():
 
 def test_runners_statically_bind_matching_attention_backends():
     model = build_tiny_model()
-    paged_runner = PagedRunner(model, 4)
+    paged_runner = PagedRunner.from_models(model, 4)
     assert paged_runner.attn_backend is EAGER_ATTENTION_BACKEND
     assert isinstance(paged_runner.attn_metadata_builder, EagerAttentionMetadataBuilder)
     assert paged_runner.attn_metadata_builder.block_size == 4
-    assert PagedRunner(model, 4, 0, "eager").attn_backend is EAGER_ATTENTION_BACKEND
+    assert (
+        PagedRunner.from_models(model, 4, 0, "eager").attn_backend
+        is EAGER_ATTENTION_BACKEND
+    )
     slot_runner = SlotRunner(model)
     lockstep_runner = LockstepRunner(model)
     assert slot_runner.attn_backend is DENSE_EAGER_ATTENTION_BACKEND
@@ -590,7 +593,7 @@ def test_flash_backends_raise_clear_runtime_error_when_triton_missing(monkeypatc
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         get_attn_backend("flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
-        PagedRunner(build_tiny_model(), 4, 0, "flash")
+        PagedRunner.from_models(build_tiny_model(), 4, 0, "flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         SlotRunner(build_tiny_model(), 0, "flash")
     tensor = torch.zeros((1, 4, 4, 16))

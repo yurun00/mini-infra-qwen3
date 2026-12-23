@@ -56,7 +56,7 @@ def compare_paged_prompt(
     if prefill_blocks is None:
         raise RuntimeError("分配 Prefill 物理块失败")
 
-    runner = PagedRunner(model, block_size)
+    runner = PagedRunner.from_models(model, block_size)
     runner.initialize_input_batch(
         max_blocks_per_req=blocks_needed,
         max_num_reqs=1,
