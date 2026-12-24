@@ -622,7 +622,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
             runnable, static_inputs = self._captured[batch_size]
             return runnable(static_inputs)  # type: ignore[operator]
 
-    import mini_infra.worker.paged_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as paged_runner_mod
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
@@ -783,7 +783,7 @@ def _enable_cpu_fake_cudagraph(
 ) -> None:
     """在 CPU 单测中放行 PagedRunner(cudagraph_mode!=none)，并以可执行真实段逻辑的替身替
     代 CudaGraphWrapper / PiecewiseCudaGraphWrapper。"""
-    import mini_infra.worker.paged_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as paged_runner_mod
 
     fake_pool_counter = [0]
 

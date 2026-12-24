@@ -811,7 +811,7 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
 ):
     """交错多组 Paged run_suite：跨组权重加载仅 1 次、同组每用例仅构引擎/分 KV 池/录图
     1 次，跨组切换前先 close() 上一组实例并共享同一 CUDA graph pool。"""
-    import mini_infra.worker.paged_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as paged_runner_mod
     import mini_infra.worker.resource_pool as resource_pool_mod
     from mini_infra.engine import EngineCore
     from mini_infra.model import ModelConfig

@@ -25,8 +25,8 @@ from mini_infra.model.config import ModelConfig
 from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
+from mini_infra.worker.model_runner import PagedRunner
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
-from mini_infra.worker.paged_runner import PagedRunner
 
 
 class DraftProposalOutput(NamedTuple):

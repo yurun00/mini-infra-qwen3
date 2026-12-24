@@ -248,7 +248,7 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
 ):
     """两个带不同 k 与 CUDA Graph 模式的 Speculative EngineCore 并存时，复用 Target/Draft
     权重与单一 graph pool handle，且各自独占 KV 池。"""
-    import mini_infra.worker.paged_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as paged_runner_mod
     from mini_infra.worker import CudaGraphMode, PagedRunner
 
     pool_counter = [0]

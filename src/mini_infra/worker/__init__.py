@@ -25,12 +25,12 @@ from mini_infra.worker.input_batch import (
     PiecewiseCaptureInputs,
     SeqInput,
 )
-from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
-from mini_infra.worker.paged_runner import (
+from mini_infra.worker.model_runner import (
     PagedKVCachePoolSpecs,
     PagedRunner,
     PagedStepOutput,
 )
+from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
 from mini_infra.worker.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
     RejectionSampleOutput,
