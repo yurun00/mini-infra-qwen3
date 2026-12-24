@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from mini_infra.bench.cases import CaseKey, WorkloadProfile
+from mini_infra.bench.cases import CaseKey, SyntheticPrompts, WorkloadProfile
 from mini_infra.bench.efficiency import EfficiencyMetrics
 from mini_infra.bench.lockstep.results import (
     DistributionStats,
@@ -70,8 +70,7 @@ def test_lockstep_case_result_structure_and_dot_access():
     )
     workload = WorkloadProfile(
         workload_id="custom",
-        num_total_requests=2,
-        prompt_lens=(16, 32),
+        prompt_source=SyntheticPrompts(prompt_lens=(16, 32)),
         output_budgets=(16, 16),
         arrival_ms=(0.0, 0.0),
     )
@@ -121,7 +120,7 @@ def test_lockstep_case_result_structure_and_dot_access():
     key = CaseKey(workload_id="custom", max_running_requests=2)
     case_result = LockstepCaseResult(
         key=key,
-        workload=workload,
+        workload_profile=workload,
         metrics=metrics,
         lockstep_metrics=lockstep_metrics,
         memory=memory,
@@ -134,9 +133,11 @@ def test_lockstep_case_result_structure_and_dot_access():
 
     # 1. 验证强类型属性点号访问
     assert case_result.key.engine_config == config
-    assert case_result.workload.num_total_requests == 2
-    assert case_result.workload.prompt_lens == (16, 32)
-    assert case_result.workload.output_budgets == (16, 16)
+    assert case_result.workload_profile.num_total_requests == 2
+    assert case_result.workload_profile.prompt_source == SyntheticPrompts(
+        prompt_lens=(16, 32)
+    )
+    assert case_result.workload_profile.output_budgets == (16, 16)
     assert case_result.lockstep_metrics.ttft_ms.median == 10.0
     assert case_result.metrics.throughput_tok_s.mean == 10.0
     assert case_result.memory.peak_allocated_mb == 700.0
@@ -160,7 +161,7 @@ def test_lockstep_case_result_structure_and_dot_access():
 
     # 2. 验证不可变性
     with pytest.raises(FrozenInstanceError):
-        case_result.workload = workload  # type: ignore[misc]
+        case_result.workload_profile = workload  # type: ignore[misc]
 
     # 3. 验证严禁使用字典下标访问
     with pytest.raises(TypeError):

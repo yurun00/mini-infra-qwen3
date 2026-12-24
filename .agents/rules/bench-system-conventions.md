@@ -21,7 +21,7 @@ description: "评测系统（bench）四阶段生命周期、规格/载荷解耦
 |---|---|---|
 | **1. Spec** | `SuiteSpec`, `ReleaseSpec`, `CaseSpec`, `WorkloadSpec`, `ResolvedWorkloadSpec`, `ComparisonSpec`, `LoadedSuiteSpec` | 纯声明式意图（YAML / Pydantic）与边界校验；支持参数扫描展开与分布确定性抽样；纯 CPU，**严禁包含 Token 序列或设备状态**。 |
 | **2. Execution** | `BenchmarkSuite` | 套件自包含不可变容器；`__post_init__` 固化 `cases: tuple[BenchmarkCase, ...]`，实现容器协议（`__len__`, `__iter__`, `__getitem__`），禁止运行时动态重生成用例。 |
-| **2. Execution** | `BenchmarkCase` | 最小单用例执行实体；由正交身份键（`key: CaseKey`）与数值画像（`profile: WorkloadProfile`）唯一确定。 |
+| **2. Execution** | `BenchmarkCase` | 最小单用例执行实体；由正交身份键（`key: CaseKey`）与数值画像（`workload_profile: WorkloadProfile`）唯一确定。 |
 | **2. Execution** | `WorkloadProfile` | 全仓唯一标准流量画像（SSOT）；纯数字元组（`prompt_lens`, `output_budgets`, `arrival_ms`），与 GPU / 词表解耦，供 `*Case` 与 `*CaseResult` 共享，切断结果层对规格层的反向依赖。 |
 | **2. Execution** | `PlannedRun`, `Comparison`, `BenchmarkExecutionContext` | 原子排期步（`PlannedRun`）、强类型对比配置（`Comparison`）与共享执行上下文（`BenchmarkExecutionContext`：持有模型配置、Tokenizer、设备、硬件峰值、正确性缓存与共享 `WorkerResourcePool`）。 |
 | **3. Result** | `LockstepCaseResult`, `SchedulerCaseResult`, `ComparisonResult` | 多轮实测统计聚合对象（`DistributionStats`）与相对基线对比结果；保留原始 `key: CaseKey` 与 `workload: WorkloadProfile`。 |
@@ -58,7 +58,7 @@ Scheduler 与 Lockstep 两套执行引擎在评测体系中保持严格结构对
 | `resolve_*` | 模板插值、参数求解或分布确定性抽样 | 纯函数：模板变量解析与分布抽样（如 `resolve_workload_body`） |
 | `to_*` / `from_*` | 实例显式转换 / 类静态工厂方法 | 跨层类型转换（`to_profile`, `to_payload`, `to_dict`）与逆向装配（`from_spec`, `from_runs`, `from_args`） |
 | `build_*` | 自由组装函数 | 多对象聚合装配、执行计划生成（`build_scheduler_run_plan`）或持久化构建（`build_benchmark_record`） |
-| `extract_*` / `lookup_*` | 属性提取或静态元数据查表 | 从执行结果提取画像（`extract_workload_profile`）或查询硬件峰值（`HardwarePeakSpecs.lookup`） |
+| `extract_*` / `lookup_*` | 属性提取或静态元数据查表 | 从记录提取主用例/元信息（`extract_primary_case`）或查询硬件峰值（`HardwarePeakSpecs.lookup`） |
 | `run_*` | 驱动设备执行并产出测量数据 | `run_case_once`、`run_case`、`run_suite`、`run_sweep` |
 | `format_*` | 报表格式化与文本呈现 | 纯展示：结构化结果转换为终端表格或摘要文本 |
 

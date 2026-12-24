@@ -100,7 +100,7 @@ def test_run_case_on_cpu(tiny_model_config):
         request_idx=0, token_ids=[1, 2, 3, 4], max_new_tokens=2, arrival_ms=0.0
     )
     case_scalar = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("s1", (req1,)),
+        workload_profile=WorkloadProfile.from_requests("s1", (req1,)),
         kv_cache_config=NoCacheConfig(),
         engine="lockstep",
     )
@@ -114,7 +114,7 @@ def test_run_case_on_cpu(tiny_model_config):
     from mini_infra.engine import BatchingMethod
 
     bad_case = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("bad", (req1,)),
+        workload_profile=WorkloadProfile.from_requests("bad", (req1,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=8),
         engine="scheduler",
@@ -130,10 +130,10 @@ def test_run_case_on_cpu(tiny_model_config):
         repeats=1,
     )
     assert res_scalar.key.engine_config == EngineConfig()
-    assert isinstance(res_scalar.workload, WorkloadProfile)
-    assert res_scalar.workload.num_total_requests == 1
-    assert res_scalar.workload.prompt_lens == (4,)
-    assert res_scalar.workload.output_budgets == (2,)
+    assert isinstance(res_scalar.workload_profile, WorkloadProfile)
+    assert res_scalar.workload_profile.num_total_requests == 1
+    assert res_scalar.workload_profile.prompt_source.prompt_lens == (4,)
+    assert res_scalar.workload_profile.output_budgets == (2,)
     assert res_scalar.metrics.throughput_tok_s.median > 0
     assert res_scalar.metrics.throughput_req_s.median > 0
     rec_scalar = res_scalar.to_record_dict()
@@ -145,7 +145,7 @@ def test_run_case_on_cpu(tiny_model_config):
     r1 = Request(request_idx=0, token_ids=[1, 2], max_new_tokens=2, arrival_ms=0.0)
     r2 = Request(request_idx=1, token_ids=[3, 4, 5, 6], max_new_tokens=2, arrival_ms=0.0)
     case_var = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("v1", (r1, r2)),
+        workload_profile=WorkloadProfile.from_requests("v1", (r1, r2)),
         kv_cache_config=NoCacheConfig(),
         engine="lockstep",
     )
@@ -157,9 +157,9 @@ def test_run_case_on_cpu(tiny_model_config):
         repeats=1,
     )
     assert res_var.key.engine_config == EngineConfig()
-    assert res_var.workload.num_total_requests == 2
-    assert res_var.workload.prompt_lens == (2, 4)
-    assert res_var.workload.output_budgets == (2, 2)
+    assert res_var.workload_profile.num_total_requests == 2
+    assert res_var.workload_profile.prompt_source.prompt_lens == (2, 4)
+    assert res_var.workload_profile.output_budgets == (2, 2)
     rec_var = res_var.to_record_dict()
     assert rec_var["num_total_requests"] == 2
     assert rec_var["prompt_len"] == [2, 4]

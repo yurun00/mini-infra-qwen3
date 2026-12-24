@@ -9,7 +9,8 @@ from mini_infra.bench.cases import (
     BenchmarkCase,
     CaseDimension,
     CaseKey,
-    WorkloadGroup,
+    RequestGroup,
+    SyntheticPrompts,
     WorkloadProfile,
 )
 from mini_infra.bench.comparison import (
@@ -107,7 +108,7 @@ def test_fixed_vs_continuous_suites_expand_to_two_cases(name):
     assert len(cases) == 2
     assert all(isinstance(c, BenchmarkCase) and c.suite_name == name for c in cases)
     assert cases[0].workload_id == cases[1].workload_id
-    assert cases[0].profile == cases[1].profile
+    assert cases[0].workload_profile == cases[1].workload_profile
     for case in cases:
         assert case.key == CaseKey(
             case.workload_id,
@@ -119,7 +120,7 @@ def test_fixed_vs_continuous_suites_expand_to_two_cases(name):
 
 def test_variable_output_length_suite_specs():
     suite = get_benchmark_suite("scheduler", "fixed-vs-continuous-variable-output-length")
-    specs = suite.cases[0].profile.to_payload(vocab_size=1000)
+    specs = suite.cases[0].workload_profile.to_payload(vocab_size=1000)
     assert [len(s.token_ids) for s in specs] == [128] * 8
     assert [s.max_new_tokens for s in specs] == [8, 32] * 4
     assert {s.arrival_ms for s in specs} == {0.0}
@@ -128,13 +129,13 @@ def test_variable_output_length_suite_specs():
 
 def test_staggered_arrivals_suite_specs():
     suite = get_benchmark_suite("scheduler", "fixed-vs-continuous-staggered-arrivals")
-    specs = suite.cases[0].profile.to_payload(vocab_size=1000)
+    specs = suite.cases[0].workload_profile.to_payload(vocab_size=1000)
     assert [s.arrival_ms for s in specs] == [i * 150.0 for i in range(8)]
 
 
 def test_prefill_interference_suite_specs_and_min_running_check(tmp_path):
     suite = get_benchmark_suite("scheduler", "fixed-vs-continuous-prefill-interference")
-    specs = suite.cases[0].profile.to_payload(vocab_size=1000)
+    specs = suite.cases[0].workload_profile.to_payload(vocab_size=1000)
     assert [len(s.token_ids) for s in specs] == [128, 128, 512]
     assert [s.max_new_tokens for s in specs] == [32, 32, 8]
     assert [s.arrival_ms for s in specs] == [0.0, 0.0, 250.0]
@@ -170,25 +171,28 @@ def test_dense_vs_paged_long_short_stress_suite():
 
     cases = suite.cases
     assert len(cases) == 2
-    assert cases[0].profile.num_total_requests == 17  # 7 + 1 + 9
+    assert cases[0].workload_profile.num_total_requests == 17  # 7 + 1 + 9
     assert isinstance(cases[0].kv_cache_config, DenseCacheConfig)
     assert isinstance(cases[1].kv_cache_config, PagedCacheConfig)
     assert cases[1].kv_cache_config.block_size == 16
 
-    p = cases[0].profile
-    short_lens = p.prompt_lens[:7]
+    p = cases[0].workload_profile
+    assert isinstance(p.prompt_source, SyntheticPrompts)
+    short_lens = p.prompt_source.prompt_lens[:7]
     short_budgets = p.output_budgets[:7]
     short_arrivals = p.arrival_ms[:7]
     assert all(
         plen == 128 and budget == 96 and arr == 0.0
         for plen, budget, arr in zip(short_lens, short_budgets, short_arrivals)
     )
-    assert (p.prompt_lens[7], p.output_budgets[7], p.arrival_ms[7]) == (
+    assert (p.prompt_source.prompt_lens[7], p.output_budgets[7], p.arrival_ms[7]) == (
         2048,
         8,
         200.0,
     )
-    followups = list(zip(p.prompt_lens[8:], p.output_budgets[8:], p.arrival_ms[8:]))
+    followups = list(
+        zip(p.prompt_source.prompt_lens[8:], p.output_budgets[8:], p.arrival_ms[8:])
+    )
     assert all(
         plen == 128 and budget == 64 and arr == 201.0 for plen, budget, arr in followups
     )
@@ -215,8 +219,8 @@ def test_dense_vs_paged_length_ratio_suite():
     ] * 4
     for i, long_len in enumerate([128, 512, 2048, 3072]):
         dense_case, paged_case = cases[2 * i], cases[2 * i + 1]
-        assert dense_case.profile.prompt_lens[7] == long_len
-        assert paged_case.profile.prompt_lens[7] == long_len
+        assert dense_case.workload_profile.prompt_source.prompt_lens[7] == long_len
+        assert paged_case.workload_profile.prompt_source.prompt_lens[7] == long_len
         assert (
             isinstance(paged_case.kv_cache_config, PagedCacheConfig)
             and paged_case.kv_cache_config.block_size == 16
@@ -272,7 +276,7 @@ def test_scheduler_suite_case_paged_validation():
 
     # 2. PagedCacheConfig 通过 kv_cache_config 直接构建并派生 engine_config
     case_paged = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("workload_0", (req,)),
+        workload_profile=WorkloadProfile.from_requests("workload_0", (req,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=16),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -333,8 +337,7 @@ def test_compute_comparisons():
     ) -> SchedulerCaseResult:
         workload = WorkloadProfile(
             workload_id=wid,
-            num_total_requests=8,
-            prompt_lens=(128,) * 8,
+            prompt_source=SyntheticPrompts(prompt_lens=(128,) * 8),
             output_budgets=(64,) * 8,
             arrival_ms=(0.0,) * 8,
         )
@@ -419,7 +422,7 @@ def test_compute_comparisons():
         )
         return SchedulerCaseResult(
             key=key,
-            workload=workload,
+            workload_profile=workload,
             metrics=exec_metrics,
             schedule_metrics=sched_metrics,
             memory=mem,
@@ -647,8 +650,8 @@ def test_chunked_prefill_builtin_suites_and_negative_controls():
         ("token-budget", 1024),
         ("chunked-prefill", 1024),
     ]
-    prof = main_suite.cases[0].profile
-    assert prof.prompt_lens == (128, 128, 2048)
+    prof = main_suite.cases[0].workload_profile
+    assert prof.prompt_source == SyntheticPrompts(prompt_lens=(128, 128, 2048))
     assert prof.output_budgets == (48, 48, 8)
     assert prof.arrival_ms == (0.0, 0.0, 200.0)
     assert main_suite.comparison is not None
@@ -668,14 +671,18 @@ def test_chunked_prefill_builtin_suites_and_negative_controls():
         ("token-budget", 256),
         ("chunked-prefill", 256),
     ]
-    assert short_ctrl.cases[0].profile.prompt_lens == (128, 128, 128)
+    assert short_ctrl.cases[0].workload_profile.prompt_source.prompt_lens == (
+        128,
+        128,
+        128,
+    )
 
     no_dec_ctrl = get_benchmark_suite(
         "scheduler", "token-budget-vs-chunked-prefill-no-decode-control"
     )
     assert len(no_dec_ctrl.cases) == 6
-    assert no_dec_ctrl.cases[0].profile.prompt_lens == (2048,)
-    assert no_dec_ctrl.cases[0].profile.arrival_ms == (0.0,)
+    assert no_dec_ctrl.cases[0].workload_profile.prompt_source.prompt_lens == (2048,)
+    assert no_dec_ctrl.cases[0].workload_profile.arrival_ms == (0.0,)
 
 
 def test_chunked_prefill_suite_end_to_end_cpu(tmp_path, tiny_model_config):
@@ -784,17 +791,24 @@ def test_prefix_caching_builtin_suite():
     assert CaseKey.from_dict(enabled.to_dict()) == enabled
     assert enabled.engine_config.kv_cache_config.is_prefix_caching_enabled
 
-    prof = suite.cases[0].profile
-    assert prof == suite.cases[1].profile
+    prof = suite.cases[0].workload_profile
+    assert prof == suite.cases[1].workload_profile
     assert prof.workload_id == "shared_prefix_2048"
-    assert prof.prompt_lens == (2112,) * 8
+    assert prof.prompt_source == SyntheticPrompts(
+        prompt_lens=(2112,) * 8, global_shared_prefix_len=2048
+    )
     assert prof.output_budgets == (32,) * 8
     assert prof.arrival_ms == (0.0,) * 8
-    assert prof.shared_prefix_len == 2048
-    assert prof.groups == (WorkloadGroup("cold", 0, 1), WorkloadGroup("warm", 1, 8))
+    assert prof.request_groups == (
+        RequestGroup("cold", 0, 1),
+        RequestGroup("warm", 1, 8),
+    )
     # 拆成 1 + 7 具名组与单组 count=8 生成的请求序列逐 Token 一致
     single_group = WorkloadProfile(
-        "shared_prefix_2048", 8, (2112,) * 8, (32,) * 8, (0.0,) * 8, 2048
+        "shared_prefix_2048",
+        SyntheticPrompts((2112,) * 8, global_shared_prefix_len=2048),
+        (32,) * 8,
+        (0.0,) * 8,
     )
     assert prof.to_payload(32000) == single_group.to_payload(32000)
 
@@ -849,7 +863,7 @@ sweep:
       - {kind: paged-kv-cache, prefix_caching: true}
 workload:
   id: mini_shared
-  shared_prefix_len: 16
+  global_shared_prefix_len: 16
   groups:
     - {name: cold, count: 1, prompt_len: 18, output_len: 3}
     - {name: warm, count: 2, prompt_len: 18, output_len: 3}
@@ -949,10 +963,10 @@ def test_flash_attention_builtin_suite():
     assert CaseKey.from_dict(flash_key.to_dict()) == flash_key
     assert flash_key.engine_config.attention_backend == "flash"
 
-    prof = suite.cases[0].profile
-    assert prof == suite.cases[1].profile
+    prof = suite.cases[0].workload_profile
+    assert prof == suite.cases[1].workload_profile
     assert prof.workload_id == "chunked_prefill_2048"
-    assert prof.prompt_lens == (2048,)
+    assert prof.prompt_source.prompt_lens == (2048,)
     assert prof.output_budgets == (16,)
     assert prof.arrival_ms == (0.0,)
 
@@ -1023,12 +1037,12 @@ def test_varlen_attention_builtin_suites():
     ]
 
     # 两套件共用完全一致的三类负载画像
-    assert [c.profile for c in vs_eager.cases[::2]] == [
-        c.profile for c in vs_dense.cases[::2]
+    assert [c.workload_profile for c in vs_eager.cases[::2]] == [
+        c.workload_profile for c in vs_dense.cases[::2]
     ]
-    skew, decode, mixed = (c.profile for c in vs_eager.cases[::2])
-    assert skew.prompt_lens == (2048, *([64] * 7))
-    assert decode.prompt_lens == (2048, 2048, 128, 128)
+    skew, decode, mixed = (c.workload_profile for c in vs_eager.cases[::2])
+    assert skew.prompt_source.prompt_lens == (2048, *([64] * 7))
+    assert decode.prompt_source.prompt_lens == (2048, 2048, 128, 128)
     assert decode.output_budgets == (64,) * 4
     assert mixed.num_total_requests == 16
     assert mixed.arrival_ms == (*([0.0] * 6), *([150.0] * 10))
@@ -1074,10 +1088,18 @@ def test_ragged_batch_builtin_suite():
         for policy in ("chunked-prefill", "ragged-batch")
     ]
 
-    pd_profile, burst_profile = suite.cases[0].profile, suite.cases[2].profile
-    assert pd_profile.prompt_lens == (*([256] * 4), *([2048] * 4))
+    pd_profile, burst_profile = (
+        suite.cases[0].workload_profile,
+        suite.cases[2].workload_profile,
+    )
+    assert pd_profile.prompt_source.prompt_lens == (*([256] * 4), *([2048] * 4))
     assert pd_profile.arrival_ms == (*([0.0] * 4), 100.0, 100.0, 220.0, 220.0)
-    assert burst_profile.prompt_lens == (*([64] * 5), 2048, *([64] * 5), 1536)
+    assert burst_profile.prompt_source.prompt_lens == (
+        *([64] * 5),
+        2048,
+        *([64] * 5),
+        1536,
+    )
     assert burst_profile.arrival_ms == (*([0.0] * 6), *([150.0] * 6))
 
     assert suite.comparison is not None

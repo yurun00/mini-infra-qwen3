@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from mini_infra.bench._metrics import build_execution_metrics
-from mini_infra.bench.cases import CaseKey, WorkloadProfile
+from mini_infra.bench.cases import CaseKey, SyntheticPrompts, WorkloadProfile
 from mini_infra.bench.efficiency import (
     EfficiencyMetrics,
     HardwarePeakSpecs,
@@ -40,7 +40,7 @@ class LockstepCaseResult:
     """
 
     key: CaseKey
-    workload: WorkloadProfile
+    workload_profile: WorkloadProfile
     metrics: ExecutionMetrics[DistributionStats]
     lockstep_metrics: LockstepMetrics[DistributionStats]
     memory: MemoryProfile
@@ -55,13 +55,14 @@ class LockstepCaseResult:
     def to_record_dict(self) -> dict[str, Any]:
         """导出为标准评测记录字典格式（批处理打包与 slot_utilization 统一序列化至
         'packing' 字段）。"""
-        pl = collapse_uniform(self.workload.prompt_lens)
-        mn = collapse_uniform(self.workload.output_budgets)
+        assert isinstance(self.workload_profile.prompt_source, SyntheticPrompts)
+        pl = collapse_uniform(self.workload_profile.prompt_source.prompt_lens)
+        mn = collapse_uniform(self.workload_profile.output_budgets)
         rec: dict[str, Any] = {
             "engine_config": str(self.key.engine_config),
             "prompt_len": list(pl) if isinstance(pl, tuple) else pl,
             "max_new_tokens": list(mn) if isinstance(mn, tuple) else mn,
-            "num_total_requests": self.workload.num_total_requests,
+            "num_total_requests": self.workload_profile.num_total_requests,
             "repeats": self.repeats,
             "warmup": self.warmup,
             "e2e_wall_ms": self.metrics.e2e_wall_ms.to_dict(),
@@ -126,7 +127,7 @@ class LockstepCaseResult:
     def from_runs(
         cls,
         case_key: CaseKey,
-        workload: WorkloadProfile,
+        workload_profile: WorkloadProfile,
         runs: Sequence[LockstepResult],
         *,
         warmup: int = 0,
@@ -184,13 +185,14 @@ class LockstepCaseResult:
                 ),
             )
 
+        assert isinstance(workload_profile.prompt_source, SyntheticPrompts)
         eff = (
             EfficiencyMetrics.compute(
                 cost,
                 peaks,
-                workload.num_total_requests,
-                workload.prompt_lens,
-                workload.output_budgets,
+                workload_profile.num_total_requests,
+                workload_profile.prompt_source.prompt_lens,
+                workload_profile.output_budgets,
                 lockstep_metrics.ttft_ms.median,
                 lockstep_metrics.mean_tpot_ms.median,
             )
@@ -200,7 +202,7 @@ class LockstepCaseResult:
 
         return cls(
             key=case_key,
-            workload=workload,
+            workload_profile=workload_profile,
             metrics=metrics,
             lockstep_metrics=lockstep_metrics,
             memory=case_memory,

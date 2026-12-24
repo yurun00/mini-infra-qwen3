@@ -25,11 +25,11 @@ workload:
   vars:
     cold_requests: 1
     warm_requests: 7
-    shared_prefix_len: 2048
-    prompt_len: 2112  # shared_prefix_len + 64-token 私有后缀
+    global_shared_prefix_len: 2048
+    prompt_len: 2112  # global_shared_prefix_len + 64-token 私有后缀
     output_len: 32
-  id: shared_prefix_${shared_prefix_len}
-  shared_prefix_len: ${shared_prefix_len}
+  id: shared_prefix_${global_shared_prefix_len}
+  global_shared_prefix_len: ${global_shared_prefix_len}
   groups:
     - {name: cold, count: "${cold_requests}", prompt_len: "${prompt_len}", output_len: "${output_len}"}
     - {name: warm, count: "${warm_requests}", prompt_len: "${prompt_len}", output_len: "${output_len}"}

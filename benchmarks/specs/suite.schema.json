@@ -854,9 +854,9 @@
       "title": "PoissonArrival",
       "type": "object"
     },
-    "GroupSpec": {
+    "SyntheticRequestGroupSpec": {
       "additionalProperties": false,
-      "description": "一组同构请求；多个组按声明顺序拼接成整体请求序列（request_idx 连续编号）。\n\n可选 name 将该组对应的 [start, end) 请求切片注册为具名子集，产出\ngroup_metrics.<name>.* 统计。",
+      "description": "合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。",
       "properties": {
         "name": {
           "anyOf": [
@@ -870,41 +870,6 @@
           ],
           "default": null,
           "title": "Name"
-        },
-        "count": {
-          "exclusiveMinimum": 0,
-          "title": "Count",
-          "type": "integer"
-        },
-        "prompt_len": {
-          "discriminator": {
-            "mapping": {
-              "alternating": "#/$defs/AlternatingLength",
-              "constant": "#/$defs/ConstantLength",
-              "explicit": "#/$defs/ExplicitLength",
-              "ladder": "#/$defs/LadderLength",
-              "log_uniform": "#/$defs/LogUniformLength"
-            },
-            "propertyName": "kind"
-          },
-          "oneOf": [
-            {
-              "$ref": "#/$defs/ConstantLength"
-            },
-            {
-              "$ref": "#/$defs/ExplicitLength"
-            },
-            {
-              "$ref": "#/$defs/AlternatingLength"
-            },
-            {
-              "$ref": "#/$defs/LadderLength"
-            },
-            {
-              "$ref": "#/$defs/LogUniformLength"
-            }
-          ],
-          "title": "Prompt Len"
         },
         "output_len": {
           "discriminator": {
@@ -965,15 +930,167 @@
             }
           ],
           "title": "Arrival Ms"
+        },
+        "count": {
+          "exclusiveMinimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "prompt_len": {
+          "discriminator": {
+            "mapping": {
+              "alternating": "#/$defs/AlternatingLength",
+              "constant": "#/$defs/ConstantLength",
+              "explicit": "#/$defs/ExplicitLength",
+              "ladder": "#/$defs/LadderLength",
+              "log_uniform": "#/$defs/LogUniformLength"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ConstantLength"
+            },
+            {
+              "$ref": "#/$defs/ExplicitLength"
+            },
+            {
+              "$ref": "#/$defs/AlternatingLength"
+            },
+            {
+              "$ref": "#/$defs/LadderLength"
+            },
+            {
+              "$ref": "#/$defs/LogUniformLength"
+            }
+          ],
+          "title": "Prompt Len"
         }
       },
       "required": [
+        "output_len",
         "count",
-        "prompt_len",
-        "output_len"
+        "prompt_len"
       ],
-      "title": "GroupSpec",
+      "title": "SyntheticRequestGroupSpec",
       "type": "object"
+    },
+    "TextRequestGroupSpec": {
+      "additionalProperties": false,
+      "description": "自然语言提示词请求组（持有必填 prompts，不含 prompt_len）。\n\ncount 缺省时取 len(prompts)；显式指定 count 时对 prompts 按序循环广播，\n不整除或 count 小于 len(prompts) 时截断。",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "output_len": {
+          "discriminator": {
+            "mapping": {
+              "alternating": "#/$defs/AlternatingLength",
+              "constant": "#/$defs/ConstantLength",
+              "explicit": "#/$defs/ExplicitLength",
+              "ladder": "#/$defs/LadderLength",
+              "log_uniform": "#/$defs/LogUniformLength"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ConstantLength"
+            },
+            {
+              "$ref": "#/$defs/ExplicitLength"
+            },
+            {
+              "$ref": "#/$defs/AlternatingLength"
+            },
+            {
+              "$ref": "#/$defs/LadderLength"
+            },
+            {
+              "$ref": "#/$defs/LogUniformLength"
+            }
+          ],
+          "title": "Output Len"
+        },
+        "arrival_ms": {
+          "default": {
+            "kind": "constant",
+            "value": 0.0
+          },
+          "discriminator": {
+            "mapping": {
+              "constant": "#/$defs/ConstantArrival",
+              "explicit": "#/$defs/ExplicitArrival",
+              "interval": "#/$defs/IntervalArrival",
+              "poisson": "#/$defs/PoissonArrival"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ConstantArrival"
+            },
+            {
+              "$ref": "#/$defs/ExplicitArrival"
+            },
+            {
+              "$ref": "#/$defs/IntervalArrival"
+            },
+            {
+              "$ref": "#/$defs/PoissonArrival"
+            }
+          ],
+          "title": "Arrival Ms"
+        },
+        "prompts": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Prompts",
+          "type": "array"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Count"
+        }
+      },
+      "required": [
+        "output_len",
+        "prompts"
+      ],
+      "title": "TextRequestGroupSpec",
+      "type": "object"
+    },
+    "RequestGroupSpec": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SyntheticRequestGroupSpec"
+        },
+        {
+          "$ref": "#/$defs/TextRequestGroupSpec"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -1017,12 +1134,12 @@
           "type": "array",
           "items": {
             "type": "object",
-            "description": "字段含义见 $defs.GroupSpec（值可用 ${var} 占位）"
+            "description": "字段含义见 $defs.RequestGroupSpec（值可用 ${var} 占位）"
           },
           "description": "请求组，按顺序拼接"
         }
       },
-      "description": "单组可省略 groups，把 count / prompt_len / output_len / arrival_ms 平铺在此处；值中可用 ${var}"
+      "description": "单组可省略 groups，把 count / prompt_len / prompts / output_len / arrival_ms 平铺在此处；值中可用 ${var}"
     },
     "sweep": {
       "$ref": "#/$defs/SweepSpec",

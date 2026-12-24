@@ -59,7 +59,7 @@ flowchart TD
 
 1. **规格与执行严格解耦（Specification vs Execution）**
    - **规格声明层（Specification Plane）**：全部以 `*Spec` 命名（如 `SuiteSpec`、`CaseSpec`、`WorkloadSpec`、`ResolvedWorkloadSpec`、`ComparisonSpec`）。纯粹负责 YAML 反序列化、分布展开与参数合法性校验，零 Token 序列依赖，不触碰执行逻辑。
-   - **评测执行层（Execution Plane）**：套件由统一容器 `BenchmarkSuite` 承载；通过 `ComparisonSpec.build()` 构建运行时对比对象 `Comparison`；用例实体统一为 `BenchmarkCase`，对齐持有 `key: CaseKey` 与轻量数值画像 `profile: WorkloadProfile`；套件用例属性 `suite.cases` 彻底与词表大小和设备解耦，具体 Token 序列仅在底层执行函数中按需局部材质化（Materialize on Demand）。
+   - **评测执行层（Execution Plane）**：套件由统一容器 `BenchmarkSuite` 承载；通过 `ComparisonSpec.build()` 构建运行时对比对象 `Comparison`；用例实体统一为 `BenchmarkCase`，对齐持有 `key: CaseKey` 与轻量数值画像 `workload_profile: WorkloadProfile`；套件用例属性 `suite.cases` 彻底与词表大小和设备解耦，具体 Token 序列仅在底层执行函数中按需局部材质化（Materialize on Demand）。
 2. **流量画像单一真相源（SSOT）**
    - 彻底废除重复冗余的 `Workload` 类，全仓统一以 `ResolvedWorkloadSpec` 展开为 `WorkloadProfile` 作为唯一权威数值流量画像。
    - 显式字段 `num_total_requests: int` 与请求级列表（`prompt_lens`、`output_budgets`、`arrival_ms`）严格校验守恒；运行时仅在 `run_case` 执行入口按需材质化为局部 `Request`，彻底杜绝纯数字画像与具体 Token 载荷的混淆与内存常驻。
@@ -231,7 +231,7 @@ mini-infra bench scheduler case \
 11. **`token-budget-vs-chunked-prefill-no-decode-control`**（无并行 Decode 负对照）：移除初始在途 Decode 请求，单跑 1 个 2048-token 长 Prompt 并扫描 token budget（256 / 512 / 1024），验证无在途 Decode 保护对象时无长尾 ITL 毛刺削减，单独量化分块粒度对长请求 TTFT、吞吐与峰值显存的影响。
 
 **prefix caching 受控对比套件（交替维度 `interleave=(prefix_caching,)`）**：
-12. **`prefix-caching-disabled-vs-enabled-shared-prefix`**：8 个请求共享 2048-token 公共前缀（`workload.shared_prefix_len`）+ 64-token 私有后缀，`max_running_requests=1` 按 FCFS 顺序执行（chunked-prefill，`token_budget=512`）；通过具名请求组 `cold`（第 1 条）与 `warm`（第 2~8 条）的 `group_metrics.{cold,warm}.prefill_ms_*` 对比剥离 FCFS 排队的 service TTFT，同时对比实际计算 Prompt Token 数（`num_computed_prompt_tokens`）、Prefill 步数、makespan、吞吐、峰值显存与 physical block 峰值。可用 `--set workload.vars.shared_prefix_len=1024 --set workload.vars.prompt_len=1088` 等覆盖负载参数。
+12. **`prefix-caching-disabled-vs-enabled-shared-prefix`**：8 个请求共享 2048-token 公共前缀（`workload.global_shared_prefix_len`）+ 64-token 私有后缀，`max_running_requests=1` 按 FCFS 顺序执行（chunked-prefill，`token_budget=512`）；通过具名请求组 `cold`（第 1 条）与 `warm`（第 2~8 条）的 `group_metrics.{cold,warm}.prefill_ms_*` 对比剥离 FCFS 排队的 service TTFT，同时对比实际计算 Prompt Token 数（`num_computed_prompt_tokens`）、Prefill 步数、makespan、吞吐、峰值显存与 physical block 峰值。可用 `--set workload.vars.global_shared_prefix_len=1024 --set workload.vars.prompt_len=1088` 等覆盖负载参数。
 
 **attention backend 与 Varlen Attention 受控对比套件**：
 13. **`eager-vs-flash-chunked-prefill`**（`interleave=(attention_backend,)`）：单请求 2048-token 定长合成 Prompt、16-token 固定输出预算，`paged-kv-cache(block_size=16)` + `chunked-prefill(token_budget=256)`（8 次 Chunked Prefill + 15 次 Decode，prefix caching 关闭）；奇偶轮次交替对比 `eager` 与 `flash` attention backend 下的模型前向总耗时（`e2e_model_ms`）、makespan、service TTFT（`prefill_ms_p50`）、输出吞吐与峰值显存（见 [FlashAttention](../architecture/flash-attention.md)）。可用 `--set workload.vars.prompt_len=4096 --set system.scheduler_spec.batching_policy.token_budget=512` 等覆盖负载与预算参数。

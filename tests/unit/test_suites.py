@@ -9,6 +9,7 @@ import torch
 
 from mini_infra.bench.cases import (
     BenchmarkCase,
+    SyntheticPrompts,
     WorkloadProfile,
 )
 from mini_infra.bench.lockstep.run_case import run_case
@@ -79,14 +80,15 @@ def test_serial_vs_fixed_batch_throughput_cases_nest_batch_size_outside_mode():
     cases = suite.cases
     assert len(cases) == 5 * 2
     assert [
-        (c.profile.num_total_requests, c.engine_config.batching_method) for c in cases[:4]
+        (c.workload_profile.num_total_requests, c.engine_config.batching_method)
+        for c in cases[:4]
     ] == [
         (1, BatchingMethod.NONE),
         (1, BatchingMethod.FIXED),
         (2, BatchingMethod.NONE),
         (2, BatchingMethod.FIXED),
     ]
-    assert [c.profile.num_total_requests for c in cases[::2]] == [
+    assert [c.workload_profile.num_total_requests for c in cases[::2]] == [
         1,
         2,
         4,
@@ -94,8 +96,10 @@ def test_serial_vs_fixed_batch_throughput_cases_nest_batch_size_outside_mode():
         16,
     ]
     assert all(
-        c.profile.prompt_lens == (128,) * c.profile.num_total_requests
-        and c.profile.output_budgets == (32,) * c.profile.num_total_requests
+        c.workload_profile.prompt_source.prompt_lens
+        == (128,) * c.workload_profile.num_total_requests
+        and c.workload_profile.output_budgets
+        == (32,) * c.workload_profile.num_total_requests
         and c.engine_config.has_kv_cache
         for c in cases
     )
@@ -117,9 +121,9 @@ def test_uniform_vs_variable_prompt_padding_cases():
     cases = get_benchmark_suite("lockstep", "uniform-vs-variable-prompt-padding").cases
     assert [
         (
-            c.profile.num_total_requests,
-            c.profile.prompt_lens,
-            c.profile.output_budgets,
+            c.workload_profile.num_total_requests,
+            c.workload_profile.prompt_source.prompt_lens,
+            c.workload_profile.output_budgets,
         )
         for c in cases
     ] == [
@@ -137,9 +141,9 @@ def test_uniform_vs_variable_budget_slots_cases():
     cases = get_benchmark_suite("lockstep", "uniform-vs-variable-budget-slots").cases
     assert [
         (
-            c.profile.num_total_requests,
-            c.profile.prompt_lens,
-            c.profile.output_budgets,
+            c.workload_profile.num_total_requests,
+            c.workload_profile.prompt_source.prompt_lens,
+            c.workload_profile.output_budgets,
         )
         for c in cases
     ] == [
@@ -269,7 +273,9 @@ sweep:
     )
     results = _run_cases(tiny, tiny_model_config)
 
-    assert [(r.key.engine_config, r.workload.num_total_requests) for r in results] == [
+    assert [
+        (r.key.engine_config, r.workload_profile.num_total_requests) for r in results
+    ] == [
         (EngineConfig(DenseCacheConfig()), 1),
         (
             EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
@@ -282,9 +288,9 @@ sweep:
         ),
     ]
     for r in results:
-        assert set(r.workload.prompt_lens) == {4} and set(r.workload.output_budgets) == {
-            2
-        }
+        assert set(r.workload_profile.prompt_source.prompt_lens) == {4} and set(
+            r.workload_profile.output_budgets
+        ) == {2}
         assert (
             r.to_record_dict()["prompt_len"] == 4
             and r.to_record_dict()["max_new_tokens"] == 2
@@ -317,14 +323,14 @@ sweep:
     res_homo, res_mixed = _run_cases(tiny, tiny_model_config)
 
     # uniform: [4, 4, 4, 4]，padding efficiency 应该为 100%
-    assert res_homo.workload.num_total_requests == 4
-    assert res_homo.workload.prompt_lens == (4, 4, 4, 4)
+    assert res_homo.workload_profile.num_total_requests == 4
+    assert res_homo.workload_profile.prompt_source.prompt_lens == (4, 4, 4, 4)
     assert (
         res_homo.packing is not None and res_homo.packing.padding_efficiency.mean == 1.0
     )
 
     # variable: [max(1, 4//8), max(1, 4//4), max(1, 4//2), 4] = [1, 1, 2, 4]
-    assert res_mixed.workload.prompt_lens == (1, 1, 2, 4)
+    assert res_mixed.workload_profile.prompt_source.prompt_lens == (1, 1, 2, 4)
     assert (
         res_mixed.packing is not None
         and res_mixed.packing.padding_efficiency.mean == (1 + 1 + 2 + 4) / 16
@@ -356,7 +362,7 @@ sweep:
     res_uniform, res_variable = _run_cases(tiny, tiny_model_config)
 
     # uniform: [4, 4, 4, 4]，slot utilization 应该为 100%
-    assert res_uniform.workload.output_budgets == (4, 4, 4, 4)
+    assert res_uniform.workload_profile.output_budgets == (4, 4, 4, 4)
     assert (
         res_uniform.packing is not None
         and res_uniform.packing.slot_utilization.mean == 1.0
@@ -364,8 +370,8 @@ sweep:
 
     # variable: [max(2, 4//8), max(2, 4//4), max(2, 4//2), 4] = [2, 2, 2, 4]，slot
     # utilization = 10 / 16
-    assert res_variable.workload.prompt_lens == (4, 4, 4, 4)
-    assert res_variable.workload.output_budgets == (2, 2, 2, 4)
+    assert res_variable.workload_profile.prompt_source.prompt_lens == (4, 4, 4, 4)
+    assert res_variable.workload_profile.output_budgets == (2, 2, 2, 4)
     assert (
         res_variable.packing is not None
         and res_variable.packing.slot_utilization.mean == (2 + 2 + 2 + 4) / 16
@@ -399,15 +405,14 @@ sweep:
         tiny,
         on_case_progress=lambda _n, _total, case: seen.append(case),
     )
-    assert [c.profile.num_total_requests for c in seen] == [1, 2]
-    assert [r.workload.num_total_requests for r in results] == [1, 2]
+    assert [c.workload_profile.num_total_requests for c in seen] == [1, 2]
+    assert [r.workload_profile.num_total_requests for r in results] == [1, 2]
 
 
 def test_benchmark_case_and_suite_unification(tmp_path):
     profile = WorkloadProfile(
         workload_id="test_profile",
-        num_total_requests=3,
-        prompt_lens=(16, 16, 16),
+        prompt_source=SyntheticPrompts(prompt_lens=(16, 16, 16)),
         output_budgets=(8, 8, 8),
         arrival_ms=(0.0, 0.0, 0.0),
     )
@@ -420,7 +425,7 @@ def test_benchmark_case_and_suite_unification(tmp_path):
     # 1. lockstep 缺省 max_running_requests 保持 None，scheduler 自动推导为
     #    num_total_requests
     case = BenchmarkCase(
-        profile=profile, batching_method=BatchingMethod.FIXED, engine="lockstep"
+        workload_profile=profile, batching_method=BatchingMethod.FIXED, engine="lockstep"
     )
     assert case.engine_config == EngineConfig(
         kv_cache_config=DenseCacheConfig(),
@@ -432,7 +437,7 @@ def test_benchmark_case_and_suite_unification(tmp_path):
     assert case.engine == "lockstep"
 
     default_sched_case = BenchmarkCase(
-        profile=profile,
+        workload_profile=profile,
         batching_method=BatchingMethod.FIXED,
         engine="scheduler",
     )
@@ -442,7 +447,7 @@ def test_benchmark_case_and_suite_unification(tmp_path):
 
     # 2. 显式提供 max_running_requests
     scheduler_case = BenchmarkCase(
-        profile=profile,
+        workload_profile=profile,
         batching_method=BatchingMethod.FIXED,
         scheduler_config=SchedulerConfig(max_running_requests=2),
         engine="scheduler",

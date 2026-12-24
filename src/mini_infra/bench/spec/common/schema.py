@@ -34,7 +34,8 @@ SuiteEngine = Literal["scheduler", "lockstep"]
 # 严格正整数：拒绝 YAML 中的 true/false 与 8.0 之类的隐式转换。
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeFloat = Annotated[float, Field(ge=0.0)]
-GroupName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]*$")]
+NonEmptyStr = Annotated[str, Field(strict=True, min_length=1)]
+RequestGroupName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]*$")]
 
 _LADDER_REQUESTS = 4
 
@@ -200,95 +201,158 @@ ArrivalSpec = Annotated[
 ]
 
 
+def _normalize_prompts(raw: Any) -> Any:
+    if isinstance(raw, str):
+        return [raw]
+    return raw
+
+
+PromptsSpec = Annotated[
+    list[NonEmptyStr],
+    Field(min_length=1),
+    BeforeValidator(_normalize_prompts),
+]
+
+
 # --------------------------------------------------------------------------- 请求负载与执
 # 行
 
 
-class GroupSpec(_Strict):
-    """一组同构请求；多个组按声明顺序拼接成整体请求序列（request_idx 连续编号）。
+class _BaseRequestGroupSpec(_Strict):
+    """单个请求组的公共声明：具名切片名、输出预算与到达时间分布。"""
 
-    可选 name 将该组对应的 [start, end) 请求切片注册为具名子集，产出
-    group_metrics.<name>.* 统计。
-    """
-
-    name: GroupName | None = None
-    count: PositiveInt
-    prompt_len: LengthSpec
+    name: RequestGroupName | None = None
     output_len: LengthSpec
     arrival_ms: ArrivalSpec = ConstantArrival()
 
-    @model_validator(mode="after")
-    def _check_shapes(self) -> "GroupSpec":
-        for field_name in ("prompt_len", "output_len"):
-            length = getattr(self, field_name)
-            if isinstance(length, ExplicitLength) and len(length.values) != self.count:
-                raise ValueError(
-                    f"{field_name} 显式列表长度 {len(length.values)} 必须等于 count={self.count}"
-                )
-            if isinstance(length, LadderLength) and self.count != _LADDER_REQUESTS:
-                raise ValueError(
-                    f"{field_name} 的 ladder 要求 count == {_LADDER_REQUESTS}"
-                )
+    def _validate_common_shapes(self, count: int) -> None:
         if (
-            isinstance(self.arrival_ms, ExplicitArrival)
-            and len(self.arrival_ms.values) != self.count
+            isinstance(self.output_len, ExplicitLength)
+            and len(self.output_len.values) != count
         ):
             raise ValueError(
-                f"arrival_ms 显式列表长度 {len(self.arrival_ms.values)} 必须等于 count={self.count}"
+                f"output_len 显式列表长度 {len(self.output_len.values)} 必须等于 count={count}"
             )
+        if isinstance(self.output_len, LadderLength) and count != _LADDER_REQUESTS:
+            raise ValueError(f"output_len 的 ladder 要求 count == {_LADDER_REQUESTS}")
+        if (
+            isinstance(self.arrival_ms, ExplicitArrival)
+            and len(self.arrival_ms.values) != count
+        ):
+            raise ValueError(
+                f"arrival_ms 显式列表长度 {len(self.arrival_ms.values)} 必须等于 count={count}"
+            )
+
+
+class SyntheticRequestGroupSpec(_BaseRequestGroupSpec):
+    """合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。"""
+
+    count: PositiveInt
+    prompt_len: LengthSpec
+
+    @model_validator(mode="after")
+    def _check_synthetic_shapes(self) -> "SyntheticRequestGroupSpec":
+        self._validate_common_shapes(self.count)
+        if (
+            isinstance(self.prompt_len, ExplicitLength)
+            and len(self.prompt_len.values) != self.count
+        ):
+            raise ValueError(
+                f"prompt_len 显式列表长度 {len(self.prompt_len.values)} 必须等于 count={self.count}"
+            )
+        if isinstance(self.prompt_len, LadderLength) and self.count != _LADDER_REQUESTS:
+            raise ValueError(f"prompt_len 的 ladder 要求 count == {_LADDER_REQUESTS}")
         return self
 
 
-class WorkloadSpec(_Strict):
-    """插值之后的具体请求负载。
+class TextRequestGroupSpec(_BaseRequestGroupSpec):
+    """自然语言提示词请求组（持有必填 prompts，不含 prompt_len）。
 
-    seed / seed_salt：随机分布（log_uniform / poisson）共用一个 `random.Random(seed * 1000
-    + seed_salt)`，
-    按「组顺序 → 每组 prompt_len → output_len → arrival_ms」依次抽样，因此结果由种子严格确
-    定。
-    shared_prefix_len：全体请求 Prompt 共享的公共前缀 Token 数（prompt_len 含该前缀），用
-    于 prefix caching 评测；默认 0 即各请求独立。
+    count 缺省时取 len(prompts)；显式指定 count 时对 prompts 按序循环广播，
+    不整除或 count 小于 len(prompts) 时截断。
     """
 
-    groups: Annotated[list[GroupSpec], Field(min_length=1)]
-    seed: Annotated[int, Field(strict=True)] | None = None
-    seed_salt: Annotated[int, Field(strict=True)] = 0
-    shared_prefix_len: Annotated[int, Field(strict=True, ge=0)] = 0
+    prompts: PromptsSpec
+    count: PositiveInt | None = None
+
+    @property
+    def effective_count(self) -> int:
+        return self.count if self.count is not None else len(self.prompts)
 
     @model_validator(mode="after")
-    def _stochastic_needs_seed(self) -> "WorkloadSpec":
+    def _check_text_shapes(self) -> "TextRequestGroupSpec":
+        if any(not p.strip() for p in self.prompts):
+            raise ValueError("prompts 中每项都必须是非空字符串")
+        self._validate_common_shapes(self.effective_count)
+        return self
+
+
+RequestGroupSpec = SyntheticRequestGroupSpec | TextRequestGroupSpec
+
+
+class WorkloadSpec(_Strict):
+    """插值之后的具体请求负载（包含至少一个同类型请求组）。
+
+    seed / seed_salt：随机分布（log_uniform / poisson）共用一个 `random.Random(seed * 1000
+    + seed_salt)`，按组顺序依次抽样，因此结果由种子严格确定。
+    global_shared_prefix_len：全体合成请求跨组共享的公共前缀 Token 数（仅支持合成
+    prompt_len 工作负载，不可与自然语言 prompts 混用）。
+    """
+
+    groups: Annotated[list[RequestGroupSpec], Field(min_length=1)]
+    seed: Annotated[int, Field(strict=True)] | None = None
+    seed_salt: Annotated[int, Field(strict=True)] = 0
+    global_shared_prefix_len: Annotated[int, Field(strict=True, ge=0)] = 0
+
+    @model_validator(mode="after")
+    def _check_workload(self) -> "WorkloadSpec":
+        has_text = any(isinstance(g, TextRequestGroupSpec) for g in self.groups)
+        has_synthetic = any(isinstance(g, SyntheticRequestGroupSpec) for g in self.groups)
+        if has_text and has_synthetic:
+            raise ValueError("同一 workload 中不可混用自然语言 prompts 与合成 prompt_len")
+        if has_text and self.global_shared_prefix_len > 0:
+            raise ValueError("自然语言 prompts 工作负载不支持 global_shared_prefix_len")
+
         stochastic = any(
-            isinstance(g.prompt_len, LogUniformLength)
+            (
+                isinstance(g, SyntheticRequestGroupSpec)
+                and isinstance(g.prompt_len, LogUniformLength)
+            )
             or isinstance(g.output_len, LogUniformLength)
             or isinstance(g.arrival_ms, PoissonArrival)
             for g in self.groups
         )
         if stochastic and self.seed is None:
             raise ValueError("使用 log_uniform / poisson 时必须提供 workload.seed")
+
         names = [g.name for g in self.groups if g.name is not None]
         if len(names) != len(set(names)):
             raise ValueError(f"workload.groups 中存在重复的组名: {names}")
         return self
 
 
-_GROUP_FIELDS = frozenset(GroupSpec.model_fields)
+_REQUEST_GROUP_FIELDS = frozenset(SyntheticRequestGroupSpec.model_fields) | frozenset(
+    TextRequestGroupSpec.model_fields
+)
 
 
 def normalize_workload_body(body: dict[str, Any]) -> dict[str, Any]:
-    """单组简写（count / prompt_len / output_len / arrival_ms 平铺）归一化为 groups。
+    """单组简写（count / prompt_len / prompts / output_len / arrival_ms 平铺）归一化为
+    groups。
 
     供 expand 阶段在插值完成后、模型校验前调用。
     """
     meta = {
         key: body[key]
-        for key in ("seed", "seed_salt", "shared_prefix_len")
+        for key in ("seed", "seed_salt", "global_shared_prefix_len")
         if key in body
     }
     rest = {key: value for key, value in body.items() if key not in meta}
     if "groups" in rest:
-        if _GROUP_FIELDS & rest.keys():
+        if _REQUEST_GROUP_FIELDS & rest.keys():
             raise ValueError(
-                "groups 与单组简写字段（count / prompt_len / output_len / arrival_ms）不能同时出现"
+                "groups 与单组简写字段（count / prompt_len / prompts / output_len / arrival_ms）"
+                "不能同时出现"
             )
         return {**rest, **meta}
     return {"groups": [rest], **meta}
@@ -509,7 +573,6 @@ __all__ = [
     "ExecutionSpec",
     "ExplicitArrival",
     "ExplicitLength",
-    "GroupSpec",
     "IntervalArrival",
     "LadderLength",
     "LengthSpec",
@@ -518,16 +581,22 @@ __all__ = [
     "MinMaxRunningRequestsCheck",
     "MinOutputLenCheck",
     "NoCacheSpec",
+    "NonEmptyStr",
     "NonNegativeFloat",
     "PagedCacheSpec",
     "PoissonArrival",
     "PositiveInt",
     "PrefillFirstSpec",
+    "PromptsSpec",
     "RaggedBatchSpec",
+    "RequestGroupName",
+    "RequestGroupSpec",
     "SchedulerEngineSpec",
     "SchedulerSpec",
     "SuiteEngine",
+    "SyntheticRequestGroupSpec",
     "SystemSpec",
+    "TextRequestGroupSpec",
     "TokenBudgetSpec",
     "WorkloadSpec",
     "_Strict",

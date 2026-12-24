@@ -5,7 +5,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from mini_infra.bench.cases import BenchmarkCase, CaseDimension
+from mini_infra.bench.cases import BenchmarkCase, CaseDimension, SyntheticPrompts
 from mini_infra.bench.comparison import ComparisonResult, compute_comparisons
 from mini_infra.bench.context import BenchmarkExecutionContext
 from mini_infra.bench.correctness import CorrectnessReport, check_correctness
@@ -92,10 +92,11 @@ def execute_lockstep_suite(
     )
 
     def on_progress(case_number: int, total_cases: int, case: BenchmarkCase) -> None:
+        assert isinstance(case.workload_profile.prompt_source, SyntheticPrompts)
         print(
-            f"[{case_number}/{total_cases}] mode={case.engine_config} batch={case.profile.num_total_requests} "
-            f"prompt={format_lengths(case.profile.prompt_lens)} "
-            f"max_new_tokens={format_lengths(case.profile.output_budgets)} ...",
+            f"[{case_number}/{total_cases}] mode={case.engine_config} batch={case.workload_profile.num_total_requests} "
+            f"prompt={format_lengths(case.workload_profile.prompt_source.prompt_lens)} "
+            f"max_new_tokens={format_lengths(case.workload_profile.output_budgets)} ...",
             flush=True,
         )
 
@@ -193,6 +194,7 @@ def execute_scheduler_suite(
         repeats=repeats,
         interleave=interleave_dims,
         on_step_progress=on_suite_step,
+        tokenizer=ctx.tokenizer,
     )
 
     for res in results:

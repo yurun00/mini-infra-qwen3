@@ -84,7 +84,7 @@ class BenchmarkSuite:
         for cs in loaded.cases:
             cases.append(
                 BenchmarkCase(
-                    profile=cs.workload.to_profile(),
+                    workload_profile=cs.workload.to_profile(),
                     batching_method=cs.batching_method,
                     kv_cache_config=cs.caching_spec.kv_cache_config,
                     scheduler_config=cs.scheduler_spec.scheduler_config,

@@ -7,7 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from mini_infra.bench.cases import BenchmarkCase, CaseKey, WorkloadProfile
+from mini_infra.bench.cases import (
+    BenchmarkCase,
+    CaseKey,
+    SyntheticPrompts,
+    WorkloadProfile,
+)
 from mini_infra.bench.efficiency import HardwarePeakSpecs
 from mini_infra.bench.plotting.report import generate_optimization_guidance
 from mini_infra.bench.plotting.tidy import records_to_wide_df
@@ -108,7 +113,9 @@ def test_case_key_and_benchmark_case_for_speculative():
     assert CaseKey.from_dict(spec_key.to_dict()) == spec_key
 
     case = BenchmarkCase(
-        profile=WorkloadProfile("demo_workload", 1, (8,), (6,), (0.0,)),
+        workload_profile=WorkloadProfile(
+            "demo_workload", SyntheticPrompts((8,)), (6,), (0.0,)
+        ),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=16),
         scheduler_config=SchedulerConfig(
@@ -148,7 +155,9 @@ def test_case_key_and_benchmark_case_for_speculative():
     assert rec.draft_revision == "rev-draft"
 
     draft_case = BenchmarkCase(
-        profile=WorkloadProfile("demo_workload", 1, (8,), (6,), (0.0,)),
+        workload_profile=WorkloadProfile(
+            "demo_workload", SyntheticPrompts((8,)), (6,), (0.0,)
+        ),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=16),
         scheduler_config=SchedulerConfig(
@@ -221,21 +230,21 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     json.dumps(d_with_ev)
 
     base_case = BenchmarkCase(
-        profile=workload,
+        workload_profile=workload,
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4),
         scheduler_config=base_cfg.scheduler_config,
     )
     spec_case = BenchmarkCase(
-        profile=workload,
+        workload_profile=workload,
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4),
         scheduler_config=base_cfg.scheduler_config,
         speculative_config=SpeculativeConfig(2),
     )
 
-    base_res = SchedulerCaseResult.from_runs(base_case.key, base_runs, workload=workload)
-    spec_res = SchedulerCaseResult.from_runs(spec_case.key, spec_runs, workload=workload)
+    base_res = SchedulerCaseResult.from_runs(base_case.key, workload, base_runs)
+    spec_res = SchedulerCaseResult.from_runs(spec_case.key, workload, spec_runs)
 
     assert base_res.speculative_metrics is None
     assert "tpot_p50" not in base_res.format_summary()
@@ -283,14 +292,14 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
 
     # 含 draft_model 描述符时展示短名
     spec_with_model_case = BenchmarkCase(
-        profile=workload,
+        workload_profile=workload,
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4),
         scheduler_config=base_cfg.scheduler_config,
         speculative_config=SpeculativeConfig(2, model="Qwen/Qwen3-0.6B"),
     )
     spec_with_model_res = SchedulerCaseResult.from_runs(
-        spec_with_model_case.key, spec_runs, workload=workload
+        spec_with_model_case.key, workload, spec_runs
     )
     model_table = format_table([base_res, spec_with_model_res], suite_name="demo")
     assert "Qwen3-0.6B" in model_table
@@ -298,7 +307,7 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     # 混合 None / 非 None speculative_metrics 报错
     with pytest.raises(ValueError, match="必须全部存在或全部为 None"):
         SchedulerCaseResult.from_runs(
-            spec_case.key, [base_runs[0], spec_runs[0]], workload=workload
+            spec_case.key, workload, [base_runs[0], spec_runs[0]]
         )
 
     # Pydantic Schema 校验 + tidy + report 全链路

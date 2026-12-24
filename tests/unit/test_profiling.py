@@ -322,7 +322,7 @@ def test_bench_run_profiling_modes(tiny_model_config):
 
     req = Request(request_idx=0, token_ids=[1, 2, 3, 4], max_new_tokens=2, arrival_ms=0.0)
     case = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("test", (req,)),
+        workload_profile=WorkloadProfile.from_requests("test", (req,)),
         kv_cache_config=NoCacheConfig(),
         engine="lockstep",
     )

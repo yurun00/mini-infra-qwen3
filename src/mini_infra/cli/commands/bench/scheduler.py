@@ -8,7 +8,13 @@ import argparse
 import sys
 from dataclasses import replace
 
-from mini_infra.bench.cases import BenchmarkCase, WorkloadProfile
+from mini_infra.bench.cases import (
+    BenchmarkCase,
+    PromptSource,
+    SyntheticPrompts,
+    TextPrompts,
+    WorkloadProfile,
+)
 from mini_infra.bench.correctness import check_correctness
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import (
@@ -146,7 +152,13 @@ def _add_scheduler_case_args(
         type=int,
         nargs="+",
         default=None,
-        help="逐请求输入 Prompt 长度列表（可选）",
+        help="逐请求输入 Prompt 长度列表（可选，与 --prompts 互斥）",
+    )
+    p.add_argument(
+        "--prompts",
+        nargs="+",
+        default=None,
+        help="自然语言输入提示词列表（与 --prompt-lens 互斥，经 Tokenizer 编码为真实请求）",
     )
     p.add_argument("--request-count", type=int, default=8, help="请求总数（默认: 8）")
     p.add_argument(
@@ -231,6 +243,11 @@ def handle_case(args: argparse.Namespace) -> int:
         if num_spec_tokens is not None
         else None
     )
+    if args.prompts is not None and args.prompt_lens is not None:
+        raise ValueError("--prompts 与 --prompt-lens 不能同时指定")
+    if args.prompts is not None and any(not p.strip() for p in args.prompts):
+        raise ValueError("--prompts 中每项都必须是非空字符串")
+
     target_config = EngineConfig(
         kv_cache_config,
         batching_method=method,
@@ -263,12 +280,15 @@ def handle_case(args: argparse.Namespace) -> int:
     assert model_config.resolved_dir is not None
     tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
 
-    req_count = (
-        len(args.prompt_lens) if args.prompt_lens is not None else args.request_count
-    )
-    prompt_len: int | tuple[int, ...] = (
-        tuple(args.prompt_lens) if args.prompt_lens is not None else args.prompt_length
-    )
+    if args.prompts is not None:
+        prompt_source: PromptSource = TextPrompts(prompts=tuple(args.prompts))
+    elif args.prompt_lens is not None:
+        prompt_source = SyntheticPrompts(prompt_lens=tuple(args.prompt_lens))
+    else:
+        prompt_source = SyntheticPrompts(
+            prompt_lens=(args.prompt_length,) * args.request_count
+        )
+    req_count = prompt_source.num_requests
     max_new_tokens: int | tuple[int, ...] = (
         tuple(args.output_budgets)
         if args.output_budgets is not None
@@ -282,9 +302,6 @@ def handle_case(args: argparse.Namespace) -> int:
     warmup = args.warmup if args.warmup is not None else 1
     repeats = args.repeats if args.repeats is not None else 3
 
-    prompt_lens = (
-        (prompt_len,) * req_count if isinstance(prompt_len, int) else tuple(prompt_len)
-    )
     output_budgets = (
         (max_new_tokens,) * req_count
         if isinstance(max_new_tokens, int)
@@ -292,15 +309,14 @@ def handle_case(args: argparse.Namespace) -> int:
     )
     workload_profile = WorkloadProfile(
         workload_id="custom",
-        num_total_requests=req_count,
-        prompt_lens=prompt_lens,
+        prompt_source=prompt_source,
         output_budgets=output_budgets,
         arrival_ms=arrival_ms,
     )
     case_name = "custom"
 
     case = BenchmarkCase(
-        profile=workload_profile,
+        workload_profile=workload_profile,
         batching_method=method,
         kv_cache_config=kv_cache_config,
         scheduler_config=scheduler_config,
@@ -355,6 +371,7 @@ def handle_case(args: argparse.Namespace) -> int:
             warmup=warmup,
             repeats=repeats,
             on_step_progress=on_case_step,
+            tokenizer=tokenizer,
         )
         if args.scale is not None or args.seed is not None:
             result = replace(

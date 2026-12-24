@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from mini_infra.bench.cases import SyntheticPrompts
 from mini_infra.bench.spec import (
     RELEASE_SCALES,
     ResolvedWorkloadSpec,
@@ -37,7 +38,7 @@ def _encode(
     return {
         "engine_config": str(loaded.default_engine_config),
         "num_total_requests": w.num_total_requests,
-        "prompt_len": as_list(w.prompt_lens),
+        "prompt_len": as_list(w.prompt_source.prompt_lens),
         "max_new_tokens": as_list(w.output_budgets),
         "seed": seed,
         "scale": scale,
@@ -83,7 +84,9 @@ def test_release_default_modes():
 def test_release_seed_changes_workload():
     base = release_workloads("scheduler", seed=42)["medium"]
     other = release_workloads("scheduler", seed=43)["medium"]
-    assert base.prompt_lens != other.prompt_lens
+    assert isinstance(base.prompt_source, SyntheticPrompts)
+    assert isinstance(other.prompt_source, SyntheticPrompts)
+    assert base.prompt_source.prompt_lens != other.prompt_source.prompt_lens
     assert base.arrival_ms != other.arrival_ms
 
 

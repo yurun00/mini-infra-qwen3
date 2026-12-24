@@ -5,12 +5,21 @@ from __future__ import annotations
 import copy
 import random
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mini_infra.bench.cases import WorkloadGroup, _check_workload_groups
+from mini_infra.bench.cases import (
+    PromptSource,
+    RequestGroup,
+    SyntheticPrompts,
+    TextPrompts,
+    _check_request_groups,
+)
 from mini_infra.bench.spec.common.lengths import expand_arrival, expand_length
 from mini_infra.bench.spec.common.schema import (
+    SyntheticRequestGroupSpec,
+    TextRequestGroupSpec,
     WorkloadSpec,
     normalize_workload_body,
 )
@@ -25,54 +34,44 @@ _PLACEHOLDER = re.compile(r"\$\{(\w+)\}")
 class ResolvedWorkloadSpec:
     """插值并展开后的具体请求负载规格（纯 CPU，不依赖 vocab 与 torch）。
 
-    持有确定性的逐请求流量序列（prompt_lens / output_budgets / arrival_ms）与全体共享的公
-    共前缀长度。
+    持有互斥的 prompt_source（SyntheticPrompts | TextPrompts）与确定性的逐请求输出预算、
+    到达时间序列及具名请求组。
     """
 
     workload_id: str
-    num_total_requests: int
-    prompt_lens: tuple[int, ...]
+    prompt_source: PromptSource
     output_budgets: tuple[int, ...]
     arrival_ms: tuple[float, ...]
-    shared_prefix_len: int = 0
-    groups: tuple[WorkloadGroup, ...] = ()
+    request_groups: tuple[RequestGroup, ...] = ()
+
+    @property
+    def num_total_requests(self) -> int:
+        return self.prompt_source.num_requests
 
     def __post_init__(self) -> None:
-        if self.num_total_requests <= 0:
-            raise ValueError(
-                f"num_total_requests 必须大于 0，实际为 {self.num_total_requests}"
-            )
-        if len(self.prompt_lens) != self.num_total_requests:
-            raise ValueError(
-                f"prompt_lens 长度 ({len(self.prompt_lens)}) 与 num_total_requests ({self.num_total_requests}) 不一致"
-            )
-        if len(self.output_budgets) != self.num_total_requests:
+        num_requests = self.num_total_requests
+        if len(self.output_budgets) != num_requests:
             raise ValueError(
                 f"output_budgets 长度 ({len(self.output_budgets)}) 与 "
-                f"num_total_requests ({self.num_total_requests}) 不一致"
+                f"num_total_requests ({num_requests}) 不一致"
             )
-        if len(self.arrival_ms) != self.num_total_requests:
+        if len(self.arrival_ms) != num_requests:
             raise ValueError(
-                f"arrival_ms 长度 ({len(self.arrival_ms)}) 与 num_total_requests ({self.num_total_requests}) 不一致"
+                f"arrival_ms 长度 ({len(self.arrival_ms)}) 与 "
+                f"num_total_requests ({num_requests}) 不一致"
             )
-        if self.shared_prefix_len > min(self.prompt_lens):
-            raise ValueError(
-                f"shared_prefix_len ({self.shared_prefix_len}) 不能大于最短 prompt_len ({min(self.prompt_lens)})"
-            )
-        _check_workload_groups(self.groups, self.num_total_requests)
+        _check_request_groups(self.request_groups, num_requests)
 
     def to_profile(self) -> WorkloadProfile:
-        """转换为运行期轻量数值画像 WorkloadProfile。"""
+        """转换为运行期轻量画像 WorkloadProfile。"""
         from mini_infra.bench.cases import WorkloadProfile
 
         return WorkloadProfile(
             workload_id=self.workload_id,
-            num_total_requests=self.num_total_requests,
-            prompt_lens=self.prompt_lens,
+            prompt_source=self.prompt_source,
             output_budgets=self.output_budgets,
             arrival_ms=self.arrival_ms,
-            shared_prefix_len=self.shared_prefix_len,
-            groups=self.groups,
+            request_groups=self.request_groups,
         )
 
 
@@ -94,6 +93,12 @@ def interpolate(node: Any, variables: dict[str, Any]) -> Any:
     if isinstance(node, dict):
         return {key: interpolate(value, variables) for key, value in node.items()}
     return node
+
+
+def expand_prompts(prompts: Sequence[str], count: int) -> tuple[str, ...]:
+    """将提示词序列按序循环广播至 count 条（不整除或 count < len(prompts) 时截断）。"""
+    num_prompts = len(prompts)
+    return tuple(prompts[i % num_prompts] for i in range(count))
 
 
 def resolve_workload_body(
@@ -123,32 +128,49 @@ def resolve_workload_body(
         if parsed.seed is not None
         else None
     )
-    prompt_lens: list[int] = []
     budgets: list[int] = []
     arrivals: list[float] = []
-    groups: list[WorkloadGroup] = []
+    request_groups: list[RequestGroup] = []
 
-    for group in parsed.groups:
-        start = len(prompt_lens)
-        prompt_lens.extend(expand_length(group.prompt_len, group.count, rng))
-        budgets.extend(expand_length(group.output_len, group.count, rng))
-        arrivals.extend(expand_arrival(group.arrival_ms, group.count, rng))
-        if group.name is not None:
-            groups.append(WorkloadGroup(group.name, start, len(prompt_lens)))
+    if isinstance(parsed.groups[0], SyntheticRequestGroupSpec):
+        prompt_lens: list[int] = []
+        for group in parsed.groups:
+            assert isinstance(group, SyntheticRequestGroupSpec)
+            start = len(budgets)
+            prompt_lens.extend(expand_length(group.prompt_len, group.count, rng))
+            budgets.extend(expand_length(group.output_len, group.count, rng))
+            arrivals.extend(expand_arrival(group.arrival_ms, group.count, rng))
+            if group.name is not None:
+                request_groups.append(RequestGroup(group.name, start, len(budgets)))
+        prompt_source: PromptSource = SyntheticPrompts(
+            prompt_lens=tuple(prompt_lens),
+            global_shared_prefix_len=parsed.global_shared_prefix_len,
+        )
+    else:
+        prompts: list[str] = []
+        for group in parsed.groups:
+            assert isinstance(group, TextRequestGroupSpec)
+            start = len(budgets)
+            count = group.effective_count
+            prompts.extend(expand_prompts(group.prompts, count))
+            budgets.extend(expand_length(group.output_len, count, rng))
+            arrivals.extend(expand_arrival(group.arrival_ms, count, rng))
+            if group.name is not None:
+                request_groups.append(RequestGroup(group.name, start, len(budgets)))
+        prompt_source = TextPrompts(prompts=tuple(prompts))
 
     return ResolvedWorkloadSpec(
         workload_id=resolved_id,
-        num_total_requests=len(prompt_lens),
-        prompt_lens=tuple(prompt_lens),
+        prompt_source=prompt_source,
         output_budgets=tuple(budgets),
         arrival_ms=tuple(arrivals),
-        shared_prefix_len=parsed.shared_prefix_len,
-        groups=tuple(groups),
+        request_groups=tuple(request_groups),
     )
 
 
 __all__ = [
     "ResolvedWorkloadSpec",
+    "expand_prompts",
     "interpolate",
     "resolve_workload_body",
 ]

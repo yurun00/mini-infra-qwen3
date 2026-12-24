@@ -58,7 +58,7 @@ Scheduler 与 Lockstep 两套执行引擎在评测体系中保持严格结构对
 | `resolve_*` | 模板插值、参数求解或分布确定性抽样 | 纯函数：模板变量解析与分布抽样（如 `resolve_workload_body`） |
 | `to_*` / `from_*` | 实例显式转换 / 类静态工厂方法 | 跨层类型转换（`to_profile`, `to_payload`, `to_dict`）与逆向装配（`from_spec`, `from_runs`, `from_args`） |
 | `build_*` | 自由组装函数 | 多对象聚合装配、执行计划生成（`build_scheduler_run_plan`）或持久化构建（`build_benchmark_record`） |
-| `extract_*` / `lookup_*` | 属性提取或静态元数据查表 | 从执行结果提取画像（`extract_workload_profile`）或查询硬件峰值（`HardwarePeakSpecs.lookup`） |
+| `extract_*` / `lookup_*` | 属性提取或静态元数据查表 | 从记录提取主用例/元信息（`extract_primary_case`）或查询硬件峰值（`HardwarePeakSpecs.lookup`） |
 | `run_*` | 驱动设备执行并产出测量数据 | `run_case_once`、`run_case`、`run_suite`、`run_sweep` |
 | `format_*` | 报表格式化与文本呈现 | 纯展示：结构化结果转换为终端表格或摘要文本 |
 

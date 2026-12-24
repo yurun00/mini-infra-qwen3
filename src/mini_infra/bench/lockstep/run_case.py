@@ -107,11 +107,11 @@ def run_case_once(
             f"Lockstep 评测不支持调度引擎配置 {case.engine_config}，请改用 scheduler 评测引擎"
         )
     if prompts is None:
-        requests = case.profile.to_payload(model_config.vocab_size)
+        requests = case.workload_profile.to_payload(model_config.vocab_size)
         resolved_prompts = [list(r.token_ids) for r in requests]
     else:
         resolved_prompts = prompts
-    budgets = case.profile.output_budgets
+    budgets = case.workload_profile.output_budgets
     max_new_tokens = budgets[0] if len(set(budgets)) == 1 else budgets
     opts = options or GenerationOptions(
         eos_token_id=-1,
@@ -147,14 +147,14 @@ def run_case(
     seed: int | None = None,
 ) -> LockstepCaseResult:
     """运行单一用例基准测试并返回 LockstepCaseResult 强类型结果。"""
-    output_budgets = case.profile.output_budgets
+    output_budgets = case.workload_profile.output_budgets
 
     min_tokens = min(output_budgets)
     if min_tokens < 2:
         raise ValueError("max_new_tokens 至少为 2，才能测量 Decode")
 
-    workload = case.profile
-    requests = case.profile.to_payload(model_config.vocab_size)
+    workload_profile = case.workload_profile
+    requests = case.workload_profile.to_payload(model_config.vocab_size)
     prompts = [list(r.token_ids) for r in requests]
 
     warmup_opts = GenerationOptions(
@@ -210,7 +210,7 @@ def run_case(
 
     return LockstepCaseResult.from_runs(
         case_key=case.key,
-        workload=workload,
+        workload_profile=workload_profile,
         runs=runs,
         warmup=warmup,
         cost=cost,

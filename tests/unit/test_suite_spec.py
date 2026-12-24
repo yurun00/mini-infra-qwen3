@@ -59,7 +59,7 @@ def _scheduler_entry(name: str) -> dict[str, Any]:
                     s.max_new_tokens,
                     s.arrival_ms,
                 ]
-                for s in c.profile.to_payload(VOCAB)
+                for s in c.workload_profile.to_payload(VOCAB)
             ],
         }
         for c in suite.cases
@@ -80,8 +80,8 @@ def _lockstep_entry(name: str) -> dict[str, Any]:
     suite = get_benchmark_suite("lockstep", name)
     cases = []
     for c in suite.cases:
-        prof = c.profile
-        pl = collapse_uniform(prof.prompt_lens)
+        prof = c.workload_profile
+        pl = collapse_uniform(prof.prompt_source.prompt_lens)
         mn = collapse_uniform(prof.output_budgets)
         cases.append(
             {
@@ -226,7 +226,8 @@ sweep:
     spec = load_suite_spec(_write(tmp_path, text)).spec
     workloads = expand_workload(spec)
     assert [
-        (w.workload_id, w.num_total_requests, w.prompt_lens[0]) for w in workloads
+        (w.workload_id, w.num_total_requests, w.prompt_source.prompt_lens[0])
+        for w in workloads
     ] == [
         ("w_1_8", 1, 8),
         ("w_1_16", 1, 16),
@@ -238,7 +239,7 @@ sweep:
         (
             cs.workload.workload_id,
             cs.workload.num_total_requests,
-            cs.workload.prompt_lens[0],
+            cs.workload.prompt_source.prompt_lens[0],
         )
         for cs in case_specs
     ] == [
@@ -263,7 +264,7 @@ workload:
   output_len: 4
 """
     (cs,) = load_suite_spec(_write(tmp_path, text)).cases
-    assert cs.workload.prompt_lens == (8, 8)
+    assert cs.workload.prompt_source.prompt_lens == (8, 8)
     assert cs.workload.output_budgets == (4, 4)
 
 
@@ -682,18 +683,18 @@ workload: {{id: w, count: 1, prompt_len: 8, output_len: 4}}
 
 def test_length_and_arrival_expansion_edge_cases():
     from mini_infra.bench.spec.common import (
-        GroupSpec,
+        SyntheticRequestGroupSpec,
         expand_arrival,
         expand_length,
     )
 
-    def group(**kwargs: Any) -> GroupSpec:
-        return GroupSpec.model_validate(
+    def group(**kwargs: Any) -> SyntheticRequestGroupSpec:
+        return SyntheticRequestGroupSpec.model_validate(
             {"count": 4, "prompt_len": 8, "output_len": 4, **kwargs}
         )
 
     assert expand_length(
-        GroupSpec.model_validate(
+        SyntheticRequestGroupSpec.model_validate(
             {
                 "count": 3,
                 "prompt_len": {"alternating": [10, 20]},
@@ -738,14 +739,16 @@ def test_length_and_arrival_expansion_edge_cases():
 
 
 def test_negative_arrival_and_unknown_length_kind_are_rejected():
-    from mini_infra.bench.spec.common import GroupSpec
+    from mini_infra.bench.spec.common import SyntheticRequestGroupSpec
 
     with pytest.raises(ValueError, match="greater than or equal to 0"):
-        GroupSpec.model_validate(
+        SyntheticRequestGroupSpec.model_validate(
             {"count": 1, "prompt_len": 8, "output_len": 4, "arrival_ms": -1}
         )
     with pytest.raises(ValueError, match="Unable to extract tag"):
-        GroupSpec.model_validate({"count": 1, "prompt_len": {"zipf": 1}, "output_len": 4})
+        SyntheticRequestGroupSpec.model_validate(
+            {"count": 1, "prompt_len": {"zipf": 1}, "output_len": 4}
+        )
 
 
 def test_system_spec_caching_spec_discriminated_union():

@@ -25,8 +25,13 @@ from mini_infra.bench.scheduler.results import (
 )
 from mini_infra.bench.scheduler.run_case import run_dense_case_once
 from mini_infra.bench.suite import BenchmarkSuite
-from mini_infra.core import PagedCacheConfig
-from mini_infra.engine import EngineCore, ScheduleResult, create_engine_core
+from mini_infra.core import PagedCacheConfig, Request
+from mini_infra.engine import (
+    EngineCore,
+    Qwen3Tokenizer,
+    ScheduleResult,
+    create_engine_core,
+)
 from mini_infra.model import ModelConfig
 
 
@@ -54,6 +59,8 @@ def run_suite(
     repeats: int | None = None,
     interleave: Sequence[CaseDimension] | None = None,
     on_step_progress: Callable[[int, int, PlannedRun], None] | None = None,
+    *,
+    tokenizer: Qwen3Tokenizer | None = None,
 ) -> list[SchedulerCaseResult]:
     """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的
     list[SchedulerCaseResult]。"""
@@ -64,10 +71,12 @@ def run_suite(
     cases = suite.cases
 
     # 局部材质化同一 workload 的 requests，保证 suite 内同 workload 严格使用同一份输入
-    requests_by_workload = {
-        case.workload_id: case.profile.to_payload(model_config.vocab_size)
-        for case in cases
-    }
+    requests_by_workload: dict[str, tuple[Request, ...]] = {}
+    for case in cases:
+        if case.workload_id not in requests_by_workload:
+            requests_by_workload[case.workload_id] = case.workload_profile.to_payload(
+                model_config.vocab_size, tokenizer=tokenizer
+            )
 
     # 生成执行计划
     plan = build_scheduler_run_plan(
@@ -132,8 +141,8 @@ def run_suite(
     for case in cases:
         res = SchedulerCaseResult.from_runs(
             case.key,
+            case.workload_profile,
             runs_by_case_key[case.key],
-            workload=case.profile,
             warmup=warmup_val,
         )
         results.append(res)

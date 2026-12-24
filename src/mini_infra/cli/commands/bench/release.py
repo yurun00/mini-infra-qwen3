@@ -59,7 +59,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from mini_infra.bench.cases import WorkloadProfile
+from mini_infra.bench.cases import (
+    SyntheticPrompts,
+    TextPrompts,
+    WorkloadProfile,
+    _assert_never,
+)
 from mini_infra.bench.env import git_info
 from mini_infra.bench.paths import (
     LOCKSTEP_REPORTS_DIR,
@@ -107,7 +112,8 @@ def _build_lockstep_case_cmd(
     profiling_mode: str | None = "dedicated-pass",
 ) -> list[str]:
     """将 WorkloadProfile 转换为 `mini-infra bench lockstep case` CLI 命令参数列表。"""
-    prompt_args = [str(x) for x in workload.prompt_lens]
+    assert isinstance(workload.prompt_source, SyntheticPrompts)
+    prompt_args = [str(x) for x in workload.prompt_source.prompt_lens]
     budget_args = [str(x) for x in workload.output_budgets]
     cmd = [
         sys.executable,
@@ -209,7 +215,13 @@ def _build_scheduler_case_cmd(
     if seed is not None:
         cmd.extend(["--seed", str(seed)])
 
-    cmd.extend(["--prompt-lens", *[str(x) for x in workload.prompt_lens]])
+    match workload.prompt_source:
+        case SyntheticPrompts(prompt_lens=prompt_lens):
+            cmd.extend(["--prompt-lens", *[str(x) for x in prompt_lens]])
+        case TextPrompts(prompts=prompts):
+            cmd.extend(["--prompts", *prompts])
+        case unreachable:
+            _assert_never(unreachable)
     cmd.extend(["--output-budgets", *[str(x) for x in workload.output_budgets]])
     cmd.extend(["--arrival-times-ms", *[str(x) for x in workload.arrival_ms]])
 

@@ -10,7 +10,6 @@ from mini_infra.bench.correctness import CorrectnessReport
 from mini_infra.bench.efficiency import HardwarePeakSpecs
 from mini_infra.bench.result import build_benchmark_record
 from mini_infra.bench.scheduler import (
-    extract_workload_profile,
     format_table,
     run_case,
     run_suite,
@@ -271,7 +270,7 @@ def test_run_scheduler_case_and_step_on_cpu(tiny_model_config):
         scheduler_config=SchedulerConfig(max_running_requests=2),
     )
     case = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("test-cont-case", requests),
+        workload_profile=WorkloadProfile.from_requests("test-cont-case", requests),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=DenseCacheConfig(),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -279,12 +278,10 @@ def test_run_scheduler_case_and_step_on_cpu(tiny_model_config):
         engine="scheduler",
     )
 
-    # 1. 验证 legacy Dense 单步执行与 extract_workload_profile
+    # 1. 验证 legacy Dense 单步执行
     single_res = run_dense_case_once(tiny_model_config, device, case)
     assert single_res.metrics.e2e_wall_ms > 0
     assert len(single_res.sequences) == 2
-    sw = extract_workload_profile(single_res, workload_id=case.workload_id)
-    assert sw.num_total_requests == 2
 
     # 2. 验证多轮 run_case
     case_res = run_case(
@@ -299,7 +296,7 @@ def test_run_scheduler_case_and_step_on_cpu(tiny_model_config):
     assert case_res.key.workload_id == "test-cont-case"
     assert case_res.repeats == 2
     assert case_res.warmup == 1
-    assert case_res.workload == sw
+    assert case_res.workload_profile == case.workload_profile
     assert case_res.metrics.e2e_wall_ms.mean > 0
     assert case_res.metrics.throughput_req_s.mean > 0
     assert case_res.schedule_metrics.ttft_ms_p95.mean > 0
@@ -401,7 +398,7 @@ def test_run_scheduler_paged_case_on_cpu(tiny_model_config):
     )
 
     case = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("stress_case", requests),
+        workload_profile=WorkloadProfile.from_requests("stress_case", requests),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=paged_config,
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -444,7 +441,7 @@ def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
 
     cases = [
         BenchmarkCase(
-            profile=WorkloadProfile.from_requests("workload_0", req_w0),
+            workload_profile=WorkloadProfile.from_requests("workload_0", req_w0),
             batching_method=BatchingMethod.CONTINUOUS,
             kv_cache_config=DenseCacheConfig(),
             scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -452,7 +449,7 @@ def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
             engine="scheduler",
         ),
         BenchmarkCase(
-            profile=WorkloadProfile.from_requests("workload_0", req_w0),
+            workload_profile=WorkloadProfile.from_requests("workload_0", req_w0),
             batching_method=BatchingMethod.CONTINUOUS,
             kv_cache_config=paged_config,
             scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -460,7 +457,7 @@ def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
             engine="scheduler",
         ),
         BenchmarkCase(
-            profile=WorkloadProfile.from_requests("workload_1", req_w1),
+            workload_profile=WorkloadProfile.from_requests("workload_1", req_w1),
             batching_method=BatchingMethod.CONTINUOUS,
             kv_cache_config=DenseCacheConfig(),
             scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -468,7 +465,7 @@ def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
             engine="scheduler",
         ),
         BenchmarkCase(
-            profile=WorkloadProfile.from_requests("workload_1", req_w1),
+            workload_profile=WorkloadProfile.from_requests("workload_1", req_w1),
             batching_method=BatchingMethod.CONTINUOUS,
             kv_cache_config=paged_config,
             scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -504,13 +501,13 @@ def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
 
     assert len(results) == 4
     # 验证返回顺序与 cases 一致，且负载规格与各 case 匹配
-    assert results[0].workload.prompt_lens == (2, 2)
+    assert results[0].prompt_lens == (2, 2)
     assert results[0].key.engine_config == dense_cfg
-    assert results[1].workload.prompt_lens == (2, 2)
+    assert results[1].prompt_lens == (2, 2)
     assert results[1].key.engine_config == paged_cfg
-    assert results[2].workload.prompt_lens == (3, 3)
+    assert results[2].prompt_lens == (3, 3)
     assert results[2].key.engine_config == dense_cfg
-    assert results[3].workload.prompt_lens == (3, 3)
+    assert results[3].prompt_lens == (3, 3)
     assert results[3].key.engine_config == paged_cfg
 
 
@@ -927,7 +924,7 @@ sweep:
 workload:
   vars: {plen: 6}
   id: g_p${plen}
-  shared_prefix_len: 4
+  global_shared_prefix_len: 4
   groups: [{count: 2, prompt_len: "${plen}", output_len: 2}]
 """,
         encoding="utf-8",

@@ -15,6 +15,7 @@ from mini_infra.bench.scheduler.results import (
 from mini_infra.core import PagedCacheConfig
 from mini_infra.core.request import Request
 from mini_infra.engine import (
+    Qwen3Tokenizer,
     ScheduleResult,
     create_engine_core,
     run_scheduler,
@@ -27,13 +28,17 @@ def run_dense_case_once(
     device: torch.device,
     case: BenchmarkCase,
     requests: Sequence[Request] | None = None,
+    *,
+    tokenizer: Qwen3Tokenizer | None = None,
 ) -> ScheduleResult:
     """执行单一 legacy Dense BenchmarkCase 的单次调度运行（供 run_case / run_suite 内部
     复用）。"""
     reqs = (
         requests
         if requests is not None
-        else case.profile.to_payload(model_config.vocab_size)
+        else case.workload_profile.to_payload(
+            model_config.vocab_size, tokenizer=tokenizer
+        )
     )
     res = run_scheduler(
         config=case.engine_config,
@@ -57,6 +62,8 @@ def run_case(
     repeats: int = 3,
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
+    *,
+    tokenizer: Qwen3Tokenizer | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
 
@@ -67,7 +74,9 @@ def run_case(
     reqs = (
         requests
         if requests is not None
-        else case.profile.to_payload(model_config.vocab_size)
+        else case.workload_profile.to_payload(
+            model_config.vocab_size, tokenizer=tokenizer
+        )
     )
     runs: list[ScheduleResult] = []
     if isinstance(case.kv_cache_config, PagedCacheConfig):
@@ -122,7 +131,7 @@ def run_case(
                 )
             )
     return SchedulerCaseResult.from_runs(
-        case.key, runs, workload=case.profile, warmup=warmup
+        case.key, case.workload_profile, runs, warmup=warmup
     )
 
 

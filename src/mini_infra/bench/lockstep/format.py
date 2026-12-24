@@ -2,19 +2,20 @@
 
 from collections.abc import Sequence
 
-from mini_infra.bench.cases import BenchmarkCase
+from mini_infra.bench.cases import BenchmarkCase, SyntheticPrompts
 from mini_infra.bench.format import format_lengths
 from mini_infra.bench.lockstep.results import LockstepCaseResult
 
 
 def _format_case_row(w: LockstepCaseResult, has_packing: bool) -> list[str]:
     """渲染单个用例的一行 CSV 字段（列顺序与 format_table 表头一致）。"""
+    assert isinstance(w.workload_profile.prompt_source, SyntheticPrompts)
     ttft = w.lockstep_metrics.ttft_ms
     tpot = w.lockstep_metrics.mean_tpot_ms
     row = [
         str(w.key.engine_config),
-        format_lengths(w.workload.prompt_lens),
-        format_lengths(w.workload.output_budgets),
+        format_lengths(w.workload_profile.prompt_source.prompt_lens),
+        format_lengths(w.workload_profile.output_budgets),
         f"{ttft.mean:.3f}",
         f"{tpot.mean:.3f}",
         f"{tpot.median:.3f}",
@@ -78,10 +79,11 @@ def format_suite_plan(
         f"每个 warmup={warmup} repeats={repeats}）："
     ]
     for i, case in enumerate(cases, 1):
+        assert isinstance(case.workload_profile.prompt_source, SyntheticPrompts)
         lines.append(
-            f"  [{i:02d}] mode={case.engine_config} batch={case.profile.num_total_requests} "
-            f"prompt={format_lengths(case.profile.prompt_lens)} "
-            f"max_new_tokens={format_lengths(case.profile.output_budgets)}"
+            f"  [{i:02d}] mode={case.engine_config} batch={case.workload_profile.num_total_requests} "
+            f"prompt={format_lengths(case.workload_profile.prompt_source.prompt_lens)} "
+            f"max_new_tokens={format_lengths(case.workload_profile.output_budgets)}"
         )
     return "\n".join(lines)
 

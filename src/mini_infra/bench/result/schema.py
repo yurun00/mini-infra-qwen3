@@ -331,6 +331,7 @@ class SchedulerCaseRecord(BaseCaseRecord):
     workload_id: str
     max_running_requests: int
     arrival_times_ms: float | list[float] = 0.0
+    prompts: list[str] | None = None
     schedule: ScheduleMetricsRecord
     repeat_samples: list[dict[str, Any]] = Field(default_factory=list)
     sample_event_trace: list[dict[str, Any]] = Field(default_factory=list)

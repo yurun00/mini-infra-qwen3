@@ -19,7 +19,7 @@ YAML 是外部输入边界：这里一次性完成全部校验，下游（expand
 import re
 from typing import Annotated, Any
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, TypeAdapter, field_validator, model_validator
 
 from mini_infra.bench.cases import CaseDimension
 from mini_infra.bench.comparison import MetricKind
@@ -29,10 +29,10 @@ from mini_infra.bench.spec.common.schema import (
     CheckSpec,
     ChunkedPrefillSpec,
     ExecutionSpec,
-    GroupSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
     RaggedBatchSpec,
+    RequestGroupSpec,
     SchedulerEngineSpec,
     SchedulerSpec,
     SuiteEngine,
@@ -334,8 +334,8 @@ def suite_json_schema() -> dict[str, Any]:
 
     与内部模型的差异：允许 `extends`；`workload` 含 ${var} 占位符，无法静态强类型化，因此
     只约束 id / vars / groups
-    的外形（单组字段的含义见 `$defs.GroupSpec`，仅作文档参考）；`required` 仅 name，因为其
-    余字段可由 extends 继承。
+    的外形（单组字段见 `$defs.RequestGroupSpec`，仅作文档参考）；`required` 仅 name，
+    其余字段可由 extends 继承。
     """
     schema = SuiteSpec.model_json_schema()
     schema["title"] = "mini-infra benchmark suite"
@@ -357,16 +357,16 @@ def suite_json_schema() -> dict[str, Any]:
                 "type": "array",
                 "items": {
                     "type": "object",
-                    "description": "字段含义见 $defs.GroupSpec（值可用 ${var} 占位）",
+                    "description": "字段含义见 $defs.RequestGroupSpec（值可用 ${var} 占位）",
                 },
                 "description": "请求组，按顺序拼接",
             },
         },
-        "description": "单组可省略 groups，把 count / prompt_len / output_len / arrival_ms 平铺在此处；值中可用 ${var}",
+        "description": "单组可省略 groups，把 count / prompt_len / prompts / output_len / arrival_ms 平铺在此处；值中可用 ${var}",
     }
-    group_schema = GroupSpec.model_json_schema()
+    group_schema = TypeAdapter(RequestGroupSpec).json_schema()
     schema["$defs"].update(group_schema.pop("$defs", {}))
-    schema["$defs"]["GroupSpec"] = group_schema
+    schema["$defs"]["RequestGroupSpec"] = group_schema
     schema["$defs"].pop("WorkloadTemplate", None)
     return schema
 

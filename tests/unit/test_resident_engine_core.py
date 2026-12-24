@@ -191,7 +191,7 @@ def test_run_case_paged_reuses_single_resident_engine_core(
 
     reqs = tuple(make_requests([[1, 2, 3, 4, 5], [1, 2, 3, 4, 6]], [3, 3]))
     case = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("resident_case", reqs),
+        workload_profile=WorkloadProfile.from_requests("resident_case", reqs),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
         scheduler_config=SchedulerConfig(

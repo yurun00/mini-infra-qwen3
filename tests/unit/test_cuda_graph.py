@@ -7,7 +7,7 @@ CUDA Graph 录制 / 重放本身需要 GPU，见 tests/gpu/parity/test_cuda_grap
 import pytest
 import torch
 
-from mini_infra.bench.cases import CaseKey
+from mini_infra.bench.cases import CaseKey, WorkloadProfile
 from mini_infra.bench.result.schema import (
     CudaGraphCaptureRecord,
     PiecewiseCaptureRecord,
@@ -710,7 +710,10 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         block_size=4,
         num_blocks=16,
     )
-    case_res = SchedulerCaseResult.from_runs(case_key, [run_res, run_res])
+    workload_profile = WorkloadProfile.from_requests(case_key.workload_id, requests)
+    case_res = SchedulerCaseResult.from_runs(
+        case_key, workload_profile, [run_res, run_res]
+    )
     assert case_res.cudagraph_capture_profile == engine.cudagraph_capture_profile
     assert "capture " in case_res.format_summary()
     record = SchedulerCaseRecord.model_validate(case_res.to_record_dict())

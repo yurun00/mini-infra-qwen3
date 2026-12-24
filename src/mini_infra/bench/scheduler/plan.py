@@ -72,16 +72,16 @@ def build_scheduler_run_plan(
             raise ValueError(f"存在重复的用例身份键（CaseKey）: {case.key}")
         seen_keys.add(case.key)
 
-    # 2. 守门检查：同一 workload_id 下的所有用例请求规格画像（profile）必须一致
-    profiles_by_workload: dict[str, WorkloadProfile] = {}
+    # 2. 守门检查：同一 workload_id 下的所有用例请求规格画像（workload_profile）必须一致
+    workloads_by_id: dict[str, WorkloadProfile] = {}
     for case in cases:
-        if case.workload_id in profiles_by_workload:
-            if case.profile != profiles_by_workload[case.workload_id]:
+        if case.workload_id in workloads_by_id:
+            if case.workload_profile != workloads_by_id[case.workload_id]:
                 raise ValueError(
-                    f"同一 workload_id '{case.workload_id}' 下的用例请求规格（profile）不一致"
+                    f"同一 workload_id '{case.workload_id}' 下的用例请求规格（workload_profile）不一致"
                 )
         else:
-            profiles_by_workload[case.workload_id] = case.profile
+            workloads_by_id[case.workload_id] = case.workload_profile
 
     # 3. 选中的特征与未选中的特征（作为外层分组键）
     interleaved_set = set(interleaved_dims)

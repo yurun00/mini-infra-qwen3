@@ -18,7 +18,6 @@ from mini_infra.bench.scheduler.plan import (
 from mini_infra.bench.scheduler.results import (
     DistributionStats,
     SchedulerCaseResult,
-    extract_workload_profile,
 )
 from mini_infra.bench.scheduler.run_case import run_case
 from mini_infra.bench.scheduler.run_suite import (
@@ -35,7 +34,6 @@ __all__ = [
     "SchedulerCaseResult",
     "WorkloadProfile",
     "build_scheduler_run_plan",
-    "extract_workload_profile",
     "format_scheduler_run_plan",
     "format_table",
     "run_case",

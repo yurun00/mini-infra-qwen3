@@ -8,7 +8,7 @@ import argparse
 import sys
 from dataclasses import replace
 
-from mini_infra.bench.cases import BenchmarkCase, WorkloadProfile
+from mini_infra.bench.cases import BenchmarkCase, SyntheticPrompts, WorkloadProfile
 from mini_infra.bench.correctness import check_correctness
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import git_info, gpu_info, require_cuda
@@ -133,13 +133,12 @@ def _handle_case(args: argparse.Namespace) -> int:
     )
     profile = WorkloadProfile(
         workload_id="custom",
-        num_total_requests=target_bs,
-        prompt_lens=plens,
+        prompt_source=SyntheticPrompts(prompt_lens=plens),
         output_budgets=budgets,
         arrival_ms=(0.0,) * target_bs,
     )
     case = BenchmarkCase(
-        profile=profile,
+        workload_profile=profile,
         batching_method=batching_method,
         kv_cache_config=kv_cache_config,
         attention_backend=parse_attention_backend_kind(args.attention_backend),
@@ -177,9 +176,9 @@ def _handle_case(args: argparse.Namespace) -> int:
         )
 
         print(
-            f"[bench-case] mode={case.engine_config} batch={case.profile.num_total_requests} "
-            f"prompt={format_lengths(case.profile.prompt_lens)} "
-            f"max_new_tokens={format_lengths(case.profile.output_budgets)} ...",
+            f"[bench-case] mode={case.engine_config} batch={case.workload_profile.num_total_requests} "
+            f"prompt={format_lengths(plens)} "
+            f"max_new_tokens={format_lengths(case.workload_profile.output_budgets)} ...",
             flush=True,
         )
 

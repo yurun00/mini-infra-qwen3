@@ -10,7 +10,11 @@ import pytest
 import torch
 
 from mini_infra.bench import correctness as correctness_mod
-from mini_infra.bench.cases import BenchmarkCase, WorkloadProfile
+from mini_infra.bench.cases import (
+    BenchmarkCase,
+    SyntheticPrompts,
+    WorkloadProfile,
+)
 from mini_infra.bench.context import BenchmarkExecutionContext
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import capture_cuda_memory_snapshot
@@ -251,13 +255,12 @@ def test_run_case_speculative_cpu_end_to_end(
 ):
     profile = WorkloadProfile(
         workload_id="spec_test",
-        num_total_requests=2,
-        prompt_lens=(6, 8),
+        prompt_source=SyntheticPrompts(prompt_lens=(6, 8)),
         output_budgets=(6, 6),
         arrival_ms=(0.0, 0.0),
     )
     spec_case = BenchmarkCase(
-        profile=profile,
+        workload_profile=profile,
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4),
         scheduler_config=SchedulerConfig(
@@ -292,13 +295,12 @@ def test_build_benchmark_record_writes_optional_speculative_config(
 ):
     profile = WorkloadProfile(
         workload_id="spec_io",
-        num_total_requests=1,
-        prompt_lens=(4,),
+        prompt_source=SyntheticPrompts(prompt_lens=(4,)),
         output_budgets=(4,),
         arrival_ms=(0.0,),
     )
     spec_case = BenchmarkCase(
-        profile=profile,
+        workload_profile=profile,
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4),
         scheduler_config=SchedulerConfig(

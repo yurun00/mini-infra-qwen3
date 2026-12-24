@@ -490,12 +490,14 @@ workload:
     (a,) = [cs.workload for cs in load_suite_spec(path).cases[:1]]
     (b,) = [cs.workload for cs in load_suite_spec(path, {}).cases[:1]]
     assert a == b
-    assert len(a.prompt_lens) == 12 and all(8 <= x <= 64 for x in a.prompt_lens)
+    assert len(a.prompt_source.prompt_lens) == 12 and all(
+        8 <= x <= 64 for x in a.prompt_source.prompt_lens
+    )
     assert a.arrival_ms[:3] == (0.0, 0.0, 0.0) and list(a.arrival_ms) == sorted(
         a.arrival_ms
     )
     other = load_suite_spec(path, {"workload.seed": 8}).cases[0].workload
-    assert other.prompt_lens != a.prompt_lens
+    assert other.prompt_source.prompt_lens != a.prompt_source.prompt_lens
 
 
 @pytest.mark.parametrize(

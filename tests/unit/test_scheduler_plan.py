@@ -33,7 +33,7 @@ def make_dummy_case(
     kv_cache_config = DenseCacheConfig() if kv_cache else NoCacheConfig()
     req = Request(request_idx=0, token_ids=[1, 2], max_new_tokens=2, arrival_ms=0.0)
     return BenchmarkCase(
-        profile=WorkloadProfile.from_requests(workload_id, (req,)),
+        workload_profile=WorkloadProfile.from_requests(workload_id, (req,)),
         batching_method=batching_method,
         kv_cache_config=kv_cache_config,
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -122,7 +122,7 @@ def test_case_key_batching_policy_dimensions():
     assert "token_budget" not in default_case.key.to_dict()
 
     budget_case = BenchmarkCase(
-        profile=default_case.profile,
+        workload_profile=default_case.workload_profile,
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=16),
         scheduler_config=SchedulerConfig(
@@ -303,7 +303,7 @@ def test_multi_workload_id_grouping_and_interleaving():
 
     # 两个不同的 workload，每个 workload 包含 dense 和 paged 两种 caching_method
     w0_dense = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("workload_0", (req,)),
+        workload_profile=WorkloadProfile.from_requests("workload_0", (req,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=DenseCacheConfig(),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -311,7 +311,7 @@ def test_multi_workload_id_grouping_and_interleaving():
         engine="scheduler",
     )
     w0_paged = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("workload_0", (req,)),
+        workload_profile=WorkloadProfile.from_requests("workload_0", (req,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=16),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -319,7 +319,7 @@ def test_multi_workload_id_grouping_and_interleaving():
         engine="scheduler",
     )
     w1_dense = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("workload_1", (req,)),
+        workload_profile=WorkloadProfile.from_requests("workload_1", (req,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=DenseCacheConfig(),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -327,7 +327,7 @@ def test_multi_workload_id_grouping_and_interleaving():
         engine="scheduler",
     )
     w1_paged = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("workload_1", (req,)),
+        workload_profile=WorkloadProfile.from_requests("workload_1", (req,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=16),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -442,7 +442,7 @@ def test_build_scheduler_run_plan_inconsistent_specs():
     req1 = Request(request_idx=0, token_ids=[1, 2], max_new_tokens=2, arrival_ms=0.0)
     req2 = Request(request_idx=0, token_ids=[1, 2, 3], max_new_tokens=2, arrival_ms=0.0)
     c1 = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("w0", (req1,)),
+        workload_profile=WorkloadProfile.from_requests("w0", (req1,)),
         batching_method=BatchingMethod.FIXED,
         kv_cache_config=DenseCacheConfig(),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -450,7 +450,7 @@ def test_build_scheduler_run_plan_inconsistent_specs():
         engine="scheduler",
     )
     c2 = BenchmarkCase(
-        profile=WorkloadProfile.from_requests("w0", (req2,)),
+        workload_profile=WorkloadProfile.from_requests("w0", (req2,)),
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=DenseCacheConfig(),
         scheduler_config=SchedulerConfig(max_running_requests=2),
@@ -459,6 +459,6 @@ def test_build_scheduler_run_plan_inconsistent_specs():
     )
     with pytest.raises(
         ValueError,
-        match="同一 workload_id 'w0' 下的用例请求规格（profile）不一致",
+        match="同一 workload_id 'w0' 下的用例请求规格（workload_profile）不一致",
     ):
         build_scheduler_run_plan([c1, c2], warmup=1, repeats=2)

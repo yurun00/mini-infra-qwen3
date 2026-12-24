@@ -11,18 +11,18 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, TypeAdapter, field_validator, model_validator
 
 from mini_infra.bench.spec.common.schema import (
     BudgetedBatchingPolicySpec,
     CheckSpec,
     ChunkedPrefillSpec,
     ExecutionSpec,
-    GroupSpec,
     LockstepEngineSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
     RaggedBatchSpec,
+    RequestGroupSpec,
     SuiteEngine,
     SystemSpec,
     _Strict,
@@ -120,7 +120,7 @@ def release_json_schema() -> dict[str, Any]:
     与内部模型的差异：允许 `extends`；`required` 置空（可由 extends 继承）；`scales` 展开
     为 small / medium / large
     三个显式属性；每档 `workload` 含 ${var} 之外的随机分布等，只约束外形（单组字段含义见
-    `$defs.GroupSpec`，仅作参考）。
+    `$defs.RequestGroupSpec`，仅作参考）。
     """
     schema = ReleaseSpec.model_json_schema()
     schema["title"] = "mini-infra release workload"
@@ -138,12 +138,12 @@ def release_json_schema() -> dict[str, Any]:
     scale_schema = schema["$defs"]["ScaleSpec"]
     scale_schema["properties"]["workload"] = {
         "type": "object",
-        "description": "单组简写（count / prompt_len / output_len / arrival_ms）或 groups；字段含义见 $defs.GroupSpec",
+        "description": "单组简写（count / prompt_len / prompts / output_len / arrival_ms）或 groups；字段含义见 $defs.RequestGroupSpec",
         "properties": {"groups": {"type": "array", "items": {"type": "object"}}},
     }
-    group_schema = GroupSpec.model_json_schema()
+    group_schema = TypeAdapter(RequestGroupSpec).json_schema()
     schema["$defs"].update(group_schema.pop("$defs", {}))
-    schema["$defs"]["GroupSpec"] = group_schema
+    schema["$defs"]["RequestGroupSpec"] = group_schema
     return schema
 
 

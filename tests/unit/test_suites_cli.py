@@ -49,7 +49,10 @@ def test_json_schema_shape():
         "comparison",
         "checks",
     } <= set(schema["properties"])
-    assert "WorkloadTemplate" not in schema["$defs"] and "GroupSpec" in schema["$defs"]
+    assert (
+        "WorkloadTemplate" not in schema["$defs"]
+        and "RequestGroupSpec" in schema["$defs"]
+    )
 
 
 def test_suites_list_and_show(capsys):
@@ -214,7 +217,7 @@ def test_committed_release_json_schema_is_up_to_date():
         "medium",
         "large",
     }
-    assert "required" not in committed and "GroupSpec" in committed["$defs"]
+    assert "required" not in committed and "RequestGroupSpec" in committed["$defs"]
 
 
 def test_suites_schema_kind_release(capsys):

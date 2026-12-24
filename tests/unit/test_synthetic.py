@@ -1,5 +1,6 @@
 """Unit tests for synthetic sequence generation and arrival times."""
 
+from mini_infra.bench.cases import SyntheticPrompts
 from mini_infra.bench.correctness import GOLDEN_MAX_OUTPUT_TOKENS, GOLDEN_PROMPT
 from mini_infra.bench.spec.common.lengths import make_arrival_times
 from mini_infra.bench.spec.common.workload import ResolvedWorkloadSpec
@@ -66,13 +67,13 @@ def test_make_sequences_variable_lengths():
 def test_make_sequences_shared_prefix():
     vocab_size = 32000
     lengths = [40, 40, 48]
-    seqs = make_sequences(lengths, vocab_size, shared_prefix_len=32)
+    seqs = make_sequences(lengths, vocab_size, global_shared_prefix_len=32)
 
     assert [len(s) for s in seqs] == lengths
     assert seqs[0][:32] == seqs[1][:32] == seqs[2][:32]
     assert seqs[0][32:] != seqs[1][32:]
-    # shared_prefix_len=0 与既有独立序列逐 Token 一致（golden 与历史基准不受影响）
-    assert make_sequences(lengths, vocab_size, shared_prefix_len=0) == [
+    # global_shared_prefix_len=0 与既有独立序列逐 Token 一致（golden 与历史基准不受影响）
+    assert make_sequences(lengths, vocab_size, global_shared_prefix_len=0) == [
         make_sequence(length, vocab_size, salt=23 * (i + 1))
         for i, length in enumerate(lengths)
     ]
@@ -81,14 +82,14 @@ def test_make_sequences_shared_prefix():
 def test_resolved_workload_rejects_shared_prefix_longer_than_prompt():
     import pytest
 
-    with pytest.raises(ValueError, match="shared_prefix_len"):
+    with pytest.raises(ValueError, match="global_shared_prefix_len"):
         ResolvedWorkloadSpec(
             workload_id="w",
-            num_total_requests=2,
-            prompt_lens=(16, 8),
+            prompt_source=SyntheticPrompts(
+                prompt_lens=(16, 8), global_shared_prefix_len=12
+            ),
             output_budgets=(4, 4),
             arrival_ms=(0.0, 0.0),
-            shared_prefix_len=12,
         )
 
 
@@ -150,10 +151,11 @@ def test_canonical_workloads_and_build_payload():
     for scale in RELEASE_SCALES:
         lw = lockstep_workloads[scale]
         assert isinstance(lw, ResolvedWorkloadSpec)
+        assert isinstance(lw.prompt_source, SyntheticPrompts)
         assert lw.workload_id == f"lockstep_{scale}"
         assert (
-            isinstance(lw.prompt_lens, tuple)
-            and len(lw.prompt_lens) == lw.num_total_requests
+            isinstance(lw.prompt_source.prompt_lens, tuple)
+            and len(lw.prompt_source.prompt_lens) == lw.num_total_requests
         )
         assert (
             isinstance(lw.output_budgets, tuple)
@@ -162,10 +164,11 @@ def test_canonical_workloads_and_build_payload():
 
         sw = scheduler_workloads[scale]
         assert isinstance(sw, ResolvedWorkloadSpec)
+        assert isinstance(sw.prompt_source, SyntheticPrompts)
         assert sw.workload_id == f"scheduler_{scale}"
         assert (
-            isinstance(sw.prompt_lens, tuple)
-            and len(sw.prompt_lens) == sw.num_total_requests
+            isinstance(sw.prompt_source.prompt_lens, tuple)
+            and len(sw.prompt_source.prompt_lens) == sw.num_total_requests
         )
         assert (
             isinstance(sw.output_budgets, tuple)
@@ -179,15 +182,15 @@ def test_canonical_workloads_and_build_payload():
         profile = sw.to_profile()
         specs = profile.to_payload(vocab_size=32000)
         assert len(specs) == sw.num_total_requests
-        assert tuple(s.prompt_len for s in specs) == sw.prompt_lens
+        assert tuple(s.prompt_len for s in specs) == sw.prompt_source.prompt_lens
         assert tuple(s.max_new_tokens for s in specs) == sw.output_budgets
         assert tuple(s.arrival_ms for s in specs) == sw.arrival_ms
         assert profile.workload_id == sw.workload_id
 
     # Different seeds produce different pseudo-random configurations
     assert (
-        release_workloads("lockstep", seed=42)["medium"].prompt_lens
-        != release_workloads("lockstep", seed=43)["medium"].prompt_lens
+        release_workloads("lockstep", seed=42)["medium"].prompt_source.prompt_lens
+        != release_workloads("lockstep", seed=43)["medium"].prompt_source.prompt_lens
     )
     assert (
         release_workloads("scheduler", seed=42)["medium"].arrival_ms

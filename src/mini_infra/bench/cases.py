@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, cast
 
 from mini_infra.bench.format import format_lengths
 from mini_infra.core import (
@@ -32,6 +32,9 @@ from mini_infra.core import (
 from mini_infra.engine.config import BatchingMethod, EngineConfig
 from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
+
+if TYPE_CHECKING:
+    from mini_infra.engine.tokenizer import Qwen3Tokenizer
 
 DEFAULT_WARMUP = 3
 DEFAULT_REPEATS = 10
@@ -375,8 +378,8 @@ class CaseKey:
 
 
 @dataclass(frozen=True, slots=True)
-class WorkloadGroup:
-    """工作负载中具名请求子集的左闭右开索引切片 [start, end)。"""
+class RequestGroup:
+    """工作负载内单个具名请求组的左闭右开索引切片 [start, end)。"""
 
     name: str
     start: int
@@ -384,94 +387,151 @@ class WorkloadGroup:
 
     def __post_init__(self) -> None:
         if not self.name:
-            raise ValueError("WorkloadGroup.name 不能为空")
+            raise ValueError("RequestGroup.name 不能为空")
         if self.start < 0 or self.end <= self.start:
             raise ValueError(
-                f"WorkloadGroup '{self.name}' 区间非法: [{self.start}, {self.end})"
+                f"RequestGroup '{self.name}' 区间非法: [{self.start}, {self.end})"
             )
 
 
-def _check_workload_groups(
-    groups: tuple[WorkloadGroup, ...], num_total_requests: int
+def _check_request_groups(
+    request_groups: tuple[RequestGroup, ...], num_total_requests: int
 ) -> None:
-    """校验具名请求组切片边界与名称唯一性。"""
+    """校验工作负载内各具名请求组切片的边界与名称唯一性。"""
     seen: set[str] = set()
-    for g in groups:
-        if g.name in seen:
-            raise ValueError(f"WorkloadGroup 存在重复名称: '{g.name}'")
-        seen.add(g.name)
-        if g.end > num_total_requests:
+    for rg in request_groups:
+        if rg.name in seen:
+            raise ValueError(f"RequestGroup 存在重复名称: '{rg.name}'")
+        seen.add(rg.name)
+        if rg.end > num_total_requests:
             raise ValueError(
-                f"WorkloadGroup '{g.name}' 右边界 ({g.end}) 超出 num_total_requests ({num_total_requests})"
+                f"RequestGroup '{rg.name}' 右边界 ({rg.end}) 超出 "
+                f"num_total_requests ({num_total_requests})"
             )
+
+
+def _assert_never(value: NoReturn) -> NoReturn:
+    raise AssertionError(f"不可达的枚举/联合分支: {value!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class SyntheticPrompts:
+    """合成伪随机 Prompt 来源：由逐请求长度与可选公共前缀长度决定。"""
+
+    kind: ClassVar[Literal["synthetic"]] = "synthetic"
+    prompt_lens: tuple[int, ...]
+    global_shared_prefix_len: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.prompt_lens:
+            raise ValueError("SyntheticPrompts.prompt_lens 不能为空")
+        if any(length <= 0 for length in self.prompt_lens):
+            raise ValueError("SyntheticPrompts.prompt_lens 每项必须大于 0")
+        if self.global_shared_prefix_len < 0 or self.global_shared_prefix_len > min(
+            self.prompt_lens
+        ):
+            raise ValueError(
+                f"global_shared_prefix_len ({self.global_shared_prefix_len}) 须落在 "
+                f"[0, {min(self.prompt_lens)}] 内"
+            )
+
+    @property
+    def num_requests(self) -> int:
+        return len(self.prompt_lens)
+
+
+@dataclass(frozen=True, slots=True)
+class TextPrompts:
+    """自然语言文本 Prompt 来源：执行期按需经 Tokenizer 编码为真实 Token 序列。"""
+
+    kind: ClassVar[Literal["text"]] = "text"
+    prompts: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.prompts:
+            raise ValueError("TextPrompts.prompts 不能为空")
+        if any(not p.strip() for p in self.prompts):
+            raise ValueError("TextPrompts.prompts 中每项都必须是非空字符串")
+
+    @property
+    def num_requests(self) -> int:
+        return len(self.prompts)
+
+
+PromptSource = SyntheticPrompts | TextPrompts
 
 
 @dataclass(frozen=True)
 class WorkloadProfile:
-    """被测工作负载的轻量级请求数值画像（纯数值元数据，无 Token，纯 CPU）。
+    """被测工作负载的轻量级请求画像（纯 CPU，不持有 Token ID）。
 
-    作为用例身份、执行结果 (CaseResult)、统计报表与绘图分析的共享负载描述符；
-    shared_prefix_len 为全体请求 Prompt 共享的公共前缀 Token 数（prompt_lens 含该前缀）；
-    groups 为可选的具名请求子集切片列表，供 Scheduler 按组聚合 group_metrics。
+    prompt_source 以互斥和类型（SyntheticPrompts | TextPrompts）在类型层面表达合成长度
+    负载与自然语言文本负载的互斥关系；request_groups 为该工作负载包含的具名请求组切片列
+    表，供 Scheduler 按组聚合 group_metrics。
     """
 
     workload_id: str
-    num_total_requests: int
-    prompt_lens: tuple[int, ...]
+    prompt_source: PromptSource
     output_budgets: tuple[int, ...]
     arrival_ms: tuple[float, ...]
-    shared_prefix_len: int = 0
-    groups: tuple[WorkloadGroup, ...] = ()
+    request_groups: tuple[RequestGroup, ...] = ()
+
+    @property
+    def num_total_requests(self) -> int:
+        return self.prompt_source.num_requests
 
     def __post_init__(self) -> None:
         if not self.workload_id:
             raise ValueError("workload_id 不能为空")
-        if self.num_total_requests <= 0:
-            raise ValueError(
-                f"num_total_requests 必须大于 0，实际为 {self.num_total_requests}"
-            )
-        if len(self.prompt_lens) != self.num_total_requests:
-            raise ValueError(
-                f"prompt_lens 长度 ({len(self.prompt_lens)}) 与 num_total_requests ({self.num_total_requests}) 不一致"
-            )
-        if len(self.output_budgets) != self.num_total_requests:
+        num_requests = self.num_total_requests
+        if len(self.output_budgets) != num_requests:
             raise ValueError(
                 f"output_budgets 长度 ({len(self.output_budgets)}) 与 "
-                f"num_total_requests ({self.num_total_requests}) 不一致"
+                f"num_total_requests ({num_requests}) 不一致"
             )
-        if len(self.arrival_ms) != self.num_total_requests:
+        if len(self.arrival_ms) != num_requests:
             raise ValueError(
-                f"arrival_ms 长度 ({len(self.arrival_ms)}) 与 num_total_requests ({self.num_total_requests}) 不一致"
+                f"arrival_ms 长度 ({len(self.arrival_ms)}) 与 "
+                f"num_total_requests ({num_requests}) 不一致"
             )
-        if self.shared_prefix_len < 0 or self.shared_prefix_len > min(self.prompt_lens):
-            raise ValueError(
-                f"shared_prefix_len ({self.shared_prefix_len}) 须落在 [0, {min(self.prompt_lens)}] 内"
-            )
-        _check_workload_groups(self.groups, self.num_total_requests)
+        _check_request_groups(self.request_groups, num_requests)
 
-    def to_payload(self, vocab_size: int) -> tuple[Request, ...]:
-        """把数值画像按需装配为具体合成 Token 序列的 Request 载荷元组（即用即弃，函数局部
-        变量）。"""
-        from mini_infra.bench.synthetic import make_sequences
+    def to_payload(
+        self,
+        vocab_size: int,
+        *,
+        tokenizer: Qwen3Tokenizer | None = None,
+    ) -> tuple[Request, ...]:
+        """把工作负载画像按需装配为 Request 载荷元组（即用即弃，函数局部变量）。"""
+        match self.prompt_source:
+            case SyntheticPrompts(
+                prompt_lens=prompt_lens,
+                global_shared_prefix_len=global_shared_prefix_len,
+            ):
+                from mini_infra.bench.synthetic import make_sequences
 
-        return tuple(
-            make_requests(
-                make_sequences(self.prompt_lens, vocab_size, self.shared_prefix_len),
-                self.output_budgets,
-                self.arrival_ms,
-            )
-        )
+                sequences = make_sequences(
+                    prompt_lens, vocab_size, global_shared_prefix_len
+                )
+            case TextPrompts(prompts=prompts):
+                if tokenizer is None:
+                    raise ValueError("自然语言 prompts 工作负载材质化需要传入 tokenizer")
+                sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts]
+            case unreachable:
+                _assert_never(unreachable)
+        return tuple(make_requests(sequences, self.output_budgets, self.arrival_ms))
 
     @classmethod
     def from_requests(
         cls, workload_id: str, requests: Sequence[Request]
     ) -> WorkloadProfile:
-        """从已有的 Request 序列反向提取 WorkloadProfile 数值画像。专供测试使用
+        """从已有的 Request 序列反向提取合成长度画像 WorkloadProfile。专供测试使用
         （Test-only）。"""
         return cls(
             workload_id=workload_id,
-            num_total_requests=len(requests),
-            prompt_lens=tuple(r.prompt_len for r in requests),
+            prompt_source=SyntheticPrompts(
+                prompt_lens=tuple(r.prompt_len for r in requests)
+            ),
             output_budgets=tuple(r.max_new_tokens for r in requests),
             arrival_ms=tuple(r.arrival_ms for r in requests),
         )
@@ -482,7 +542,7 @@ class BenchmarkCase:
     """全仓统一的评测最小单用例执行实体：包含输入负载与系统执行维度（纯 CPU，解耦具体词表
     与 Tensor）。"""
 
-    profile: WorkloadProfile
+    workload_profile: WorkloadProfile
     batching_method: BatchingMethod = BatchingMethod.NONE
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     scheduler_config: SchedulerConfig = SchedulerConfig()
@@ -501,7 +561,7 @@ class BenchmarkCase:
                 self,
                 "scheduler_config",
                 self.scheduler_config.with_max_running_requests(
-                    self.profile.num_total_requests
+                    self.workload_profile.num_total_requests
                 ),
             )
 
@@ -518,7 +578,7 @@ class BenchmarkCase:
 
     @property
     def workload_id(self) -> str:
-        return self.profile.workload_id
+        return self.workload_profile.workload_id
 
     @property
     def key(self) -> CaseKey:
@@ -562,10 +622,17 @@ class BenchmarkCase:
         """格式化单用例配置摘要（供 `bench suites show` 预览）。"""
         if self.engine == "scheduler":
             return str(self.key)
+        match self.workload_profile.prompt_source:
+            case SyntheticPrompts(prompt_lens=prompt_lens):
+                prompt_desc = f"prompt={format_lengths(prompt_lens)}"
+            case TextPrompts(prompts=prompts):
+                prompt_desc = f"prompts={len(prompts)}"
+            case unreachable:
+                _assert_never(unreachable)
         return (
-            f"[{self.workload_id}] | {self.engine_config} | batch={self.profile.num_total_requests} "
-            f"prompt={format_lengths(self.profile.prompt_lens)} "
-            f"max_new_tokens={format_lengths(self.profile.output_budgets)}"
+            f"[{self.workload_id}] | {self.engine_config} | batch={self.workload_profile.num_total_requests} "
+            f"{prompt_desc} "
+            f"max_new_tokens={format_lengths(self.workload_profile.output_budgets)}"
         )
 
 
@@ -577,6 +644,9 @@ __all__ = [
     "DEFAULT_REPEATS",
     "DEFAULT_WARMUP",
     "ProfilingMode",
-    "WorkloadGroup",
+    "PromptSource",
+    "RequestGroup",
+    "SyntheticPrompts",
+    "TextPrompts",
     "WorkloadProfile",
 ]

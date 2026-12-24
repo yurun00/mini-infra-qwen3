@@ -7,6 +7,8 @@ from typing import Any
 from mini_infra.bench._metrics import build_execution_metrics
 from mini_infra.bench.cases import (
     CaseKey,
+    SyntheticPrompts,
+    TextPrompts,
     WorkloadProfile,
 )
 from mini_infra.bench.efficiency import EfficiencyMetrics
@@ -137,10 +139,11 @@ class SchedulerCaseResult:
     """
 
     key: CaseKey
-    workload: WorkloadProfile
+    workload_profile: WorkloadProfile
     metrics: ExecutionMetrics[DistributionStats]
     schedule_metrics: ScheduleMetrics[DistributionStats]
     memory: MemoryProfile
+    prompt_lens: tuple[int, ...] = ()
     repeats: int = 1
     warmup: int = 0
     packing: BatchScheduleInfo[DistributionStats] | None = None
@@ -154,6 +157,24 @@ class SchedulerCaseResult:
     speculative_metrics: SpeculativeMetrics[DistributionStats] | None = None
     scale: str | None = None
     seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.prompt_lens:
+            if isinstance(self.workload_profile.prompt_source, SyntheticPrompts):
+                object.__setattr__(
+                    self,
+                    "prompt_lens",
+                    self.workload_profile.prompt_source.prompt_lens,
+                )
+            else:
+                raise ValueError(
+                    "TextPrompts 用例构造 SchedulerCaseResult 必须提供实测 prompt_lens"
+                )
+        elif len(self.prompt_lens) != self.workload_profile.num_total_requests:
+            raise ValueError(
+                f"prompt_lens 长度 ({len(self.prompt_lens)}) 与 "
+                f"num_total_requests ({self.workload_profile.num_total_requests}) 不一致"
+            )
 
     def format_summary(self) -> str:
         """格式化单用例的延迟/吞吐/slot_utilization 摘要行（与 lockstep 对齐）。"""
@@ -232,18 +253,18 @@ class SchedulerCaseResult:
 
     def to_record_dict(self) -> dict[str, Any]:
         """导出为与 BaseCaseRecord / SchedulerCaseRecord 完全对齐的标准字典结构。"""
-        pl = collapse_uniform(self.workload.prompt_lens)
-        mn = collapse_uniform(self.workload.output_budgets)
+        pl = collapse_uniform(self.prompt_lens)
+        mn = collapse_uniform(self.workload_profile.output_budgets)
         rec: dict[str, Any] = {
             "workload_id": self.key.workload_id,
             "engine_config": str(self.key.engine_config),
-            "num_total_requests": self.workload.num_total_requests,
+            "num_total_requests": self.workload_profile.num_total_requests,
             "prompt_len": list(pl) if isinstance(pl, tuple) else pl,
             "max_new_tokens": list(mn) if isinstance(mn, tuple) else mn,
             "repeats": self.repeats,
             "warmup": self.warmup,
             "max_running_requests": self.key.max_running_requests,
-            "arrival_times_ms": list(self.workload.arrival_ms),
+            "arrival_times_ms": list(self.workload_profile.arrival_ms),
             "e2e_wall_ms": self.metrics.e2e_wall_ms.to_dict(),
             "e2e_model_ms": self.metrics.e2e_model_ms.to_dict(),
             "throughput_tok_s": self.metrics.throughput_tok_s.to_dict(),
@@ -262,6 +283,8 @@ class SchedulerCaseResult:
                 {**asdict(e), "phase": str(e.phase)} for e in self.sample_events
             ],
         }
+        if isinstance(self.workload_profile.prompt_source, TextPrompts):
+            rec["prompts"] = list(self.workload_profile.prompt_source.prompts)
         if self.key.block_size is not None:
             rec["paged_cache_config"] = {
                 "block_size": self.key.block_size,
@@ -291,9 +314,9 @@ class SchedulerCaseResult:
     def from_runs(
         cls,
         case_key: CaseKey,
+        workload_profile: WorkloadProfile,
         runs: Sequence[ScheduleResult],
         *,
-        workload: WorkloadProfile | None = None,
         warmup: int = 0,
         scale: str | None = None,
         seed: int | None = None,
@@ -303,36 +326,31 @@ class SchedulerCaseResult:
             raise ValueError("runs 不能为空")
 
         first_run = runs[0]
-        extracted_first = extract_workload_profile(
-            first_run, workload_id=case_key.workload_id
-        )
-        if any(
-            extract_workload_profile(r, workload_id=case_key.workload_id)
-            != extracted_first
-            for r in runs
-        ):
+        first_signature = _extract_measured_signature(first_run)
+        measured_prompt_lens, measured_output_budgets, measured_arrivals = first_signature
+        if any(_extract_measured_signature(r) != first_signature for r in runs[1:]):
             raise ValueError(
                 "SchedulerCaseResult.from_runs 中的所有 run 必须具有相同的负载规格"
             )
-        if workload is not None:
-            if (
-                workload.workload_id,
-                workload.num_total_requests,
-                workload.prompt_lens,
-                workload.output_budgets,
-                workload.arrival_ms,
-            ) != (
-                extracted_first.workload_id,
-                extracted_first.num_total_requests,
-                extracted_first.prompt_lens,
-                extracted_first.output_budgets,
-                extracted_first.arrival_ms,
-            ):
-                raise ValueError(
-                    "SchedulerCaseResult.from_runs 传入的 workload 与实测请求规格不一致"
-                )
-        else:
-            workload = extracted_first
+        is_common_matched = (
+            workload_profile.workload_id,
+            workload_profile.num_total_requests,
+            workload_profile.output_budgets,
+            workload_profile.arrival_ms,
+        ) == (
+            case_key.workload_id,
+            len(measured_prompt_lens),
+            measured_output_budgets,
+            measured_arrivals,
+        )
+        is_prompt_lens_matched = (
+            not isinstance(workload_profile.prompt_source, SyntheticPrompts)
+            or workload_profile.prompt_source.prompt_lens == measured_prompt_lens
+        )
+        if not (is_common_matched and is_prompt_lens_matched):
+            raise ValueError(
+                "SchedulerCaseResult.from_runs 传入的 workload_profile 与实测请求规格不一致"
+            )
 
         repeat_samples = [
             {
@@ -455,16 +473,16 @@ class SchedulerCaseResult:
             )
 
         group_metrics = {
-            g.name: _aggregate_request_metrics(
+            rg.name: _aggregate_request_metrics(
                 [
                     compute_request_aggregated_metrics(
-                        r.request_metrics[g.start : g.end],
-                        r.sequences[g.start : g.end],
+                        r.request_metrics[rg.start : rg.end],
+                        r.sequences[rg.start : rg.end],
                     )
                     for r in runs
                 ]
             )
-            for g in workload.groups
+            for rg in workload_profile.request_groups
         }
 
         cudagraph_capture_profile = summarize_repeated_cudagraph_capture_profiles(
@@ -488,10 +506,11 @@ class SchedulerCaseResult:
 
         return cls(
             key=case_key,
-            workload=workload,
+            workload_profile=workload_profile,
             metrics=exec_dist,
             schedule_metrics=sched_dist,
             memory=case_memory,
+            prompt_lens=measured_prompt_lens,
             repeats=len(runs),
             warmup=warmup,
             packing=packing,
@@ -505,23 +524,17 @@ class SchedulerCaseResult:
         )
 
 
-def extract_workload_profile(
-    res: ScheduleResult, workload_id: str | None = None
-) -> WorkloadProfile:
-    """从单次调度结果提取纯请求负载画像 WorkloadProfile（纯 CPU）。"""
-    prompt_lengths = tuple(s.prompt_len for s in res.sequences)
-    output_budgets = tuple(r.num_output_tokens for r in res.request_metrics)
-    arrivals = tuple(r.arrival_ms for r in res.request_metrics)
-    return WorkloadProfile(
-        workload_id=workload_id or "unknown",
-        num_total_requests=len(prompt_lengths),
-        prompt_lens=prompt_lengths,
-        output_budgets=output_budgets,
-        arrival_ms=arrivals,
+def _extract_measured_signature(
+    res: ScheduleResult,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[float, ...]]:
+    """从单次调度结果提取实测 (prompt_lens, output_budgets, arrival_ms) 签名。"""
+    return (
+        tuple(s.prompt_len for s in res.sequences),
+        tuple(r.num_output_tokens for r in res.request_metrics),
+        tuple(r.arrival_ms for r in res.request_metrics),
     )
 
 
 __all__ = [
     "SchedulerCaseResult",
-    "extract_workload_profile",
 ]

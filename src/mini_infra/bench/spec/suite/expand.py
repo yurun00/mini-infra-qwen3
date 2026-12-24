@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from mini_infra.bench.cases import TextPrompts
 from mini_infra.bench.spec.common.checks import run_check
 from mini_infra.bench.spec.common.schema import CachingSpec, SchedulerSpec
 from mini_infra.bench.spec.common.workload import (
@@ -100,8 +101,12 @@ def _validate_checks(
 def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
     """把 SuiteSpec 展开为有序的 CaseSpec 列表。"""
     workloads = expand_workload(spec)
-    if spec.engine == "lockstep" and any(w.groups for w in workloads):
+    if spec.engine == "lockstep" and any(w.request_groups for w in workloads):
         raise ValueError("lockstep suite 不支持具名请求组（workload.groups[].name）")
+    if spec.engine == "lockstep" and any(
+        isinstance(w.prompt_source, TextPrompts) for w in workloads
+    ):
+        raise ValueError("lockstep suite 不支持自然语言 prompts 工作负载")
     sys_cases = list(_generate_system_cases(spec))
     _validate_checks(spec, workloads, sys_cases)
 
