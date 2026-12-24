@@ -694,7 +694,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     assert engine.cudagraph_capture_profile.capture_reserved_bytes == 24 * 1024**2
     assert (
         engine.cudagraph_capture_profile.static_buffer_bytes
-        == engine.worker.input_batch.static_buffer_bytes
+        == engine.worker.model_runner.input_batch.static_buffer_bytes
     )
 
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [3, 2])
@@ -734,7 +734,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     assert record.cudagraph_capture_profile.capture_reserved_bytes == 24 * 1024**2
     assert (
         record.cudagraph_capture_profile.static_buffer_bytes
-        == engine.worker.input_batch.static_buffer_bytes
+        == engine.worker.model_runner.input_batch.static_buffer_bytes
     )
 
     # CLI print_result 输出录制摘要

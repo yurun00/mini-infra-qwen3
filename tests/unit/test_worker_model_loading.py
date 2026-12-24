@@ -164,18 +164,18 @@ def test_worker_config_driven_loading_and_guards(tmp_path: Path):
         draft_model_config=draft_cfg,
     )
     assert worker.has_drafter and worker.drafter is not None
-    assert worker.dtype is torch.float32
-    assert worker.drafter.runner.model is not worker.model
+    assert worker.model_runner.dtype is torch.float32
+    assert worker.drafter.runner.model is not worker.model_runner.model
     assert worker.drafter.runner.model.config.num_hidden_layers == 1
-    assert worker.model.config.num_hidden_layers == 2
+    assert worker.model_runner.model.config.num_hidden_layers == 2
     assert worker.model_runner._resource_pool is worker._resource_pool
     assert worker.drafter.runner._resource_pool is worker._resource_pool
     worker.close()
     assert not worker._resource_pool._models
     with pytest.raises(RuntimeError, match="已关闭"):
-        _ = worker.model
+        _ = worker.model_runner.model
     with pytest.raises(RuntimeError, match="已关闭"):
-        _ = worker.dtype
+        _ = worker.model_runner.dtype
     with pytest.raises(RuntimeError, match="已关闭"):
         _ = worker.model_runner.attn_metadata_builder
     with pytest.raises(RuntimeError, match="已关闭"):
@@ -191,7 +191,7 @@ def test_worker_config_driven_loading_and_guards(tmp_path: Path):
         draft_model_config=target_cfg,
     )
     assert self_draft_worker.drafter is not None
-    assert self_draft_worker.drafter.runner.model is self_draft_worker.model
+    assert self_draft_worker.drafter.runner.model is self_draft_worker.model_runner.model
     self_draft_worker.close()
 
     # 3b. 同目录但目标覆盖了 dtype、草稿沿用 config.json 默认精度不同步时不得误复用
@@ -207,9 +207,12 @@ def test_worker_config_driven_loading_and_guards(tmp_path: Path):
         draft_model_config=ModelConfig.from_pretrained(bf16_dir, dtype=None),
     )
     assert mixed_dtype_worker.drafter is not None
-    assert mixed_dtype_worker.dtype is torch.float32
+    assert mixed_dtype_worker.model_runner.dtype is torch.float32
     assert mixed_dtype_worker.drafter.runner.dtype is torch.bfloat16
-    assert mixed_dtype_worker.drafter.runner.model is not mixed_dtype_worker.model
+    assert (
+        mixed_dtype_worker.drafter.runner.model
+        is not mixed_dtype_worker.model_runner.model
+    )
     mixed_dtype_worker.close()
 
     # 4. Draft 与 Target vocab_size 不一致在构造期即报错

@@ -35,7 +35,7 @@ from mini_infra.worker.draft_proposer import (
     DraftModelProposer,
     DraftProposalOutput,
 )
-from mini_infra.worker.input_batch import BlockTableUpdate, InputBatch, SeqInput
+from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
 from mini_infra.worker.model_runner import ModelRunner, ModelRunnerOutput
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
 from mini_infra.worker.resource_pool import (
@@ -92,19 +92,18 @@ class Worker:
             draft_model_config=draft_model_config,
         )
         self.device = resolve_device(device)
-        self.block_size = block_size
         active_pool = get_active_resource_pool()
         self._is_resource_pool_owned = active_pool is None
         self._resource_pool: WorkerResourcePool = (
             active_pool if active_pool is not None else WorkerResourcePool()
         )
-        self._model_runner: ModelRunner | None = None
-        self.drafter: DraftModelProposer | None = None
-        self.profiler: BaseProfiler = NULL_PROFILER
+        model_runner: ModelRunner | None = None
+        drafter: DraftModelProposer | None = None
+        profiler: BaseProfiler = NULL_PROFILER
 
         try:
             with bind_resource_pool(self._resource_pool):
-                self._model_runner = ModelRunner(
+                model_runner = ModelRunner(
                     model_config,
                     self.device,
                     block_size,
@@ -112,15 +111,15 @@ class Worker:
                     attention_backend,
                     cudagraph_mode=cudagraph_mode,
                 )
-                self.profiler = create_profiler(
+                profiler = create_profiler(
                     profiler_config,
                     device=self.device,
-                    model=self._model_runner.model,
+                    model=model_runner.model,
                 )
                 if is_speculative:
                     assert num_speculative_tokens is not None
                     assert draft_model_config is not None
-                    self.drafter = DraftModelProposer(
+                    drafter = DraftModelProposer(
                         draft_model_config,
                         self.device,
                         block_size,
@@ -128,11 +127,22 @@ class Worker:
                         pad_token_id,
                         attention_backend,
                         cudagraph_mode=cudagraph_mode,
-                        target_model=self._model_runner.model,
+                        target_model=model_runner.model,
                     )
         except Exception:
-            self.close()
+            profiler.stop()
+            if drafter is not None:
+                drafter.close()
+            if model_runner is not None:
+                model_runner.close()
+            if self._is_resource_pool_owned:
+                self._resource_pool.close()
             raise
+
+        # 内部协同组件（外部直接访问仅限 Test-only 状态检查，生产业务经 Worker 方法调用）
+        self.model_runner: ModelRunner = model_runner
+        self.drafter: DraftModelProposer | None = drafter
+        self.profiler: BaseProfiler = profiler
 
     @staticmethod
     def _validate_speculative_args(
@@ -158,31 +168,9 @@ class Worker:
         return True
 
     @property
-    def model_runner(self) -> ModelRunner:
-        """返回 Target 单模型 Runner。"""
-        if self._model_runner is None:
-            raise RuntimeError("Worker 尚未完成初始化，无法访问 model_runner")
-        return self._model_runner
-
-    @property
-    def model(self) -> torch.nn.Module:
-        """返回已加载的 Target 模型（close() 后访问报错）。"""
-        return self.model_runner.model
-
-    @property
-    def dtype(self) -> torch.dtype:
-        """返回已加载 Target 模型的权重精度（close() 后访问报错）。"""
-        return self.model_runner.dtype
-
-    @property
     def cudagraph_mode(self) -> CudaGraphMode:
         """返回当前 Worker 生效的 CUDA Graph 模式。"""
         return self.model_runner.cudagraph_mode
-
-    @property
-    def input_batch(self) -> InputBatch:
-        """返回 Target Runner 持有的持久化 InputBatch。"""
-        return self.model_runner.input_batch
 
     @property
     def has_drafter(self) -> bool:
@@ -306,8 +294,7 @@ class Worker:
         self.profiler = NULL_PROFILER
         if self.drafter is not None:
             self.drafter.close()
-        if self._model_runner is not None:
-            self._model_runner.close()
+        self.model_runner.close()
         if self._is_resource_pool_owned:
             self._resource_pool.close()
 

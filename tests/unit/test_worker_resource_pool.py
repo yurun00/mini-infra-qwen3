@@ -195,7 +195,7 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
         create_engine_core(spec_cfg, model_cfg, "cpu", reqs_b) as engine_b,
     ):
         # Target 权重零拷贝共享；各自独占 physical block pool（天然隔离）
-        assert engine_a.worker.model is engine_b.worker.model
+        assert engine_a.worker.model_runner.model is engine_b.worker.model_runner.model
         assert (
             engine_a.worker.model_runner._require_block_cache()
             is not engine_b.worker.model_runner._require_block_cache()
@@ -343,7 +343,7 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
         create_engine_core(cfg_1, model_cfg, "cpu", reqs) as e1,
         create_engine_core(cfg_2, model_cfg, "cpu", reqs) as e2,
     ):
-        assert e1.worker.model is e2.worker.model
+        assert e1.worker.model_runner.model is e2.worker.model_runner.model
         assert e1.worker.drafter is not None and e2.worker.drafter is not None
         assert e1.worker.drafter.runner.model is e2.worker.drafter.runner.model
         assert (
