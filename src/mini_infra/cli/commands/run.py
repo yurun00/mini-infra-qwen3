@@ -32,7 +32,7 @@ from mini_infra.engine import (
     Qwen3Tokenizer,
     ScheduleResult,
     compute_host_submit_reduction,
-    create_paged_engine_core,
+    create_engine_core,
     estimate_capture_break_even_decode_steps,
     run_scheduler,
     validate_engine_config,
@@ -639,7 +639,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             if isinstance(cfg.kv_cache_config, PagedCacheConfig):
                 profiler_config, _ = profiler_info_by_cfg[cfg]
                 paged_engines[cfg] = stack.enter_context(
-                    create_paged_engine_core(
+                    create_engine_core(
                         cfg,
                         model_config,
                         device,

@@ -15,10 +15,39 @@ from mini_infra.bench.scheduler.results import (
 from mini_infra.core import PagedCacheConfig
 from mini_infra.core.request import Request
 from mini_infra.engine import (
+    EngineCore,
     ScheduleResult,
-    create_paged_engine_core_from_models,
+    create_engine_core,
+    create_engine_core_from_models,
     run_scheduler,
 )
+from mini_infra.model import ModelConfig
+from mini_infra.worker import WorkerResourcePool
+
+
+def create_resident_engine(
+    case: BenchmarkCase,
+    model: torch.nn.Module,
+    device: torch.device,
+    requests: Sequence[Request],
+    *,
+    model_config: ModelConfig | None = None,
+    resource_pool: WorkerResourcePool | None = None,
+) -> EngineCore:
+    """按 BenchmarkCase 构造可常驻复用的 EngineCore。
+
+    传入 model_config 时走纯配置路径并经可选 WorkerResourcePool 复用只读权重与 CUDA
+    graph pool；未传 model_config 时退回内存模型桥接（供 CPU tiny_model 单元测试）。
+    """
+    if model_config is not None:
+        return create_engine_core(
+            case.engine_config,
+            model_config,
+            device,
+            requests,
+            resource_pool=resource_pool,
+        )
+    return create_engine_core_from_models(case.engine_config, model, requests)
 
 
 def run_case_once(
@@ -50,6 +79,9 @@ def run_case(
     repeats: int = 3,
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
+    *,
+    model_config: ModelConfig | None = None,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
 
@@ -59,8 +91,13 @@ def run_case(
     reqs = requests or case.profile.to_payload(model.config.vocab_size)
     runs: list[ScheduleResult] = []
     if isinstance(case.kv_cache_config, PagedCacheConfig):
-        with create_paged_engine_core_from_models(
-            case.engine_config, model, reqs
+        with create_resident_engine(
+            case,
+            model,
+            device,
+            reqs,
+            model_config=model_config,
+            resource_pool=resource_pool,
         ) as engine:
             for i in range(1, warmup + 1):
                 if on_step_progress is not None:
@@ -100,6 +137,7 @@ def run_case(
 
 
 __all__ = [
+    "create_resident_engine",
     "run_case",
     "run_case_once",
 ]

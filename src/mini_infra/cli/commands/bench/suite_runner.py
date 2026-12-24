@@ -190,6 +190,8 @@ def execute_scheduler_suite(
         repeats=repeats,
         interleave=interleave_dims,
         on_step_progress=on_suite_step,
+        model_config=ctx.model_config,
+        resource_pool=ctx.resource_pool,
     )
 
     for res in results:

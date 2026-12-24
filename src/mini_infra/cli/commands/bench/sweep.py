@@ -195,37 +195,40 @@ def _handle_sweep(args: argparse.Namespace) -> int:
         id(s): (not t.builtin or bool(overrides)) for s, t in zip(suites, targets)
     }
 
-    ctx = BenchmarkExecutionContext.from_args(args)
-    commit = ctx.commit
+    with BenchmarkExecutionContext.from_args(args) as ctx:
+        commit = ctx.commit
 
-    def run_one(suite: BenchmarkSuite, output: Path) -> SuiteRunSummary:
-        if args.engine == "scheduler":
-            assert suite.engine == "scheduler"
-            return execute_scheduler_suite(ctx, args, suite, output)
-        assert suite.engine == "lockstep"
-        return execute_lockstep_suite(ctx, args, suite, output)
+        def run_one(suite: BenchmarkSuite, output: Path) -> SuiteRunSummary:
+            if args.engine == "scheduler":
+                assert suite.engine == "scheduler"
+                return execute_scheduler_suite(ctx, args, suite, output)
+            assert suite.engine == "lockstep"
+            return execute_lockstep_suite(ctx, args, suite, output)
 
-    def execute(suite: BenchmarkSuite) -> SuiteRunSummary:
-        if args.output is not None:
-            output = args.output
-        elif args.output_dir is not None:
-            output = (
-                args.output_dir / args.engine / suite.name / f"{commit}_{args.tag}.json"
-            )
-        else:
-            output = suite_output_path(
-                args,
-                args.engine,
-                suite.name,
-                commit,
-                experimental=experimental_by_suite[id(suite)],
-            )
-        return run_one(suite, output)
+        def execute(suite: BenchmarkSuite) -> SuiteRunSummary:
+            if args.output is not None:
+                output = args.output
+            elif args.output_dir is not None:
+                output = (
+                    args.output_dir
+                    / args.engine
+                    / suite.name
+                    / f"{commit}_{args.tag}.json"
+                )
+            else:
+                output = suite_output_path(
+                    args,
+                    args.engine,
+                    suite.name,
+                    commit,
+                    experimental=experimental_by_suite[id(suite)],
+                )
+            return run_one(suite, output)
 
-    def on_start(index: int, total: int, suite: BenchmarkSuite) -> None:
-        print(f"\n===== [sweep {index}/{total}] {suite.name} =====", flush=True)
+        def on_start(index: int, total: int, suite: BenchmarkSuite) -> None:
+            print(f"\n===== [sweep {index}/{total}] {suite.name} =====", flush=True)
 
-    summaries = run_sweep(suites, execute, on_start=on_start)
+        summaries = run_sweep(suites, execute, on_start=on_start)
     print()
     print(format_sweep_summary(summaries))
     return 0

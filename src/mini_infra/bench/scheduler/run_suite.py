@@ -1,9 +1,14 @@
 """套件基准测试（run_suite）：执行整套 Scheduler 评测套件的纯执行调度内核。
 
-根据 BenchmarkSuite 与配置生成执行计划（支持按特征 interleave），
-逐项调用 run_case 模块的原子 step 执行，返回用例结果列表 list[SchedulerCaseResult]。
+根据 BenchmarkSuite 与配置生成执行计划（支持按特征 interleave）：
+- 同 interleave_group_idx 内的 Paged 用例各自维持常驻 EngineCore（经可选
+  WorkerResourcePool 复用只读权重与 CUDA graph pool），交错 warmup / repeats 零 KV 池
+  重建、零 CUDA Graph 重录；
+- 跨 interleave_group_idx 切换及退出时确定性关闭上一组全部常驻 EngineCore 并回收私有
+  KV 池与 CUDA Graph 显存；legacy Dense 用例复用同一只读模型权重经 run_case_once 执行。
 """
 
+import gc
 from collections.abc import Callable, Sequence
 
 import torch
@@ -17,9 +22,31 @@ from mini_infra.bench.scheduler.plan import (
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
-from mini_infra.bench.scheduler.run_case import run_case_once
+from mini_infra.bench.scheduler.run_case import (
+    create_resident_engine,
+    run_case_once,
+)
 from mini_infra.bench.suite import BenchmarkSuite
-from mini_infra.engine import ScheduleResult
+from mini_infra.core import PagedCacheConfig
+from mini_infra.engine import EngineCore, ScheduleResult
+from mini_infra.model import ModelConfig
+from mini_infra.worker import WorkerResourcePool
+
+
+def _close_resident_engines(
+    resident_engines: dict[CaseKey, EngineCore],
+    device: torch.device,
+) -> None:
+    """确定性关闭当前交替分组的全部常驻 EngineCore 并释放其私有 KV 池与 CUDA Graph
+    显存。"""
+    if not resident_engines:
+        return
+    for engine in resident_engines.values():
+        engine.close()
+    resident_engines.clear()
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def run_suite(
@@ -31,6 +58,9 @@ def run_suite(
     repeats: int | None = None,
     interleave: Sequence[CaseDimension] | None = None,
     on_step_progress: Callable[[int, int, PlannedRun], None] | None = None,
+    *,
+    model_config: ModelConfig | None = None,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> list[SchedulerCaseResult]:
     """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的
     list[SchedulerCaseResult]。"""
@@ -53,22 +83,53 @@ def run_suite(
         interleave=interleave_dims,
     )
 
-    # 驱动执行计划，按用例身份键（CaseKey）归集测量结果
+    # 驱动执行计划：同 interleave_group_idx 内复用各 Paged 用例的常驻 EngineCore，跨组
+    # 及时释放显存
     runs_by_case_key: dict[CaseKey, list[ScheduleResult]] = {
         case.key: [] for case in cases
     }
+    resident_engines: dict[CaseKey, EngineCore] = {}
+    active_interleave_group_idx: int | None = None
     total_steps = len(plan)
-    for step_number, planned_run in enumerate(plan, 1):
-        if on_step_progress is not None:
-            on_step_progress(step_number, total_steps, planned_run)
-        res = run_case_once(
-            model,
-            device,
-            planned_run.case,
-            requests=requests_by_workload[planned_run.case.workload_id],
-        )
-        if planned_run.phase == RunPhase.MEASURE:
-            runs_by_case_key[planned_run.case.key].append(res)
+    try:
+        for step_number, planned_run in enumerate(plan, 1):
+            # build_scheduler_run_plan 保证 interleave_group_idx 严格连续分段
+            # （切组后不会回到上一组），因此组号变化时可安全关闭并回收上一组常驻引擎。
+            if (
+                active_interleave_group_idx is not None
+                and planned_run.interleave_group_idx != active_interleave_group_idx
+            ):
+                _close_resident_engines(resident_engines, device)
+            active_interleave_group_idx = planned_run.interleave_group_idx
+
+            if on_step_progress is not None:
+                on_step_progress(step_number, total_steps, planned_run)
+
+            case = planned_run.case
+            reqs = requests_by_workload[case.workload_id]
+            if isinstance(case.kv_cache_config, PagedCacheConfig):
+                if case.key not in resident_engines:
+                    resident_engines[case.key] = create_resident_engine(
+                        case,
+                        model,
+                        device,
+                        reqs,
+                        model_config=model_config,
+                        resource_pool=resource_pool,
+                    )
+                res = resident_engines[case.key].run(
+                    reqs,
+                    eos_token_id=-1,
+                    stop_on_eos=False,
+                    should_reset_prefix_cache=True,
+                )
+            else:
+                res = run_case_once(model, device, case, requests=reqs)
+
+            if planned_run.phase == RunPhase.MEASURE:
+                runs_by_case_key[case.key].append(res)
+    finally:
+        _close_resident_engines(resident_engines, device)
 
     results: list[SchedulerCaseResult] = []
     for case in cases:

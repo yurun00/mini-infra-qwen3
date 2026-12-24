@@ -37,11 +37,11 @@ from mini_infra.engine import (
 )
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
-    load_model,
+    ModelConfig,
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.worker import CudaGraphMode
+from mini_infra.worker import CudaGraphMode, WorkerResourcePool
 
 
 def _add_scheduler_case_args(
@@ -173,12 +173,6 @@ def register_parser(
 
 
 def handle_case(args: argparse.Namespace) -> int:
-    device = require_cuda()
-
-    model_dir = resolve_model_directory(args.model, args.revision)
-    tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device)
-
     method = BatchingMethod(args.batching_method)
     max_running = args.max_running_requests or 4
     kv_cache_config = kv_cache_config_from_str(
@@ -205,17 +199,10 @@ def handle_case(args: argparse.Namespace) -> int:
     )
     validate_engine_config(target_config)
 
-    correctness = check_correctness(
-        model,
-        tokenizer,
-        target_config,
-        device,
-        update_golden=False,
-    )
-    if correctness.passed is False and not args.allow_mismatch:
-        sys.exit(
-            "正确性检查失败：输出与 golden 不一致，拒绝记录性能结果（--allow-mismatch 可忽略）"
-        )
+    device = require_cuda()
+    model_config = ModelConfig(args.model, revision=args.revision)
+    model_dir = resolve_model_directory(args.model, args.revision)
+    tokenizer = Qwen3Tokenizer(model_dir)
 
     req_count = (
         len(args.prompt_lens) if args.prompt_lens is not None else args.request_count
@@ -269,12 +256,6 @@ def handle_case(args: argparse.Namespace) -> int:
         if isinstance(kv_cache_config, PagedCacheConfig)
         else ""
     )
-    print(
-        f"[bench-scheduler-case] case={case_name} mode={target_config}{block_info} "
-        f"requests={workload_profile.num_total_requests} "
-        f"max_running={max_running} warmup={warmup} repeats={repeats} ...",
-        flush=True,
-    )
 
     def on_case_step(phase: str, step_number: int, total_steps: int) -> None:
         count = workload_profile.num_total_requests
@@ -283,45 +264,67 @@ def handle_case(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    result = run_case(
-        model=model,
-        device=device,
-        case=case,
-        warmup=warmup,
-        repeats=repeats,
-        on_step_progress=on_case_step,
-    )
-    if (
-        getattr(args, "scale", None) is not None
-        or getattr(args, "seed", None) is not None
-    ):
-        result = replace(
-            result,
-            scale=getattr(args, "scale", None),
-            seed=getattr(args, "seed", None),
+    with WorkerResourcePool() as resource_pool:
+        model = resource_pool.acquire_model(model_config, device)
+        correctness = check_correctness(
+            model,
+            tokenizer,
+            target_config,
+            device,
+            update_golden=False,
         )
-    print(result.format_summary())
+        if correctness.passed is False and not args.allow_mismatch:
+            sys.exit(
+                "正确性检查失败：输出与 golden 不一致，拒绝记录性能结果（--allow-mismatch 可忽略）"
+            )
 
-    env = gpu_info(device)
-    peaks = HardwarePeakSpecs.lookup(
-        env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
-    )
-    cost = ModelCostProfile.from_model(model)
-    git = git_info()
-    record = build_benchmark_record(
-        args=args,
-        model=model,
-        engine_config_label=str(target_config),
-        cases=[result],
-        correctness=correctness,
-        env=env,
-        peaks=peaks,
-        cost=cost,
-        git=git,
-        warmup=warmup,
-        repeats=repeats,
-        engine="scheduler",
-    )
+        print(
+            f"[bench-scheduler-case] case={case_name} mode={target_config}{block_info} "
+            f"requests={workload_profile.num_total_requests} "
+            f"max_running={max_running} warmup={warmup} repeats={repeats} ...",
+            flush=True,
+        )
+        result = run_case(
+            model=model,
+            device=device,
+            case=case,
+            warmup=warmup,
+            repeats=repeats,
+            on_step_progress=on_case_step,
+            model_config=model_config,
+            resource_pool=resource_pool,
+        )
+        if (
+            getattr(args, "scale", None) is not None
+            or getattr(args, "seed", None) is not None
+        ):
+            result = replace(
+                result,
+                scale=getattr(args, "scale", None),
+                seed=getattr(args, "seed", None),
+            )
+        print(result.format_summary())
+
+        env = gpu_info(device)
+        peaks = HardwarePeakSpecs.lookup(
+            env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
+        )
+        cost = ModelCostProfile.from_model(model)
+        git = git_info()
+        record = build_benchmark_record(
+            args=args,
+            model=model,
+            engine_config_label=str(target_config),
+            cases=[result],
+            correctness=correctness,
+            env=env,
+            peaks=peaks,
+            cost=cost,
+            git=git,
+            warmup=warmup,
+            repeats=repeats,
+            engine="scheduler",
+        )
     output = args.output or CASE_DIR / f"{git['commit']}_{args.tag}.json"
     save_benchmark_record(output, record, is_dirty=bool(git["dirty"]))
 

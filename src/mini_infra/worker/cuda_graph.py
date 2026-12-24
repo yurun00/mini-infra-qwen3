@@ -63,10 +63,9 @@ def cudagraph_capture_stream(
         return
     prev_stream = torch.cuda.current_stream(device)
     device_index = prev_stream.device_index
-    stream = _CAPTURE_STREAMS_BY_DEVICE.get(device_index)
-    if stream is None:
-        stream = torch.cuda.Stream(device=device)
-        _CAPTURE_STREAMS_BY_DEVICE[device_index] = stream
+    if device_index not in _CAPTURE_STREAMS_BY_DEVICE:
+        _CAPTURE_STREAMS_BY_DEVICE[device_index] = torch.cuda.Stream(device=device)
+    stream = _CAPTURE_STREAMS_BY_DEVICE[device_index]
     if prev_stream != stream:
         stream.wait_stream(prev_stream)
     with torch.cuda.stream(stream):

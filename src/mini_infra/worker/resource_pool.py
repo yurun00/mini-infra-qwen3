@@ -22,6 +22,7 @@ class WorkerResourcePool:
     """Worker 侧只读权重与 CUDA graph pool 共享池。"""
 
     def __init__(self) -> None:
+        self._resolved_dirs: dict[tuple[str, str | None], str] = {}
         self._models: dict[tuple[str, torch.device, torch.dtype], torch.nn.Module] = {}
         self._graph_pools: dict[torch.device, tuple[int, int]] = {}
 
@@ -31,7 +32,12 @@ class WorkerResourcePool:
         device: torch.device | str,
     ) -> torch.nn.Module:
         """按 (resolved_dir, device, effective_dtype) 加载或零拷贝复用只读模型权重。"""
-        resolved_dir = resolve_model_directory(model_config.model, model_config.revision)
+        dir_key = (model_config.model, model_config.revision)
+        if dir_key not in self._resolved_dirs:
+            self._resolved_dirs[dir_key] = resolve_model_directory(
+                model_config.model, model_config.revision
+            )
+        resolved_dir = self._resolved_dirs[dir_key]
         resolved_device = resolve_device(device)
         resolved_dtype = (
             model_config.torch_dtype
@@ -39,24 +45,22 @@ class WorkerResourcePool:
             else model_dtype_from_config(Qwen3Config.from_model_directory(resolved_dir))
         )
         key = (resolved_dir, resolved_device, resolved_dtype)
-        cached = self._models.get(key)
-        if cached is not None:
-            return cached
-        loaded = load_model(resolved_dir, resolved_device, dtype=resolved_dtype)
-        self._models[key] = loaded
-        return loaded
+        if key not in self._models:
+            self._models[key] = load_model(
+                resolved_dir, resolved_device, dtype=resolved_dtype
+            )
+        return self._models[key]
 
     def get_graph_pool(self, device: torch.device | str) -> tuple[int, int]:
         """返回指定设备共享的 CUDA graph pool 句柄（每设备创建一次）。"""
         resolved_device = resolve_device(device)
-        pool = self._graph_pools.get(resolved_device)
-        if pool is None:
-            pool = torch.cuda.graph_pool_handle()
-            self._graph_pools[resolved_device] = pool
-        return pool
+        if resolved_device not in self._graph_pools:
+            self._graph_pools[resolved_device] = torch.cuda.graph_pool_handle()
+        return self._graph_pools[resolved_device]
 
     def close(self) -> None:
         """清空池内持有的全部模型与 graph pool 句柄引用（幂等）。"""
+        self._resolved_dirs.clear()
         self._models.clear()
         self._graph_pools.clear()
 

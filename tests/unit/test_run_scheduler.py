@@ -124,7 +124,9 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
     from mini_infra.core.block_manager import PagedCacheConfig
+    from mini_infra.worker import WorkerResourcePool
 
+    assert not hasattr(sched_cmd, "load_model")
     tiny_model = build_tiny_model()
     captured_correctness_kwargs = {}
 
@@ -137,7 +139,11 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
     monkeypatch.setattr(sched_cmd, "require_cuda", lambda: torch.device("cpu"))
     monkeypatch.setattr(sched_cmd, "resolve_model_directory", lambda model, rev: tmp_path)
     monkeypatch.setattr(sched_cmd, "Qwen3Tokenizer", lambda model_dir: object())
-    monkeypatch.setattr(sched_cmd, "load_model", lambda model_dir, device: tiny_model)
+    monkeypatch.setattr(
+        WorkerResourcePool,
+        "acquire_model",
+        lambda self, model_config, device: tiny_model,
+    )
     monkeypatch.setattr(sched_cmd, "check_correctness", fake_check_correctness)
     monkeypatch.setattr(
         sched_cmd,
@@ -200,12 +206,17 @@ def test_handle_scheduler_case_default_output_to_case_dir(tmp_path, monkeypatch)
     from mini_infra.bench.correctness import CorrectnessReport
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
+    from mini_infra.worker import WorkerResourcePool
 
     tiny_model = build_tiny_model()
     monkeypatch.setattr(sched_cmd, "require_cuda", lambda: torch.device("cpu"))
     monkeypatch.setattr(sched_cmd, "resolve_model_directory", lambda model, rev: tmp_path)
     monkeypatch.setattr(sched_cmd, "Qwen3Tokenizer", lambda model_dir: object())
-    monkeypatch.setattr(sched_cmd, "load_model", lambda model_dir, device: tiny_model)
+    monkeypatch.setattr(
+        WorkerResourcePool,
+        "acquire_model",
+        lambda self, model_config, device: tiny_model,
+    )
     monkeypatch.setattr(
         sched_cmd,
         "check_correctness",
@@ -588,6 +599,7 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
     from mini_infra.core import SchedulerConfig, TokenBudgetConfig
+    from mini_infra.worker import WorkerResourcePool
 
     tiny_model = build_tiny_model()
     captured: dict[str, EngineConfig] = {}
@@ -601,7 +613,11 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
     monkeypatch.setattr(sched_cmd, "require_cuda", lambda: torch.device("cpu"))
     monkeypatch.setattr(sched_cmd, "resolve_model_directory", lambda model, rev: tmp_path)
     monkeypatch.setattr(sched_cmd, "Qwen3Tokenizer", lambda model_dir: object())
-    monkeypatch.setattr(sched_cmd, "load_model", lambda model_dir, device: tiny_model)
+    monkeypatch.setattr(
+        WorkerResourcePool,
+        "acquire_model",
+        lambda self, model_config, device: tiny_model,
+    )
     monkeypatch.setattr(sched_cmd, "check_correctness", fake_check_correctness)
     monkeypatch.setattr(
         sched_cmd,
@@ -768,3 +784,208 @@ comparison:
     assert candidate_key.token_budget == 4
     assert validated.comparisons[0].baseline_key.batching_policy is None
     assert validated.cases[1].schedule.max_consecutive_prefill_steps is not None
+
+
+def _save_tiny_bench_model_dir(directory, *, seed: int = 17):
+    import dataclasses
+    import json
+
+    from safetensors.torch import save_file
+
+    from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+
+    directory.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(seed)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=True,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    (directory / "config.json").write_text(
+        json.dumps(dataclasses.asdict(cfg)), encoding="utf-8"
+    )
+    save_file(
+        {
+            k: v.detach().cpu().contiguous()
+            for k, v in model.state_dict().items()
+            if k != "lm_head.weight"
+        },
+        str(directory / "model.safetensors"),
+    )
+    return directory
+
+
+def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_groups(
+    tmp_path, monkeypatch
+):
+    """交错多组 Paged run_suite：跨组权重加载仅 1 次、同组每用例仅构引擎/分 KV 池/录图
+    1 次，跨组切换前先 close() 上一组实例并共享同一 CUDA graph pool。"""
+    import mini_infra.worker.paged_runner as paged_runner_mod
+    import mini_infra.worker.resource_pool as resource_pool_mod
+    from mini_infra.engine import EngineCore
+    from mini_infra.model import ModelConfig
+    from mini_infra.worker import (
+        CudaGraphMode,
+        PagedBlockCache,
+        PagedRunner,
+        WorkerResourcePool,
+    )
+
+    model_dir = _save_tiny_bench_model_dir(tmp_path / "model")
+    model_config = ModelConfig(str(model_dir), dtype="float32")
+    device = torch.device("cpu")
+
+    # CPU 假 CUDA Graph 替身：记录 graph pool 与 capture 次数
+    pool_counter = [0]
+    pools_seen: list[tuple[int, int] | None] = []
+    capture_calls = 0
+
+    def _fake_pool_handle() -> tuple[int, int]:
+        pool_counter[0] += 1
+        return (0, pool_counter[0])
+
+    class _FakeFullWrapper:
+        def __init__(self, pool=None) -> None:
+            pools_seen.append(pool)
+            self._captured: dict[int, tuple[object, object]] = {}
+
+        def warmup(self, runnable, inputs) -> None:
+            runnable(inputs)
+
+        def capture(self, runnable, inputs) -> None:
+            nonlocal capture_calls
+            capture_calls += 1
+            self._captured[inputs.input_ids.shape[0]] = (runnable, inputs)
+
+        def replay(self, batch_size: int):
+            runnable, inputs = self._captured[batch_size]
+            return runnable(inputs)  # type: ignore[operator]
+
+    orig_init_common = PagedRunner._init_common
+
+    def _allow_cpu_cudagraph_init(self, *, cudagraph_mode="none", **kwargs):
+        orig_init_common(self, cudagraph_mode="none", **kwargs)
+        self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
+
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
+    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
+    monkeypatch.setattr(PagedRunner, "_init_common", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
+
+    load_calls = 0
+    orig_load = resource_pool_mod.load_model
+
+    def _counted_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)
+
+    kv_cache_calls = 0
+    orig_kv_init = PagedBlockCache.__init__
+
+    def _counted_kv_init(self, *args, **kwargs):
+        nonlocal kv_cache_calls
+        kv_cache_calls += 1
+        return orig_kv_init(self, *args, **kwargs)
+
+    lifecycle: list[str] = []
+    live_engines: set[int] = set()
+    max_live_engines = 0
+    orig_init_runtime = EngineCore._init_runtime
+    orig_close = EngineCore.close
+
+    def _tracked_init_runtime(self, *args, **kwargs):
+        nonlocal max_live_engines
+        orig_init_runtime(self, *args, **kwargs)
+        live_engines.add(id(self))
+        max_live_engines = max(max_live_engines, len(live_engines))
+        lifecycle.append("init")
+
+    def _tracked_close(self):
+        was_live = id(self) in live_engines
+        orig_close(self)
+        if was_live:
+            live_engines.remove(id(self))
+            lifecycle.append("close")
+
+    monkeypatch.setattr(resource_pool_mod, "load_model", _counted_load)
+    monkeypatch.setattr(PagedBlockCache, "__init__", _counted_kv_init)
+    monkeypatch.setattr(EngineCore, "_init_runtime", _tracked_init_runtime)
+    monkeypatch.setattr(EngineCore, "close", _tracked_close)
+
+    # 2 组 workload × 2 个 Paged 配置（none vs full-decode，按 cudagraph_mode 交替），
+    # 每用例 warmup=1, repeats=2（共 12 步，每组 6 步）
+    spec_path = tmp_path / "tiny-interleaved-cg.yaml"
+    spec_path.write_text(
+        """name: tiny-interleaved-cg
+execution: {warmup: 1, repeats: 2, interleave: [cudagraph_mode]}
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 4, prefix_caching: true}
+  scheduler_spec:
+    max_running_requests: 1
+    batching_policy: {kind: ragged-batch, token_budget: 16}
+sweep:
+  system:
+    cudagraph_mode: [none, full-decode]
+  workload:
+    plen: [6, 8]
+workload:
+  vars: {plen: 6}
+  id: g_p${plen}
+  shared_prefix_len: 4
+  groups: [{count: 2, prompt_len: "${plen}", output_len: 2}]
+""",
+        encoding="utf-8",
+    )
+    suite = load_benchmark_suite(spec_path, expected_engine="scheduler")
+
+    with WorkerResourcePool() as pool:
+        model = pool.acquire_model(model_config, device)
+        results = run_suite(
+            model=model,
+            device=device,
+            suite=suite,
+            vocab_size=model.config.vocab_size,
+            model_config=model_config,
+            resource_pool=pool,
+        )
+
+    assert len(results) == 4
+    # 跨组与全部用例仅加载 1 次权重、创建 1 次 graph pool handle
+    assert load_calls == 1
+    assert pool_counter[0] == 1
+    assert len(pools_seen) == 2 and set(pools_seen) == {(0, 1)}
+    # 2 组 × 2 用例 = 4 个常驻引擎与 4 次 KV 池分配（远小于 12 次总执行步）
+    assert kv_cache_calls == 4
+    # 两个 full-decode 用例（max_running_requests=1 -> 1 桶）各仅录图 1 次
+    assert capture_calls == 2
+    # 组 0 的 2 个引擎必须在组 1 的引擎初始化之前全部 close()，且并发存活数 <= 2
+    assert max_live_engines == 2
+    assert live_engines == set()
+    assert lifecycle == [
+        "init",
+        "init",
+        "close",
+        "close",
+        "init",
+        "init",
+        "close",
+        "close",
+    ]
+    # 每轮 repeat 均重置 prefix cache：每组 2 个请求中第 2 条命中 4 Token × 2 repeats = 8
+    for res in results:
+        paged = res.memory.kv_cache.paged_cache
+        assert paged is not None
+        assert paged.prefix_cache_hit_tokens == 2 * 4

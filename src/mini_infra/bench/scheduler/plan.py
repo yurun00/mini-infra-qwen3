@@ -26,12 +26,12 @@ class RunPhase(str, Enum):
 
 @dataclass(frozen=True)
 class PlannedRun:
-    """单一计划执行步：包含目标用例、执行阶段、测量轮次及所属特征分组 ID。"""
+    """单一计划执行步：包含目标用例、执行阶段、测量轮次及所属交替分组索引。"""
 
     case: BenchmarkCase
     phase: RunPhase
     repeat_idx: int | None
-    group_id: int
+    interleave_group_idx: int
 
 
 def build_scheduler_run_plan(
@@ -87,15 +87,17 @@ def build_scheduler_run_plan(
     interleaved_set = set(interleaved_dims)
     non_interleaved_dims = [d for d in CaseDimension if d not in interleaved_set]
 
-    # 4. 按未选中的特征将用例归类到不同的分组，保持用例原本的插入顺序
-    groups: dict[tuple[CaseDimensionValue, ...], list[BenchmarkCase]] = {}
+    # 4. 按未选中的特征将用例归类到不同的交替分组，保持用例原本的插入顺序
+    interleave_groups: dict[tuple[CaseDimensionValue, ...], list[BenchmarkCase]] = {}
     for case in cases:
         key = case.key.project(non_interleaved_dims)
-        groups.setdefault(key, []).append(case)
+        interleave_groups.setdefault(key, []).append(case)
 
-    # 5. 分组依次连续跑完所有 repeat
+    # 5. 各交替分组依次连续跑完所有 repeat
     plan: list[PlannedRun] = []
-    for group_id, (_group_key, group_cases) in enumerate(groups.items()):
+    for interleave_group_idx, (_group_key, group_cases) in enumerate(
+        interleave_groups.items()
+    ):
         # 5.1 组内用例预热
         if warmup > 0:
             for case in group_cases:
@@ -105,7 +107,7 @@ def build_scheduler_run_plan(
                             case=case,
                             phase=RunPhase.WARMUP,
                             repeat_idx=None,
-                            group_id=group_id,
+                            interleave_group_idx=interleave_group_idx,
                         )
                     )
 
@@ -128,7 +130,7 @@ def build_scheduler_run_plan(
                         case=case,
                         phase=RunPhase.MEASURE,
                         repeat_idx=r,
-                        group_id=group_id,
+                        interleave_group_idx=interleave_group_idx,
                     )
                 )
 
@@ -149,7 +151,7 @@ def format_scheduler_run_plan(plan: Sequence[PlannedRun]) -> str:
         case = planned_run.case
         details = f"suite={case.suite_name} key={case.key}"
         lines.append(
-            f"  [{i:02d}] 组 {planned_run.group_id} | {planned_run.phase.value:<7} | {rep:<10} | {details}"
+            f"  [{i:02d}] 组 {planned_run.interleave_group_idx} | {planned_run.phase.value:<7} | {rep:<10} | {details}"
         )
     return "\n".join(lines)
 

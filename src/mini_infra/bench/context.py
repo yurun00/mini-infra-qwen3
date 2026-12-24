@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from types import TracebackType
 from typing import Any
 
 import torch
@@ -12,7 +13,8 @@ from mini_infra.bench.correctness import CorrectnessReport
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import git_info, gpu_info, require_cuda
 from mini_infra.engine import EngineConfig, Qwen3Tokenizer
-from mini_infra.model import load_model, resolve_model_directory
+from mini_infra.model import ModelConfig, resolve_model_directory
+from mini_infra.worker import WorkerResourcePool
 
 
 @dataclass
@@ -29,6 +31,8 @@ class BenchmarkExecutionContext:
     cost: ModelCostProfile | None
     git: dict[str, Any]
     correctness_cache: dict[EngineConfig, CorrectnessReport] = field(default_factory=dict)
+    model_config: ModelConfig | None = None
+    resource_pool: WorkerResourcePool | None = None
 
     @property
     def commit(self) -> str:
@@ -38,13 +42,36 @@ class BenchmarkExecutionContext:
     def dirty(self) -> bool:
         return bool(self.git.get("dirty", False))
 
+    def close(self) -> None:
+        """确定性释放 WorkerResourcePool 持有的模型与 CUDA graph pool 句柄（幂等）。"""
+        if self.resource_pool is not None:
+            self.resource_pool.close()
+
+    def __enter__(self) -> BenchmarkExecutionContext:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> BenchmarkExecutionContext:
-        """要求 CUDA、加载模型并采集环境信息，构建 BenchmarkExecutionContext。"""
+        """要求 CUDA、经 WorkerResourcePool 加载模型并采集环境信息，构建
+        BenchmarkExecutionContext。"""
         device = require_cuda()
+        model_config = ModelConfig(args.model, revision=args.revision)
         model_dir = resolve_model_directory(args.model, args.revision)
         tokenizer = Qwen3Tokenizer(model_dir)
-        model = load_model(model_dir, device)
+        resource_pool = WorkerResourcePool()
+        try:
+            model = resource_pool.acquire_model(model_config, device)
+        except BaseException:
+            resource_pool.close()
+            raise
         env = gpu_info(device)
         peaks = HardwarePeakSpecs.lookup(
             env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
@@ -62,6 +89,8 @@ class BenchmarkExecutionContext:
             peaks=peaks,
             cost=ModelCostProfile.from_model(model),
             git=git_info(),
+            model_config=model_config,
+            resource_pool=resource_pool,
         )
 
 

@@ -31,13 +31,13 @@ from mini_infra.profiling import ProfilerConfig
 from mini_infra.worker import WorkerResourcePool
 
 __all__ = [
-    "create_paged_engine_core",
-    "create_paged_engine_core_from_models",
+    "create_engine_core",
+    "create_engine_core_from_models",
     "run_scheduler",
 ]
 
 
-def _resolve_paged_engine_layout(
+def _resolve_engine_layout(
     config: EngineConfig,
     requests: Sequence[Request],
 ) -> tuple[
@@ -47,13 +47,13 @@ def _resolve_paged_engine_layout(
     PagedCacheConfig,
     Callable[[KVCacheManager], BaseIterationScheduler] | None,
 ]:
-    """校验 Paged EngineConfig 并按工作负载推导容量与可选 legacy 调度器工厂。"""
+    """校验主干 EngineCore 配置并按工作负载推导容量与可选 legacy 调度器工厂。"""
     if not requests:
         raise ValueError("requests 不能为空")
     kv_cache_config = config.kv_cache_config
     if not isinstance(kv_cache_config, PagedCacheConfig):
         raise ValueError(
-            f"create_paged_engine_core 仅支持 paged-kv-cache，实际为 {kv_cache_config.kind}"
+            f"create_engine_core 仅支持 paged-kv-cache，实际为 {kv_cache_config.kind}"
         )
     raw_mrr = config.scheduler_config.max_running_requests
     max_running_requests = raw_mrr if raw_mrr is not None else len(requests)
@@ -98,7 +98,7 @@ def _resolve_paged_engine_layout(
     )
 
 
-def create_paged_engine_core(
+def create_engine_core(
     config: EngineConfig,
     model_config: ModelConfig,
     device: torch.device | str,
@@ -116,7 +116,7 @@ def create_paged_engine_core(
         largest_request_blocks,
         kv_cache_config,
         scheduler_factory,
-    ) = _resolve_paged_engine_layout(config, requests)
+    ) = _resolve_engine_layout(config, requests)
     return EngineCore(
         model_config=model_config,
         device=device,
@@ -136,7 +136,7 @@ def create_paged_engine_core(
     )
 
 
-def create_paged_engine_core_from_models(
+def create_engine_core_from_models(
     config: EngineConfig,
     model: torch.nn.Module,
     requests: Sequence[Request],
@@ -159,7 +159,7 @@ def create_paged_engine_core_from_models(
         largest_request_blocks,
         kv_cache_config,
         scheduler_factory,
-    ) = _resolve_paged_engine_layout(config, requests)
+    ) = _resolve_engine_layout(config, requests)
     return EngineCore.from_models(
         model=model,
         num_blocks=num_blocks,
@@ -204,7 +204,7 @@ def run_scheduler(
             "scheduler 不支持无 KV Cache，请改用 DenseCacheConfig 或 PagedCacheConfig"
         )
     if isinstance(kv_cache_config, PagedCacheConfig):
-        with create_paged_engine_core_from_models(
+        with create_engine_core_from_models(
             config,
             model,
             requests,

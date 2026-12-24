@@ -21,7 +21,7 @@ from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
     EngineCore,
-    create_paged_engine_core,
+    create_engine_core,
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import ProfilerConfig
@@ -222,7 +222,7 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
 
     # 1. 纯配置 EngineCore 无 self.model / self.profiler 属性；warmup should_profile=False
     #    跳过 Profiler
-    with create_paged_engine_core(
+    with create_engine_core(
         base_cfg,
         model_cfg,
         "cpu",
@@ -255,7 +255,7 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
     spec_cfg = base_cfg.with_speculative_config(
         SpeculativeConfig(num_speculative_tokens=3, model=str(draft_dir))
     )
-    with create_paged_engine_core(spec_cfg, model_cfg, "cpu", requests) as spec_engine:
+    with create_engine_core(spec_cfg, model_cfg, "cpu", requests) as spec_engine:
         assert not hasattr(spec_engine, "model")
         assert spec_engine.runner.has_drafter
         spec_res = spec_engine.run(

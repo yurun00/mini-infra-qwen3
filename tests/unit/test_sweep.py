@@ -722,3 +722,104 @@ def test_get_release_spec_unknown_engine_dir(tmp_path):
     (tmp_path / "release").mkdir()
     _write_release(tmp_path / "release", "scheduler")
     assert get_release_spec("scheduler", specs_dir=tmp_path).spec.engine == "scheduler"
+
+
+def test_benchmark_execution_context_shares_resource_pool_across_paged_suites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """BenchmarkExecutionContext.from_args 经 WorkerResourcePool 在多个 Paged suite 间
+    零拷贝复用只读权重并在退出上下文时释放资源池。"""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    import mini_infra.bench.context as context_mod
+    import mini_infra.worker.resource_pool as resource_pool_mod
+    from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+
+    model_dir = tmp_path / "tiny_model"
+    model_dir.mkdir()
+    torch.manual_seed(31)
+    cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=True,
+    )
+    tiny = Qwen3ForCausalLM(cfg).eval()
+    (model_dir / "config.json").write_text(
+        json.dumps(dataclasses.asdict(cfg)), encoding="utf-8"
+    )
+    save_file(
+        {
+            k: v.detach().cpu().contiguous()
+            for k, v in tiny.state_dict().items()
+            if k != "lm_head.weight"
+        },
+        str(model_dir / "model.safetensors"),
+    )
+
+    paged_yaml = """\
+name: {name}
+execution: {{warmup: 1, repeats: 2, interleave: [batching_method]}}
+system:
+  engine_mode: scheduler
+  batching_method: fixed-batching
+  caching_spec: {{kind: paged-kv-cache, block_size: 4}}
+  scheduler_spec: {{max_running_requests: 2}}
+sweep:
+  system: {{batching_method: [fixed-batching, continuous-batching]}}
+workload: {{id: w, count: 2, prompt_len: 4, output_len: 2}}
+"""
+    suites = [
+        load_benchmark_suite(
+            _write(tmp_path, name, paged_yaml), expected_engine="scheduler"
+        )
+        for name in ("paged-a", "paged-b")
+    ]
+
+    load_calls = 0
+    orig_load = resource_pool_mod.load_model
+
+    def _counted_load(*args, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(resource_pool_mod, "load_model", _counted_load)
+    monkeypatch.setattr(context_mod, "require_cuda", lambda: torch.device("cpu"))
+    monkeypatch.setattr(context_mod, "Qwen3Tokenizer", lambda _dir: object())
+    monkeypatch.setattr(
+        context_mod, "gpu_info", lambda _dev: {"gpu": "CPU", "torch": torch.__version__}
+    )
+
+    from_args_ns = SimpleNamespace(
+        model=str(model_dir),
+        revision=None,
+        peak_bandwidth_gbs=None,
+        peak_tflops=None,
+    )
+    with BenchmarkExecutionContext.from_args(from_args_ns) as ctx:  # type: ignore[arg-type]
+        assert ctx.model_config is not None
+        assert ctx.resource_pool is not None
+        for c in suites[0].engine_configs():
+            ctx.correctness_cache[c] = CorrectnessReport(
+                checked=True, passed=True, match_ratio=1.0, updated_golden=False
+            )
+        for suite in suites:
+            output = tmp_path / "out" / f"{suite.name}.json"
+            summary = execute_scheduler_suite(ctx, _args(), suite, output)
+            assert summary.num_cases == 2
+            assert output.exists()
+        assert load_calls == 1
+        pool_ref = ctx.resource_pool
+
+    assert not pool_ref._models
+    assert not pool_ref._graph_pools

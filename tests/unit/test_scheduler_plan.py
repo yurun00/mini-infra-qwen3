@@ -171,8 +171,8 @@ def test_interleave_batching_method_unselected_kv_cache():
     assert len(plan) == 16
 
     # 拆解验证 Group 0 阶段
-    g0_steps = [p for p in plan if p.group_id == 0]
-    g1_steps = [p for p in plan if p.group_id == 1]
+    g0_steps = [p for p in plan if p.interleave_group_idx == 0]
+    g1_steps = [p for p in plan if p.interleave_group_idx == 1]
     assert len(g0_steps) == 8
     assert len(g1_steps) == 8
 
@@ -260,7 +260,7 @@ def test_interleave_all_features():
         ),
     )
     assert len(plan) == 6
-    assert all(p.group_id == 0 for p in plan)
+    assert all(p.interleave_group_idx == 0 for p in plan)
 
     # 3 个元素轮转：Round 0 为 [0, 1, 2]，Round 1 shift 1 为 [1, 2, 0]
     r0_cases = [p.case for p in plan[:3]]
@@ -347,8 +347,8 @@ def test_multi_workload_id_grouping_and_interleaving():
     # Groups = 12 步
     assert len(plan) == 12
 
-    g0_steps = [p for p in plan if p.group_id == 0]
-    g1_steps = [p for p in plan if p.group_id == 1]
+    g0_steps = [p for p in plan if p.interleave_group_idx == 0]
+    g1_steps = [p for p in plan if p.interleave_group_idx == 1]
     assert len(g0_steps) == 6
     assert len(g1_steps) == 6
     assert all(p.case.workload_id == "workload_0" for p in g0_steps)
@@ -383,7 +383,7 @@ def test_existing_suites_plan_golden_invariance():
         plan = build_scheduler_run_plan(
             cases, warmup=1, repeats=3, interleave=suite.interleave
         )
-        assert all(p.group_id == 0 for p in plan)
+        assert all(p.interleave_group_idx == 0 for p in plan)
         assert len(plan) == 8  # 2 warmup + 2*3 measure
         assert all(p.case.workload_id == cases[0].workload_id for p in plan)
         formatted = format_scheduler_run_plan(plan)
@@ -400,7 +400,7 @@ def test_dense_vs_paged_suites_plan():
     plan = build_scheduler_run_plan(
         cases, warmup=1, repeats=3, interleave=stress_suite.interleave
     )
-    assert all(p.group_id == 0 for p in plan)
+    assert all(p.interleave_group_idx == 0 for p in plan)
     assert len(plan) == 8
 
     # 2. dense-vs-paged-length-ratio: 4 workloads (length_ratio_128, 512, 2048, 3072), 8
@@ -412,7 +412,7 @@ def test_dense_vs_paged_suites_plan():
         cases, warmup=1, repeats=3, interleave=ratio_suite.interleave
     )
     assert len(plan) == 32
-    assert {p.group_id for p in plan} == {0, 1, 2, 3}
+    assert {p.interleave_group_idx for p in plan} == {0, 1, 2, 3}
     formatted = format_scheduler_run_plan(plan)
     assert "[length_ratio_128]" in formatted
     assert "[length_ratio_3072]" in formatted
@@ -425,7 +425,7 @@ def test_dense_vs_paged_suites_plan():
     plan = build_scheduler_run_plan(
         cases, warmup=1, repeats=3, interleave=bs_suite.interleave
     )
-    assert all(p.group_id == 0 for p in plan)
+    assert all(p.interleave_group_idx == 0 for p in plan)
     assert len(plan) == 20
     formatted = format_scheduler_run_plan(plan)
     assert "[block_size_sweep]" in formatted

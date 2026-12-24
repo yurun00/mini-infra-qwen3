@@ -22,7 +22,7 @@ from mini_infra.core import (
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
-    create_paged_engine_core,
+    create_engine_core,
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.worker import PagedBlockCache, WorkerResourcePool
@@ -69,6 +69,14 @@ def test_worker_resource_pool_model_and_graph_pool_sharing(
 ):
     model_dir = _save_tiny_model_dir(tmp_path / "m1", seed=11)
 
+    resolve_calls = 0
+    orig_resolve = resource_pool_mod.resolve_model_directory
+
+    def _counted_resolve(*args, **kwargs):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
     load_calls = 0
     orig_load = resource_pool_mod.load_model
 
@@ -84,6 +92,7 @@ def test_worker_resource_pool_model_and_graph_pool_sharing(
         graph_pool_calls += 1
         return (0, graph_pool_calls)
 
+    monkeypatch.setattr(resource_pool_mod, "resolve_model_directory", _counted_resolve)
     monkeypatch.setattr(resource_pool_mod, "load_model", _counted_load)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_graph_pool_handle)
 
@@ -95,11 +104,13 @@ def test_worker_resource_pool_model_and_graph_pool_sharing(
         )
         assert m_default is m_explicit
         assert load_calls == 1
+        assert resolve_calls == 1
 
-        # 不同 dtype 独立加载
+        # 不同 dtype 独立加载，但复用已解析目录（不重复调用 resolve_model_directory）
         m_bf16 = pool.acquire_model(ModelConfig(str(model_dir), dtype="bfloat16"), "cpu")
         assert m_bf16 is not m_default
         assert load_calls == 2
+        assert resolve_calls == 1
 
         # 2. 每设备仅创建 1 次 graph pool handle
         gp1 = pool.get_graph_pool("cpu")
@@ -161,10 +172,10 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
 
     with (
         WorkerResourcePool() as pool,
-        create_paged_engine_core(
+        create_engine_core(
             base_cfg, model_cfg, "cpu", reqs_a, resource_pool=pool
         ) as engine_a,
-        create_paged_engine_core(
+        create_engine_core(
             spec_cfg, model_cfg, "cpu", reqs_b, resource_pool=pool
         ) as engine_b,
     ):
@@ -313,8 +324,8 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
 
     with (
         WorkerResourcePool() as pool,
-        create_paged_engine_core(cfg_1, model_cfg, "cpu", reqs, resource_pool=pool) as e1,
-        create_paged_engine_core(cfg_2, model_cfg, "cpu", reqs, resource_pool=pool) as e2,
+        create_engine_core(cfg_1, model_cfg, "cpu", reqs, resource_pool=pool) as e1,
+        create_engine_core(cfg_2, model_cfg, "cpu", reqs, resource_pool=pool) as e2,
     ):
         assert e1.runner.model is e2.runner.model
         assert e1.runner.drafter is not None and e2.runner.drafter is not None
