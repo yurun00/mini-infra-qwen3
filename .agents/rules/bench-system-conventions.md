@@ -1,13 +1,13 @@
 ---
 trigger: glob
 alwaysApply: false
-globs: "src/mini_infra/bench/**/*.py,src/mini_infra/cli/commands/bench/**/*.py,benchmarks/specs/**/*"
-description: "评测系统（bench）四阶段生命周期、命名规范、规格/载荷解耦、动词约束与跨引擎对称性不变量"
+globs: "src/mini_infra/bench/**/*.py,src/mini_infra/cli/commands/bench/**/*.py,src/mini_infra/profiling/**/*.py,benchmarks/**/*"
+description: "评测系统（bench）四阶段生命周期、规格/载荷解耦、动词约束、跨引擎对称性、统计严谨性与基准数据防污染规范"
 ---
 
-# 基准评测系统（Bench System）架构规范与工程契约
+# 基准评测系统（Bench System）架构规范与评测纪律
 
-评测体系（`src/mini_infra/bench/`）、评测 CLI（`src/mini_infra/cli/commands/bench/`）与评测规格声明（`benchmarks/specs/`）严格遵守以下架构不变量。
+评测体系（`src/mini_infra/bench/`）、评测 CLI（`src/mini_infra/cli/commands/bench/`）、性能剖析（`src/mini_infra/profiling/`）与基准资产目录（`benchmarks/`）严格遵守以下架构与评测不变量。
 
 ---
 
@@ -23,7 +23,7 @@ description: "评测系统（bench）四阶段生命周期、命名规范、规�
 | **2. Execution** | `BenchmarkSuite` | 套件自包含不可变容器；`__post_init__` 固化 `cases: tuple[BenchmarkCase, ...]`，实现容器协议（`__len__`, `__iter__`, `__getitem__`），禁止运行时动态重生成用例。 |
 | **2. Execution** | `BenchmarkCase` | 最小单用例执行实体；由正交身份键（`key: CaseKey`）与数值画像（`profile: WorkloadProfile`）唯一确定。 |
 | **2. Execution** | `WorkloadProfile` | 全仓唯一标准流量画像（SSOT）；纯数字元组（`prompt_lens`, `output_budgets`, `arrival_ms`），与 GPU / 词表解耦，供 `*Case` 与 `*CaseResult` 共享，切断结果层对规格层的反向依赖。 |
-| **2. Execution** | `PlannedRun`, `Comparison`, `BenchmarkExecutionContext` | 原子排期步（`PlannedRun`）、强类型对比配置（`Comparison`）与共享执行上下文（`BenchmarkExecutionContext`：持有已加载模型、Tokenizer、设备、硬件峰值与正确性缓存）。 |
+| **2. Execution** | `PlannedRun`, `Comparison`, `BenchmarkExecutionContext` | 原子排期步（`PlannedRun`）、强类型对比配置（`Comparison`）与共享执行上下文（`BenchmarkExecutionContext`：持有模型配置、Tokenizer、设备、硬件峰值、正确性缓存与共享 `WorkerResourcePool`）。 |
 | **3. Result** | `LockstepCaseResult`, `SchedulerCaseResult`, `ComparisonResult` | 多轮实测统计聚合对象（`DistributionStats`）与相对基线对比结果；保留原始 `key: CaseKey` 与 `workload: WorkloadProfile`。 |
 | **4. Record** | `*CaseRecord`, `*BenchmarkRecord`, `AnyBenchmarkRecord` | Pydantic v2 持久化 JSON 信封模型（`bench/result/schema.py`）；严格版本化与判别式联合校验。 |
 
@@ -44,9 +44,9 @@ Scheduler 与 Lockstep 两套执行引擎在评测体系中保持严格结构对
 
 1. **身份与负载对称**：所有用例通过 `@property def key(self) -> CaseKey` 暴露正交特征向量；所有 `*CaseResult` 显式持有 `key: CaseKey` 与 `workload: WorkloadProfile`。
 2. **三级执行内核对称**（`bench/{lockstep,scheduler}/run_{case,suite}.py`）：
-   - **单次原子执行 `run_case_once(model, device, case, ...)`**：执行单用例全部请求序列的单次推理/调度，返回 `LockstepResult` / `ScheduleResult`。
-   - **多轮测量聚合 `run_case(model, device, case, warmup, repeats, ...)`**：执行预热与多轮测量，聚合样本统计分布并返回 `*CaseResult`。
-   - **套件编排驱动 `run_suite(model, device, suite, ...)`**：解析执行计划（支持按 `CaseDimension` interleave 交替执行），驱动套件内全部用例并汇总 `list[*CaseResult]`。
+   - **单次原子执行 `run_case_once(...)`**：执行单用例全部请求序列的单次推理/调度，返回 `LockstepResult` / `ScheduleResult`。
+   - **多轮测量聚合 `run_case(..., warmup, repeats, ...)`**：执行预热与多轮测量，聚合样本统计分布并返回 `*CaseResult`。
+   - **套件编排驱动 `run_suite(..., suite, ...)`**：解析执行计划（支持按 `CaseDimension` interleave 交替执行），驱动套件内全部用例并汇总 `list[*CaseResult]`。
 
 ---
 
@@ -64,7 +64,21 @@ Scheduler 与 Lockstep 两套执行引擎在评测体系中保持严格结构对
 
 ---
 
-## 五、存储空间与产物隔离契约
+## 五、统计严谨性
 
-1. **受控声明与基线空间（Git 追踪）**：`benchmarks/specs/{lockstep,scheduler,release}/` 存放 YAML 规格声明；`benchmarks/results/history/{lockstep,scheduler}/` 存放发版历史基准；`benchmarks/golden/` 存放黄金门禁基线；`benchmarks/reports/{lockstep,scheduler}/` 存放生成的图表与报告。
-2. **本地与实验产物隔离（`.gitignore` 忽略）**：内置套件与单用例默认输出（`benchmarks/results/suites/`、`benchmarks/case/`）及任何带 `--set` 覆盖或外部 `--spec` 的实验运行产物（自动路由至 `tmp/results/suites/`）均不入库，绝不污染受控资产。
+- 性能测量必须包含预热迭代（`warmup`），消除 CUDA Context 初始化、JIT 编译与 Caching Allocator 冷启动抖动。
+- 性能报告与回归判定必须基于多轮测量（`repeats`）的**中位数与分位数（P50 / P95）**，严禁仅凭单次运行或算术平均值（Mean）下结论。
+- 性能回归门禁（`check_regression`）必须同时结合相对退化阈值（如 `> 5%`）与 `3 * std` 噪声保护带，避免硬件微小波动误报。
+
+---
+
+## 六、存储空间隔离与基准数据卫生红线
+
+1. **受控声明与基线空间（Git 追踪，禁手动篡改）**
+   - `benchmarks/specs/{lockstep,scheduler,release}/` 存放 YAML 规格声明；`benchmarks/reports/{lockstep,scheduler}/` 存放生成的图表与报告。
+   - 以下受版本控制的权威基线资产**默认禁止手动编辑、伪造或用非标准参数覆盖**（仅在 Schema 迁移或固定随机种子 `seed=42` 的标准 Release SOP 中受控更新）：
+     - `benchmarks/results/history/{lockstep,scheduler}/*.json`
+     - `benchmarks/golden/{reference,golden_output_tokens}.json`
+2. **本地与实验产物隔离（`.gitignore` 忽略）**
+   - 日常开发与调优实验的基准输出**必须**写入 `tmp/`（如 `tmp/results/`）或命名为 `*.local.json`；内置套件/单用例默认输出（`benchmarks/results/suites/`、`benchmarks/case/`）及带 `--set` 覆盖或外部 `--spec` 的实验产物（自动路由至 `tmp/results/suites/`）均不入库，绝不污染受控资产。
+3. **Schema 强类型契约同步**：评测 JSON 由 `src/mini_infra/bench/result/schema.py` 的三层 Pydantic v2 模型与判别式联合（`AnyBenchmarkRecord`）守护；严禁塞入未声明的裸字典字段，指标增删改端到端联动要求见 `AGENTS.md` §一.4。

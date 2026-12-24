@@ -209,7 +209,7 @@ def save_benchmark_record(
     ):
         try:
             existing = json.loads(output.read_text(encoding="utf-8"))
-        except Exception:  # infra-legacy: 历史破损 JSON 降级为全新覆写
+        except Exception:  # noqa: BLE001 (infra-legacy: 历史破损 JSON 降级为全新覆写)
             existing = None
         if (
             isinstance(existing, dict)

@@ -346,7 +346,13 @@ def main() -> int:
                                 "peak_mb": peak_mb,
                             }
                         )
-                    except Exception as err:
+                    except (
+                        OSError,
+                        json.JSONDecodeError,
+                        KeyError,
+                        IndexError,
+                        TypeError,
+                    ) as err:
                         print(f"[{path_label:5s}] 解析结果 JSON 出错: {err}")
                         rows.append(
                             {

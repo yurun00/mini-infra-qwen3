@@ -98,6 +98,10 @@ select = [
     "RUF100",
     "PT",
     "TID251",
+    "S110",
+    "S112",
+    "BLE001",
+    "T201",
 ]
 # 教学代码统一使用 % 格式化；zip 不需要 strict；代码行宽由 ruff format 控制，注释与 docstring 由 W505 限制；
 # SIM108/SIM300/PT018 风格主观性强或影响可读性，刻意关闭
@@ -110,6 +114,13 @@ ignore = ["UP031", "B905", "E501", "SIM108", "SIM300", "PT018"]
 [tool.ruff.lint.per-file-ignores]
 "src/mini_infra/verification/parity/**/*.py" = ["TID251"]
 "tests/gpu/parity/**/*.py" = ["TID251"]
+# 核心运行时栈（model/worker/core/engine/entrypoints/inputs/device/utils）严禁 print
+"src/mini_infra/cli/**/*.py" = ["T201"]
+"src/mini_infra/bench/**/*.py" = ["T201"]
+"src/mini_infra/verification/**/*.py" = ["T201"]
+"src/mini_infra/profiling/**/*.py" = ["T201"]
+"scripts/**/*.py" = ["T201"]
+"tests/**/*.py" = ["T201"]
 
 [tool.ruff.lint.pycodestyle]
 max-doc-length = 90

@@ -119,7 +119,7 @@ def _is_hf_model_cached(model_id: str) -> bool:
             local_files_only=True,
         )
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 
