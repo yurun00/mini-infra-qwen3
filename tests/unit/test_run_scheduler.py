@@ -858,8 +858,6 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
         orig_init(self, *args, cudagraph_mode="none", **kwargs)
         self.cudagraph_mode = resolved_mode
-        if self.drafter is not None:
-            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)

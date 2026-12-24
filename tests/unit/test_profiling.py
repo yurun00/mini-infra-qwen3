@@ -944,7 +944,7 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(
         batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         assert engine.snapshot_tracker.device == torch.device("cpu")
-        assert engine.runner.profiler is NULL_PROFILER
+        assert engine.worker.profiler is NULL_PROFILER
         assert stop_calls == []
     assert stop_calls == [True]
 
@@ -1014,7 +1014,7 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         ),
         batching_method=BatchingMethod.CONTINUOUS,
     ) as baseline_engine:
-        assert baseline_engine.runner.profiler is NULL_PROFILER
+        assert baseline_engine.worker.profiler is NULL_PROFILER
         baseline = baseline_engine.run(requests, stop_on_eos=False)
     assert baseline.op_breakdown is None
 
@@ -1037,13 +1037,13 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
         orig_execute = profiled_engine._execute_step
 
         def _spy_execute(*args, **kwargs):
-            active_trace.append(profiled_engine.runner.profiler.is_active)
+            active_trace.append(profiled_engine.worker.profiler.is_active)
             return orig_execute(*args, **kwargs)
 
         profiled_engine._execute_step = _spy_execute  # type: ignore[method-assign]
         profiled = profiled_engine.run(requests, stop_on_eos=False)
-        assert not profiled_engine.runner.profiler.is_active
-        launch_profile = profiled_engine.runner.profiler.get_launch_profile(top_cpu=5)
+        assert not profiled_engine.worker.profiler.is_active
+        launch_profile = profiled_engine.worker.profiler.get_launch_profile(top_cpu=5)
 
     # 共 4 步（1 Prefill + 3 Decode）：仅步 1、2 处于活跃采集窗口
     assert active_trace == [False, True, True, False]
@@ -1286,8 +1286,8 @@ def test_engine_core_emits_step_level_phase_ranges(monkeypatch, tiny_model_confi
         ),
         batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
-        assert isinstance(engine.runner.profiler, CudaProfiler)
-        assert engine.runner.profiler.config.should_toggle_cuda_profiler is False
+        assert isinstance(engine.worker.profiler, CudaProfiler)
+        assert engine.worker.profiler.config.should_toggle_cuda_profiler is False
         res = engine.run(requests, stop_on_eos=False)
 
     assert "phase:prefill" in recorded_ranges

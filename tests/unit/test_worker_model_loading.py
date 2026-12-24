@@ -25,7 +25,7 @@ from mini_infra.engine import (
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import PagedRunner, open_resource_pool
+from mini_infra.worker import PagedRunner, Worker, open_resource_pool
 
 
 def _save_tiny_model_dir(
@@ -121,7 +121,7 @@ def test_resolve_device_normalizes_unindexed_cuda(monkeypatch: pytest.MonkeyPatc
     assert resolve_device(torch.device("cuda")) == torch.device("cuda", 0)
 
 
-def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
+def test_worker_config_driven_loading_and_guards(tmp_path: Path):
     target_dir = _save_tiny_model_dir(tmp_path / "target", vocab_size=64, seed=11)
     draft_dir = _save_tiny_model_dir(
         tmp_path / "draft", vocab_size=64, num_hidden_layers=1, seed=22
@@ -136,7 +136,7 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
 
     # 1. 未知 speculative_method / 缺失成对参数必须报错
     with pytest.raises(ValueError, match="不支持的 speculative method"):
-        PagedRunner(
+        Worker(
             target_cfg,
             "cpu",
             block_size=4,
@@ -145,7 +145,7 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
             draft_model_config=draft_cfg,
         )
     with pytest.raises(ValueError, match="必须同时提供"):
-        PagedRunner(
+        Worker(
             target_cfg,
             "cpu",
             block_size=4,
@@ -155,7 +155,7 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
 
     # 2. 异构 Target + Draft 在 __init__ 即加载完成，各自独立权重；close() 后释放自有
     #    资源池并拒绝访问已释放属性
-    runner = PagedRunner(
+    worker = Worker(
         target_cfg,
         "cpu",
         block_size=4,
@@ -163,25 +163,26 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         num_speculative_tokens=3,
         draft_model_config=draft_cfg,
     )
-    assert runner.has_drafter and runner.drafter is not None
-    assert runner.dtype is torch.float32
-    assert runner.drafter.runner.model is not runner.model
-    assert runner.drafter.runner.model.config.num_hidden_layers == 1
-    assert runner.model.config.num_hidden_layers == 2
-    assert runner.drafter.runner._resource_pool is runner._resource_pool
-    runner.close()
-    assert not runner._resource_pool._models
+    assert worker.has_drafter and worker.drafter is not None
+    assert worker.dtype is torch.float32
+    assert worker.drafter.runner.model is not worker.model
+    assert worker.drafter.runner.model.config.num_hidden_layers == 1
+    assert worker.model.config.num_hidden_layers == 2
+    assert worker.model_runner._resource_pool is worker._resource_pool
+    assert worker.drafter.runner._resource_pool is worker._resource_pool
+    worker.close()
+    assert not worker._resource_pool._models
     with pytest.raises(RuntimeError, match="已关闭"):
-        _ = runner.model
+        _ = worker.model
     with pytest.raises(RuntimeError, match="已关闭"):
-        _ = runner.dtype
+        _ = worker.dtype
     with pytest.raises(RuntimeError, match="已关闭"):
-        _ = runner.attn_metadata_builder
+        _ = worker.model_runner.attn_metadata_builder
     with pytest.raises(RuntimeError, match="已关闭"):
-        _ = runner.drafter.runner.model
+        _ = worker.drafter.runner.model
 
     # 3. 自草稿（同目录同精度）：无需外部 pool 也通过自有 WorkerResourcePool 零拷贝复用
-    self_draft_runner = PagedRunner(
+    self_draft_worker = Worker(
         target_cfg,
         "cpu",
         block_size=4,
@@ -189,15 +190,15 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         num_speculative_tokens=3,
         draft_model_config=target_cfg,
     )
-    assert self_draft_runner.drafter is not None
-    assert self_draft_runner.drafter.runner.model is self_draft_runner.model
-    self_draft_runner.close()
+    assert self_draft_worker.drafter is not None
+    assert self_draft_worker.drafter.runner.model is self_draft_worker.model
+    self_draft_worker.close()
 
     # 3b. 同目录但目标覆盖了 dtype、草稿沿用 config.json 默认精度不同步时不得误复用
     bf16_dir = _save_tiny_model_dir(
         tmp_path / "bf16_model", vocab_size=64, seed=44, torch_dtype="bfloat16"
     )
-    mixed_dtype_runner = PagedRunner(
+    mixed_dtype_worker = Worker(
         ModelConfig.from_pretrained(bf16_dir, dtype="float32"),
         "cpu",
         block_size=4,
@@ -205,15 +206,15 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         num_speculative_tokens=2,
         draft_model_config=ModelConfig.from_pretrained(bf16_dir, dtype=None),
     )
-    assert mixed_dtype_runner.drafter is not None
-    assert mixed_dtype_runner.dtype is torch.float32
-    assert mixed_dtype_runner.drafter.runner.dtype is torch.bfloat16
-    assert mixed_dtype_runner.drafter.runner.model is not mixed_dtype_runner.model
-    mixed_dtype_runner.close()
+    assert mixed_dtype_worker.drafter is not None
+    assert mixed_dtype_worker.dtype is torch.float32
+    assert mixed_dtype_worker.drafter.runner.dtype is torch.bfloat16
+    assert mixed_dtype_worker.drafter.runner.model is not mixed_dtype_worker.model
+    mixed_dtype_worker.close()
 
     # 4. Draft 与 Target vocab_size 不一致在构造期即报错
     with pytest.raises(ValueError, match="vocab_size"):
-        PagedRunner(
+        Worker(
             target_cfg,
             "cpu",
             block_size=4,
@@ -222,10 +223,13 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
             draft_model_config=bad_vocab_cfg,
         )
 
-    # 5. 作用域内共享的 WorkerResourcePool 不因单个 Runner close() 被清空
+    # 5. 作用域内共享的 WorkerResourcePool 不因单个 Runner/Worker close() 被清空
     with open_resource_pool() as shared_pool:
         pooled_runner = PagedRunner(target_cfg, "cpu", block_size=4)
         pooled_runner.close()
+        assert len(shared_pool._models) == 1
+        pooled_worker = Worker(target_cfg, "cpu", block_size=4)
+        pooled_worker.close()
         assert len(shared_pool._models) == 1
     assert not shared_pool._models
 
@@ -275,10 +279,10 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
         )
         assert measured_res.op_breakdown is not None
         assert measured_res.op_breakdown.total_ms > 0
-    # close() 后由 Worker (PagedRunner.close()) 统一释放 Profiler 持有的模型引用
+    # close() 后由 Worker.close() 统一释放 Profiler 持有的模型引用
     from mini_infra.profiling import NULL_PROFILER
 
-    assert engine.runner.profiler is NULL_PROFILER
+    assert engine.worker.profiler is NULL_PROFILER
 
     # 2. 纯配置 Speculative Decoding：仅由 speculative_config.model 驱动，输出与基线一致
     spec_cfg = base_cfg.with_speculative_config(
@@ -286,7 +290,7 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
     )
     with create_engine_core(spec_cfg, model_cfg, "cpu", requests) as spec_engine:
         assert not hasattr(spec_engine, "model")
-        assert spec_engine.runner.has_drafter
+        assert spec_engine.worker.has_drafter
         spec_res = spec_engine.run(
             requests, stop_on_eos=False, should_reset_prefix_cache=True
         )

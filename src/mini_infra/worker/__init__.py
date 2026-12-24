@@ -26,7 +26,6 @@ from mini_infra.worker.input_batch import (
     SeqInput,
 )
 from mini_infra.worker.model_runner import (
-    PagedKVCachePoolSpecs,
     PagedRunner,
     PagedStepOutput,
 )
@@ -47,6 +46,7 @@ from mini_infra.worker.resource_pool import (
     open_resource_pool,
 )
 from mini_infra.worker.sampler import greedy_sample
+from mini_infra.worker.worker import KVCachePoolSpecs, Worker
 
 __all__ = [
     "BlockTableUpdate",
@@ -58,11 +58,11 @@ __all__ = [
     "DraftProposalOutput",
     "FullCaptureInputs",
     "InputBatch",
+    "KVCachePoolSpecs",
     "ModelInputs",
     "PLACEHOLDER_TOKEN_ID",
     "PagedBlockCache",
     "PagedBlockPoolSpec",
-    "PagedKVCachePoolSpecs",
     "PagedRunner",
     "PagedStepOutput",
     "PiecewiseCaptureInputs",
@@ -70,6 +70,7 @@ __all__ = [
     "PiecewiseCudaGraphWrapper",
     "RejectionSampleOutput",
     "SeqInput",
+    "Worker",
     "WorkerResourcePool",
     "bind_resource_pool",
     "compute_cudagraph_batch_sizes",

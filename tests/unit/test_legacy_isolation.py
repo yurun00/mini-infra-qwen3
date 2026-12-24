@@ -185,6 +185,33 @@ def test_legacy_subpackages_respect_five_layer_stack():
     )
 
 
+def test_worker_modules_form_strict_acyclic_dag():
+    """worker 内部模块必须形成严格无环 DAG：model_runner 不得依赖 draft_proposer 或
+    worker，draft_proposer 不得依赖 worker。"""
+    forbidden_edges = (
+        (
+            Path("worker/model_runner.py"),
+            ("mini_infra.worker.draft_proposer", "mini_infra.worker.worker"),
+        ),
+        (
+            Path("worker/draft_proposer.py"),
+            ("mini_infra.worker.worker",),
+        ),
+    )
+    violations: list[str] = []
+    for rel_path, forbidden_prefixes in forbidden_edges:
+        imported = _extract_imported_modules(SRC_ROOT / rel_path)
+        for target in sorted(imported):
+            if any(
+                target == prefix or target.startswith(prefix + ".")
+                for prefix in forbidden_prefixes
+            ):
+                violations.append(f"{rel_path} -> {target}")
+    assert not violations, "worker 模块存在非法反向/循环导入:\n  " + "\n  ".join(
+        violations
+    )
+
+
 def test_dense_wrapper_shares_backbone_parameters_zero_copy():
     """DenseQwen3ForCausalLM 与主干 Qwen3ForCausalLM 100% 共享底层参数存储（零额外显存拷
     贝）。"""

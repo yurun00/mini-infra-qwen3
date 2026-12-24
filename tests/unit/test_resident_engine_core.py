@@ -110,10 +110,10 @@ def test_resident_engine_core_multi_run_stats_prefix_cache_and_close(
     assert p2.block_release_count == p1.block_release_count
     assert p2.peak_used_blocks == p1.peak_used_blocks
 
-    # close 后幂等且拒绝再次 run()，Runner 显存句柄已释放
+    # close 后幂等且拒绝再次 run()，Worker / Runner 显存句柄已释放
     engine.close()
-    assert engine.runner._block_cache is None
-    assert engine.runner._input_batch is None
+    assert engine.worker.model_runner._block_cache is None
+    assert engine.worker.model_runner._input_batch is None
     with pytest.raises(RuntimeError, match="已关闭"):
         engine.run(requests, stop_on_eos=False)
 
@@ -148,8 +148,8 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
         r1.speculative_metrics.num_accepted_tokens
         == r2.speculative_metrics.num_accepted_tokens
     )
-    assert engine.runner.drafter is not None
-    assert engine.runner.drafter.runner._block_cache is None
+    assert engine.worker.drafter is not None
+    assert engine.worker.drafter.runner._block_cache is None
 
     # 2. PhaseExclusiveIterationScheduler（prefill-first）同样安全重入
     legacy_cfg = EngineConfig(

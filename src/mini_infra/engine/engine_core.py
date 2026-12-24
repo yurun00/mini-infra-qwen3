@@ -1,11 +1,10 @@
 """现代主干推理引擎核心（EngineCore，归属 ② engine 协调层）。
 
-直接编排 Control Plane（KVCacheManager + IterationScheduler）与
-Data Plane（PagedRunner），驱动「外部到达 → 迭代调度 → 统一单步前向 → 状态回写与块回收」主
-循环，
+直接编排 Control Plane（KVCacheManager + IterationScheduler）与 Data Plane
+（Worker），驱动「外部到达 → 迭代调度 → 统一单步前向 → 状态回写与块回收」主循环，
 并管理显存基线、分阶段快照与性能指标聚合。
 
-本模块仅向 PagedRunner 下发 num_blocks 并持有其返回的纯元数据 PagedBlockPoolSpec，
+本模块仅向 Worker 下发 num_blocks 并持有其返回的纯元数据 KVCachePoolSpecs，
 严禁接触 PagedBlockCache 或任何物理 KV 张量。
 """
 
@@ -57,8 +56,8 @@ from mini_infra.profiling import (
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphMode,
-    PagedRunner,
     SeqInput,
+    Worker,
 )
 
 __all__ = ["EngineCore"]
@@ -83,8 +82,7 @@ class _StepExecution(NamedTuple):
 
 
 class EngineCore:
-    """Paged KV Cache 主干引擎核心：串联 IterationScheduler 与 PagedRunner 的统一编
-    排器。"""
+    """现代主干引擎核心：串联 IterationScheduler 与 Worker 的统一编排器。"""
 
     def __init__(
         self,
@@ -106,7 +104,7 @@ class EngineCore:
         speculative_config: SpeculativeConfig | None = None,
     ) -> None:
         """纯配置驱动构造 EngineCore：将 Target/Draft 模型加载与生命周期完全下沉至
-        Worker（PagedRunner 构造即经 WorkerResourcePool 加载权重）。
+        Worker（Worker 构造即经 WorkerResourcePool 加载权重）。
 
         model_config: 目标模型描述（ID/路径、revision、dtype）；
         device: 运行设备；
@@ -141,7 +139,7 @@ class EngineCore:
                 revision=speculative_config.revision,
                 dtype=model_config.dtype,
             )
-        runner = PagedRunner(
+        worker = Worker(
             model_config,
             device,
             paged_cache_config.block_size,
@@ -160,7 +158,7 @@ class EngineCore:
             profiler_config=profiler_config,
         )
         self._init_runtime(
-            runner=runner,
+            worker=worker,
             num_blocks=num_blocks,
             max_blocks_per_req=max_blocks_per_req,
             max_running_requests=max_running_requests,
@@ -174,7 +172,7 @@ class EngineCore:
     def _init_runtime(
         self,
         *,
-        runner: PagedRunner,
+        worker: Worker,
         num_blocks: int,
         max_blocks_per_req: int,
         max_running_requests: int,
@@ -185,8 +183,8 @@ class EngineCore:
         speculative_config: SpeculativeConfig | None,
     ) -> None:
         self._is_closed = False
-        self.runner = runner
-        self.device = runner.device
+        self.worker = worker
+        self.device = worker.device
         self.num_blocks = num_blocks
         self.max_blocks_per_req = max_blocks_per_req
         self.max_running_requests = max_running_requests
@@ -223,17 +221,17 @@ class EngineCore:
         max_step_tokens = self.scheduler.max_step_tokens(
             num_blocks, paged_cache_config.block_size
         )
-        self.runner.initialize_input_batch(
+        self.worker.initialize_input_batch(
             max_blocks_per_req,
             max_num_reqs=max_running_requests,
             max_num_tokens=max_step_tokens,
         )
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
-        self.pool_specs = self.runner.initialize_kv_cache(num_blocks)
+        self.pool_specs = self.worker.initialize_kv_cache(num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
-        if self.runner.cudagraph_mode is not CudaGraphMode.NONE:
-            self.cudagraph_capture_profile = self.runner.capture_model()
+        if self.worker.cudagraph_mode is not CudaGraphMode.NONE:
+            self.cudagraph_capture_profile = self.worker.capture_model()
             self.snapshot_tracker.record_stage("01b_paged_cudagraph_captured")
 
     def _execute_step(
@@ -242,8 +240,8 @@ class EngineCore:
         *,
         should_capture_first_token_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput 的统一 scheduled_items 与增量 diff，经 PagedRunner 有
-        状态 InputBatch 执行。
+        """消费单步 SchedulerOutput 的统一 scheduled_items 与增量 diff，经 Worker 有状态
+        InputBatch 执行。
 
         支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 的 P+D 混批（MIXED）：前导
         Decode 项在前、
@@ -262,7 +260,7 @@ class EngineCore:
                     state.all_token_ids[item.start],
                     *item.scheduled_spec_token_ids,
                 )
-                if self.runner.has_drafter:
+                if self.worker.has_drafter:
                     draft_tokens_by_batch_slot[state.batch_slot_idx] = (
                         item.scheduled_spec_token_ids
                     )
@@ -286,11 +284,11 @@ class EngineCore:
             retired_batch_slots=output.retired_batch_slots,
             truncated_blocks_by_batch_slot=output.truncated_blocks_by_batch_slot,
         )
-        step_out = self.runner.execute_model(
+        step_out = self.worker.execute_model(
             seq_inputs,
             block_table_update=block_table_update,
             draft_tokens_by_batch_slot=(
-                draft_tokens_by_batch_slot if self.runner.has_drafter else None
+                draft_tokens_by_batch_slot if self.worker.has_drafter else None
             ),
             should_capture_logits=should_capture,
         )
@@ -321,7 +319,7 @@ class EngineCore:
                         )
                     )
                 logits_row_idx += num_sampled
-        if self.runner.has_drafter:
+        if self.worker.has_drafter:
             assert step_out.sampled_token_ids is not None
             sampled_token_ids = step_out.sampled_token_ids
         else:
@@ -409,7 +407,7 @@ class EngineCore:
         self.kv_cache_manager.reset_stats()
         if should_reset_prefix_cache:
             self.kv_cache_manager.reset_prefix_cache()
-        self.runner.clear_batch()
+        self.worker.clear_batch()
         synchronize(self.device)
         reset_peak_memory(self.device)
         events: list[ScheduleEvent] = []
@@ -424,7 +422,7 @@ class EngineCore:
         total_draft_prepare_ms = 0.0
 
         if should_profile:
-            self.runner.start_profile()
+            self.worker.start_profile()
         try:
             wall_start = time.perf_counter()
             while arrival_queue or self.scheduler.has_unfinished_requests:
@@ -443,7 +441,7 @@ class EngineCore:
                 # 3. 执行单步 Target 前向（活跃 CUDA/NVTX 剖析窗口内打步级 phase:* 标签）
                 num_active_requests = len(self.scheduler.running_queue)
                 with (
-                    self.runner.profile_range(f"phase:{output.phase.value}")
+                    self.worker.profile_range(f"phase:{output.phase.value}")
                     if should_profile
                     else _NULL_CONTEXT
                 ):
@@ -470,7 +468,7 @@ class EngineCore:
                     item.state.num_output_tokens for item in sampled_items
                 ]
 
-                if self.runner.has_drafter:
+                if self.worker.has_drafter:
                     if any(item.scheduled_spec_token_ids for item in sampled_items):
                         num_target_verify_steps += 1
                     max_draft_tokens_by_sampled_seq = [
@@ -485,11 +483,11 @@ class EngineCore:
                         )
                     ]
                     with (
-                        self.runner.profile_range("phase:draft")
+                        self.worker.profile_range("phase:draft")
                         if should_profile
                         else _NULL_CONTEXT
                     ):
-                        proposal = self.runner.propose_draft_tokens(
+                        proposal = self.worker.propose_draft_tokens(
                             step_exec.seq_inputs,
                             step_exec.sampled_token_ids,
                             max_draft_tokens_by_sampled_seq=(
@@ -508,7 +506,7 @@ class EngineCore:
                     num_draft_forward_steps += proposal.num_forward_steps
                     draft_token_ids = proposal.draft_tokens_by_sampled_seq
                 if should_profile:
-                    self.runner.step_profile()
+                    self.worker.step_profile()
 
                 # 5. 统一推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、
                 #    草稿回填与块回收）
@@ -541,7 +539,7 @@ class EngineCore:
                         item.state.output_token_ids[output_len_before_commit:]
                     )
                     num_generated_tokens += len(emitted)
-                    if self.runner.has_drafter and item.scheduled_spec_token_ids:
+                    if self.worker.has_drafter and item.scheduled_spec_token_ids:
                         num_accepted = min(len(sampled_tokens) - 1, len(emitted))
                         request_verify_events.append(
                             RequestVerifyEvent(
@@ -556,7 +554,7 @@ class EngineCore:
                 if not self.scheduler.running_queue:
                     retired_batch_slots = self.scheduler.flush_retired_batch_slots()
                     if retired_batch_slots:
-                        self.runner.retire_batch_slots(retired_batch_slots)
+                        self.worker.retire_batch_slots(retired_batch_slots)
                     self._assert_idle_blocks_released()
 
                 events.append(
@@ -591,7 +589,7 @@ class EngineCore:
             e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
         finally:
             if should_profile:
-                self.runner.stop_profile()
+                self.worker.stop_profile()
 
         first_token_logits = (
             tuple(
@@ -628,21 +626,21 @@ class EngineCore:
             paged_cache_profile=self._collect_paged_cache_profile(),
             cudagraph_capture_profile=self.cudagraph_capture_profile,
             op_breakdown=(
-                self.runner.get_latency_breakdown() if should_profile else None
+                self.worker.get_latency_breakdown() if should_profile else None
             ),
             first_token_logits=first_token_logits,
             speculative_metrics=speculative_metrics,
         )
 
     def close(self) -> None:
-        """确定性释放引擎持有的运行期与诊断资源（显存快照与 Worker Runner），幂等。"""
+        """确定性释放引擎持有的运行期与诊断资源（显存快照与 Worker），幂等。"""
         if self._is_closed:
             return
         self._is_closed = True
         if hasattr(self, "snapshot_tracker"):
             self.snapshot_tracker.stop()
-        if hasattr(self, "runner"):
-            self.runner.close()
+        if hasattr(self, "worker"):
+            self.worker.close()
 
     def __enter__(self) -> EngineCore:
         return self

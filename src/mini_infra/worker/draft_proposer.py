@@ -136,7 +136,7 @@ class DraftModelProposer:
 
     def initialize_kv_cache(self, num_blocks: int) -> PagedBlockPoolSpec:
         """按与 Target 相同的 num_blocks 分配 Draft 专属 physical block pool。"""
-        return self.runner.initialize_kv_cache(num_blocks).target
+        return self.runner.initialize_kv_cache(num_blocks)
 
     def capture_model(self) -> CudaGraphCaptureProfile:
         """按 cudagraph_mode 为 Draft 录制骨干 CUDA Graph。"""

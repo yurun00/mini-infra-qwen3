@@ -195,15 +195,15 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
         create_engine_core(spec_cfg, model_cfg, "cpu", reqs_b) as engine_b,
     ):
         # Target 权重零拷贝共享；各自独占 physical block pool（天然隔离）
-        assert engine_a.runner.model is engine_b.runner.model
+        assert engine_a.worker.model is engine_b.worker.model
         assert (
-            engine_a.runner._require_block_cache()
-            is not engine_b.runner._require_block_cache()
+            engine_a.worker.model_runner._require_block_cache()
+            is not engine_b.worker.model_runner._require_block_cache()
         )
-        assert engine_b.runner.drafter is not None
+        assert engine_b.worker.drafter is not None
         assert (
-            engine_b.runner.drafter.runner._require_block_cache()
-            is not engine_b.runner._require_block_cache()
+            engine_b.worker.drafter.runner._require_block_cache()
+            is not engine_b.worker.model_runner._require_block_cache()
         )
         # 仅加载 1 次 Target + 1 次 Draft；各自独立分配 KV 池（A Target + B Target/Draft）
         assert load_calls == 2
@@ -306,8 +306,6 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
         orig_init(self, *args, cudagraph_mode="none", **kwargs)
         self.cudagraph_mode = resolved_mode
-        if self.drafter is not None:
-            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
@@ -345,13 +343,16 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
         create_engine_core(cfg_1, model_cfg, "cpu", reqs) as e1,
         create_engine_core(cfg_2, model_cfg, "cpu", reqs) as e2,
     ):
-        assert e1.runner.model is e2.runner.model
-        assert e1.runner.drafter is not None and e2.runner.drafter is not None
-        assert e1.runner.drafter.runner.model is e2.runner.drafter.runner.model
-        assert e1.runner._require_block_cache() is not e2.runner._require_block_cache()
+        assert e1.worker.model is e2.worker.model
+        assert e1.worker.drafter is not None and e2.worker.drafter is not None
+        assert e1.worker.drafter.runner.model is e2.worker.drafter.runner.model
         assert (
-            e1.runner.drafter.runner._require_block_cache()
-            is not e2.runner.drafter.runner._require_block_cache()
+            e1.worker.model_runner._require_block_cache()
+            is not e2.worker.model_runner._require_block_cache()
+        )
+        assert (
+            e1.worker.drafter.runner._require_block_cache()
+            is not e2.worker.drafter.runner._require_block_cache()
         )
         # 两个引擎的 Target/Draft Full + Piecewise wrapper 全部共享同一个 graph pool
         assert pool_counter[0] == 1

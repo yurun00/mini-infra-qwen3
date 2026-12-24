@@ -649,8 +649,6 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
             **kwargs,
         )
         self.cudagraph_mode = resolved_mode
-        if self.drafter is not None:
-            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(
@@ -696,7 +694,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     assert engine.cudagraph_capture_profile.capture_reserved_bytes == 24 * 1024**2
     assert (
         engine.cudagraph_capture_profile.static_buffer_bytes
-        == engine.runner.input_batch.static_buffer_bytes
+        == engine.worker.input_batch.static_buffer_bytes
     )
 
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [3, 2])
@@ -736,7 +734,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     assert record.cudagraph_capture_profile.capture_reserved_bytes == 24 * 1024**2
     assert (
         record.cudagraph_capture_profile.static_buffer_bytes
-        == engine.runner.input_batch.static_buffer_bytes
+        == engine.worker.input_batch.static_buffer_bytes
     )
 
     # CLI print_result 输出录制摘要
@@ -927,8 +925,6 @@ def _enable_cpu_fake_cudagraph(
             **kwargs,
         )
         self.cudagraph_mode = resolved_mode
-        if self.drafter is not None:
-            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
