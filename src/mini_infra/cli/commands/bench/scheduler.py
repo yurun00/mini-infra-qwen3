@@ -40,7 +40,7 @@ from mini_infra.model import (
     ModelConfig,
     parse_attention_backend_kind,
 )
-from mini_infra.worker import CudaGraphMode, WorkerResourcePool
+from mini_infra.worker import CudaGraphMode, open_resource_pool
 
 
 def _add_scheduler_case_args(
@@ -263,7 +263,7 @@ def handle_case(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    with WorkerResourcePool() as resource_pool:
+    with open_resource_pool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
         cost = ModelCostProfile.from_model(model)
         correctness = check_correctness(
@@ -272,7 +272,6 @@ def handle_case(args: argparse.Namespace) -> int:
             target_config,
             device,
             update_golden=False,
-            resource_pool=resource_pool,
         )
         if correctness.passed is False and not args.allow_mismatch:
             sys.exit(
@@ -292,7 +291,6 @@ def handle_case(args: argparse.Namespace) -> int:
             warmup=warmup,
             repeats=repeats,
             on_step_progress=on_case_step,
-            resource_pool=resource_pool,
         )
         if (
             getattr(args, "scale", None) is not None

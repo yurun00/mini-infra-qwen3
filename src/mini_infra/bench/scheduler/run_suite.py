@@ -28,7 +28,6 @@ from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.core import PagedCacheConfig
 from mini_infra.engine import EngineCore, ScheduleResult, create_engine_core
 from mini_infra.model import ModelConfig
-from mini_infra.worker import WorkerResourcePool
 
 
 def _close_resident_engines(
@@ -55,8 +54,6 @@ def run_suite(
     repeats: int | None = None,
     interleave: Sequence[CaseDimension] | None = None,
     on_step_progress: Callable[[int, int, PlannedRun], None] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> list[SchedulerCaseResult]:
     """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的
     list[SchedulerCaseResult]。"""
@@ -111,7 +108,6 @@ def run_suite(
                         model_config,
                         device,
                         reqs,
-                        resource_pool=resource_pool,
                     )
                 res = resident_engines[case.key].run(
                     reqs,
@@ -125,7 +121,6 @@ def run_suite(
                     device,
                     case,
                     requests=reqs,
-                    resource_pool=resource_pool,
                 )
 
             if planned_run.phase == RunPhase.MEASURE:

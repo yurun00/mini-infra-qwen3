@@ -54,7 +54,6 @@ def _ensure_suite_correctness(
                 cfg,
                 ctx.device,
                 update_golden=False,
-                resource_pool=ctx.resource_pool,
             )
     correctness = {str(cfg): ctx.correctness_cache[cfg] for cfg in configs}
     if any(c.passed is False for c in correctness.values()) and not allow_mismatch:
@@ -112,7 +111,6 @@ def execute_lockstep_suite(
         profiler_config=profiler_config,
         on_case_progress=on_progress,
         on_case_result=lambda r: print(r.format_summary()),
-        resource_pool=ctx.resource_pool,
     )
 
     record = build_benchmark_record(
@@ -195,7 +193,6 @@ def execute_scheduler_suite(
         repeats=repeats,
         interleave=interleave_dims,
         on_step_progress=on_suite_step,
-        resource_pool=ctx.resource_pool,
     )
 
     for res in results:

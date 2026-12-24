@@ -27,7 +27,6 @@ from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
 from mini_infra.worker.paged_runner import PagedRunner
-from mini_infra.worker.resource_pool import WorkerResourcePool
 
 
 class DraftProposalOutput(NamedTuple):
@@ -87,7 +86,6 @@ class DraftModelProposer:
         attention_backend: AttentionBackendKind = "eager",
         *,
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-        resource_pool: WorkerResourcePool | None = None,
         target_model: torch.nn.Module | None = None,
     ) -> None:
         if num_speculative_tokens < 1:
@@ -108,7 +106,6 @@ class DraftModelProposer:
             pad_token_id,
             attention_backend,
             cudagraph_mode=cudagraph_mode,
-            resource_pool=resource_pool,
         )
         if target_model is not None:
             target_vocab_size = target_model.config.vocab_size  # type: ignore[attr-defined]
@@ -130,7 +127,6 @@ class DraftModelProposer:
         attention_backend: AttentionBackendKind = "eager",
         *,
         cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-        resource_pool: WorkerResourcePool | None = None,
     ) -> DraftModelProposer:
         """Test-only / legacy-bridge：直接绑定内存中已加载的 Draft Model。"""
         if num_speculative_tokens < 1:
@@ -143,7 +139,6 @@ class DraftModelProposer:
             pad_token_id=pad_token_id,
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
-            resource_pool=resource_pool,
         )
         return obj
 

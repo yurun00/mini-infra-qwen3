@@ -13,8 +13,8 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
-from contextlib import ExitStack, nullcontext
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +32,7 @@ from mini_infra.worker import (
     CudaGraphMode,
     PagedRunner,
     SeqInput,
-    WorkerResourcePool,
+    ensure_resource_pool,
 )
 
 
@@ -159,7 +159,8 @@ def _measure_runner_step(
     )
 
 
-def _setup_prefilled_runner(
+@contextmanager
+def _open_prefilled_runner(
     model_config: ModelConfig,
     device: torch.device,
     prompt_ids: tuple[int, ...],
@@ -169,17 +170,15 @@ def _setup_prefilled_runner(
     block_size: int,
     attention_backend: AttentionBackendKind,
     cudagraph_mode: CudaGraphMode,
-    resource_pool: WorkerResourcePool,
-) -> tuple[PagedRunner, int]:
-    """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt，返回 Runner
-    与首步贪心预测 Token。"""
+) -> Iterator[tuple[PagedRunner, int]]:
+    """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt，退出时确定性
+    释放 Runner 资源。"""
     runner = PagedRunner(
         model_config,
         device,
         block_size=block_size,
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
-        resource_pool=resource_pool,
     )
     try:
         runner.initialize_input_batch(
@@ -205,10 +204,9 @@ def _setup_prefilled_runner(
                 new_blocks_by_batch_slot=((0, block_ids),)
             ),
         )
-    except Exception:
+        yield runner, prefill_out.next_tokens[0]
+    finally:
         runner.close()
-        raise
-    return runner, prefill_out.next_tokens[0]
 
 
 @torch.inference_mode()
@@ -225,7 +223,6 @@ def run_speculative_step_cost_benchmark(
     attention_backend: AttentionBackendKind = "eager",
     cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
     prompt_text: str | None = None,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> SpeculativeStepCostResult:
     """运行 Speculative Decoding 单步开销微基准，拆分 Target/Draft 单步与块验证成本。"""
     prompt_tuple = tuple(int(tok) for tok in prompt_ids)
@@ -258,13 +255,9 @@ def run_speculative_step_cost_benchmark(
     num_req_blocks = (total_tokens + block_size - 1) // block_size
     max_num_tokens = max(prompt_len, max_query)
 
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with ExitStack() as stack:
-        pool = stack.enter_context(pool_ctx)
-
-        target_runner, first_ref_token = _setup_prefilled_runner(
+    with (
+        ensure_resource_pool(),
+        _open_prefilled_runner(
             target_model_config,
             resolved_device,
             prompt_tuple,
@@ -273,9 +266,18 @@ def run_speculative_step_cost_benchmark(
             block_size=block_size,
             attention_backend=resolved_backend,
             cudagraph_mode=resolved_cg_mode,
-            resource_pool=pool,
-        )
-        stack.callback(target_runner.close)
+        ) as (target_runner, first_ref_token),
+        _open_prefilled_runner(
+            draft_model_config,
+            resolved_device,
+            prompt_tuple,
+            num_req_blocks=num_req_blocks,
+            max_num_tokens=max(prompt_len, 1),
+            block_size=block_size,
+            attention_backend=resolved_backend,
+            cudagraph_mode=resolved_cg_mode,
+        ) as (draft_runner, _),
+    ):
         # 直接在已 Prefill 的 target_runner 上贪心续步产出 max_query 个参考 Token；
         # 后续测量均从 start_pos = prompt_len 原地覆写，不污染 Prompt KV。
         reference_tokens: list[int] = [first_ref_token]
@@ -291,19 +293,6 @@ def run_speculative_step_cost_benchmark(
                 ]
             )
             reference_tokens.append(step_out.next_tokens[0])
-
-        draft_runner, _ = _setup_prefilled_runner(
-            draft_model_config,
-            resolved_device,
-            prompt_tuple,
-            num_req_blocks=num_req_blocks,
-            max_num_tokens=max(prompt_len, 1),
-            block_size=block_size,
-            attention_backend=resolved_backend,
-            cudagraph_mode=resolved_cg_mode,
-            resource_pool=pool,
-        )
-        stack.callback(draft_runner.close)
 
         single_seq = SeqInput(
             batch_slot_idx=0,

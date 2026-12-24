@@ -46,7 +46,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
 )
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import CudaGraphMode, WorkerResourcePool
+from mini_infra.worker import CudaGraphMode, open_resource_pool
 
 _DTYPE_CHOICES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 
@@ -324,8 +324,6 @@ def run_config(
     budgets: int | list[int],
     options: GenerationOptions,
     via_scheduler: bool,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> GenerationResult:
     """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用
     generate。"""
@@ -347,7 +345,6 @@ def run_config(
             stop_on_eos=options.stop_on_eos,
             should_capture_first_token_logits=(options.logits_capture == "first-token"),
             profiler_config=options.profiler_config,
-            resource_pool=resource_pool,
         )
     return generate(
         config,
@@ -356,7 +353,6 @@ def run_config(
         input_ids,
         budgets,
         options=options,
-        resource_pool=resource_pool,
     )
 
 
@@ -645,8 +641,14 @@ def _handle_run(args: argparse.Namespace) -> int:
     profiler_info_by_cfg = {cfg: _build_profiler_config(args, cfg) for cfg in configs}
 
     results: dict[EngineConfig, GenerationResult] = {}
-    with ExitStack() as stack:
-        resource_pool = stack.enter_context(WorkerResourcePool())
+    # 上下文管理目的与流程：
+    # 1. 外层 open_resource_pool() 创建并绑定共享 WorkerResourcePool，供单配置与
+    #    --compare-feature 多配置零拷贝复用只读权重与单一 CUDA graph pool；
+    # 2. 内层 ExitStack 托管循环中动态构造的 0~N 个常驻 Paged EngineCore（静态 with
+    #    无法表达变长数量，且任意第 k 个构造失败时自动按 LIFO 逆序关闭前 k-1 个）；
+    # 3. 正常或异常退出时先释放全部 paged_engines 的私有 physical block pool，最后解除
+    #    ContextVar 绑定并 close() 共享池。
+    with open_resource_pool(), ExitStack() as stack:
         paged_engines: dict[EngineConfig, EngineCore] = {}
         for cfg in configs:
             if isinstance(cfg.kv_cache_config, PagedCacheConfig):
@@ -658,12 +660,11 @@ def _handle_run(args: argparse.Namespace) -> int:
                         device,
                         requests,
                         profiler_config=profiler_config,
-                        resource_pool=resource_pool,
                     )
                 )
 
         # 存在至少一个非 Paged 配置（DenseCacheConfig / NoCacheConfig）时准备输入：
-        # run_config() 经共享 resource_pool 零拷贝复用已加载权重，避免重复读盘。
+        # run_config() 自动复用当前作用域内的 WorkerResourcePool，避免重复读盘。
         input_ids: Any = None
         if len(paged_engines) < len(configs):
             input_ids = (
@@ -698,7 +699,6 @@ def _handle_run(args: argparse.Namespace) -> int:
                         warmup_budgets,
                         warmup_opts,
                         via_scheduler,
-                        resource_pool=resource_pool,
                     )
             synchronize(device)
 
@@ -734,7 +734,6 @@ def _handle_run(args: argparse.Namespace) -> int:
                     budgets,
                     run_opts,
                     via_scheduler,
-                    resource_pool=resource_pool,
                 )
             print_result(cfg, results[cfg], tokenizer, tensorboard_dir=tb_dir)
 

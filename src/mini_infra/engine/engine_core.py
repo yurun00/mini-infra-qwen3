@@ -59,7 +59,6 @@ from mini_infra.worker import (
     CudaGraphMode,
     PagedRunner,
     SeqInput,
-    WorkerResourcePool,
 )
 
 __all__ = ["EngineCore"]
@@ -105,7 +104,6 @@ class EngineCore:
         | None = None,
         profiler_config: ProfilerConfig | None = None,
         speculative_config: SpeculativeConfig | None = None,
-        resource_pool: WorkerResourcePool | None = None,
     ) -> None:
         """纯配置驱动构造 EngineCore：将 Target/Draft 模型加载与生命周期完全下沉至
         Worker（PagedRunner 构造即经 WorkerResourcePool 加载权重）。
@@ -160,7 +158,6 @@ class EngineCore:
             ),
             draft_model_config=draft_model_config,
             profiler_config=profiler_config,
-            resource_pool=resource_pool,
         )
         self._init_runtime(
             runner=runner,

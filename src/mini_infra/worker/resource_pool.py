@@ -4,12 +4,20 @@
 - 在同一进程 / 设备内为多个并存常驻 EngineCore 零拷贝共享只读模型权重与单一 CUDA
   graph pool 句柄；
 - 每个 EngineCore / PagedRunner 独占自己的 physical block pool（PagedBlockCache），
-  不在实例间共享可变 KV 显存，天然保证 prefix cache 与显存测量严格隔离。
+  不在实例间共享可变 KV 显存，天然保证 prefix cache 与显存测量严格隔离；
+- 通过模块级 ContextVar 实现动态作用域，并将「作用域绑定」与「资源生命周期」正交拆离：
+  - ``WorkerResourcePool`` 本身仅管理资源缓存与 ``close()``，不操作 ContextVar；
+  - 读/写原语仅保留 ``get_active_resource_pool()``（只读）与 ``bind_resource_pool(pool)``
+    （只做 ``set`` / ``reset``，绝不触发 ``close()``）；
+  - 最外层会话用 ``open_resource_pool()``（创建并绑定，退出时先还原再 ``close()``），
+    需要兜底复用的中层入口用 ``ensure_resource_pool()``（有活跃池则复用，否则临时打开）。
 """
 
 from __future__ import annotations
 
-from types import TracebackType
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -17,9 +25,15 @@ from mini_infra.device import resolve_device
 from mini_infra.model.config import ModelConfig
 from mini_infra.model.loader import load_model, resolve_model_directory
 
+_ACTIVE_RESOURCE_POOL: ContextVar[WorkerResourcePool | None] = ContextVar(
+    "mini_infra_worker_resource_pool",
+    default=None,
+)
+
 
 class WorkerResourcePool:
-    """Worker 侧只读权重与 CUDA graph pool 共享池。"""
+    """Worker 侧只读权重与 CUDA graph pool 共享池（纯资源生命周期，不操作
+    ContextVar）。"""
 
     def __init__(self) -> None:
         self._resolved_dirs: dict[tuple[str, str | None], str] = {}
@@ -62,18 +76,47 @@ class WorkerResourcePool:
         self._models.clear()
         self._graph_pools.clear()
 
-    def __enter__(self) -> WorkerResourcePool:
-        return self
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
+def get_active_resource_pool() -> WorkerResourcePool | None:
+    """返回当前作用域内已激活的 WorkerResourcePool，无活跃作用域时返回 None。"""
+    return _ACTIVE_RESOURCE_POOL.get()
+
+
+@contextmanager
+def bind_resource_pool(pool: WorkerResourcePool) -> Iterator[WorkerResourcePool]:
+    """将已有 WorkerResourcePool 临时绑定为当前作用域活跃池，退出时仅还原 ContextVar、
+    不调用 close()。"""
+    token = _ACTIVE_RESOURCE_POOL.set(pool)
+    try:
+        yield pool
+    finally:
+        _ACTIVE_RESOURCE_POOL.reset(token)
+
+
+@contextmanager
+def open_resource_pool() -> Iterator[WorkerResourcePool]:
+    """创建新的 WorkerResourcePool 并绑定为当前作用域活跃池，退出时先还原作用域再释放
+    池内资源。"""
+    with closing(WorkerResourcePool()) as pool, bind_resource_pool(pool):
+        yield pool
+
+
+@contextmanager
+def ensure_resource_pool() -> Iterator[WorkerResourcePool]:
+    """复用当前作用域内已激活的 WorkerResourcePool；若无活跃池则临时打开并在退出时
+    还原并释放。"""
+    existing = _ACTIVE_RESOURCE_POOL.get()
+    if existing is not None:
+        yield existing
+        return
+    with open_resource_pool() as pool:
+        yield pool
 
 
 __all__ = [
     "WorkerResourcePool",
+    "bind_resource_pool",
+    "ensure_resource_pool",
+    "get_active_resource_pool",
+    "open_resource_pool",
 ]

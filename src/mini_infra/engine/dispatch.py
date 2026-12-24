@@ -6,7 +6,6 @@ run_dense_scheduler。
 """
 
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
 from functools import partial
 
 import torch
@@ -30,7 +29,7 @@ from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 __all__ = [
     "create_engine_core",
@@ -107,10 +106,9 @@ def create_engine_core(
     *,
     pad_token_id: int = 0,
     profiler_config: ProfilerConfig | None = None,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> EngineCore:
     """按纯配置与工作负载构造可常驻复用的 EngineCore（由 Worker 负责加载 Target/Draft
-    权重，可选经 WorkerResourcePool 跨常驻实例共享显存大头）。"""
+    权重，处于活跃 WorkerResourcePool 作用域内时自动共享显存大头）。"""
     (
         max_running_requests,
         num_blocks,
@@ -133,7 +131,6 @@ def create_engine_core(
         scheduler_factory=scheduler_factory,
         profiler_config=profiler_config,
         speculative_config=config.speculative_config,
-        resource_pool=resource_pool,
     )
 
 
@@ -149,7 +146,6 @@ def run_scheduler(
     stop_on_eos: bool = True,
     should_capture_first_token_logits: bool = False,
     profiler_config: ProfilerConfig | None = None,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> ScheduleResult:
     """校验批处理策略并按 EngineConfig 分派至主干 EngineCore 或 legacy Dense 调度循环。"""
     if not requests:
@@ -167,7 +163,6 @@ def run_scheduler(
             requests,
             pad_token_id=pad_token_id,
             profiler_config=profiler_config,
-            resource_pool=resource_pool,
         ) as engine:
             return engine.run(
                 requests,
@@ -188,10 +183,7 @@ def run_scheduler(
         else max_running_requests
     )
     resolved_device = resolve_device(device)
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool() as pool:
         model = pool.acquire_model(model_config, resolved_device)
         return run_dense_scheduler(
             model=model,

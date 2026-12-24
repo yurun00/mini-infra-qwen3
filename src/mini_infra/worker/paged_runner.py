@@ -63,7 +63,11 @@ from mini_infra.worker.rejection_sampler import (
     extract_sampled_token_ids,
     verify_flat_target_tokens,
 )
-from mini_infra.worker.resource_pool import WorkerResourcePool
+from mini_infra.worker.resource_pool import (
+    WorkerResourcePool,
+    bind_resource_pool,
+    get_active_resource_pool,
+)
 from mini_infra.worker.sampler import greedy_sample
 
 if TYPE_CHECKING:
@@ -125,9 +129,10 @@ class PagedRunner:
     """Paged KV Cache 场景专职执行器：持有 Target/Draft 模型、drafter、physical block
     pool 与持久化 InputBatch，驱动任意变长混批前向。
 
-    - 主路径接收 ModelConfig 与 device（及可选 speculative 配置与共享
-      WorkerResourcePool）构造，在 __init__ 内校验参数并经非空成员 self._resource_pool
-      完成 Target 与内部 drafter 权重加载（构造即完备，无未加载中间态）；
+    - 主路径接收 ModelConfig 与 device（及可选 speculative 配置）构造，在 __init__
+      内校验参数并经 self._resource_pool（自动复用当前活跃作用域内的
+      WorkerResourcePool，否则创建私有池）完成 Target 与内部 drafter 权重加载（构造即
+      完备，无未加载中间态）；
     - 内存模型注入（Test-only / legacy-bridge）请使用 PagedRunner.from_models(...)；
     - 有状态 InputBatch 由 initialize_input_batch(max_blocks_per_req) 预分配并持有，
       physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 独立分配并
@@ -153,7 +158,6 @@ class PagedRunner:
         num_speculative_tokens: int | None = None,
         draft_model_config: ModelConfig | None = None,
         profiler_config: ProfilerConfig | None = None,
-        resource_pool: WorkerResourcePool | None = None,
     ):
         is_speculative = self._validate_speculative_args(
             speculative_method=speculative_method,
@@ -168,7 +172,6 @@ class PagedRunner:
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
             profiler_config=profiler_config,
-            resource_pool=resource_pool,
         )
         loaded_model = self._resource_pool.acquire_model(model_config, self.device)
         self._bind_model(loaded_model)
@@ -219,7 +222,6 @@ class PagedRunner:
         attention_backend: AttentionBackendKind,
         cudagraph_mode: CudaGraphMode | str,
         profiler_config: ProfilerConfig | None = None,
-        resource_pool: WorkerResourcePool | None = None,
     ) -> None:
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
         if resolved_mode is not CudaGraphMode.NONE and device.type != "cuda":
@@ -232,9 +234,10 @@ class PagedRunner:
         self.attn_backend: AttentionBackend = get_attn_backend(attention_backend)
         self._profiler_config: ProfilerConfig | None = profiler_config
         self.profiler: BaseProfiler = NULL_PROFILER
-        self._is_resource_pool_owned = resource_pool is None
+        active_pool = get_active_resource_pool()
+        self._is_resource_pool_owned = active_pool is None
         self._resource_pool: WorkerResourcePool = (
-            resource_pool if resource_pool is not None else WorkerResourcePool()
+            active_pool if active_pool is not None else WorkerResourcePool()
         )
         self.drafter: DraftModelProposer | None = None
         self._model: torch.nn.Module | None = None
@@ -275,7 +278,6 @@ class PagedRunner:
         draft_model: torch.nn.Module | None = None,
         num_speculative_tokens: int | None = None,
         profiler_config: ProfilerConfig | None = None,
-        resource_pool: WorkerResourcePool | None = None,
     ) -> PagedRunner:
         """Test-only / legacy-bridge：直接绑定内存中已加载的 Target（与可选 Draft）
         模型。"""
@@ -292,7 +294,6 @@ class PagedRunner:
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
             profiler_config=profiler_config,
-            resource_pool=resource_pool,
         )
         obj._bind_model(model)
         obj.drafter = (
@@ -319,17 +320,17 @@ class PagedRunner:
         self._resource_pool）。"""
         from mini_infra.worker.draft_proposer import DraftModelProposer
 
-        return DraftModelProposer(
-            draft_model_config,
-            self.device,
-            self.block_size,
-            num_speculative_tokens,
-            self.pad_token_id,
-            attention_backend,
-            cudagraph_mode=self.cudagraph_mode,
-            resource_pool=self._resource_pool,
-            target_model=target_model,
-        )
+        with bind_resource_pool(self._resource_pool):
+            return DraftModelProposer(
+                draft_model_config,
+                self.device,
+                self.block_size,
+                num_speculative_tokens,
+                self.pad_token_id,
+                attention_backend,
+                cudagraph_mode=self.cudagraph_mode,
+                target_model=target_model,
+            )
 
     def _create_drafter_from_model(
         self,
@@ -355,15 +356,15 @@ class PagedRunner:
             )
         from mini_infra.worker.draft_proposer import DraftModelProposer
 
-        return DraftModelProposer.from_model(
-            draft_model,
-            self.block_size,
-            num_speculative_tokens,
-            pad_token_id,
-            attention_backend,
-            cudagraph_mode=self.cudagraph_mode,
-            resource_pool=self._resource_pool,
-        )
+        with bind_resource_pool(self._resource_pool):
+            return DraftModelProposer.from_model(
+                draft_model,
+                self.block_size,
+                num_speculative_tokens,
+                pad_token_id,
+                attention_backend,
+                cudagraph_mode=self.cudagraph_mode,
+            )
 
     @property
     def model(self) -> torch.nn.Module:

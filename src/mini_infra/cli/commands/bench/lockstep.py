@@ -29,7 +29,7 @@ from mini_infra.model import (
     parse_attention_backend_kind,
 )
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import open_resource_pool
 
 
 def _add_lockstep_case_args(
@@ -145,7 +145,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         engine="lockstep",
     )
 
-    with WorkerResourcePool() as resource_pool:
+    with open_resource_pool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
         cost = ModelCostProfile.from_model(model)
         correctness = check_correctness(
@@ -154,7 +154,6 @@ def _handle_case(args: argparse.Namespace) -> int:
             case.engine_config,
             device,
             args.update_golden,
-            resource_pool=resource_pool,
         )
         if correctness.passed is False and not args.allow_mismatch:
             sys.exit(
@@ -192,7 +191,6 @@ def _handle_case(args: argparse.Namespace) -> int:
             peaks=peaks,
             profiling_mode=args.profiling_mode,
             profiler_config=profiler_config,
-            resource_pool=resource_pool,
         )
         if (
             getattr(args, "scale", None) is not None

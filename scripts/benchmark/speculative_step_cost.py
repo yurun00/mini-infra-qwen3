@@ -38,7 +38,7 @@ from mini_infra.model import (
     ModelConfig,
     parse_attention_backend_kind,
 )
-from mini_infra.worker import CudaGraphMode, WorkerResourcePool
+from mini_infra.worker import CudaGraphMode, open_resource_pool
 
 DEFAULT_PROMPT = "请解释推测解码为什么需要验证候选 token。"
 DEFAULT_OUTPUT_PATH = Path("tmp/results/benchmark-speculative-step-cost.local.json")
@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     tokenizer = Qwen3Tokenizer(target_model_config.resolved_dir)
     prompt_ids = tokenizer.encode_chat_prompt(args.prompt)
 
-    with WorkerResourcePool() as resource_pool:
+    with open_resource_pool() as resource_pool:
         target_model = resource_pool.acquire_model(target_model_config, device)
         draft_model = resource_pool.acquire_model(draft_model_config, device)
 
@@ -157,7 +157,6 @@ def main(argv: list[str] | None = None) -> int:
             attention_backend=parse_attention_backend_kind(args.attention_backend),
             cudagraph_mode=CudaGraphMode.from_str(args.cudagraph_mode),
             prompt_text=args.prompt,
-            resource_pool=resource_pool,
         )
 
     payload: dict[str, Any] = {

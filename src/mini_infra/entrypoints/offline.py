@@ -33,7 +33,7 @@ from mini_infra.engine.results import (
 )
 from mini_infra.entrypoints.types import GenerationOptions, PromptInput
 from mini_infra.model import ModelConfig
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 
 @torch.inference_mode()
@@ -44,14 +44,12 @@ def generate(
     prompts: PromptInput | Sequence[PromptInput],
     max_new_tokens: int | Sequence[int],
     options: GenerationOptions | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> GenerationResult:
     """统一生成入口；config 为 EngineConfig，model_config 为纯描述模型加载配置。
 
     请求级可选控制项（eos_token_id、stop_on_eos、logits_capture、profiler_config、
-    tokenizer 等）通过 options（GenerationOptions）传入；跨调用权重共享池通过
-    resource_pool 独立传入。
+    tokenizer 等）通过 options（GenerationOptions）传入；跨调用权重共享由外层
+    ``with open_resource_pool():``（或 ``bind_resource_pool(pool)``）动态作用域透明托管。
     """
     opts = options or GenerationOptions()
     validate_engine_config(config)
@@ -73,23 +71,12 @@ def generate(
             token_sequences,
             budgets,
             opts,
-            resource_pool=resource_pool,
         )
 
     # 3/4. Legacy 串行 baseline / 齐步（Lockstep）执行
     resolved_device = resolve_device(device)
-    if resource_pool is not None:
-        model = resource_pool.acquire_model(model_config, resolved_device)
-        return _run_lockstep_or_serial(
-            config,
-            model,
-            token_sequences,
-            has_uniform_prompt_len,
-            budgets,
-            opts,
-        )
-    with WorkerResourcePool() as owned_pool:
-        model = owned_pool.acquire_model(model_config, resolved_device)
+    with ensure_resource_pool() as pool:
+        model = pool.acquire_model(model_config, resolved_device)
         return _run_lockstep_or_serial(
             config,
             model,
@@ -179,8 +166,6 @@ def _dispatch_continuous(
     token_sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     opts: GenerationOptions,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> ScheduleResult:
     """以 Continuous Batching 执行（支持自定义并发上限），直接返回 ScheduleResult。"""
     if opts.logits_capture == "all-steps":
@@ -196,7 +181,6 @@ def _dispatch_continuous(
         stop_on_eos=opts.stop_on_eos,
         should_capture_first_token_logits=(opts.logits_capture == "first-token"),
         profiler_config=opts.profiler_config,
-        resource_pool=resource_pool,
     )
 
 

@@ -20,7 +20,6 @@ from mini_infra.engine import (
     run_scheduler,
 )
 from mini_infra.model import ModelConfig
-from mini_infra.worker import WorkerResourcePool
 
 
 def run_dense_case_once(
@@ -28,8 +27,6 @@ def run_dense_case_once(
     device: torch.device,
     case: BenchmarkCase,
     requests: Sequence[Request] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> ScheduleResult:
     """执行单一 legacy Dense BenchmarkCase 的单次调度运行（供 run_case / run_suite 内部
     复用）。"""
@@ -45,7 +42,6 @@ def run_dense_case_once(
         requests=reqs,
         eos_token_id=-1,
         stop_on_eos=False,
-        resource_pool=resource_pool,
     )
     gc.collect()
     if device.type == "cuda":
@@ -61,8 +57,6 @@ def run_case(
     repeats: int = 3,
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
 
@@ -82,7 +76,6 @@ def run_case(
             model_config,
             device,
             reqs,
-            resource_pool=resource_pool,
         ) as engine:
             for i in range(1, warmup + 1):
                 if on_step_progress is not None:
@@ -116,7 +109,6 @@ def run_case(
                 device,
                 case,
                 requests=reqs,
-                resource_pool=resource_pool,
             )
         for i in range(1, repeats + 1):
             if on_step_progress is not None:
@@ -127,7 +119,6 @@ def run_case(
                     device,
                     case,
                     requests=reqs,
-                    resource_pool=resource_pool,
                 )
             )
     return SchedulerCaseResult.from_runs(

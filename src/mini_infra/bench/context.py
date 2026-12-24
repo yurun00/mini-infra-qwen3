@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from types import TracebackType
 from typing import Any
 
 import torch
@@ -14,7 +15,7 @@ from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import git_info, gpu_info, require_cuda
 from mini_infra.engine import EngineConfig, Qwen3Tokenizer
 from mini_infra.model import ModelConfig
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import WorkerResourcePool, open_resource_pool
 
 
 @dataclass
@@ -40,54 +41,35 @@ class BenchmarkExecutionContext:
     def dirty(self) -> bool:
         return bool(self.git.get("dirty", False))
 
-    def close(self) -> None:
-        """确定性释放 WorkerResourcePool 持有的模型与 CUDA graph pool 句柄（幂等）。"""
-        if self.resource_pool is not None:
-            self.resource_pool.close()
-
-    def __enter__(self) -> BenchmarkExecutionContext:
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        self.close()
-
     @classmethod
-    def from_args(cls, args: argparse.Namespace) -> BenchmarkExecutionContext:
-        """要求 CUDA、经 WorkerResourcePool 加载模型并采集环境信息，构建
-        BenchmarkExecutionContext。"""
+    @contextmanager
+    def from_args(cls, args: argparse.Namespace) -> Iterator[BenchmarkExecutionContext]:
+        """要求 CUDA、打开共享 WorkerResourcePool 加载模型并采集环境信息，退出上下文时先
+        还原作用域再释放池内资源。"""
         device = require_cuda()
         model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
         assert model_config.resolved_dir is not None
         tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
-        resource_pool = WorkerResourcePool()
-        try:
+        with open_resource_pool() as resource_pool:
             model = resource_pool.acquire_model(model_config, device)
-        except BaseException:
-            resource_pool.close()
-            raise
-        env = gpu_info(device)
-        peaks = HardwarePeakSpecs.lookup(
-            env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
-        )
-        if peaks.bandwidth_gbs is None or peaks.tflops is None:
-            print(
-                f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
+            env = gpu_info(device)
+            peaks = HardwarePeakSpecs.lookup(
+                env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
             )
-        return cls(
-            model_config=model_config,
-            tokenizer=tokenizer,
-            device=device,
-            env=env,
-            peaks=peaks,
-            cost=ModelCostProfile.from_model(model),
-            git=git_info(),
-            resource_pool=resource_pool,
-        )
+            if peaks.bandwidth_gbs is None or peaks.tflops is None:
+                print(
+                    f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
+                )
+            yield cls(
+                model_config=model_config,
+                tokenizer=tokenizer,
+                device=device,
+                env=env,
+                peaks=peaks,
+                cost=ModelCostProfile.from_model(model),
+                git=git_info(),
+                resource_pool=resource_pool,
+            )
 
 
 __all__ = [

@@ -40,7 +40,13 @@ from mini_infra.worker.rejection_sampler import (
     longest_matching_prefix,
     verify_flat_target_tokens,
 )
-from mini_infra.worker.resource_pool import WorkerResourcePool
+from mini_infra.worker.resource_pool import (
+    WorkerResourcePool,
+    bind_resource_pool,
+    ensure_resource_pool,
+    get_active_resource_pool,
+    open_resource_pool,
+)
 from mini_infra.worker.sampler import greedy_sample
 
 __all__ = [
@@ -67,11 +73,15 @@ __all__ = [
     "RejectionSampleOutput",
     "SeqInput",
     "WorkerResourcePool",
+    "bind_resource_pool",
     "compute_cudagraph_batch_sizes",
     "cudagraph_capture_stream",
+    "ensure_resource_pool",
     "extract_sampled_token_ids",
+    "get_active_resource_pool",
     "greedy_rejection_sample",
     "greedy_sample",
     "longest_matching_prefix",
+    "open_resource_pool",
     "verify_flat_target_tokens",
 ]

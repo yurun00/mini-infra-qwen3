@@ -40,7 +40,6 @@ from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import ModelConfig
 from mini_infra.profiling import ProfilerConfig, merge_op_latency_breakdowns
-from mini_infra.worker import WorkerResourcePool
 
 
 def broadcast_case_lengths(
@@ -99,8 +98,6 @@ def run_case_once(
     case: BenchmarkCase,
     options: GenerationOptions | None = None,
     prompts: Sequence[Sequence[int]] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> LockstepResult:
     """执行单一 BenchmarkCase 的单次生成运行（原子操作）。"""
     if case.batching_method is BatchingMethod.CONTINUOUS or isinstance(
@@ -127,7 +124,6 @@ def run_case_once(
         resolved_prompts,
         max_new_tokens,
         options=opts,
-        resource_pool=resource_pool,
     )
     if not isinstance(res, LockstepResult):
         raise TypeError(f"期望 LockstepResult，实际得到 {type(res).__name__}")
@@ -149,8 +145,6 @@ def run_case(
     profiler_config: ProfilerConfig | None = None,
     scale: str | None = None,
     seed: int | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> LockstepCaseResult:
     """运行单一用例基准测试并返回 LockstepCaseResult 强类型结果。"""
     output_budgets = case.profile.output_budgets
@@ -174,7 +168,6 @@ def run_case(
             case,
             options=warmup_opts,
             prompts=prompts,
-            resource_pool=resource_pool,
         )
 
     is_all_repeats_profile = profiling_mode == ProfilingMode.ALL_REPEATS
@@ -192,7 +185,6 @@ def run_case(
             case,
             options=run_opts,
             prompts=prompts,
-            resource_pool=resource_pool,
         )
         for _ in range(repeats)
     ]
@@ -213,7 +205,6 @@ def run_case(
             case,
             options=prof_opts,
             prompts=prompts,
-            resource_pool=resource_pool,
         )
         op_breakdown = prof_res.op_breakdown
 

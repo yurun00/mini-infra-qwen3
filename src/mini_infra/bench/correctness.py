@@ -18,7 +18,6 @@ from mini_infra.verification.numerics import (
     is_model_parity_passed,
     resolve_logits_atol,
 )
-from mini_infra.worker import WorkerResourcePool
 
 GOLDEN_PROMPT = "请用一句话介绍 KV Cache。"
 GOLDEN_MAX_OUTPUT_TOKENS = 32
@@ -50,8 +49,6 @@ def check_correctness(
     config: EngineConfig,
     device: torch.device,
     update_golden: bool = False,  # infra-legacy(naming): 对齐 CLI --update-golden 参数名
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> CorrectnessReport:
     """正确性门禁：固定 prompt 的 greedy 输出必须与 golden 一致（低精度非 eager 后端按首步
     Logits 对齐）。"""
@@ -75,7 +72,6 @@ def check_correctness(
         ids,
         GOLDEN_MAX_OUTPUT_TOKENS,
         options=options,
-        resource_pool=resource_pool,
     )
     tokens = res.padded_output_tokens(0).tolist()
 
@@ -120,7 +116,6 @@ def check_correctness(
             ids,
             1,
             options=GenerationOptions(logits_capture="first-token"),
-            resource_pool=resource_pool,
         )
         assert eager_res.first_token_logits is not None
         assert res.first_token_logits is not None
