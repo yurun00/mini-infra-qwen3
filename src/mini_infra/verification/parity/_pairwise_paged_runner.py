@@ -9,12 +9,13 @@ pool
 """
 
 from collections.abc import Mapping, Sequence
+from types import TracebackType
 from typing import NamedTuple
 
 import torch
 
 from mini_infra.core import KVCacheManager
-from mini_infra.model import AttentionBackendKind
+from mini_infra.model import AttentionBackendKind, ModelConfig
 from mini_infra.verification.numerics import are_tensors_finite, logits_abs_error
 from mini_infra.worker import (
     BlockTableUpdate,
@@ -22,6 +23,9 @@ from mini_infra.worker import (
     CudaGraphMode,
     PagedRunner,
     SeqInput,
+    WorkerResourcePool,
+    bind_resource_pool,
+    get_active_resource_pool,
 )
 
 
@@ -49,7 +53,8 @@ class PairwisePagedRunner:
 
     def __init__(
         self,
-        model: torch.nn.Module,
+        model_config: ModelConfig,
+        device: torch.device | str,
         *,
         block_size: int,
         num_blocks: int,
@@ -63,18 +68,26 @@ class PairwisePagedRunner:
         self.max_num_reqs = max_num_reqs
         self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
         self.manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
-        self.baseline_runner = PagedRunner.from_models(
-            model,
-            block_size=block_size,
-            attention_backend=attention_backend,
-            cudagraph_mode=CudaGraphMode.NONE,
+        active_pool = get_active_resource_pool()
+        self._is_pool_owned = active_pool is None
+        self._resource_pool = (
+            active_pool if active_pool is not None else WorkerResourcePool()
         )
-        self.graph_runner = PagedRunner.from_models(
-            model,
-            block_size=block_size,
-            attention_backend=attention_backend,
-            cudagraph_mode=self.cudagraph_mode,
-        )
+        with bind_resource_pool(self._resource_pool):
+            self.baseline_runner = PagedRunner(
+                model_config,
+                device,
+                block_size=block_size,
+                attention_backend=attention_backend,
+                cudagraph_mode=CudaGraphMode.NONE,
+            )
+            self.graph_runner = PagedRunner(
+                model_config,
+                device,
+                block_size=block_size,
+                attention_backend=attention_backend,
+                cudagraph_mode=self.cudagraph_mode,
+            )
         for runner in (self.baseline_runner, self.graph_runner):
             runner.initialize_input_batch(
                 max_blocks_per_req,
@@ -91,6 +104,24 @@ class PairwisePagedRunner:
         self.is_padding_rows_trimmed = True
         self.step_logit_errors: list[float] = []
         self.decode_step_logit_errors: list[float] = []
+
+    def close(self) -> None:
+        """释放双侧 PagedRunner 与私有资源池（幂等）。"""
+        self.baseline_runner.close()
+        self.graph_runner.close()
+        if self._is_pool_owned:
+            self._resource_pool.close()
+
+    def __enter__(self) -> "PairwisePagedRunner":
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc_val: BaseException | None,
+        _exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     def capture(self) -> CudaGraphCaptureProfile:
         """录制开启 cuda-graph 一侧的骨干 CUDA Graph 并返回录制剖析。"""

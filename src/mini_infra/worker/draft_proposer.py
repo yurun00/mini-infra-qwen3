@@ -71,9 +71,8 @@ class DraftModelProposer:
     """驻留 data plane（worker/）的 Draft Model 提议执行器。
 
     不感知 control plane 请求对象或排队策略，仅接收物理 batch_slot_idx、Token ID 与
-    同源 block table 增量 diff。主路径按 ModelConfig 构造并立即经 WorkerResourcePool
-    加载 Draft 权重（同目录同精度自动复用 Target 权重）；内存模型注入请使用
-    from_model()。
+    同源 block table 增量 diff。按 ModelConfig 构造并立即经 WorkerResourcePool 加载
+    Draft 权重（同目录同精度自动复用 Target 权重）。
     """
 
     def __init__(
@@ -116,31 +115,6 @@ class DraftModelProposer:
                     f"draft_model vocab_size={draft_vocab_size} 必须与 "
                     f"target model vocab_size={target_vocab_size} 一致"
                 )
-
-    @classmethod
-    def from_model(
-        cls,
-        draft_model: torch.nn.Module,
-        block_size: int,
-        num_speculative_tokens: int,
-        pad_token_id: int = 0,
-        attention_backend: AttentionBackendKind = "eager",
-        *,
-        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-    ) -> DraftModelProposer:
-        """Test-only / legacy-bridge：直接绑定内存中已加载的 Draft Model。"""
-        if num_speculative_tokens < 1:
-            raise ValueError("num_speculative_tokens 必须大于 0")
-        obj = cls.__new__(cls)
-        obj.num_speculative_tokens = num_speculative_tokens
-        obj.runner = PagedRunner.from_models(
-            draft_model,
-            block_size=block_size,
-            pad_token_id=pad_token_id,
-            attention_backend=attention_backend,
-            cudagraph_mode=cudagraph_mode,
-        )
-        return obj
 
     def initialize_input_batch(
         self,

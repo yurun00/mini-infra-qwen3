@@ -487,7 +487,7 @@ def check_paged_kv_cache(model_config: ModelConfig):
         model = pool.acquire_model(model_config, device)
         # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
         manager = KVCacheManager(block_size=block_size, num_blocks=4)
-        runner = PagedRunner.from_models(model, block_size)
+        runner = PagedRunner(model_config, device, block_size)
         runner.initialize_input_batch(max_blocks_per_req=3, max_num_tokens=12)
         runner.initialize_kv_cache(num_blocks=4)
 
@@ -578,6 +578,7 @@ def check_paged_kv_cache(model_config: ModelConfig):
                 atol=1e-5,
                 rtol=1e-5,
             )
+        runner.close()
 
         # 4. Dense 与 Paged Continuous Batching 端到端对齐与块复用指标验证
         sequences = [

@@ -29,8 +29,8 @@ def model(diverse_model):
     return diverse_model
 
 
-def make_paged_runner(model, num_blocks=16, block_size=BLOCK_SIZE) -> PagedRunner:
-    runner = PagedRunner.from_models(model, block_size)
+def make_paged_runner(model_config, num_blocks=16, block_size=BLOCK_SIZE) -> PagedRunner:
+    runner = PagedRunner(model_config, CPU, block_size)
     runner.initialize_input_batch(
         max_blocks_per_req=num_blocks - 1,
         max_num_tokens=(num_blocks - 1) * block_size,
@@ -96,11 +96,13 @@ def test_pool_layout_and_byte_accounting(model):
     assert block_cache.total_bytes == 10 * expected_block_bytes
 
 
-def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
+def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(
+    model, diverse_model_config
+):
     """PagedRunner 私有持有物理池（不暴露公开访问入口），初始化前拒绝前向，初始化返回纯元
     数据 PagedBlockPoolSpec。"""
     config = model.config
-    runner = PagedRunner.from_models(model, BLOCK_SIZE)
+    runner = PagedRunner(diverse_model_config, CPU, BLOCK_SIZE)
     assert not hasattr(runner, "block_cache")
     assert not hasattr(runner, "kv_pools")
     seq_inputs = [SeqInput(0, [3, 5, 7], 0)]
@@ -150,7 +152,9 @@ def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(model):
     )
 
 
-def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
+def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(
+    model, diverse_model_config
+):
     prompts = [
         [3, 5, 7, 9, 11, 13],
         [17, 19, 23],
@@ -163,7 +167,7 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
         allocated = manager.allocate_slots(request_idx, len(prompt))
         assert allocated is not None
         new_blocks.append((request_idx, allocated))
-    runner = make_paged_runner(model)
+    runner = make_paged_runner(diverse_model_config)
 
     with torch.inference_mode():
         seq_inputs = [
@@ -195,8 +199,8 @@ def test_paged_prefill_writes_each_request_to_its_own_blocks_in_place(model):
         assert not runner._require_block_cache().kv_pools[0][0][block_id].any()
 
 
-def test_input_batch_builds_contiguous_flat_decode_metadata(model):
-    runner = make_paged_runner(model, num_blocks=16, block_size=BLOCK_SIZE)
+def test_input_batch_builds_contiguous_flat_decode_metadata(diverse_model_config):
+    runner = make_paged_runner(diverse_model_config, num_blocks=16, block_size=BLOCK_SIZE)
     # 请求 A (slot 0) 位于位置 5（context 6，块 [9, 4]）；请求 B (slot 1) 位于位置 2
     # （context 3，块 [7]）
     decode_inputs = runner.input_batch.prepare_step(
@@ -230,13 +234,13 @@ def test_input_batch_builds_contiguous_flat_decode_metadata(model):
 
 
 @pytest.mark.parametrize("block_size", [1, 3, 4, 16])
-def test_paged_decode_logits_match_dense_decode(model, block_size):
+def test_paged_decode_logits_match_dense_decode(model, diverse_model_config, block_size):
     """长短不一的请求混合 Prefill + Decode：逐步 Logits 与各请求独立 Dense 的最大绝对误差
     <= 1e-4，K/V 一致。"""
     prompts = [[3, 5, 7, 9, 11, 13, 15], [17, 19, 23], [29]]
     steps = 5
     manager = KVCacheManager(block_size, num_blocks=64)
-    runner = make_paged_runner(model, num_blocks=64, block_size=block_size)
+    runner = make_paged_runner(diverse_model_config, num_blocks=64, block_size=block_size)
     prefill_blocks: list[tuple[int, tuple[int, ...]]] = []
     for request_idx, prompt in enumerate(prompts):
         allocated = manager.allocate_slots(request_idx, len(prompt))
@@ -308,12 +312,12 @@ def test_paged_decode_logits_match_dense_decode(model, block_size):
             torch.testing.assert_close(value, dense_value[0], atol=1e-5, rtol=1e-5)
 
 
-def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
+def test_paged_decode_ignores_stale_data_in_recycled_blocks(diverse_model_config):
     """释放不清零的块被新请求复用后，块内尾部残留的旧数据必须被 context_lens 屏蔽，不得污
     染新请求。"""
     block_size = 4
     manager = KVCacheManager(block_size, num_blocks=8)
-    runner = make_paged_runner(model, num_blocks=8, block_size=block_size)
+    runner = make_paged_runner(diverse_model_config, num_blocks=8, block_size=block_size)
 
     def prefill_and_decode_once(
         target_manager: KVCacheManager,
@@ -349,7 +353,9 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
     runner.retire_batch_slots([0])
     recycled = prefill_and_decode_once(manager, runner, 1, [17, 19])
 
-    fresh_runner = make_paged_runner(model, num_blocks=8, block_size=block_size)
+    fresh_runner = make_paged_runner(
+        diverse_model_config, num_blocks=8, block_size=block_size
+    )
     fresh = KVCacheManager(block_size, num_blocks=8)
     expected = prefill_and_decode_once(fresh, fresh_runner, 1, [17, 19])
 
@@ -358,7 +364,7 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(model):
 
 @pytest.mark.parametrize("block_size", [1, 3, 4, 16])
 def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_head(
-    model, block_size
+    model, diverse_model_config, block_size
 ):
     """分轮 chunk Prefill（同批各行 start 不同）后，K/V 与整段 Prefill 一致，中间 chunk 跳
     过 lm_head。"""
@@ -370,7 +376,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
     # lm_head）
     rounds = [[(0, 0, 5), (1, 0, 2)], [(0, 5, 8), (1, 2, 6)], [(0, 8, 11)]]
     manager = KVCacheManager(block_size, num_blocks=64)
-    runner = make_paged_runner(model, num_blocks=64, block_size=block_size)
+    runner = make_paged_runner(diverse_model_config, num_blocks=64, block_size=block_size)
     first_tokens: dict[int, int] = {}
 
     with torch.inference_mode():
@@ -442,11 +448,13 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
             torch.testing.assert_close(value, ref_value[0], atol=1e-5, rtol=0)
 
 
-def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(model):
+def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(
+    model, diverse_model_config
+):
     """全部行 start 为 0：PagedRunner 与 SlotRunner 的首 Token 及末位 Logits 误差 <=
     1e-5。"""
     prompts = [[3, 5, 7, 9, 11, 13], [17, 19, 23]]
-    paged_runner = make_paged_runner(model)
+    paged_runner = make_paged_runner(diverse_model_config)
     slot_runner = SlotRunner(model)
     block_tables = [[1, 2], [3]]
 
@@ -468,7 +476,9 @@ def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(model):
 
 
 @pytest.mark.parametrize("block_size", [1, 3, 4, 16])
-def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_size):
+def test_mixed_prefill_chunk_and_decode_matches_dense_reference(
+    model, diverse_model_config, block_size
+):
     """同一步 execute_model 混批：Decode（q_len=1）+ 中间/尾部 Prefill chunk（q_len>1）与
     独立 Dense 数值等价。"""
     prompt_0 = [3, 5, 7, 9, 11]  # 已 prefill，混批步做 Decode
@@ -492,7 +502,7 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
     prompt_3 = [71, 73]  # 已 prefill，混批步做 Decode
 
     manager = KVCacheManager(block_size, num_blocks=64)
-    runner = make_paged_runner(model, num_blocks=64, block_size=block_size)
+    runner = make_paged_runner(diverse_model_config, num_blocks=64, block_size=block_size)
 
     with torch.inference_mode():
         # 预热阶段：req 0 / req 3 完成整段 Prefill，req 2 完成前半 chunk [0:3]
@@ -628,7 +638,9 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
             torch.testing.assert_close(value, ref_v[0], atol=1e-5, rtol=0)
 
 
-def test_multi_logit_sampling_matches_dense_reference_per_position(model):
+def test_multi_logit_sampling_matches_dense_reference_per_position(
+    model, diverse_model_config
+):
     """同批混跑 num_sampled_tokens = 0 / 1 / k+1（模拟 Speculative Verify），逐位 Logits
     与独立 Dense 等价。"""
     block_size = 4
@@ -644,7 +656,7 @@ def test_multi_logit_sampling_matches_dense_reference_per_position(model):
     prompt_3 = [67, 71]  # 常规单点采样（1 位）
 
     manager = KVCacheManager(block_size, num_blocks=32)
-    runner = PagedRunner.from_models(model, block_size)
+    runner = PagedRunner(diverse_model_config, CPU, block_size)
     # 故意收紧 max_num_reqs=4，使本步 num_sampled = 4 + 0 + 2 + 1 = 7 > max_num_reqs
     runner.initialize_input_batch(max_blocks_per_req=8, max_num_reqs=4, max_num_tokens=32)
     runner.initialize_kv_cache(num_blocks=32)

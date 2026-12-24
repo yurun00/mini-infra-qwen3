@@ -129,11 +129,9 @@ class PagedRunner:
     """Paged KV Cache 场景专职执行器：持有 Target/Draft 模型、drafter、physical block
     pool 与持久化 InputBatch，驱动任意变长混批前向。
 
-    - 主路径接收 ModelConfig 与 device（及可选 speculative 配置）构造，在 __init__
-      内校验参数并经 self._resource_pool（自动复用当前活跃作用域内的
-      WorkerResourcePool，否则创建私有池）完成 Target 与内部 drafter 权重加载（构造即
-      完备，无未加载中间态）；
-    - 内存模型注入（Test-only / legacy-bridge）请使用 PagedRunner.from_models(...)；
+    - 接收 ModelConfig 与 device（及可选 speculative 配置）构造，在 __init__ 内校验
+      参数并经 self._resource_pool（自动复用当前活跃作用域内的 WorkerResourcePool，否
+      则创建私有池）完成 Target 与内部 drafter 权重加载（构造即完备，无未加载中间态）；
     - 有状态 InputBatch 由 initialize_input_batch(max_blocks_per_req) 预分配并持有，
       physical block pool（PagedBlockCache）由 initialize_kv_cache(num_blocks) 独立分配并
       持有，两者职责正交，运行期零输入张量动态分配；
@@ -164,30 +162,54 @@ class PagedRunner:
             num_speculative_tokens=num_speculative_tokens,
             draft_model_config=draft_model_config,
         )
-        self._init_common(
-            model_config=model_config,
-            device=resolve_device(device),
-            block_size=block_size,
-            pad_token_id=pad_token_id,
-            attention_backend=attention_backend,
-            cudagraph_mode=cudagraph_mode,
-            profiler_config=profiler_config,
+        resolved_device = resolve_device(device)
+        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
+        if resolved_mode is not CudaGraphMode.NONE and resolved_device.type != "cuda":
+            raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {resolved_device}")
+
+        self.model_config: ModelConfig = model_config
+        self.device = resolved_device
+        self.block_size = block_size
+        self.pad_token_id = pad_token_id
+        self.cudagraph_mode: CudaGraphMode = resolved_mode
+        self.attn_backend: AttentionBackend = get_attn_backend(attention_backend)
+        active_pool = get_active_resource_pool()
+        self._is_resource_pool_owned = active_pool is None
+        self._resource_pool: WorkerResourcePool = (
+            active_pool if active_pool is not None else WorkerResourcePool()
         )
+        self.drafter: DraftModelProposer | None = None
+        self._block_cache: PagedBlockCache | None = None
+        self._input_batch: InputBatch | None = None
+        self._cudagraph_dispatcher: CudaGraphDispatcher | None = None
+        self._full_cudagraph_wrapper: CudaGraphWrapper | None = None
+        self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
+        self._step_timer = StagedStepTimer(self.device)
+
         loaded_model = self._resource_pool.acquire_model(model_config, self.device)
-        self._bind_model(loaded_model)
-        if is_speculative:
-            assert num_speculative_tokens is not None
-            assert draft_model_config is not None
-            try:
+        param = next(loaded_model.parameters())
+        self._model: torch.nn.Module | None = loaded_model
+        self._dtype: torch.dtype | None = param.dtype
+        self._attn_metadata_builder: AttentionMetadataBuilder | None = (
+            self.attn_backend.get_builder_cls()(self.block_size, param.dtype)
+        )
+        self.profiler: BaseProfiler = NULL_PROFILER
+        try:
+            self.profiler = create_profiler(
+                profiler_config, device=self.device, model=loaded_model
+            )
+            if is_speculative:
+                assert num_speculative_tokens is not None
+                assert draft_model_config is not None
                 self.drafter = self._create_drafter(
                     loaded_model,
                     num_speculative_tokens=num_speculative_tokens,
                     draft_model_config=draft_model_config,
                     attention_backend=attention_backend,
                 )
-            except Exception:
-                self.close()
-                raise
+        except Exception:
+            self.close()
+            raise
 
     @staticmethod
     def _validate_speculative_args(
@@ -212,102 +234,6 @@ class PagedRunner:
             )
         return True
 
-    def _init_common(
-        self,
-        *,
-        model_config: ModelConfig | None,
-        device: torch.device,
-        block_size: int,
-        pad_token_id: int,
-        attention_backend: AttentionBackendKind,
-        cudagraph_mode: CudaGraphMode | str,
-        profiler_config: ProfilerConfig | None = None,
-    ) -> None:
-        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
-        if resolved_mode is not CudaGraphMode.NONE and device.type != "cuda":
-            raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {device}")
-        self.model_config: ModelConfig | None = model_config
-        self.device = device
-        self.block_size = block_size
-        self.pad_token_id = pad_token_id
-        self.cudagraph_mode: CudaGraphMode = resolved_mode
-        self.attn_backend: AttentionBackend = get_attn_backend(attention_backend)
-        self._profiler_config: ProfilerConfig | None = profiler_config
-        self.profiler: BaseProfiler = NULL_PROFILER
-        active_pool = get_active_resource_pool()
-        self._is_resource_pool_owned = active_pool is None
-        self._resource_pool: WorkerResourcePool = (
-            active_pool if active_pool is not None else WorkerResourcePool()
-        )
-        self.drafter: DraftModelProposer | None = None
-        self._model: torch.nn.Module | None = None
-        self._dtype: torch.dtype | None = None
-        self._attn_metadata_builder: AttentionMetadataBuilder | None = None
-        self._block_cache: PagedBlockCache | None = None
-        self._input_batch: InputBatch | None = None
-        self._cudagraph_dispatcher: CudaGraphDispatcher | None = None
-        self._full_cudagraph_wrapper: CudaGraphWrapper | None = None
-        self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
-        self._step_timer = StagedStepTimer(self.device)
-
-    def _bind_model(self, model: torch.nn.Module) -> None:
-        """将已加载权重绑定至当前 Runner 并构建配对 attention metadata builder。"""
-        param = next(model.parameters())
-        if param.device != self.device:
-            raise ValueError(
-                f"model 设备 {param.device} 必须与 runner 设备 {self.device} 一致"
-            )
-        self._model = model
-        self._dtype = param.dtype
-        self._attn_metadata_builder = self.attn_backend.get_builder_cls()(
-            self.block_size, self._dtype
-        )
-        self.profiler = create_profiler(
-            self._profiler_config, device=self.device, model=self._model
-        )
-
-    @classmethod
-    def from_models(
-        cls,
-        model: torch.nn.Module,
-        block_size: int,
-        pad_token_id: int = 0,
-        attention_backend: AttentionBackendKind = "eager",
-        *,
-        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-        draft_model: torch.nn.Module | None = None,
-        num_speculative_tokens: int | None = None,
-        profiler_config: ProfilerConfig | None = None,
-    ) -> PagedRunner:
-        """Test-only / legacy-bridge：直接绑定内存中已加载的 Target（与可选 Draft）
-        模型。"""
-        if (draft_model is None) != (num_speculative_tokens is None):
-            raise ValueError(
-                "draft_model 与 num_speculative_tokens 必须同时提供或同时省略"
-            )
-        obj = cls.__new__(cls)
-        obj._init_common(
-            model_config=None,
-            device=next(model.parameters()).device,
-            block_size=block_size,
-            pad_token_id=pad_token_id,
-            attention_backend=attention_backend,
-            cudagraph_mode=cudagraph_mode,
-            profiler_config=profiler_config,
-        )
-        obj._bind_model(model)
-        obj.drafter = (
-            obj._create_drafter_from_model(
-                draft_model,
-                num_speculative_tokens,
-                pad_token_id,
-                attention_backend,
-            )
-            if draft_model is not None
-            else None
-        )
-        return obj
-
     def _create_drafter(
         self,
         target_model: torch.nn.Module,
@@ -330,40 +256,6 @@ class PagedRunner:
                 attention_backend,
                 cudagraph_mode=self.cudagraph_mode,
                 target_model=target_model,
-            )
-
-    def _create_drafter_from_model(
-        self,
-        draft_model: torch.nn.Module,
-        num_speculative_tokens: int | None,
-        pad_token_id: int,
-        attention_backend: AttentionBackendKind,
-    ) -> DraftModelProposer:
-        """校验 Draft Model 设备与词表并实例化内存绑定 DraftModelProposer。"""
-        assert num_speculative_tokens is not None
-        draft_device = next(draft_model.parameters()).device
-        if draft_device != self.device:
-            raise ValueError(
-                f"draft_model 设备 {draft_device} 必须与 target model "
-                f"设备 {self.device} 一致"
-            )
-        target_vocab_size = self.model.config.vocab_size  # type: ignore[attr-defined]
-        draft_vocab_size = draft_model.config.vocab_size  # type: ignore[attr-defined]
-        if draft_vocab_size != target_vocab_size:
-            raise ValueError(
-                f"draft_model vocab_size={draft_vocab_size} 必须与 "
-                f"target model vocab_size={target_vocab_size} 一致"
-            )
-        from mini_infra.worker.draft_proposer import DraftModelProposer
-
-        with bind_resource_pool(self._resource_pool):
-            return DraftModelProposer.from_model(
-                draft_model,
-                self.block_size,
-                num_speculative_tokens,
-                pad_token_id,
-                attention_backend,
-                cudagraph_mode=self.cudagraph_mode,
             )
 
     @property

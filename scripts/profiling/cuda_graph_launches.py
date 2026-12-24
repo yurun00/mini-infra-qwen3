@@ -28,15 +28,14 @@ from typing import Any
 import torch
 
 from mini_infra.core import KVCacheManager, num_blocks_for_tokens
-from mini_infra.device import synchronize
+from mini_infra.device import resolve_device, synchronize
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
     AttentionBackendKind,
-    load_model,
+    ModelConfig,
     parse_attention_backend_kind,
-    resolve_model_directory,
 )
 from mini_infra.profiling import LaunchProfile, ProfilerConfig, profile_scope
 from mini_infra.worker import (
@@ -45,13 +44,8 @@ from mini_infra.worker import (
     CudaGraphMode,
     PagedRunner,
     SeqInput,
+    open_resource_pool,
 )
-
-_DTYPE_BY_NAME: dict[str, torch.dtype] = {
-    "bfloat16": torch.bfloat16,
-    "float16": torch.float16,
-    "float32": torch.float32,
-}
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -86,7 +80,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--dtype",
-        choices=tuple(_DTYPE_BY_NAME),
+        choices=("bfloat16", "float16", "float32"),
         default="bfloat16",
         help="模型加载精度（默认: %(default)s）",
     )
@@ -158,7 +152,8 @@ def _allocate_step_inputs(
 
 @torch.inference_mode()
 def profile_single_decode_step(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     prompts: Sequence[Sequence[int]],
     *,
     block_size: int,
@@ -170,7 +165,7 @@ def profile_single_decode_step(
 ) -> tuple[LaunchProfile, CudaGraphCaptureProfile | None]:
     """完成 Prefill、可选 capture_model() 与预热 Decode 后，仅对单步稳态 Decode 采集
     LaunchProfile。"""
-    device = next(model.parameters()).device
+    resolved_device = resolve_device(device)
     batch_size = len(prompts)
     prompt_length = len(prompts[0])
     max_written_tokens = prompt_length + warmup_decode_steps + 1
@@ -178,70 +173,76 @@ def profile_single_decode_step(
     num_blocks = 1 + batch_size * max_blocks_per_req
 
     manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
-    runner = PagedRunner.from_models(
-        model,
+    runner = PagedRunner(
+        model_config,
+        resolved_device,
         block_size=block_size,
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
     )
-    runner.initialize_input_batch(
-        max_blocks_per_req,
-        max_num_reqs=batch_size,
-        max_num_tokens=max(batch_size, batch_size * prompt_length),
-    )
-    runner.initialize_kv_cache(num_blocks)
-
-    capture_profile: CudaGraphCaptureProfile | None = None
-    if cudagraph_mode != "none":
-        capture_profile = runner.capture_model()
-
-    # 1. Prefill 步（不纳入 Profiler）
-    prefill_inputs, prefill_new_blocks = _allocate_step_inputs(manager, prompts, 0)
-    last_tokens = runner.execute_model(
-        prefill_inputs,
-        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=prefill_new_blocks),
-    ).next_tokens
-    position = prompt_length
-
-    # 2. 预热 Decode 步（不纳入 Profiler：吸收 JIT 与首次 Decode 块表 gather）
-    for _ in range(warmup_decode_steps):
-        warmup_inputs, warmup_new_blocks = _allocate_step_inputs(
-            manager, [(token_id,) for token_id in last_tokens], position
+    try:
+        runner.initialize_input_batch(
+            max_blocks_per_req,
+            max_num_reqs=batch_size,
+            max_num_tokens=max(batch_size, batch_size * prompt_length),
         )
+        runner.initialize_kv_cache(num_blocks)
+
+        capture_profile: CudaGraphCaptureProfile | None = None
+        if cudagraph_mode != "none":
+            capture_profile = runner.capture_model()
+
+        # 1. Prefill 步（不纳入 Profiler）
+        prefill_inputs, prefill_new_blocks = _allocate_step_inputs(manager, prompts, 0)
         last_tokens = runner.execute_model(
-            warmup_inputs,
+            prefill_inputs,
             block_table_update=BlockTableUpdate(
-                new_blocks_by_batch_slot=warmup_new_blocks
+                new_blocks_by_batch_slot=prefill_new_blocks
             ),
         ).next_tokens
-        position += 1
+        position = prompt_length
 
-    # 3. 准备待剖析的单步稳态 Decode（逻辑块分配在 Profiler 外完成）
-    profile_inputs, profile_new_blocks = _allocate_step_inputs(
-        manager, [(token_id,) for token_id in last_tokens], position
-    )
+        # 2. 预热 Decode 步（不纳入 Profiler：吸收 JIT 与首次 Decode 块表 gather）
+        for _ in range(warmup_decode_steps):
+            warmup_inputs, warmup_new_blocks = _allocate_step_inputs(
+                manager, [(token_id,) for token_id in last_tokens], position
+            )
+            last_tokens = runner.execute_model(
+                warmup_inputs,
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=warmup_new_blocks
+                ),
+            ).next_tokens
+            position += 1
 
-    prof_config = ProfilerConfig(
-        trace_dir=tensorboard_dir,
-        record_shapes=False,
-        profile_memory=False,
-        with_stack=False,
-        should_install_scope_hooks=False,
-    )
-
-    synchronize(device)
-    with profile_scope(device=device, config=prof_config) as profiler:
-        runner.execute_model(
-            profile_inputs,
-            block_table_update=BlockTableUpdate(
-                new_blocks_by_batch_slot=profile_new_blocks
-            ),
+        # 3. 准备待剖析的单步稳态 Decode（逻辑块分配在 Profiler 外完成）
+        profile_inputs, profile_new_blocks = _allocate_step_inputs(
+            manager, [(token_id,) for token_id in last_tokens], position
         )
-        synchronize(device)
 
-    launch_profile = profiler.get_launch_profile(top_cpu=top_cpu)
-    assert launch_profile is not None
-    return launch_profile, capture_profile
+        prof_config = ProfilerConfig(
+            trace_dir=tensorboard_dir,
+            record_shapes=False,
+            profile_memory=False,
+            with_stack=False,
+            should_install_scope_hooks=False,
+        )
+
+        synchronize(resolved_device)
+        with profile_scope(device=resolved_device, config=prof_config) as profiler:
+            runner.execute_model(
+                profile_inputs,
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=profile_new_blocks
+                ),
+            )
+            synchronize(resolved_device)
+
+        launch_profile = profiler.get_launch_profile(top_cpu=top_cpu)
+        assert launch_profile is not None
+        return launch_profile, capture_profile
+    finally:
+        runner.close()
 
 
 def _build_environment(
@@ -283,16 +284,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise RuntimeError("CUDA Graph launch 事件剖析实验需要 NVIDIA CUDA GPU")
 
     device = torch.device("cuda")
-    dtype = _DTYPE_BY_NAME[args.dtype]
     attention_backend = parse_attention_backend_kind(args.attention_backend)
-    model_dir = resolve_model_directory(args.model, args.revision)
-    model = load_model(model_dir, device=device, dtype=dtype)
-    model.eval()
+    model_config = ModelConfig.from_pretrained(
+        args.model, args.revision, dtype=args.dtype
+    )
 
     prompts = _make_synthetic_prompts(
         args.batch_size,
         args.prompt_length,
-        model.config.vocab_size,
+        model_config.vocab_size,
         args.seed,
     )
     tb_root = Path(args.tensorboard_dir) if args.tensorboard_dir else None
@@ -301,40 +301,44 @@ def main(argv: Sequence[str] | None = None) -> int:
         CudaGraphMode.from_str(m) for m in args.cudagraph_modes
     )
     results: list[dict[str, Any]] = []
-    for cudagraph_mode in cudagraph_modes:
-        launch_profile, capture_profile = profile_single_decode_step(
-            model,
-            prompts,
-            block_size=args.block_size,
-            attention_backend=attention_backend,
-            cudagraph_mode=cudagraph_mode,
-            warmup_decode_steps=args.warmup_decode_steps,
-            top_cpu=args.top_cpu,
-            tensorboard_dir=(tb_root / cudagraph_mode) if tb_root is not None else None,
-        )
-        entry: dict[str, Any] = {
-            "cudagraph_mode": cudagraph_mode,
-            "launch_profile": launch_profile.to_dict(),
-        }
-        if capture_profile is not None:
-            entry["capture_profile"] = capture_profile.to_dict()
-        results.append(entry)
+    with open_resource_pool():
+        for cudagraph_mode in cudagraph_modes:
+            launch_profile, capture_profile = profile_single_decode_step(
+                model_config,
+                device,
+                prompts,
+                block_size=args.block_size,
+                attention_backend=attention_backend,
+                cudagraph_mode=cudagraph_mode,
+                warmup_decode_steps=args.warmup_decode_steps,
+                top_cpu=args.top_cpu,
+                tensorboard_dir=(
+                    (tb_root / cudagraph_mode) if tb_root is not None else None
+                ),
+            )
+            entry: dict[str, Any] = {
+                "cudagraph_mode": cudagraph_mode,
+                "launch_profile": launch_profile.to_dict(),
+            }
+            if capture_profile is not None:
+                entry["capture_profile"] = capture_profile.to_dict()
+            results.append(entry)
 
-        print(
-            "[%s] kernel_launch=%d, graph_launch=%d, memcpy=%d, raw_cuda_activities=%d"
-            % (
-                cudagraph_mode,
-                launch_profile.kernel_launch_calls,
-                launch_profile.graph_launch_calls,
-                launch_profile.memcpy_calls,
-                launch_profile.raw_cuda_activity_event_count,
-            )
-        )
-        for event in launch_profile.cuda_runtime_events:
             print(
-                "  %-28s calls=%-5d self_cpu_ms=%.3f"
-                % (event.name, event.calls, event.self_cpu_ms)
+                "[%s] kernel_launch=%d, graph_launch=%d, memcpy=%d, raw_cuda_activities=%d"
+                % (
+                    cudagraph_mode,
+                    launch_profile.kernel_launch_calls,
+                    launch_profile.graph_launch_calls,
+                    launch_profile.memcpy_calls,
+                    launch_profile.raw_cuda_activity_event_count,
+                )
             )
+            for event in launch_profile.cuda_runtime_events:
+                print(
+                    "  %-28s calls=%-5d self_cpu_ms=%.3f"
+                    % (event.name, event.calls, event.self_cpu_ms)
+                )
 
     payload = {
         "environment": _build_environment(

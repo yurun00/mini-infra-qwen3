@@ -852,15 +852,18 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
             runnable, inputs = self._captured[batch_size]
             return runnable(inputs)  # type: ignore[operator]
 
-    orig_init_common = PagedRunner._init_common
+    orig_init = PagedRunner.__init__
 
-    def _allow_cpu_cudagraph_init(self, *, cudagraph_mode="none", **kwargs):
-        orig_init_common(self, cudagraph_mode="none", **kwargs)
-        self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
+    def _allow_cpu_cudagraph_init(self, *args, cudagraph_mode="none", **kwargs):
+        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
+        orig_init(self, *args, cudagraph_mode="none", **kwargs)
+        self.cudagraph_mode = resolved_mode
+        if self.drafter is not None:
+            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
-    monkeypatch.setattr(PagedRunner, "_init_common", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
 

@@ -300,18 +300,21 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
                 kv_pools=kv_pools,
             )
 
-    orig_init_common = PagedRunner._init_common
+    orig_init = PagedRunner.__init__
 
-    def _allow_cpu_cudagraph_init(self, *, cudagraph_mode="none", **kwargs):
-        orig_init_common(self, cudagraph_mode="none", **kwargs)
-        self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
+    def _allow_cpu_cudagraph_init(self, *args, cudagraph_mode="none", **kwargs):
+        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
+        orig_init(self, *args, cudagraph_mode="none", **kwargs)
+        self.cudagraph_mode = resolved_mode
+        if self.drafter is not None:
+            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
     monkeypatch.setattr(
         paged_runner_mod, "PiecewiseCudaGraphWrapper", _FakePiecewiseWrapper
     )
-    monkeypatch.setattr(PagedRunner, "_init_common", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
 

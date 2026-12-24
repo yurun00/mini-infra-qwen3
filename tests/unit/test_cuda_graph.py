@@ -45,7 +45,6 @@ from mini_infra.verification.parity.compare_cuda_graph import (
     _select_padded_decode_batch_sizes,
     run_compare_cuda_graph,
 )
-from mini_infra.verification.smoke import build_tiny_model
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphDispatcher,
@@ -284,12 +283,11 @@ def test_prepare_dummy_full_decode_guards_capacity():
         _make_batch().prepare_dummy_full_decode(0)
 
 
-def test_paged_runner_cudagraph_guards():
-    model = build_tiny_model()
+def test_paged_runner_cudagraph_guards(tiny_model_config):
     for mode in ("full-decode", "piecewise", "full-and-piecewise"):
         with pytest.raises(ValueError, match="CUDA"):
-            PagedRunner.from_models(model, 4, cudagraph_mode=mode)
-    runner = PagedRunner.from_models(model, 4)
+            PagedRunner(tiny_model_config, "cpu", 4, cudagraph_mode=mode)
+    runner = PagedRunner(tiny_model_config, "cpu", 4)
     with pytest.raises(RuntimeError, match="initialize_input_batch"):
         runner.execute_model([SeqInput(0, (1,), start_pos=0)])
     runner.initialize_input_batch(max_blocks_per_req=2, max_num_reqs=2, max_num_tokens=8)
@@ -635,22 +633,26 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         torch.cuda, "memory_reserved", lambda _device=None: mem_state["reserved"]
     )
 
-    orig_init_common = PagedRunner._init_common
+    orig_init = PagedRunner.__init__
 
     def _allow_cpu_cudagraph_init(
         self,
-        *,
+        *args,
         cudagraph_mode="none",
         **kwargs,
     ):
-        orig_init_common(
+        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
+        orig_init(
             self,
+            *args,
             cudagraph_mode="none",
             **kwargs,
         )
-        self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
+        self.cudagraph_mode = resolved_mode
+        if self.drafter is not None:
+            self.drafter.runner.cudagraph_mode = resolved_mode
 
-    monkeypatch.setattr(PagedRunner, "_init_common", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(
         MemorySnapshotTracker,
         "record_stage",
@@ -909,43 +911,47 @@ def _enable_cpu_fake_cudagraph(
                     _run_piecewise_final_segment(backbone, ws, num_padded_tokens)
             return ws.hidden_states[:num_actual_tokens]
 
-    orig_init_common = PagedRunner._init_common
+    orig_init = PagedRunner.__init__
 
     def _allow_cpu_cudagraph_init(
         self,
-        *,
+        *args,
         cudagraph_mode="none",
         **kwargs,
     ):
-        orig_init_common(
+        resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
+        orig_init(
             self,
+            *args,
             cudagraph_mode="none",
             **kwargs,
         )
-        self.cudagraph_mode = CudaGraphMode.from_str(cudagraph_mode)
+        self.cudagraph_mode = resolved_mode
+        if self.drafter is not None:
+            self.drafter.runner.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
     monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
     monkeypatch.setattr(
         paged_runner_mod, "PiecewiseCudaGraphWrapper", _FakePiecewiseCudaGraphWrapper
     )
-    monkeypatch.setattr(PagedRunner, "_init_common", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
 
 
 def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
-    diverse_model: torch.nn.Module,
+    diverse_model_config,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 部分采样与全不采样步均重放图并
     精确匹配 eager。"""
     _enable_cpu_fake_cudagraph(monkeypatch)
-    eager_runner = PagedRunner.from_models(
-        diverse_model, block_size=4, cudagraph_mode="none"
+    eager_runner = PagedRunner(
+        diverse_model_config, "cpu", block_size=4, cudagraph_mode="none"
     )
-    graph_runner = PagedRunner.from_models(
-        diverse_model, block_size=4, cudagraph_mode="full-decode"
+    graph_runner = PagedRunner(
+        diverse_model_config, "cpu", block_size=4, cudagraph_mode="full-decode"
     )
     for runner in (eager_runner, graph_runner):
         runner.initialize_input_batch(
@@ -977,7 +983,7 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
         graph_out = graph_runner.execute_model(partial_inputs, should_capture_logits=True)
         assert eager_out.captured_logits is not None
         assert graph_out.captured_logits is not None
-        assert graph_out.captured_logits.shape == (2, diverse_model.config.vocab_size)
+        assert graph_out.captured_logits.shape == (2, diverse_model_config.vocab_size)
         assert graph_out.next_tokens == eager_out.next_tokens
         torch.testing.assert_close(
             graph_out.captured_logits, eager_out.captured_logits, atol=1e-5, rtol=0
@@ -994,11 +1000,11 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
         )
         assert none_out.next_tokens == []
         assert none_out.captured_logits is not None
-        assert none_out.captured_logits.shape == (0, diverse_model.config.vocab_size)
+        assert none_out.captured_logits.shape == (0, diverse_model_config.vocab_size)
 
 
 def test_pairwise_runner_check_kv_and_isolation(
-    diverse_model: torch.nn.Module,
+    diverse_model_config,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """通过公开入口 PairwisePagedRunner.check_kv_and_isolation 验证 KV 误差与隔离校验不漏
@@ -1007,7 +1013,8 @@ def test_pairwise_runner_check_kv_and_isolation(
     # block_size=4, num_blocks=6 (block 0 为 null block，空闲队 [1..5])；max_num_reqs=4 触
     # 发 3 -> 4 padded decode。
     pairwise_runner = PairwisePagedRunner(
-        diverse_model,
+        diverse_model_config,
+        "cpu",
         block_size=4,
         num_blocks=6,
         max_blocks_per_req=4,
@@ -1100,7 +1107,8 @@ def test_pairwise_runner_check_kv_and_isolation(
     # 5. 纯 piecewise 模式下连 null block slot 0 也必须保持全零（不跳过 slot 0）
     with torch.inference_mode():
         pw_pairwise = PairwisePagedRunner(
-            diverse_model,
+            diverse_model_config,
+            "cpu",
             block_size=4,
             num_blocks=6,
             max_blocks_per_req=4,
@@ -1485,7 +1493,7 @@ def test_input_batch_three_way_dispatch_and_piecewise_static_ptrs():
 
 @pytest.mark.parametrize("mode", ["piecewise", "full-and-piecewise"])
 def test_piecewise_and_full_and_piecewise_capture_order_and_cpu_parity(
-    diverse_model: torch.nn.Module,
+    diverse_model_config,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ):
@@ -1495,11 +1503,12 @@ def test_piecewise_and_full_and_piecewise_capture_order_and_cpu_parity(
     pools_seen: list[tuple[int, int] | None] = []
     _enable_cpu_fake_cudagraph(monkeypatch, call_log=call_log, pools_seen=pools_seen)
 
-    eager_runner = PagedRunner.from_models(
-        diverse_model, block_size=4, cudagraph_mode="none"
+    eager_runner = PagedRunner(
+        diverse_model_config, "cpu", block_size=4, cudagraph_mode="none"
     )
-    graph_runner = PagedRunner.from_models(
-        diverse_model,
+    graph_runner = PagedRunner(
+        diverse_model_config,
+        "cpu",
         block_size=4,
         cudagraph_mode=mode,  # type: ignore[arg-type]
     )
@@ -1513,7 +1522,10 @@ def test_piecewise_and_full_and_piecewise_capture_order_and_cpu_parity(
     assert profile.cudagraph_mode == mode
     assert profile.piecewise is not None
     assert profile.piecewise.captured_token_sizes == (1, 2, 4, 8, 16)
-    assert profile.piecewise.num_segments == diverse_model.config.num_hidden_layers + 1
+    assert (
+        profile.piecewise.num_segments
+        == diverse_model_config.arch_config.num_hidden_layers + 1
+    )
     assert profile.piecewise.workspace_bytes > 0
 
     if mode == "full-and-piecewise":

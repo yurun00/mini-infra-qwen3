@@ -15,6 +15,8 @@
     时双 physical block pool 的 K/V 逐元素等价性（含 Verify 全接受结束补齐 d_{k-1}）。
 """
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -41,7 +43,8 @@ from mini_infra.engine import (
     validate_engine_config,
 )
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
+from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import (
     PLACEHOLDER_TOKEN_ID,
     BlockTableUpdate,
@@ -84,7 +87,7 @@ def _build_heterogeneous_draft_model(vocab_size: int = 97) -> Qwen3ForCausalLM:
 
 @torch.inference_mode()
 def _greedy_reference_tokens(
-    model: Qwen3ForCausalLM,
+    model_config: ModelConfig,
     prompt_ids: tuple[int, ...],
     max_new_tokens: int,
     *,
@@ -95,36 +98,41 @@ def _greedy_reference_tokens(
     block_size = 4
     total_kv = len(prompt_ids) + max_new_tokens - 1
     num_blocks = (total_kv + block_size - 1) // block_size
-    runner = PagedRunner.from_models(model, block_size=block_size)
-    runner.initialize_input_batch(
-        max_blocks_per_req=max(1, num_blocks),
-        max_num_reqs=1,
-        max_num_tokens=max(1, len(prompt_ids)),
-    )
-    runner.initialize_kv_cache(num_blocks + 1)
+    runner = PagedRunner(model_config, "cpu", block_size=block_size)
+    try:
+        runner.initialize_input_batch(
+            max_blocks_per_req=max(1, num_blocks),
+            max_num_reqs=1,
+            max_num_tokens=max(1, len(prompt_ids)),
+        )
+        runner.initialize_kv_cache(num_blocks + 1)
 
-    outputs: list[int] = []
-    block_ids = tuple(range(1, num_blocks + 1))
-    out = runner.execute_model(
-        [SeqInput(0, prompt_ids, start_pos=0, num_sampled_tokens=1)],
-        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=[(0, block_ids)]),
-    )
-    tok = out.next_tokens[0]
-    outputs.append(tok)
-    pos = len(prompt_ids)
-    while len(outputs) < max_new_tokens:
-        if stop_on_eos and eos_token_id is not None and tok == eos_token_id:
-            break
-        out = runner.execute_model([SeqInput(0, (tok,), start_pos=pos)])
+        outputs: list[int] = []
+        block_ids = tuple(range(1, num_blocks + 1))
+        out = runner.execute_model(
+            [SeqInput(0, prompt_ids, start_pos=0, num_sampled_tokens=1)],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=[(0, block_ids)]
+            ),
+        )
         tok = out.next_tokens[0]
         outputs.append(tok)
-        pos += 1
-    return outputs
+        pos = len(prompt_ids)
+        while len(outputs) < max_new_tokens:
+            if stop_on_eos and eos_token_id is not None and tok == eos_token_id:
+                break
+            out = runner.execute_model([SeqInput(0, (tok,), start_pos=pos)])
+            tok = out.next_tokens[0]
+            outputs.append(tok)
+            pos += 1
+        return outputs
+    finally:
+        runner.close()
 
 
 def _run_stage2_speculative_loop(
-    target_model: Qwen3ForCausalLM,
-    draft_model: Qwen3ForCausalLM,
+    target_model_config: ModelConfig,
+    draft_model_config: ModelConfig,
     requests: list[Request],
     *,
     num_speculative_tokens: int,
@@ -163,7 +171,7 @@ def _run_stage2_speculative_loop(
     max_kv = max(req.prompt_len + req.max_new_tokens - 1 for req in requests)
     max_blocks_per_req = max(1, (max_kv + block_size - 1) // block_size)
 
-    target_runner = PagedRunner.from_models(target_model, block_size=block_size)
+    target_runner = PagedRunner(target_model_config, "cpu", block_size=block_size)
     target_runner.initialize_input_batch(
         max_blocks_per_req,
         max_num_reqs=max_running_requests,
@@ -171,8 +179,9 @@ def _run_stage2_speculative_loop(
     )
     target_runner.initialize_kv_cache(num_blocks)
 
-    proposer = DraftModelProposer.from_model(
-        draft_model,
+    proposer = DraftModelProposer(
+        draft_model_config,
+        "cpu",
         block_size=block_size,
         num_speculative_tokens=num_speculative_tokens,
     )
@@ -357,7 +366,7 @@ def test_rejection_sampler_core_cases_and_flat_verify() -> None:
 
 
 def test_paged_runner_verify_and_draft_proposer_same_model_full_accept(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
 ) -> None:
     """Draft == Target 时所有草稿 Token 必须 100% 被接受，且输出与单步贪心严格一致。"""
     requests = [
@@ -365,8 +374,8 @@ def test_paged_runner_verify_and_draft_proposer_same_model_full_accept(
         Request(1, (5,), max_new_tokens=9),  # 1-Token Prompt 边界
     ]
     outputs, total_proposed, total_accepted, _, _, _ = _run_stage2_speculative_loop(
-        diverse_model,
-        diverse_model,
+        diverse_model_config,
+        diverse_model_config,
         requests,
         num_speculative_tokens=4,
         block_size=4,
@@ -377,17 +386,17 @@ def test_paged_runner_verify_and_draft_proposer_same_model_full_accept(
     assert total_accepted == total_proposed  # 同构模型 100% 接受！
     for req in requests:
         expected = _greedy_reference_tokens(
-            diverse_model, req.token_ids, req.max_new_tokens
+            diverse_model_config, req.token_ids, req.max_new_tokens
         )
         assert outputs[req.request_idx] == expected
 
 
 def test_draft_proposer_heterogeneous_mixed_chunked_eos_and_budget_bounds(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
+    small_draft_model_config: ModelConfig,
 ) -> None:
     """异构 Draft + Chunked Prefill（含 1-Token 末块）+ 紧预算混批 + max_new_tokens 边界 +
     EOS 截断：逐请求与贪心参考 100% 等价。"""
-    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
     requests = [
         # prompt_len=7, token_budget=6 -> Chunk 1 (6 Token) + 1-Token 尾块 (1 Token)!
         Request(0, (2, 14, 29, 41, 55, 63, 71), max_new_tokens=12),
@@ -398,13 +407,13 @@ def test_draft_proposer_heterogeneous_mixed_chunked_eos_and_budget_bounds(
     ]
     # 选取 Request 0 参考输出的第 5 个 Token 作 EOS，验证 EOS 提前截断路径
     ref_0 = _greedy_reference_tokens(
-        diverse_model, requests[0].token_ids, requests[0].max_new_tokens
+        diverse_model_config, requests[0].token_ids, requests[0].max_new_tokens
     )
     eos_token_id = ref_0[4]
 
     outputs, total_proposed, total_accepted, _, _, _ = _run_stage2_speculative_loop(
-        diverse_model,
-        draft_model,
+        diverse_model_config,
+        small_draft_model_config,
         requests,
         num_speculative_tokens=4,
         block_size=4,
@@ -418,7 +427,7 @@ def test_draft_proposer_heterogeneous_mixed_chunked_eos_and_budget_bounds(
     assert 0 <= total_accepted <= total_proposed
     for req in requests:
         expected = _greedy_reference_tokens(
-            diverse_model,
+            diverse_model_config,
             req.token_ids,
             req.max_new_tokens,
             eos_token_id=eos_token_id,
@@ -428,25 +437,25 @@ def test_draft_proposer_heterogeneous_mixed_chunked_eos_and_budget_bounds(
 
 
 def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
+    small_draft_model_config: ModelConfig,
 ) -> None:
     """Prefix Caching 启用下，共享前缀请求命中 cached block（含前序 Verify 全接受结束
     与 max_new_tokens=2 结束登记的块）后，Target 与 Draft 双池零污染、输出 100% 等价；
     同时覆盖紧缩物理池下的 recompute 抢占与资源归零。"""
-    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
     # 1. 先跑一批请求把前缀块登记进 BlockPool（含同构全接受结束与 max_new_tokens=2），
     #    再用共享相同前缀的新请求命中这些 cached block，验证 Draft 池内容完全一致！
     shared_prefix = (4, 15, 26, 37, 48, 59, 70, 81)
     # 用同构 Draft 先跑一个在块边界（prompt_len=2, max_new_tokens=3 -> cache_length=4）
     # 全接受结束的请求，专门检验 Verify 全接受结束时的 d_{k-1} prefix cache 补写！
     seq_prompt_short = (13, 25)
-    ref_short = _greedy_reference_tokens(diverse_model, seq_prompt_short, 3)
+    ref_short = _greedy_reference_tokens(diverse_model_config, seq_prompt_short, 3)
     cached_4_prefix = (*seq_prompt_short, ref_short[0], ref_short[1])
 
     # 直接核验 Draft physical block pool 中已登记的 cached block K/V 与独立 Prefill 等价
     _, _, _, _, proposer_check, manager_check = _run_stage2_speculative_loop(
-        diverse_model,
-        diverse_model,
+        diverse_model_config,
+        diverse_model_config,
         [Request(0, seq_prompt_short, max_new_tokens=3)],
         num_speculative_tokens=3,
         block_size=4,
@@ -461,7 +470,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
         hash_block_tokens(None, cached_4_prefix)
     )
     assert cached_block_id is not None
-    ref_draft_runner = PagedRunner.from_models(diverse_model, block_size=4)
+    ref_draft_runner = PagedRunner(diverse_model_config, "cpu", block_size=4)
     ref_draft_runner.initialize_input_batch(1, max_num_reqs=1, max_num_tokens=4)
     ref_draft_runner.initialize_kv_cache(2)
     with torch.inference_mode():
@@ -476,7 +485,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
         assert torch.allclose(k_actual[cached_block_id], k_ref[1], atol=1e-6)
         assert torch.allclose(v_actual[cached_block_id], v_ref[1], atol=1e-6)
 
-    for draft in (diverse_model, draft_model):
+    for draft_cfg in (diverse_model_config, small_draft_model_config):
         requests = [
             Request(0, seq_prompt_short, max_new_tokens=3),
             Request(1, (*cached_4_prefix, 61, 72), max_new_tokens=8),
@@ -485,8 +494,8 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
             Request(4, (*shared_prefix, 17, 29), max_new_tokens=9),
         ]
         outputs, _, _, _, _, manager = _run_stage2_speculative_loop(
-            diverse_model,
-            draft,
+            diverse_model_config,
+            draft_cfg,
             requests,
             num_speculative_tokens=3,
             block_size=4,
@@ -498,7 +507,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
         assert manager.stats.prefix_cache_hit_tokens > 0
         for req in requests:
             expected = _greedy_reference_tokens(
-                diverse_model, req.token_ids, req.max_new_tokens
+                diverse_model_config, req.token_ids, req.max_new_tokens
             )
             assert outputs[req.request_idx] == expected
 
@@ -508,8 +517,8 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
         Request(1, (7, 8, 9, 10, 11, 12), max_new_tokens=10),
     ]
     outputs, _, _, _, _, manager = _run_stage2_speculative_loop(
-        diverse_model,
-        draft_model,
+        diverse_model_config,
+        small_draft_model_config,
         preempt_requests,
         num_speculative_tokens=4,
         block_size=4,
@@ -521,21 +530,21 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
     assert manager.num_used_blocks == 0
     for req in preempt_requests:
         expected = _greedy_reference_tokens(
-            diverse_model, req.token_ids, req.max_new_tokens
+            diverse_model_config, req.token_ids, req.max_new_tokens
         )
         assert outputs[req.request_idx] == expected
 
 
 def test_draft_proposer_validation_and_empty_step0_sync(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
 ) -> None:
     with pytest.raises(ValueError, match="num_speculative_tokens"):
-        DraftModelProposer.from_model(
-            diverse_model, block_size=4, num_speculative_tokens=0
+        DraftModelProposer(
+            diverse_model_config, "cpu", block_size=4, num_speculative_tokens=0
         )
 
-    proposer = DraftModelProposer.from_model(
-        diverse_model, block_size=4, num_speculative_tokens=3
+    proposer = DraftModelProposer(
+        diverse_model_config, "cpu", block_size=4, num_speculative_tokens=3
     )
     proposer.initialize_input_batch(
         max_blocks_per_req=4, max_num_reqs=2, max_num_tokens=8
@@ -682,7 +691,7 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
             batching_policy=RaggedBatchConfig(token_budget=6),
         ),
     )
-    ref_0 = _greedy_reference_tokens(diverse_model, tuple(prompts[0]), budgets[0])
+    ref_0 = _greedy_reference_tokens(diverse_model_config, tuple(prompts[0]), budgets[0])
     eos_token_id = ref_0[5]
 
     with open_resource_pool():
@@ -839,28 +848,55 @@ def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
 
 
 def test_paged_runner_owns_drafter_lifecycle_and_validation(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
+    small_draft_model_config: ModelConfig,
+    tmp_path: Path,
 ) -> None:
     """PagedRunner 统一托管 drafter：校验成对参数、词表一致性、双池规格与草稿提议代理。"""
     from mini_infra.worker import PagedKVCachePoolSpecs
 
+    with pytest.raises(ValueError, match="不支持的 speculative method"):
+        PagedRunner(
+            diverse_model_config,
+            "cpu",
+            block_size=4,
+            draft_model_config=small_draft_model_config,
+        )
     with pytest.raises(ValueError, match="必须同时提供"):
-        PagedRunner.from_models(diverse_model, block_size=4, draft_model=diverse_model)
+        PagedRunner(
+            diverse_model_config,
+            "cpu",
+            block_size=4,
+            speculative_method="draft-model",
+            num_speculative_tokens=2,
+        )
     with pytest.raises(ValueError, match="必须同时提供"):
-        PagedRunner.from_models(diverse_model, block_size=4, num_speculative_tokens=2)
+        PagedRunner(
+            diverse_model_config,
+            "cpu",
+            block_size=4,
+            speculative_method="draft-model",
+            draft_model_config=small_draft_model_config,
+        )
 
     bad_draft = _build_heterogeneous_draft_model(
-        vocab_size=diverse_model.config.vocab_size + 3
+        vocab_size=diverse_model_config.vocab_size + 3
     )
+    bad_draft.config = Qwen3Config(
+        **{**bad_draft.config.__dict__, "tie_word_embeddings": False}
+    )
+    bad_draft_cfg = save_model_dir(bad_draft, tmp_path / "bad_draft_runner")
     with pytest.raises(ValueError, match="vocab_size"):
-        PagedRunner.from_models(
-            diverse_model,
+        PagedRunner(
+            diverse_model_config,
+            "cpu",
             block_size=4,
-            draft_model=bad_draft,
+            speculative_method="draft-model",
+            draft_model_config=bad_draft_cfg,
             num_speculative_tokens=2,
         )
 
-    plain_runner = PagedRunner.from_models(diverse_model, block_size=4)
+    plain_runner = PagedRunner(diverse_model_config, "cpu", block_size=4)
     assert not plain_runner.has_drafter
     plain_runner.initialize_input_batch(
         max_blocks_per_req=4, max_num_reqs=1, max_num_tokens=8
@@ -874,12 +910,14 @@ def test_paged_runner_owns_drafter_lifecycle_and_validation(
             sampled_token_ids_by_sampled_seq=((3,),),
             max_draft_tokens_by_sampled_seq=(2,),
         )
+    plain_runner.close()
 
-    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
-    runner = PagedRunner.from_models(
-        diverse_model,
+    runner = PagedRunner(
+        diverse_model_config,
+        "cpu",
         block_size=4,
-        draft_model=draft_model,
+        speculative_method="draft-model",
+        draft_model_config=small_draft_model_config,
         num_speculative_tokens=3,
     )
     assert runner.has_drafter

@@ -275,7 +275,8 @@ def _build_runner_parity_scenario(
 
 @torch.inference_mode()
 def _compare_runner_stepwise_cudagraph_modes(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     scenario: _RunnerParityScenario,
     *,
     block_size: int = 16,
@@ -289,8 +290,9 @@ def _compare_runner_stepwise_cudagraph_modes(
     active_batch_slots = list(range(active_batch_size))
     cases: list[RunnerParityCase] = []
     for mode in cudagraph_modes:
-        pairwise_runner = PairwisePagedRunner(
-            model,
+        with PairwisePagedRunner(
+            model_config,
+            device,
             block_size=block_size,
             num_blocks=scenario.num_blocks,
             max_blocks_per_req=scenario.max_blocks_per_req,
@@ -298,40 +300,40 @@ def _compare_runner_stepwise_cudagraph_modes(
             max_num_tokens=scenario.max_num_tokens,
             attention_backend=attention_backend,
             cudagraph_mode=mode,
-        )
-        pairwise_runner.capture()
-        pairwise_runner.prefill(dict(enumerate(scenario.active_sequences)))
-        for _ in range(scenario.num_decode_steps):
-            pairwise_runner.decode(active_batch_slots)
-        if scenario.mixed_sequence is not None:
-            # 退场 slot 0 并同一步装入新 Prompt 与其余活跃 Decode 混批（闲置 slot 不触碰）
-            pairwise_runner.step(
-                prompts_by_batch_slot={0: scenario.mixed_sequence},
-                decode_batch_slots=active_batch_slots[1:],
-                retired_batch_slots=(0,),
-            )
-            pairwise_runner.decode(active_batch_slots)
+        ) as pairwise_runner:
+            pairwise_runner.capture()
+            pairwise_runner.prefill(dict(enumerate(scenario.active_sequences)))
+            for _ in range(scenario.num_decode_steps):
+                pairwise_runner.decode(active_batch_slots)
+            if scenario.mixed_sequence is not None:
+                # 退场 slot 0 并同一步装入新 Prompt 与活跃 Decode 混批（闲置 slot 不触碰）
+                pairwise_runner.step(
+                    prompts_by_batch_slot={0: scenario.mixed_sequence},
+                    decode_batch_slots=active_batch_slots[1:],
+                    retired_batch_slots=(0,),
+                )
+                pairwise_runner.decode(active_batch_slots)
 
-        report = pairwise_runner.check_kv_and_isolation()
-        case = RunnerParityCase(
-            attention_backend=attention_backend,
-            cudagraph_mode=mode.value,
-            active_batch_size=active_batch_size,
-            padded_batch_size=scenario.padded_batch_size,
-            num_decode_steps=len(pairwise_runner.decode_step_logit_errors),
-            is_tokens_matched=pairwise_runner.is_tokens_matched,
-            is_finite=pairwise_runner.is_logits_finite and report.is_kv_finite,
-            max_step_logit_error=max(pairwise_runner.step_logit_errors, default=0.0),
-            max_decode_logit_error=max(
-                pairwise_runner.decode_step_logit_errors, default=0.0
-            ),
-            max_kv_error=report.max_kv_error,
-            max_kv_rel_error=report.max_kv_rel_error,
-            is_pool_isolated=report.is_pool_isolated,
-            is_padding_rows_trimmed=report.is_padding_rows_trimmed,
-            is_inactive_batch_slots_isolated=report.is_inactive_batch_slots_isolated,
-            step_max_logit_errors=tuple(pairwise_runner.step_logit_errors),
-        )
+            report = pairwise_runner.check_kv_and_isolation()
+            case = RunnerParityCase(
+                attention_backend=attention_backend,
+                cudagraph_mode=mode.value,
+                active_batch_size=active_batch_size,
+                padded_batch_size=scenario.padded_batch_size,
+                num_decode_steps=len(pairwise_runner.decode_step_logit_errors),
+                is_tokens_matched=pairwise_runner.is_tokens_matched,
+                is_finite=pairwise_runner.is_logits_finite and report.is_kv_finite,
+                max_step_logit_error=max(pairwise_runner.step_logit_errors, default=0.0),
+                max_decode_logit_error=max(
+                    pairwise_runner.decode_step_logit_errors, default=0.0
+                ),
+                max_kv_error=report.max_kv_error,
+                max_kv_rel_error=report.max_kv_rel_error,
+                is_pool_isolated=report.is_pool_isolated,
+                is_padding_rows_trimmed=report.is_padding_rows_trimmed,
+                is_inactive_batch_slots_isolated=report.is_inactive_batch_slots_isolated,
+                step_max_logit_errors=tuple(pairwise_runner.step_logit_errors),
+            )
         print(case.format_summary())
         cases.append(case)
     return cases
@@ -430,10 +432,10 @@ def run_compare_cuda_graph(
         block_size=block_size,
         max_running_requests=max_running_requests,
     )
-    with ensure_resource_pool() as pool:
-        model = pool.acquire_model(model_config, device)
+    with ensure_resource_pool():
         runner_cases = _compare_runner_stepwise_cudagraph_modes(
-            model,
+            model_config,
+            device,
             scenario,
             block_size=block_size,
             max_running_requests=max_running_requests,
