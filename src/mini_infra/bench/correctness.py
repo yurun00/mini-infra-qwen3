@@ -54,7 +54,7 @@ def check_correctness(
     Logits 对齐）。"""
     if update_golden and config.attention_backend != "eager":
         raise ValueError("golden 基准只能由 eager attention backend 生成")
-    ids = torch.tensor([tokenizer.encode_chat_prompt(GOLDEN_PROMPT)], device=device)
+    prompt_ids = tokenizer.encode_chat_prompt(GOLDEN_PROMPT)
     # Golden 基准为单请求（batch=1）bfloat16 输出；单请求校验时将并发容量置空（按请求数推
     # 导为 1），
     # 避免 DenseSlotCache 因预分配空闲 batch slot 触发 cuBLAS GEMV -> Tensor Core GEMM 算
@@ -69,7 +69,7 @@ def check_correctness(
         single_config,
         model_config,
         device,
-        ids,
+        prompt_ids,
         GOLDEN_MAX_OUTPUT_TOKENS,
         options=options,
     )
@@ -113,7 +113,7 @@ def check_correctness(
             single_config.with_attention_backend("eager"),
             model_config,
             device,
-            ids,
+            prompt_ids,
             1,
             options=GenerationOptions(logits_capture="first-token"),
         )

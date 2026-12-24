@@ -126,7 +126,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--revision",
         default=None,
-        help="可选：模型版本（默认使用 mini_infra.model.DEFAULT_MODEL_REVISION）",
+        help="可选：模型版本（默认按 MODEL_REVISIONS 自动解析）",
     )
     parser.add_argument(
         "--block-size",
@@ -276,10 +276,8 @@ def _run_workload(args: argparse.Namespace) -> int:
     from mini_infra.engine.engine_core import EngineCore
     from mini_infra.model import (
         DEFAULT_MODEL_ID,
-        DEFAULT_MODEL_REVISION,
-        load_model,
+        ModelConfig,
         parse_attention_backend_kind,
-        resolve_model_directory,
     )
     from mini_infra.profiling import ProfilerConfig
     from mini_infra.worker import CudaGraphMode
@@ -289,13 +287,12 @@ def _run_workload(args: argparse.Namespace) -> int:
 
     device = torch.device("cuda")
     model_id = args.model or DEFAULT_MODEL_ID
-    revision = args.revision or DEFAULT_MODEL_REVISION
-    model_dir = resolve_model_directory(model_id, revision)
-    model = load_model(model_dir, device=device, dtype=torch.bfloat16)
-    model.eval()
+    model_config = ModelConfig.from_pretrained(
+        model_id, revision=args.revision, dtype="bfloat16"
+    )
 
     generator = torch.Generator().manual_seed(args.seed)
-    vocab_size = model.config.vocab_size
+    vocab_size = model_config.vocab_size
     requests = [
         Request(
             request_idx=idx,
@@ -325,8 +322,9 @@ def _run_workload(args: argparse.Namespace) -> int:
     cudagraph_mode = CudaGraphMode.from_str(args.cudagraph_mode)
     attention_backend = parse_attention_backend_kind(args.attention_backend)
 
-    with EngineCore.from_models(
-        model=model,
+    with EngineCore(
+        model_config=model_config,
+        device=device,
         num_blocks=num_blocks,
         max_blocks_per_req=max_blocks_per_req,
         max_running_requests=max_running_requests,
