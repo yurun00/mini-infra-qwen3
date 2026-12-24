@@ -112,13 +112,12 @@ def execute_lockstep_suite(
         profiler_config=profiler_config,
         on_case_progress=on_progress,
         on_case_result=lambda r: print(r.format_summary()),
-        vocab_size=ctx.vocab,
         resource_pool=ctx.resource_pool,
     )
 
     record = build_benchmark_record(
         args=args,
-        dtype=ctx.dtype,
+        dtype=ctx.model_config.torch_dtype,
         engine_config_label=engine_config_label,
         cases=results,
         correctness=correctness,
@@ -192,7 +191,6 @@ def execute_scheduler_suite(
         model_config=ctx.model_config,
         device=ctx.device,
         suite=suite,
-        vocab_size=ctx.vocab,
         warmup=warmup,
         repeats=repeats,
         interleave=interleave_dims,
@@ -213,7 +211,7 @@ def execute_scheduler_suite(
 
     record = build_benchmark_record(
         args=args,
-        dtype=ctx.dtype,
+        dtype=ctx.model_config.torch_dtype,
         engine_config_label=engine_config_label,
         cases=results,
         correctness=correctness,

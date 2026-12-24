@@ -348,14 +348,12 @@ def _args(**kw):
     return SimpleNamespace(**{**base, **kw})
 
 
-def _context(model_config, configs, vocab: int = 64):
+def _context(model_config, configs):
     # 预填 correctness_cache：执行函数命中缓存时不会调用 tokenizer / check_correctness
     return BenchmarkExecutionContext(
         model_config=model_config,
         tokenizer=None,
         device=torch.device("cpu"),
-        vocab=vocab,
-        dtype=torch.float32,
         env={"gpu": "CPU"},
         peaks=HardwarePeakSpecs(bandwidth_gbs=None, tflops=None),
         cost=None,

@@ -43,7 +43,7 @@ def test_continuous_batching_gpu_parity() -> None:
     device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model_config = ModelConfig(model_dir, dtype="float32")
+    model_config = ModelConfig.from_pretrained(model_dir, dtype="float32")
 
     prompts = [
         "你好，请介绍一下 Python 语言的优点。",
@@ -342,7 +342,7 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
     device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model_config = ModelConfig(model_dir, dtype="float32")
+    model_config = ModelConfig.from_pretrained(model_dir, dtype="float32")
 
     shared = (
         "以下是共同的系统背景：你是一名推理引擎工程师，需要用简洁准确的语言回答关于 KV Cache 的问题。"
@@ -424,7 +424,7 @@ def test_recompute_preemption_gpu_parity() -> None:
     device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model_config = ModelConfig(model_dir, dtype="float32")
+    model_config = ModelConfig.from_pretrained(model_dir, dtype="float32")
 
     prompts = [
         "请简要说明为什么 PagedAttention 可以显著减少 KV Cache 显存碎片。",

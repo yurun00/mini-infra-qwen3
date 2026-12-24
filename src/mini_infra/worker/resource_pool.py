@@ -14,7 +14,7 @@ from types import TracebackType
 import torch
 
 from mini_infra.device import resolve_device
-from mini_infra.model.config import ModelConfig, Qwen3Config, model_dtype_from_config
+from mini_infra.model.config import ModelConfig
 from mini_infra.model.loader import load_model, resolve_model_directory
 
 
@@ -32,18 +32,16 @@ class WorkerResourcePool:
         device: torch.device | str,
     ) -> torch.nn.Module:
         """按 (resolved_dir, device, effective_dtype) 加载或零拷贝复用只读模型权重。"""
-        dir_key = (model_config.model, model_config.revision)
-        if dir_key not in self._resolved_dirs:
-            self._resolved_dirs[dir_key] = resolve_model_directory(
-                model_config.model, model_config.revision
-            )
-        resolved_dir = self._resolved_dirs[dir_key]
+        resolved_dir = model_config.resolved_dir
+        if resolved_dir is None:
+            dir_key = (model_config.model, model_config.revision)
+            if dir_key not in self._resolved_dirs:
+                self._resolved_dirs[dir_key] = resolve_model_directory(
+                    model_config.model, model_config.revision
+                )
+            resolved_dir = self._resolved_dirs[dir_key]
         resolved_device = resolve_device(device)
-        resolved_dtype = (
-            model_config.torch_dtype
-            if model_config.torch_dtype is not None
-            else model_dtype_from_config(Qwen3Config.from_model_directory(resolved_dir))
-        )
+        resolved_dtype = model_config.torch_dtype
         key = (resolved_dir, resolved_device, resolved_dtype)
         if key not in self._models:
             self._models[key] = load_model(

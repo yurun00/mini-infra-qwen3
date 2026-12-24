@@ -106,7 +106,7 @@ def test_compare_paged_cache_scheduler_direct() -> None:
     device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model_config = ModelConfig(model_dir, dtype="float32")
+    model_config = ModelConfig.from_pretrained(model_dir, dtype="float32")
 
     res = run_compare_paged_cache_scheduler(
         model_config=model_config,

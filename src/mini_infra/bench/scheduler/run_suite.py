@@ -23,10 +23,7 @@ from mini_infra.bench.scheduler.plan import (
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
-from mini_infra.bench.scheduler.run_case import (
-    _resolve_vocab_size,
-    run_dense_case_once,
-)
+from mini_infra.bench.scheduler.run_case import run_dense_case_once
 from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.core import PagedCacheConfig
 from mini_infra.engine import EngineCore, ScheduleResult, create_engine_core
@@ -54,7 +51,6 @@ def run_suite(
     model_config: ModelConfig,
     device: torch.device,
     suite: BenchmarkSuite,
-    vocab_size: int | None = None,
     warmup: int | None = None,
     repeats: int | None = None,
     interleave: Sequence[CaseDimension] | None = None,
@@ -67,13 +63,13 @@ def run_suite(
     warmup_val = warmup if warmup is not None else suite.warmup
     repeats_val = repeats if repeats is not None else suite.repeats
     interleave_dims = tuple(interleave) if interleave is not None else suite.interleave
-    resolved_vocab_size = _resolve_vocab_size(model_config, vocab_size)
 
     cases = suite.cases
 
     # 局部材质化同一 workload 的 requests，保证 suite 内同 workload 严格使用同一份输入
     requests_by_workload = {
-        case.workload_id: case.profile.to_payload(resolved_vocab_size) for case in cases
+        case.workload_id: case.profile.to_payload(model_config.vocab_size)
+        for case in cases
     }
 
     # 生成执行计划

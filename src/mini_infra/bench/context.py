@@ -13,7 +13,7 @@ from mini_infra.bench.correctness import CorrectnessReport
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import git_info, gpu_info, require_cuda
 from mini_infra.engine import EngineConfig, Qwen3Tokenizer
-from mini_infra.model import ModelConfig, resolve_model_directory
+from mini_infra.model import ModelConfig
 from mini_infra.worker import WorkerResourcePool
 
 
@@ -25,8 +25,6 @@ class BenchmarkExecutionContext:
     model_config: ModelConfig
     tokenizer: Qwen3Tokenizer | None
     device: torch.device
-    vocab: int
-    dtype: torch.dtype
     env: dict[str, Any]
     peaks: HardwarePeakSpecs
     cost: ModelCostProfile | None
@@ -63,9 +61,9 @@ class BenchmarkExecutionContext:
         """要求 CUDA、经 WorkerResourcePool 加载模型并采集环境信息，构建
         BenchmarkExecutionContext。"""
         device = require_cuda()
-        model_config = ModelConfig(args.model, revision=args.revision)
-        model_dir = resolve_model_directory(args.model, args.revision)
-        tokenizer = Qwen3Tokenizer(model_dir)
+        model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
+        assert model_config.resolved_dir is not None
+        tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
         resource_pool = WorkerResourcePool()
         try:
             model = resource_pool.acquire_model(model_config, device)
@@ -84,8 +82,6 @@ class BenchmarkExecutionContext:
             model_config=model_config,
             tokenizer=tokenizer,
             device=device,
-            vocab=model.config.vocab_size,
-            dtype=next(model.parameters()).dtype,
             env=env,
             peaks=peaks,
             cost=ModelCostProfile.from_model(model),

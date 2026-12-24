@@ -345,7 +345,7 @@ def test_compare_flash_attention_model_direct() -> None:
     完全一致且误差 <= 1e-4。"""
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model_config = ModelConfig(model_dir, dtype="float32")
+    model_config = ModelConfig.from_pretrained(model_dir, dtype="float32")
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in DEFAULT_PROMPTS]
 
     rows = run_compare_flash_attention_model(

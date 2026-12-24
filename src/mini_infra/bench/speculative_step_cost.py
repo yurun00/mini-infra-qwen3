@@ -246,6 +246,11 @@ def run_speculative_step_cost_benchmark(
     resolved_device = resolve_device(device)
     if resolved_cg_mode is not CudaGraphMode.NONE and resolved_device.type != "cuda":
         raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {resolved_device}")
+    if target_model_config.vocab_size != draft_model_config.vocab_size:
+        raise ValueError(
+            "Target 与 Draft 词表大小不一致："
+            f"{target_model_config.vocab_size} != {draft_model_config.vocab_size}"
+        )
 
     prompt_len = len(prompt_tuple)
     max_query = max(draft_len_tuple) + 1
@@ -258,16 +263,6 @@ def run_speculative_step_cost_benchmark(
     )
     with ExitStack() as stack:
         pool = stack.enter_context(pool_ctx)
-        target_vocab = pool.acquire_model(
-            target_model_config, resolved_device
-        ).config.vocab_size
-        draft_vocab = pool.acquire_model(
-            draft_model_config, resolved_device
-        ).config.vocab_size
-        if target_vocab != draft_vocab:
-            raise ValueError(
-                f"Target 与 Draft 词表大小不一致：{target_vocab} != {draft_vocab}"
-            )
 
         target_runner, first_ref_token = _setup_prefilled_runner(
             target_model_config,

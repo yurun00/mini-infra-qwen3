@@ -96,18 +96,30 @@ def test_worker_resource_pool_model_and_graph_pool_sharing(
     monkeypatch.setattr(resource_pool_mod, "load_model", _counted_load)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_graph_pool_handle)
 
+    arch = Qwen3Config.from_model_directory(model_dir)
     with WorkerResourcePool() as pool:
-        # 1. dtype=None 与显式匹配 config.json 的 dtype="float32" 命中同一权重缓存
-        m_default = pool.acquire_model(ModelConfig(str(model_dir)), "cpu")
+        # 1. dtype=None 与显式匹配 config.json 的 dtype="float32" 命中同一权重缓存；
+        #    未带 resolved_dir 时池内仅解析目录一次
+        m_default = pool.acquire_model(
+            ModelConfig(str(model_dir), arch_config=arch), "cpu"
+        )
         m_explicit = pool.acquire_model(
-            ModelConfig(str(model_dir), dtype="float32"), "cpu"
+            ModelConfig(str(model_dir), arch_config=arch, dtype="float32"), "cpu"
         )
         assert m_default is m_explicit
         assert load_calls == 1
         assert resolve_calls == 1
 
+        # 经 from_pretrained 构造已带 resolved_dir，零重复解析且命中同一权重缓存
+        m_pretrained = pool.acquire_model(ModelConfig.from_pretrained(model_dir), "cpu")
+        assert m_pretrained is m_default
+        assert load_calls == 1
+        assert resolve_calls == 1
+
         # 不同 dtype 独立加载，但复用已解析目录（不重复调用 resolve_model_directory）
-        m_bf16 = pool.acquire_model(ModelConfig(str(model_dir), dtype="bfloat16"), "cpu")
+        m_bf16 = pool.acquire_model(
+            ModelConfig(str(model_dir), arch_config=arch, dtype="bfloat16"), "cpu"
+        )
         assert m_bf16 is not m_default
         assert load_calls == 2
         assert resolve_calls == 1
@@ -134,7 +146,7 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
     draft_dir = _save_tiny_model_dir(
         tmp_path / "draft", vocab_size=64, num_hidden_layers=2, seed=82
     )
-    model_cfg = ModelConfig(str(target_dir), dtype="float32")
+    model_cfg = ModelConfig.from_pretrained(target_dir, dtype="float32")
 
     load_calls = 0
     orig_load = resource_pool_mod.load_model
@@ -304,7 +316,7 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
     draft_dir = _save_tiny_model_dir(
         tmp_path / "draft", vocab_size=64, num_hidden_layers=1, seed=99
     )
-    model_cfg = ModelConfig(str(target_dir), dtype="float32")
+    model_cfg = ModelConfig.from_pretrained(target_dir, dtype="float32")
     reqs = make_requests([[2, 4, 6, 8, 10, 12], [2, 4, 6, 8, 14, 16]], [5, 4])
 
     base_cfg = EngineConfig(

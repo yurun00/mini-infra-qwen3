@@ -38,7 +38,7 @@ from mini_infra.core import PagedCacheConfig
 from mini_infra.engine import BatchingMethod
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.model import ModelConfig, Qwen3Config, resolve_model_directory
+from mini_infra.model import ModelConfig
 from mini_infra.profiling import ProfilerConfig, merge_op_latency_breakdowns
 from mini_infra.worker import WorkerResourcePool
 
@@ -93,13 +93,6 @@ def broadcast_case_lengths(
     return target_bs, resolved_prompt_len, resolved_max_new_tokens
 
 
-def _resolve_vocab_size(model_config: ModelConfig, vocab_size: int | None) -> int:
-    if vocab_size is not None:
-        return vocab_size
-    model_dir = resolve_model_directory(model_config.model, model_config.revision)
-    return Qwen3Config.from_model_directory(model_dir).vocab_size
-
-
 def run_case_once(
     model_config: ModelConfig,
     device: torch.device,
@@ -107,7 +100,6 @@ def run_case_once(
     options: GenerationOptions | None = None,
     prompts: Sequence[Sequence[int]] | None = None,
     *,
-    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> LockstepResult:
     """执行单一 BenchmarkCase 的单次生成运行（原子操作）。"""
@@ -118,7 +110,7 @@ def run_case_once(
             f"Lockstep 评测不支持调度引擎配置 {case.engine_config}，请改用 scheduler 评测引擎"
         )
     if prompts is None:
-        requests = case.profile.to_payload(_resolve_vocab_size(model_config, vocab_size))
+        requests = case.profile.to_payload(model_config.vocab_size)
         resolved_prompts = [list(r.token_ids) for r in requests]
     else:
         resolved_prompts = prompts
@@ -158,7 +150,6 @@ def run_case(
     scale: str | None = None,
     seed: int | None = None,
     *,
-    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> LockstepCaseResult:
     """运行单一用例基准测试并返回 LockstepCaseResult 强类型结果。"""
@@ -168,9 +159,8 @@ def run_case(
     if min_tokens < 2:
         raise ValueError("max_new_tokens 至少为 2，才能测量 Decode")
 
-    resolved_vocab_size = _resolve_vocab_size(model_config, vocab_size)
     workload = case.profile
-    requests = case.profile.to_payload(resolved_vocab_size)
+    requests = case.profile.to_payload(model_config.vocab_size)
     prompts = [list(r.token_ids) for r in requests]
 
     warmup_opts = GenerationOptions(
@@ -184,7 +174,6 @@ def run_case(
             case,
             options=warmup_opts,
             prompts=prompts,
-            vocab_size=resolved_vocab_size,
             resource_pool=resource_pool,
         )
 
@@ -203,7 +192,6 @@ def run_case(
             case,
             options=run_opts,
             prompts=prompts,
-            vocab_size=resolved_vocab_size,
             resource_pool=resource_pool,
         )
         for _ in range(repeats)
@@ -225,7 +213,6 @@ def run_case(
             case,
             options=prof_opts,
             prompts=prompts,
-            vocab_size=resolved_vocab_size,
             resource_pool=resource_pool,
         )
         op_breakdown = prof_res.op_breakdown

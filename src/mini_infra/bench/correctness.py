@@ -11,12 +11,7 @@ from mini_infra.bench.env import git_info
 from mini_infra.bench.paths import GOLDEN_OUTPUT_PATH
 from mini_infra.engine import EngineConfig, Qwen3Tokenizer
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.model import (
-    ModelConfig,
-    Qwen3Config,
-    model_dtype_from_config,
-    resolve_model_directory,
-)
+from mini_infra.model import ModelConfig
 from mini_infra.verification.numerics import (
     are_tensors_finite,
     first_token_logit_errors,
@@ -47,20 +42,6 @@ class CorrectnessReport:
             "match_ratio": self.match_ratio,
             "updated_golden": self.updated_golden,
         }
-
-
-def _resolve_model_dtype(
-    model_config: ModelConfig,
-    device: torch.device,
-    resource_pool: WorkerResourcePool | None,
-) -> torch.dtype:
-    if model_config.torch_dtype is not None:
-        return model_config.torch_dtype
-    if resource_pool is not None:
-        model = resource_pool.acquire_model(model_config, device)
-        return next(model.parameters()).dtype
-    model_dir = resolve_model_directory(model_config.model, model_config.revision)
-    return model_dtype_from_config(Qwen3Config.from_model_directory(model_dir))
 
 
 def check_correctness(
@@ -126,7 +107,7 @@ def check_correctness(
     matched = sum(a == b for a, b in zip(golden[:n], tokens[:n]))
     ratio = matched / n if n else 0.0
     is_passed = tokens == golden
-    model_dtype = _resolve_model_dtype(model_config, device, resource_pool)
+    model_dtype = model_config.torch_dtype
     if (
         not is_passed
         and config.attention_backend != "eager"

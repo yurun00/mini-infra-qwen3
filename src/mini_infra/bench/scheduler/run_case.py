@@ -19,15 +19,8 @@ from mini_infra.engine import (
     create_engine_core,
     run_scheduler,
 )
-from mini_infra.model import ModelConfig, Qwen3Config, resolve_model_directory
+from mini_infra.model import ModelConfig
 from mini_infra.worker import WorkerResourcePool
-
-
-def _resolve_vocab_size(model_config: ModelConfig, vocab_size: int | None) -> int:
-    if vocab_size is not None:
-        return vocab_size
-    model_dir = resolve_model_directory(model_config.model, model_config.revision)
-    return Qwen3Config.from_model_directory(model_dir).vocab_size
 
 
 def run_dense_case_once(
@@ -36,7 +29,6 @@ def run_dense_case_once(
     case: BenchmarkCase,
     requests: Sequence[Request] | None = None,
     *,
-    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> ScheduleResult:
     """执行单一 legacy Dense BenchmarkCase 的单次调度运行（供 run_case / run_suite 内部
@@ -44,7 +36,7 @@ def run_dense_case_once(
     reqs = (
         requests
         if requests is not None
-        else case.profile.to_payload(_resolve_vocab_size(model_config, vocab_size))
+        else case.profile.to_payload(model_config.vocab_size)
     )
     res = run_scheduler(
         config=case.engine_config,
@@ -70,7 +62,6 @@ def run_case(
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
     *,
-    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
@@ -82,7 +73,7 @@ def run_case(
     reqs = (
         requests
         if requests is not None
-        else case.profile.to_payload(_resolve_vocab_size(model_config, vocab_size))
+        else case.profile.to_payload(model_config.vocab_size)
     )
     runs: list[ScheduleResult] = []
     if isinstance(case.kv_cache_config, PagedCacheConfig):

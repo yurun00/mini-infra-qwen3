@@ -44,7 +44,6 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     ModelConfig,
     parse_attention_backend_kind,
-    resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
 from mini_infra.worker import CudaGraphMode, WorkerResourcePool
@@ -625,13 +624,15 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise RuntimeError("本实验需要可用的 NVIDIA GPU")
 
     device = torch.device("cuda")
-    model_directory = resolve_model_directory(args.model, args.revision)
-    tokenizer = Qwen3Tokenizer(model_directory)
+    model_config = ModelConfig.from_pretrained(
+        args.model, revision=args.revision, dtype=args.dtype
+    )
+    assert model_config.resolved_dir is not None
+    tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
 
     prompts = args.prompts
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts]
     budgets = resolve_budgets(args.max_new_tokens, len(sequences))
-    model_config = ModelConfig(args.model, revision=args.revision, dtype=args.dtype)
     via_scheduler = uses_scheduler(configs)
     if args.max_running_requests is not None and not via_scheduler:
         print(

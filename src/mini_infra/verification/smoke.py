@@ -62,7 +62,12 @@ def save_model_dir(model: Qwen3ForCausalLM, directory: Path) -> ModelConfig:
         if (not cfg.tie_word_embeddings) or k != "lm_head.weight"
     }
     save_file(weights, str(directory / "model.safetensors"))
-    return ModelConfig(str(directory), dtype=cfg.torch_dtype)
+    return ModelConfig(
+        str(directory),
+        arch_config=cfg,
+        dtype=cfg.torch_dtype,
+        resolved_dir=str(directory.resolve()),
+    )
 
 
 def _pool_scope(resource_pool: WorkerResourcePool | None):
@@ -977,7 +982,7 @@ def check_speculative_decoding(
     """Greedy Speculative Decoding 快速自检：同构 100% 接受 + 异构混批回滚与输出一致。"""
     device = torch.device("cpu")
     with _pool_scope(resource_pool) as pool, tempfile.TemporaryDirectory() as tmp_dir:
-        target_vocab_size = pool.acquire_model(model_config, device).config.vocab_size
+        target_vocab_size = model_config.vocab_size
         torch.manual_seed(17)
         draft_config = Qwen3Config(
             vocab_size=target_vocab_size,

@@ -205,7 +205,7 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     import mini_infra.bench.correctness as correctness_mod
     from mini_infra.core import SequenceOutput
     from mini_infra.engine import EngineConfig
-    from mini_infra.model import ModelConfig
+    from mini_infra.model import ModelConfig, Qwen3Config
 
     golden_path = tmp_path / "golden.json"
     golden_path.write_text(
@@ -241,8 +241,21 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     monkeypatch.setattr(correctness_mod, "generate", fake_generate)
 
     flash_cfg = EngineConfig(attention_backend="flash")
-    bf16_cfg = ModelConfig("dummy-bf16", dtype="bfloat16")
-    fp32_cfg = ModelConfig("dummy-fp32", dtype="float32")
+    dummy_arch = Qwen3Config(
+        vocab_size=128,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="bfloat16",
+        tie_word_embeddings=True,
+    )
+    bf16_cfg = ModelConfig("dummy-bf16", arch_config=dummy_arch, dtype="bfloat16")
+    fp32_cfg = ModelConfig("dummy-fp32", arch_config=dummy_arch, dtype="float32")
 
     with pytest.raises(ValueError, match="eager attention backend"):
         correctness_mod.check_correctness(

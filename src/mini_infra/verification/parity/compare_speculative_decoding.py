@@ -34,7 +34,6 @@ from mini_infra.model import (
     AttentionBackendKind,
     ModelConfig,
     parse_attention_backend_kind,
-    resolve_model_directory,
 )
 from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity._common import (
@@ -302,8 +301,9 @@ def execute_compare_speculative_decoding(
         raise ValueError("logits_atol 不能为负数")
 
     device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
-    draft_directory = resolve_model_directory(draft_model, draft_revision)
-    draft_model_config = ModelConfig(draft_directory, dtype=dtype)
+    draft_model_config = ModelConfig.from_pretrained(
+        draft_model, revision=draft_revision, dtype=dtype
+    )
 
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_use]

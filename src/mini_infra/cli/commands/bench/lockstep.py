@@ -27,7 +27,6 @@ from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     ModelConfig,
     parse_attention_backend_kind,
-    resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
 from mini_infra.worker import WorkerResourcePool
@@ -111,9 +110,9 @@ def _handle_case(args: argparse.Namespace) -> int:
         args.prompt_lens, args.max_new_tokens, args.batch_size
     )
 
-    model_config = ModelConfig(args.model, revision=args.revision)
-    model_dir = resolve_model_directory(args.model, args.revision)
-    tokenizer = Qwen3Tokenizer(model_dir)
+    model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
+    assert model_config.resolved_dir is not None
+    tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
 
     kv_cache_config = DenseCacheConfig() if args.kv_cache else NoCacheConfig()
     batching_method = BatchingMethod.from_str(args.batching_method)
@@ -148,8 +147,6 @@ def _handle_case(args: argparse.Namespace) -> int:
 
     with WorkerResourcePool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
-        vocab_size = model.config.vocab_size
-        model_dtype = next(model.parameters()).dtype
         cost = ModelCostProfile.from_model(model)
         correctness = check_correctness(
             model_config,
@@ -195,7 +192,6 @@ def _handle_case(args: argparse.Namespace) -> int:
             peaks=peaks,
             profiling_mode=args.profiling_mode,
             profiler_config=profiler_config,
-            vocab_size=vocab_size,
             resource_pool=resource_pool,
         )
         if (
@@ -213,7 +209,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         git = git_info()
         record = build_benchmark_record(
             args=args,
-            dtype=model_dtype,
+            dtype=model_config.torch_dtype,
             engine_config_label=str(case.engine_config),
             cases=[result],
             correctness=correctness,

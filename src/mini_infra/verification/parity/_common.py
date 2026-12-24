@@ -59,9 +59,10 @@ def prepare_cuda_model_config(
     """守卫 CUDA、固定种子并解析纯配置 ModelConfig，返回 (device, model_directory,
     tokenizer, model_config)。"""
     device = _require_cuda()
-    model_directory = resolve_model_directory(model, revision)
-    tokenizer = Qwen3Tokenizer(model_directory)
-    return device, model_directory, tokenizer, ModelConfig(model_directory, dtype=dtype)
+    model_config = ModelConfig.from_pretrained(model, revision=revision, dtype=dtype)
+    assert model_config.resolved_dir is not None
+    tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
+    return device, model_config.resolved_dir, tokenizer, model_config
 
 
 def prepare_cuda_model(

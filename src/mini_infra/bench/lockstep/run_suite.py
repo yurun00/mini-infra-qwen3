@@ -30,7 +30,6 @@ def run_suite(
     on_case_progress: Callable[[int, int, BenchmarkCase], None] | None = None,
     on_case_result: Callable[[LockstepCaseResult], None] | None = None,
     *,
-    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> list[LockstepCaseResult]:
     """按序执行 Suite 中的所有用例，返回评测结果列表。"""
@@ -54,7 +53,6 @@ def run_suite(
                 peaks=peaks,
                 profiling_mode=profiling_mode,
                 profiler_config=profiler_config,
-                vocab_size=vocab_size,
                 resource_pool=resource_pool,
             )
         except torch.cuda.OutOfMemoryError:

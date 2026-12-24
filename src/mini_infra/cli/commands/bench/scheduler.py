@@ -39,7 +39,6 @@ from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     ModelConfig,
     parse_attention_backend_kind,
-    resolve_model_directory,
 )
 from mini_infra.worker import CudaGraphMode, WorkerResourcePool
 
@@ -200,9 +199,9 @@ def handle_case(args: argparse.Namespace) -> int:
     validate_engine_config(target_config)
 
     device = require_cuda()
-    model_config = ModelConfig(args.model, revision=args.revision)
-    model_dir = resolve_model_directory(args.model, args.revision)
-    tokenizer = Qwen3Tokenizer(model_dir)
+    model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
+    assert model_config.resolved_dir is not None
+    tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
 
     req_count = (
         len(args.prompt_lens) if args.prompt_lens is not None else args.request_count
@@ -266,8 +265,6 @@ def handle_case(args: argparse.Namespace) -> int:
 
     with WorkerResourcePool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
-        vocab_size = model.config.vocab_size
-        model_dtype = next(model.parameters()).dtype
         cost = ModelCostProfile.from_model(model)
         correctness = check_correctness(
             model_config,
@@ -295,7 +292,6 @@ def handle_case(args: argparse.Namespace) -> int:
             warmup=warmup,
             repeats=repeats,
             on_step_progress=on_case_step,
-            vocab_size=vocab_size,
             resource_pool=resource_pool,
         )
         if (
@@ -316,7 +312,7 @@ def handle_case(args: argparse.Namespace) -> int:
         git = git_info()
         record = build_benchmark_record(
             args=args,
-            dtype=model_dtype,
+            dtype=model_config.torch_dtype,
             engine_config_label=str(target_config),
             cases=[result],
             correctness=correctness,

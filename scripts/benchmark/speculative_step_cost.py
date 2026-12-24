@@ -37,7 +37,6 @@ from mini_infra.model import (
     DEFAULT_TARGET_MODEL_ID,
     ModelConfig,
     parse_attention_backend_kind,
-    resolve_model_directory,
 )
 from mini_infra.worker import CudaGraphMode, WorkerResourcePool
 
@@ -116,25 +115,25 @@ def main(argv: list[str] | None = None) -> int:
     device = require_cuda()
     _set_seed(args.seed)
 
-    target_dir = resolve_model_directory(args.target_model, args.target_revision)
-    tokenizer = Qwen3Tokenizer(target_dir)
-    prompt_ids = tokenizer.encode_chat_prompt(args.prompt)
-
-    target_model_config = ModelConfig(
+    target_model_config = ModelConfig.from_pretrained(
         args.target_model, revision=args.target_revision, dtype=args.dtype
     )
-    draft_model_config = ModelConfig(
+    draft_model_config = ModelConfig.from_pretrained(
         args.draft_model, revision=args.draft_revision, dtype=args.dtype
     )
+    if target_model_config.vocab_size != draft_model_config.vocab_size:
+        raise ValueError(
+            "Target Model 与 Draft Model 词表大小不一致："
+            f"{target_model_config.vocab_size} != {draft_model_config.vocab_size}"
+        )
+
+    assert target_model_config.resolved_dir is not None
+    tokenizer = Qwen3Tokenizer(target_model_config.resolved_dir)
+    prompt_ids = tokenizer.encode_chat_prompt(args.prompt)
 
     with WorkerResourcePool() as resource_pool:
         target_model = resource_pool.acquire_model(target_model_config, device)
         draft_model = resource_pool.acquire_model(draft_model_config, device)
-        if target_model.config.vocab_size != draft_model.config.vocab_size:
-            raise ValueError(
-                "Target Model 与 Draft Model 词表大小不一致："
-                f"{target_model.config.vocab_size} != {draft_model.config.vocab_size}"
-            )
 
         model_memory = {
             "target_parameter_bytes": ModelCostProfile.from_model(

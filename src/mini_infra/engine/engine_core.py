@@ -138,7 +138,7 @@ class EngineCore:
                     "纯配置 EngineCore 启用 speculative_config 时必须指定 "
                     "speculative_config.model"
                 )
-            draft_model_config = ModelConfig(
+            draft_model_config = ModelConfig.from_pretrained(
                 speculative_config.model,
                 revision=speculative_config.revision,
                 dtype=model_config.dtype,

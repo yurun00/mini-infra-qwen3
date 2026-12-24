@@ -24,7 +24,6 @@ from mini_infra.core import (
     make_requests,
 )
 from mini_infra.engine import BatchingMethod, EngineConfig
-from mini_infra.verification.smoke import build_tiny_model
 
 
 def test_parse_args_scheduler_sweep():
@@ -116,7 +115,7 @@ def test_parse_args_scheduler_case():
     assert paged_args.max_running_requests == 4
 
 
-def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
+def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch, tiny_model_config):
     """验证 handle_case 在 paged-kv-cache 模式下透传 PagedCacheConfig 并落盘。"""
     import json
 
@@ -124,10 +123,8 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
     from mini_infra.core.block_manager import PagedCacheConfig
-    from mini_infra.worker import WorkerResourcePool
 
     assert not hasattr(sched_cmd, "load_model")
-    tiny_model = build_tiny_model()
     captured_correctness_kwargs = {}
 
     def fake_check_correctness(
@@ -145,13 +142,7 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(sched_cmd, "require_cuda", lambda: torch.device("cpu"))
-    monkeypatch.setattr(sched_cmd, "resolve_model_directory", lambda model, rev: tmp_path)
     monkeypatch.setattr(sched_cmd, "Qwen3Tokenizer", lambda model_dir: object())
-    monkeypatch.setattr(
-        WorkerResourcePool,
-        "acquire_model",
-        lambda self, model_config, device: tiny_model,
-    )
     monkeypatch.setattr(sched_cmd, "check_correctness", fake_check_correctness)
     monkeypatch.setattr(
         sched_cmd,
@@ -166,6 +157,8 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
             "bench",
             "scheduler",
             "case",
+            "--model",
+            tiny_model_config.model,
             "--tag",
             "dev",
             "--caching-method",
@@ -209,22 +202,16 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
     assert saved["cases"][0]["memory"]["kv_cache"]["paged_cache"]["num_blocks"] == 32
 
 
-def test_handle_scheduler_case_default_output_to_case_dir(tmp_path, monkeypatch):
+def test_handle_scheduler_case_default_output_to_case_dir(
+    tmp_path, monkeypatch, tiny_model_config
+):
     """验证 handle_case 未指定 --output 时默认写入 CASE_DIR (benchmarks/case)。"""
     from mini_infra.bench.correctness import CorrectnessReport
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
-    from mini_infra.worker import WorkerResourcePool
 
-    tiny_model = build_tiny_model()
     monkeypatch.setattr(sched_cmd, "require_cuda", lambda: torch.device("cpu"))
-    monkeypatch.setattr(sched_cmd, "resolve_model_directory", lambda model, rev: tmp_path)
     monkeypatch.setattr(sched_cmd, "Qwen3Tokenizer", lambda model_dir: object())
-    monkeypatch.setattr(
-        WorkerResourcePool,
-        "acquire_model",
-        lambda self, model_config, device: tiny_model,
-    )
     monkeypatch.setattr(
         sched_cmd,
         "check_correctness",
@@ -247,6 +234,8 @@ def test_handle_scheduler_case_default_output_to_case_dir(tmp_path, monkeypatch)
             "bench",
             "scheduler",
             "case",
+            "--model",
+            tiny_model_config.model,
             "--tag",
             "test-tag",
             "--caching-method",
@@ -584,7 +573,9 @@ def test_parse_args_scheduler_case_batching_policy():
     assert args.token_budget == 64
 
 
-def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
+def test_handle_scheduler_case_token_budget_on_cpu(
+    tmp_path, monkeypatch, tiny_model_config
+):
     """验证 handle_case 透传 TokenBudgetConfig，并在记录中写出 engine_config 后缀与步数类
     指标。"""
     import json
@@ -594,9 +585,7 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
     from mini_infra.core import SchedulerConfig, TokenBudgetConfig
-    from mini_infra.worker import WorkerResourcePool
 
-    tiny_model = build_tiny_model()
     captured: dict[str, EngineConfig] = {}
 
     def fake_check_correctness(
@@ -614,13 +603,7 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(sched_cmd, "require_cuda", lambda: torch.device("cpu"))
-    monkeypatch.setattr(sched_cmd, "resolve_model_directory", lambda model, rev: tmp_path)
     monkeypatch.setattr(sched_cmd, "Qwen3Tokenizer", lambda model_dir: object())
-    monkeypatch.setattr(
-        WorkerResourcePool,
-        "acquire_model",
-        lambda self, model_config, device: tiny_model,
-    )
     monkeypatch.setattr(sched_cmd, "check_correctness", fake_check_correctness)
     monkeypatch.setattr(
         sched_cmd,
@@ -634,6 +617,8 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
         "bench",
         "scheduler",
         "case",
+        "--model",
+        tiny_model_config.model,
         "--tag",
         "dev",
         "--request-count",
@@ -842,7 +827,7 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
     )
 
     model_dir = _save_tiny_bench_model_dir(tmp_path / "model")
-    model_config = ModelConfig(str(model_dir), dtype="float32")
+    model_config = ModelConfig.from_pretrained(model_dir, dtype="float32")
     device = torch.device("cpu")
 
     # CPU 假 CUDA Graph 替身：记录 graph pool 与 capture 次数

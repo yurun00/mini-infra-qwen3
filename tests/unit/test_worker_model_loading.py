@@ -65,18 +65,49 @@ def _save_tiny_model_dir(
     return directory
 
 
-def test_model_config_validation_and_dtype_resolution():
-    cfg = ModelConfig("Qwen/Qwen3-0.6B")
-    assert cfg.torch_dtype is None
-    assert ModelConfig("Qwen/Qwen3-0.6B", dtype="float32").torch_dtype is torch.float32
-    assert ModelConfig("Qwen/Qwen3-0.6B", dtype="bfloat16").torch_dtype is torch.bfloat16
-    assert ModelConfig("Qwen/Qwen3-0.6B", dtype="float16").torch_dtype is torch.float16
+def test_model_config_validation_and_dtype_resolution(tmp_path: Path):
+    model_dir = _save_tiny_model_dir(
+        tmp_path / "m", vocab_size=64, seed=7, torch_dtype="bfloat16"
+    )
+    arch = Qwen3Config.from_model_directory(model_dir)
+
+    # 1. from_pretrained 一次解析目录、arch_config、vocab_size 与默认/覆盖 dtype
+    cfg_default = ModelConfig.from_pretrained(model_dir)
+    assert cfg_default.arch_config == arch
+    assert cfg_default.vocab_size == 64
+    assert cfg_default.resolved_dir == str(model_dir.resolve())
+    assert cfg_default.dtype is None
+    assert cfg_default.torch_dtype is torch.bfloat16
+
+    assert (
+        ModelConfig.from_pretrained(model_dir, dtype="float32").torch_dtype
+        is torch.float32
+    )
+    assert (
+        ModelConfig("Qwen/Qwen3-0.6B", arch_config=arch, dtype="float32").torch_dtype
+        is torch.float32
+    )
+    assert (
+        ModelConfig("Qwen/Qwen3-0.6B", arch_config=arch, dtype="bfloat16").torch_dtype
+        is torch.bfloat16
+    )
+    assert (
+        ModelConfig("Qwen/Qwen3-0.6B", arch_config=arch, dtype="float16").torch_dtype
+        is torch.float16
+    )
+    assert ModelConfig("Qwen/Qwen3-0.6B", arch_config=arch).torch_dtype is torch.bfloat16
     with pytest.raises(ValueError, match="model 不能为空"):
-        ModelConfig("   ")
+        ModelConfig("   ", arch_config=arch)
     with pytest.raises(ValueError, match="revision 不能为空"):
-        ModelConfig("Qwen/Qwen3-0.6B", revision=" ")
+        ModelConfig("Qwen/Qwen3-0.6B", arch_config=arch, revision=" ")
     with pytest.raises(ValueError, match="不支持的模型 dtype"):
-        ModelConfig("Qwen/Qwen3-0.6B", dtype="int8")
+        ModelConfig("Qwen/Qwen3-0.6B", arch_config=arch, dtype="int8")
+    with pytest.raises(ValueError, match="model 不能为空"):
+        ModelConfig.from_pretrained("   ")
+    with pytest.raises(ValueError, match="revision 不能为空"):
+        ModelConfig.from_pretrained("Qwen/Qwen3-0.6B", revision=" ")
+    with pytest.raises(ValueError, match="不支持的模型 dtype"):
+        ModelConfig.from_pretrained("Qwen/Qwen3-0.6B", dtype="int8")
 
 
 def test_resolve_device_normalizes_unindexed_cuda(monkeypatch: pytest.MonkeyPatch):
@@ -99,9 +130,9 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         tmp_path / "bad_vocab", vocab_size=72, num_hidden_layers=1, seed=33
     )
 
-    target_cfg = ModelConfig(str(target_dir), dtype="float32")
-    draft_cfg = ModelConfig(str(draft_dir), dtype="float32")
-    bad_vocab_cfg = ModelConfig(str(bad_vocab_dir), dtype="float32")
+    target_cfg = ModelConfig.from_pretrained(target_dir, dtype="float32")
+    draft_cfg = ModelConfig.from_pretrained(draft_dir, dtype="float32")
+    bad_vocab_cfg = ModelConfig.from_pretrained(bad_vocab_dir, dtype="float32")
 
     # 1. 未知 speculative_method / 缺失成对参数必须报错
     with pytest.raises(ValueError, match="不支持的 speculative method"):
@@ -167,12 +198,12 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
         tmp_path / "bf16_model", vocab_size=64, seed=44, torch_dtype="bfloat16"
     )
     mixed_dtype_runner = PagedRunner(
-        ModelConfig(str(bf16_dir), dtype="float32"),
+        ModelConfig.from_pretrained(bf16_dir, dtype="float32"),
         "cpu",
         block_size=4,
         speculative_method="draft-model",
         num_speculative_tokens=2,
-        draft_model_config=ModelConfig(str(bf16_dir), dtype=None),
+        draft_model_config=ModelConfig.from_pretrained(bf16_dir, dtype=None),
     )
     assert mixed_dtype_runner.drafter is not None
     assert mixed_dtype_runner.dtype is torch.float32
@@ -208,7 +239,7 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
     draft_dir = _save_tiny_model_dir(
         tmp_path / "draft", vocab_size=64, num_hidden_layers=1, seed=202
     )
-    model_cfg = ModelConfig(str(target_dir), dtype="float32")
+    model_cfg = ModelConfig.from_pretrained(target_dir, dtype="float32")
     requests = make_requests([[1, 2, 3, 4, 5], [6, 7, 8, 9]], [5, 4])
 
     base_cfg = EngineConfig(
