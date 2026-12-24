@@ -266,6 +266,9 @@ def handle_case(args: argparse.Namespace) -> int:
 
     with WorkerResourcePool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
+        vocab_size = model.config.vocab_size
+        model_dtype = next(model.parameters()).dtype
+        cost = ModelCostProfile.from_model(model)
         correctness = check_correctness(
             model_config,
             tokenizer,
@@ -286,13 +289,13 @@ def handle_case(args: argparse.Namespace) -> int:
             flush=True,
         )
         result = run_case(
-            model=model,
+            model_config=model_config,
             device=device,
             case=case,
             warmup=warmup,
             repeats=repeats,
             on_step_progress=on_case_step,
-            model_config=model_config,
+            vocab_size=vocab_size,
             resource_pool=resource_pool,
         )
         if (
@@ -310,11 +313,10 @@ def handle_case(args: argparse.Namespace) -> int:
         peaks = HardwarePeakSpecs.lookup(
             env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
         )
-        cost = ModelCostProfile.from_model(model)
         git = git_info()
         record = build_benchmark_record(
             args=args,
-            model=model,
+            dtype=model_dtype,
             engine_config_label=str(target_config),
             cases=[result],
             correctness=correctness,

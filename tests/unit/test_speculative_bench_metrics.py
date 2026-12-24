@@ -169,7 +169,7 @@ def test_case_key_and_benchmark_case_for_speculative():
 
 
 def test_speculative_metrics_end_to_end_results_schema_and_report(
-    diverse_model, diverse_model_config, small_draft_model_config
+    diverse_model_config, small_draft_model_config
 ):
     reqs = make_requests([[1, 3, 5, 7, 9, 11]], [8])
     workload = WorkloadProfile.from_requests("spec_e2e", reqs)
@@ -306,7 +306,7 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     # Pydantic Schema 校验 + tidy + report 全链路
     single_record = build_benchmark_record(
         SimpleNamespace(tag="v_spec", release_feature="speculative decoding"),
-        diverse_model,
+        "torch.float32",
         str(spec_cfg),
         [spec_res],
         {},

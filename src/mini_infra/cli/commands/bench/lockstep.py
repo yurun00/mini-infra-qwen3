@@ -148,6 +148,9 @@ def _handle_case(args: argparse.Namespace) -> int:
 
     with WorkerResourcePool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
+        vocab_size = model.config.vocab_size
+        model_dtype = next(model.parameters()).dtype
+        cost = ModelCostProfile.from_model(model)
         correctness = check_correctness(
             model_config,
             tokenizer,
@@ -165,7 +168,6 @@ def _handle_case(args: argparse.Namespace) -> int:
         peaks = HardwarePeakSpecs.lookup(
             env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
         )
-        cost = ModelCostProfile.from_model(model)
         if peaks.bandwidth_gbs is None or peaks.tflops is None:
             print(
                 f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
@@ -184,7 +186,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         )
 
         result = run_case(
-            model=model,
+            model_config=model_config,
             device=device,
             case=case,
             warmup=args.warmup,
@@ -193,7 +195,7 @@ def _handle_case(args: argparse.Namespace) -> int:
             peaks=peaks,
             profiling_mode=args.profiling_mode,
             profiler_config=profiler_config,
-            model_config=model_config,
+            vocab_size=vocab_size,
             resource_pool=resource_pool,
         )
         if (
@@ -211,7 +213,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         git = git_info()
         record = build_benchmark_record(
             args=args,
-            model=model,
+            dtype=model_dtype,
             engine_config_label=str(case.engine_config),
             cases=[result],
             correctness=correctness,

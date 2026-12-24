@@ -19,14 +19,14 @@ from mini_infra.worker import WorkerResourcePool
 
 @dataclass
 class BenchmarkExecutionContext:
-    """一次评测运行（单个 suite、单个 case 或 sweep 内多个 suite）共享的模型与环境
-    信息。"""
+    """一次评测运行（单个 suite、单个 case 或 sweep 内多个 suite）共享的模型配置、环境信息
+    与 Worker 资源池。"""
 
-    model: torch.nn.Module
     model_config: ModelConfig
     tokenizer: Qwen3Tokenizer | None
     device: torch.device
     vocab: int
+    dtype: torch.dtype
     env: dict[str, Any]
     peaks: HardwarePeakSpecs
     cost: ModelCostProfile | None
@@ -81,11 +81,11 @@ class BenchmarkExecutionContext:
                 f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
             )
         return cls(
-            model=model,
             model_config=model_config,
             tokenizer=tokenizer,
             device=device,
             vocab=model.config.vocab_size,
+            dtype=next(model.parameters()).dtype,
             env=env,
             peaks=peaks,
             cost=ModelCostProfile.from_model(model),

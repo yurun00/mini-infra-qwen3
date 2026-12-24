@@ -1,12 +1,13 @@
 """Benchmark 评测结果信封构建、校验与 JSON 持久化读写。"""
 
+from __future__ import annotations
+
 import json
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import torch
 from pydantic import BaseModel, TypeAdapter
 
 from mini_infra.bench.correctness import CorrectnessReport
@@ -19,6 +20,8 @@ from mini_infra.bench.result.schema import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from mini_infra.bench.comparison import ComparisonResult
     from mini_infra.bench.lockstep.results import LockstepCaseResult
     from mini_infra.bench.scheduler.results import SchedulerCaseResult
@@ -32,9 +35,9 @@ _BENCHMARK_RECORD_ADAPTER: TypeAdapter[
 
 def build_benchmark_record(
     args: Any,
-    model: torch.nn.Module,
+    dtype: torch.dtype | str,
     engine_config_label: str,
-    cases: Sequence["LockstepCaseResult | SchedulerCaseResult"],
+    cases: Sequence[LockstepCaseResult | SchedulerCaseResult],
     correctness: CorrectnessReport | dict[str, CorrectnessReport],
     env: dict[str, Any],
     peaks: HardwarePeakSpecs,
@@ -44,7 +47,7 @@ def build_benchmark_record(
     repeats: int,
     suite_info: dict[str, Any] | None = None,
     engine: Literal["lockstep", "scheduler"] | None = None,
-    comparisons: Sequence["ComparisonResult"] | None = None,
+    comparisons: Sequence[ComparisonResult] | None = None,
 ) -> LockstepBenchmarkRecord | SchedulerBenchmarkRecord:
     """统一构建 Lockstep 或 Scheduler 标准评测结果信封（由 Pydantic 校验并返回模型）。"""
     if engine is None:
@@ -62,10 +65,7 @@ def build_benchmark_record(
     else:
         correctness_dict = correctness.to_dict()
 
-    try:
-        dtype_str = str(next(model.parameters()).dtype)
-    except StopIteration:
-        dtype_str = "unknown"
+    dtype_str = str(dtype) if dtype else "unknown"
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

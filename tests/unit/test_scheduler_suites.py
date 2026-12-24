@@ -678,7 +678,7 @@ def test_chunked_prefill_builtin_suites_and_negative_controls():
     assert no_dec_ctrl.cases[0].profile.arrival_ms == (0.0,)
 
 
-def test_chunked_prefill_suite_end_to_end_cpu(tmp_path, diverse_model, tiny_model_config):
+def test_chunked_prefill_suite_end_to_end_cpu(tmp_path, tiny_model_config):
     """CPU 端到端运行 token-budget vs chunked-prefill 迷你套件，验证指标对比与记录落盘校
     验。"""
     from types import SimpleNamespace
@@ -725,11 +725,9 @@ comparison:
     )
     suite = BenchmarkSuite.from_spec(load_suite_spec(spec_path))
     results = run_suite(
-        diverse_model,
+        tiny_model_config,
         torch.device("cpu"),
         suite,
-        vocab_size=diverse_model.config.vocab_size,
-        model_config=tiny_model_config,
     )
     assert len(results) == 2
     tb_res, cp_res = results
@@ -747,7 +745,7 @@ comparison:
 
     record = build_benchmark_record(
         SimpleNamespace(tag="dev"),
-        diverse_model,
+        torch.float32,
         "|".join(str(m) for m in suite.engine_configs()),
         results,
         {},
@@ -805,7 +803,7 @@ def test_prefix_caching_builtin_suite():
     assert suite.comparison.baseline == {CaseDimension.PREFIX_CACHING: False}
 
 
-def test_prefix_caching_suite_end_to_end_cpu(tmp_path, diverse_model, tiny_model_config):
+def test_prefix_caching_suite_end_to_end_cpu(tmp_path, tiny_model_config):
     """CPU 端到端运行具名 groups（cold / warm）共享前缀迷你套件，验证 group_metrics 聚合与
     记录落盘校验。"""
     from types import SimpleNamespace
@@ -867,11 +865,9 @@ comparison:
     )
     suite = BenchmarkSuite.from_spec(load_suite_spec(spec_path))
     results = run_suite(
-        diverse_model,
+        tiny_model_config,
         torch.device("cpu"),
         suite,
-        vocab_size=diverse_model.config.vocab_size,
-        model_config=tiny_model_config,
     )
     disabled_res, enabled_res = results
     # 3 × 18 Prompt Token；开启后 2 个 warm 请求各命中 16 Token（(18 - 1) // 4 = 4 个满
@@ -902,7 +898,7 @@ comparison:
 
     record = build_benchmark_record(
         SimpleNamespace(tag="dev"),
-        diverse_model,
+        torch.float32,
         "|".join(str(m) for m in suite.engine_configs()),
         results,
         {},

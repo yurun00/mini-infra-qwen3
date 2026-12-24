@@ -19,8 +19,15 @@ from mini_infra.engine import (
     create_engine_core,
     run_scheduler,
 )
-from mini_infra.model import ModelConfig
+from mini_infra.model import ModelConfig, Qwen3Config, resolve_model_directory
 from mini_infra.worker import WorkerResourcePool
+
+
+def _resolve_vocab_size(model_config: ModelConfig, vocab_size: int | None) -> int:
+    if vocab_size is not None:
+        return vocab_size
+    model_dir = resolve_model_directory(model_config.model, model_config.revision)
+    return Qwen3Config.from_model_directory(model_dir).vocab_size
 
 
 def run_dense_case_once(
@@ -34,11 +41,11 @@ def run_dense_case_once(
 ) -> ScheduleResult:
     """执行单一 legacy Dense BenchmarkCase 的单次调度运行（供 run_case / run_suite 内部
     复用）。"""
-    if requests is not None:
-        reqs = requests
-    else:
-        assert vocab_size is not None
-        reqs = case.profile.to_payload(vocab_size)
+    reqs = (
+        requests
+        if requests is not None
+        else case.profile.to_payload(_resolve_vocab_size(model_config, vocab_size))
+    )
     res = run_scheduler(
         config=case.engine_config,
         model_config=model_config,
@@ -55,7 +62,7 @@ def run_dense_case_once(
 
 
 def run_case(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     device: torch.device,
     case: BenchmarkCase,
     warmup: int = 1,
@@ -63,7 +70,7 @@ def run_case(
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
     *,
-    model_config: ModelConfig,
+    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
@@ -72,7 +79,11 @@ def run_case(
     （KV 池与 CUDA Graph 仅初始化一次，每轮入口复位统计与 prefix cache）；legacy Dense
     用例保持逐轮执行。
     """
-    reqs = requests or case.profile.to_payload(model.config.vocab_size)
+    reqs = (
+        requests
+        if requests is not None
+        else case.profile.to_payload(_resolve_vocab_size(model_config, vocab_size))
+    )
     runs: list[ScheduleResult] = []
     if isinstance(case.kv_cache_config, PagedCacheConfig):
         with create_engine_core(

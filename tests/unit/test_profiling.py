@@ -318,7 +318,6 @@ def test_bench_run_profiling_modes(tiny_model_config):
         )
 
     # 2. 验证 run_case 执行逻辑
-    model = build_tiny_model()
     device = torch.device("cpu")
 
     req = Request(request_idx=0, token_ids=[1, 2, 3, 4], max_new_tokens=2, arrival_ms=0.0)
@@ -330,25 +329,23 @@ def test_bench_run_profiling_modes(tiny_model_config):
 
     # Mode 1: profiling_mode=None -> 无 op_latency_breakdown
     res_none = run_case(
-        model=model,
+        model_config=tiny_model_config,
         device=device,
         case=case,
         warmup=0,
         repeats=1,
-        model_config=tiny_model_config,
     )
     assert res_none.op_breakdown is None
     assert "op_latency_breakdown" not in res_none.to_record_dict()
 
     # Mode 2: profiling_mode=DEDICATED_PASS -> 有 op_latency_breakdown
     res_extra = run_case(
-        model=model,
+        model_config=tiny_model_config,
         device=device,
         case=case,
         warmup=0,
         repeats=1,
         profiling_mode=ProfilingMode.DEDICATED_PASS,
-        model_config=tiny_model_config,
     )
     assert res_extra.op_breakdown is not None
     assert res_extra.op_breakdown.total_ms > 0
@@ -357,13 +354,12 @@ def test_bench_run_profiling_modes(tiny_model_config):
     # Mode 3: profiling_mode=ALL_REPEATS -> 每次 repeat 均 profile，直接从 runs 中提取
     # op_latency_breakdown
     res_full = run_case(
-        model=model,
+        model_config=tiny_model_config,
         device=device,
         case=case,
         warmup=0,
         repeats=2,
         profiling_mode=ProfilingMode.ALL_REPEATS,
-        model_config=tiny_model_config,
     )
     assert res_full.op_breakdown is not None
     assert res_full.op_breakdown.total_ms > 0

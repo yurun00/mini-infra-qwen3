@@ -22,7 +22,6 @@ from mini_infra.bench.suite import (
 )
 from mini_infra.core import DenseCacheConfig, SchedulerConfig
 from mini_infra.engine import BatchingMethod, EngineConfig
-from mini_infra.verification.smoke import build_tiny_model
 
 
 def _tiny_suite(tmp_path: Path, name: str, body: str) -> BenchmarkSuite:
@@ -32,16 +31,14 @@ def _tiny_suite(tmp_path: Path, name: str, body: str) -> BenchmarkSuite:
 
 
 def _run_cases(suite: BenchmarkSuite, model_config):
-    model = build_tiny_model()
     device = torch.device("cpu")
     return [
         run_case(
-            model=model,
+            model_config=model_config,
             device=device,
             case=case,
             warmup=suite.warmup,
             repeats=suite.repeats,
-            model_config=model_config,
         )
         for case in suite.cases
     ]
@@ -396,13 +393,11 @@ sweep:
 """,
     )
     seen: list[BenchmarkCase] = []
-    model = build_tiny_model()
     results = run_suite(
-        model,
+        tiny_model_config,
         torch.device("cpu"),
         tiny,
         on_case_progress=lambda _n, _total, case: seen.append(case),
-        model_config=tiny_model_config,
     )
     assert [c.profile.num_total_requests for c in seen] == [1, 2]
     assert [r.workload.num_total_requests for r in results] == [1, 2]

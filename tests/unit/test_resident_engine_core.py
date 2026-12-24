@@ -24,7 +24,7 @@ from mini_infra.engine import (
     EngineCore,
     create_engine_core,
 )
-from mini_infra.model import ModelConfig, Qwen3ForCausalLM
+from mini_infra.model import ModelConfig
 from mini_infra.worker import PagedRunner, WorkerResourcePool
 
 
@@ -169,7 +169,6 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
 
 
 def test_run_case_paged_reuses_single_resident_engine_core(
-    diverse_model: Qwen3ForCausalLM,
     tiny_model_config: ModelConfig,
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -206,13 +205,12 @@ def test_run_case_paged_reuses_single_resident_engine_core(
     )
 
     res = run_case(
-        diverse_model,
+        tiny_model_config,
         torch.device("cpu"),
         case,
         warmup=2,
         repeats=3,
         requests=reqs,
-        model_config=tiny_model_config,
     )
     assert init_count == 1
     assert kv_init_count == 1

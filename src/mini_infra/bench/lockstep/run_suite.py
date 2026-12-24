@@ -18,7 +18,7 @@ from mini_infra.worker import WorkerResourcePool
 
 
 def run_suite(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     device: torch.device,
     suite: BenchmarkSuite,
     warmup: int | None = None,
@@ -30,7 +30,7 @@ def run_suite(
     on_case_progress: Callable[[int, int, BenchmarkCase], None] | None = None,
     on_case_result: Callable[[LockstepCaseResult], None] | None = None,
     *,
-    model_config: ModelConfig,
+    vocab_size: int | None = None,
     resource_pool: WorkerResourcePool | None = None,
 ) -> list[LockstepCaseResult]:
     """按序执行 Suite 中的所有用例，返回评测结果列表。"""
@@ -45,7 +45,7 @@ def run_suite(
 
         try:
             case_result = run_case(
-                model=model,
+                model_config=model_config,
                 device=device,
                 case=case,
                 warmup=warmup_val,
@@ -54,7 +54,7 @@ def run_suite(
                 peaks=peaks,
                 profiling_mode=profiling_mode,
                 profiler_config=profiler_config,
-                model_config=model_config,
+                vocab_size=vocab_size,
                 resource_pool=resource_pool,
             )
         except torch.cuda.OutOfMemoryError:
