@@ -35,11 +35,11 @@ from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
     DEFAULT_DRAFT_MODEL_ID,
     DEFAULT_TARGET_MODEL_ID,
-    load_model,
+    ModelConfig,
     parse_attention_backend_kind,
     resolve_model_directory,
 )
-from mini_infra.worker import CudaGraphMode
+from mini_infra.worker import CudaGraphMode, WorkerResourcePool
 
 DEFAULT_PROMPT = "请解释推测解码为什么需要验证候选 token。"
 DEFAULT_OUTPUT_PATH = Path("tmp/results/benchmark-speculative-step-cost.local.json")
@@ -116,37 +116,50 @@ def main(argv: list[str] | None = None) -> int:
     device = require_cuda()
     _set_seed(args.seed)
 
-    dtype: torch.dtype = getattr(torch, args.dtype)
     target_dir = resolve_model_directory(args.target_model, args.target_revision)
-    draft_dir = resolve_model_directory(args.draft_model, args.draft_revision)
     tokenizer = Qwen3Tokenizer(target_dir)
-    target_model = load_model(target_dir, device, dtype=dtype)
-    draft_model = load_model(draft_dir, device, dtype=dtype)
-    if target_model.config.vocab_size != draft_model.config.vocab_size:
-        raise ValueError(
-            "Target Model 与 Draft Model 词表大小不一致："
-            f"{target_model.config.vocab_size} != {draft_model.config.vocab_size}"
-        )
-
     prompt_ids = tokenizer.encode_chat_prompt(args.prompt)
-    model_memory = {
-        "target_parameter_bytes": ModelCostProfile.from_model(target_model).weight_bytes,
-        "draft_parameter_bytes": ModelCostProfile.from_model(draft_model).weight_bytes,
-        "cuda_after_load": _cuda_memory_snapshot(device),
-    }
 
-    result = run_speculative_step_cost_benchmark(
-        target_model,
-        draft_model,
-        prompt_ids,
-        draft_lengths=args.draft_lengths,
-        warmup=args.warmup,
-        repeats=args.repeats,
-        block_size=args.block_size,
-        attention_backend=parse_attention_backend_kind(args.attention_backend),
-        cudagraph_mode=CudaGraphMode.from_str(args.cudagraph_mode),
-        prompt_text=args.prompt,
+    target_model_config = ModelConfig(
+        args.target_model, revision=args.target_revision, dtype=args.dtype
     )
+    draft_model_config = ModelConfig(
+        args.draft_model, revision=args.draft_revision, dtype=args.dtype
+    )
+
+    with WorkerResourcePool() as resource_pool:
+        target_model = resource_pool.acquire_model(target_model_config, device)
+        draft_model = resource_pool.acquire_model(draft_model_config, device)
+        if target_model.config.vocab_size != draft_model.config.vocab_size:
+            raise ValueError(
+                "Target Model 与 Draft Model 词表大小不一致："
+                f"{target_model.config.vocab_size} != {draft_model.config.vocab_size}"
+            )
+
+        model_memory = {
+            "target_parameter_bytes": ModelCostProfile.from_model(
+                target_model
+            ).weight_bytes,
+            "draft_parameter_bytes": ModelCostProfile.from_model(
+                draft_model
+            ).weight_bytes,
+            "cuda_after_load": _cuda_memory_snapshot(device),
+        }
+
+        result = run_speculative_step_cost_benchmark(
+            target_model_config,
+            draft_model_config,
+            device,
+            prompt_ids,
+            draft_lengths=args.draft_lengths,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            block_size=args.block_size,
+            attention_backend=parse_attention_backend_kind(args.attention_backend),
+            cudagraph_mode=CudaGraphMode.from_str(args.cudagraph_mode),
+            prompt_text=args.prompt,
+            resource_pool=resource_pool,
+        )
 
     payload: dict[str, Any] = {
         "git": git_info(),

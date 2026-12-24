@@ -4,6 +4,7 @@
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -18,12 +19,14 @@ from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
 )
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Continuous Batching。",
@@ -35,70 +38,90 @@ DEFAULT_PROMPTS = [
 
 @torch.inference_mode()
 def run_compare_scheduler_batch(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     eos_token_id: int | None,
-    device: torch.device,
+    device: torch.device | str,
     max_running_requests: int = 2,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """运行单请求隔离、固定批处理、连续批处理与 Paged KV Cache 连续批处理对比，返回比对统
     计结果字典。"""
     requests = make_requests(sequences, budgets)
 
-    # 1. 串行调度基准（serialized baseline，并发 batch slot 为 1）
-    serialized = run_scheduler(
-        EngineConfig(
-            DenseCacheConfig(),
-            batching_method=BatchingMethod.NONE,
-            scheduler_config=SchedulerConfig(max_running_requests=1),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
+    with pool_ctx as pool:
+        # 1. 串行调度基准（serialized baseline，并发 batch slot 为 1）
+        serialized = run_scheduler(
+            EngineConfig(
+                DenseCacheConfig(),
+                batching_method=BatchingMethod.NONE,
+                scheduler_config=SchedulerConfig(max_running_requests=1),
+            ),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
 
-    # 2. 固定批处理 (Fixed Batching)
-    fixed = run_scheduler(
-        EngineConfig(
-            DenseCacheConfig(),
-            batching_method=BatchingMethod.FIXED,
-            scheduler_config=SchedulerConfig(max_running_requests=max_running_requests),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
+        # 2. 固定批处理 (Fixed Batching)
+        fixed = run_scheduler(
+            EngineConfig(
+                DenseCacheConfig(),
+                batching_method=BatchingMethod.FIXED,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=max_running_requests
+                ),
+            ),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
 
-    # 3. 连续批处理 (Continuous Batching)
-    continuous = run_scheduler(
-        EngineConfig(
-            DenseCacheConfig(),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(max_running_requests=max_running_requests),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
+        # 3. 连续批处理 (Continuous Batching)
+        continuous = run_scheduler(
+            EngineConfig(
+                DenseCacheConfig(),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=max_running_requests
+                ),
+            ),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
 
-    # 4. 连续批处理 + Paged KV Cache（块大小取 4，使短序列也会跨块、块被回收复用）
-    paged = run_scheduler(
-        EngineConfig(
-            PagedCacheConfig(block_size=4),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(max_running_requests=max_running_requests),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
+        # 4. 连续批处理 + Paged KV Cache（块大小取 4，使短序列也会跨块、块被回收复用）
+        paged = run_scheduler(
+            EngineConfig(
+                PagedCacheConfig(block_size=4),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=max_running_requests
+                ),
+            ),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
 
     serialized_token_ids = [s.token_ids for s in serialized.sequences]
     fixed_token_ids = [s.token_ids for s in fixed.sequences]
@@ -155,7 +178,7 @@ def execute_compare_scheduler_batch(
     if max_running_requests < 1:
         raise ValueError("max_running_requests 必须大于 0")
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_use]
     if len(prompts_to_use) == 4:
@@ -177,7 +200,7 @@ def execute_compare_scheduler_batch(
     )
 
     result = run_compare_scheduler_batch(
-        model=model_instance,
+        model_config=model_config,
         sequences=sequences,
         budgets=budgets,
         eos_token_id=tokenizer.eos_token_id,

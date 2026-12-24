@@ -674,7 +674,7 @@ def test_generation_result_prompt_throughput_properties():
     assert res.metrics.effective_prompt_tok_s == 2000.0
 
 
-def test_generation_options_immutability_and_defaults(diverse_model):
+def test_generation_options_immutability_and_defaults(diverse_model_config):
     from mini_infra import EngineConfig, GenerationOptions, generate
 
     config = EngineConfig()
@@ -686,16 +686,16 @@ def test_generation_options_immutability_and_defaults(diverse_model):
         opts.stop_on_eos = True  # type: ignore[misc]
 
     # 2. options 结构体传参
-    res_opts = generate(config, diverse_model, prompt, 3, options=opts)
+    res_opts = generate(config, diverse_model_config, "cpu", prompt, 3, options=opts)
     assert len(res_opts.sequences[0].token_ids) == 3
 
     # 3. 默认 options=None 传参
-    res_default = generate(config, diverse_model, prompt, 3)
+    res_default = generate(config, diverse_model_config, "cpu", prompt, 3)
     assert len(res_default.sequences[0].token_ids) == 3
 
     # 4. 不再支持平铺多余关键字参数（严格单一 options 结构体入口）
     with pytest.raises(TypeError):
-        generate(config, diverse_model, prompt, 3, stop_on_eos=False)  # type: ignore[call-arg]
+        generate(config, diverse_model_config, "cpu", prompt, 3, stop_on_eos=False)  # type: ignore[call-arg]
 
 
 def test_generation_trace_enforces_cpu_tensors():
@@ -728,7 +728,7 @@ def test_generation_trace_enforces_cpu_tensors():
         )
 
 
-def test_generate_captures_first_token_logits_across_all_modes(diverse_model):
+def test_generate_captures_first_token_logits_across_all_modes(diverse_model_config):
     """验证 GenerationOptions.logits_capture 在串行、Lockstep 与 Scheduler 路径下统一生
     效。"""
     from mini_infra import BatchingMethod, EngineConfig, GenerationOptions, generate
@@ -739,49 +739,80 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model):
         SchedulerConfig,
     )
     from mini_infra.verification.numerics import first_token_logit_errors
+    from mini_infra.worker import WorkerResourcePool
 
     prompts = [[1, 2, 3], [4, 5, 6, 7, 8]]
-    default_res = generate(EngineConfig(), diverse_model, prompts, 2)
-    assert default_res.first_token_logits is None
-    assert default_res.trace.logits_trace is None
+    with WorkerResourcePool() as pool:
+        default_res = generate(
+            EngineConfig(),
+            diverse_model_config,
+            "cpu",
+            prompts,
+            2,
+            resource_pool=pool,
+        )
+        assert default_res.first_token_logits is None
+        assert default_res.trace.logits_trace is None
 
-    first_opts = GenerationOptions(
-        eos_token_id=-1, stop_on_eos=False, logits_capture="first-token"
-    )
-    serial_res = generate(EngineConfig(), diverse_model, prompts, 2, options=first_opts)
-    assert serial_res.first_token_logits is not None
-    assert len(serial_res.first_token_logits) == 2
-    assert serial_res.trace.logits_trace is None
+        first_opts = GenerationOptions(
+            eos_token_id=-1,
+            stop_on_eos=False,
+            logits_capture="first-token",
+        )
+        serial_res = generate(
+            EngineConfig(),
+            diverse_model_config,
+            "cpu",
+            prompts,
+            2,
+            options=first_opts,
+            resource_pool=pool,
+        )
+        assert serial_res.first_token_logits is not None
+        assert len(serial_res.first_token_logits) == 2
+        assert serial_res.trace.logits_trace is None
 
-    all_opts = GenerationOptions(
-        eos_token_id=-1, stop_on_eos=False, logits_capture="all-steps"
-    )
-    lockstep_all_res = generate(
-        EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
-        diverse_model,
-        prompts,
-        2,
-        options=all_opts,
-    )
-    assert lockstep_all_res.first_token_logits is not None
-    assert lockstep_all_res.trace.logits_trace is not None
-    assert len(lockstep_all_res.trace.logits_trace) == 2
+        all_opts = GenerationOptions(
+            eos_token_id=-1,
+            stop_on_eos=False,
+            logits_capture="all-steps",
+        )
+        lockstep_all_res = generate(
+            EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
+            diverse_model_config,
+            "cpu",
+            prompts,
+            2,
+            options=all_opts,
+            resource_pool=pool,
+        )
+        assert lockstep_all_res.first_token_logits is not None
+        assert lockstep_all_res.trace.logits_trace is not None
+        assert len(lockstep_all_res.trace.logits_trace) == 2
 
-    configs = (
-        EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
-        EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS),
-        EngineConfig(
-            PagedCacheConfig(block_size=4),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(
-                max_running_requests=2, batching_policy=ChunkedPrefillConfig(4)
+        configs = (
+            EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
+            EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS),
+            EngineConfig(
+                PagedCacheConfig(block_size=4),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=2, batching_policy=ChunkedPrefillConfig(4)
+                ),
             ),
-        ),
-    )
-    for cfg in configs:
-        cand_res = generate(cfg, diverse_model, prompts, 2, options=first_opts)
-        assert cand_res.first_token_logits is not None
-        assert max(first_token_logit_errors(serial_res, cand_res).values()) <= 1e-5
+        )
+        for cfg in configs:
+            cand_res = generate(
+                cfg,
+                diverse_model_config,
+                "cpu",
+                prompts,
+                2,
+                options=first_opts,
+                resource_pool=pool,
+            )
+            assert cand_res.first_token_logits is not None
+            assert max(first_token_logit_errors(serial_res, cand_res).values()) <= 1e-5
 
     with pytest.raises(ValueError, match="CPU"):
         GenerationResult(

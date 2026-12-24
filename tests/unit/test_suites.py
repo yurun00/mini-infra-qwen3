@@ -31,7 +31,7 @@ def _tiny_suite(tmp_path: Path, name: str, body: str) -> BenchmarkSuite:
     return load_benchmark_suite(path, expected_engine="lockstep")
 
 
-def _run_cases(suite: BenchmarkSuite):
+def _run_cases(suite: BenchmarkSuite, model_config):
     model = build_tiny_model()
     device = torch.device("cpu")
     return [
@@ -41,6 +41,7 @@ def _run_cases(suite: BenchmarkSuite):
             case=case,
             warmup=suite.warmup,
             repeats=suite.repeats,
+            model_config=model_config,
         )
         for case in suite.cases
     ]
@@ -244,7 +245,9 @@ def test_lockstep_suite_subcommand_removed():
         parser.parse_args(["bench", "lockstep", "suite", "--tag", "t"])
 
 
-def test_serial_vs_fixed_batch_throughput_runs_end_to_end_on_cpu(tmp_path):
+def test_serial_vs_fixed_batch_throughput_runs_end_to_end_on_cpu(
+    tmp_path, tiny_model_config
+):
     """用缩小的 throughput 配置，跑通 serial 与 batch 两条路径的所有用例。"""
     tiny = _tiny_suite(
         tmp_path,
@@ -267,7 +270,7 @@ sweep:
     num_requests: [1, 2]
 """,
     )
-    results = _run_cases(tiny)
+    results = _run_cases(tiny, tiny_model_config)
 
     assert [(r.key.engine_config, r.workload.num_total_requests) for r in results] == [
         (EngineConfig(DenseCacheConfig()), 1),
@@ -293,7 +296,9 @@ sweep:
         assert r.metrics.throughput_tok_s.median > 0
 
 
-def test_uniform_vs_variable_prompt_padding_runs_end_to_end_on_cpu(tmp_path):
+def test_uniform_vs_variable_prompt_padding_runs_end_to_end_on_cpu(
+    tmp_path, tiny_model_config
+):
     """用缩小的 padding 配置，跑通 uniform 与 variable 两条用例并验证 Padding 有效率。"""
     tiny = _tiny_suite(
         tmp_path,
@@ -312,7 +317,7 @@ sweep:
     - {scenario: variable, prompt_len: {ladder: {max: 4, floor: 1}}}
 """,
     )
-    res_homo, res_mixed = _run_cases(tiny)
+    res_homo, res_mixed = _run_cases(tiny, tiny_model_config)
 
     # uniform: [4, 4, 4, 4]，padding efficiency 应该为 100%
     assert res_homo.workload.num_total_requests == 4
@@ -330,7 +335,9 @@ sweep:
     assert res_mixed.packing.padding_efficiency.mean < 1.0
 
 
-def test_uniform_vs_variable_budget_slots_runs_end_to_end_on_cpu(tmp_path):
+def test_uniform_vs_variable_budget_slots_runs_end_to_end_on_cpu(
+    tmp_path, tiny_model_config
+):
     """用缩小的 slots 配置，跑通 uniform 与 variable 两条用例并验证 batch slot 利用率。"""
     tiny = _tiny_suite(
         tmp_path,
@@ -349,7 +356,7 @@ sweep:
     - {scenario: variable, output_len: {ladder: {max: 4, floor: 2}}}
 """,
     )
-    res_uniform, res_variable = _run_cases(tiny)
+    res_uniform, res_variable = _run_cases(tiny, tiny_model_config)
 
     # uniform: [4, 4, 4, 4]，slot utilization 应该为 100%
     assert res_uniform.workload.output_budgets == (4, 4, 4, 4)
@@ -369,7 +376,7 @@ sweep:
     assert res_variable.packing.slot_utilization.mean < 1.0
 
 
-def test_run_suite_drives_cases_in_order(tmp_path):
+def test_run_suite_drives_cases_in_order(tmp_path, tiny_model_config):
     from mini_infra.bench.lockstep.run_suite import run_suite
 
     tiny = _tiny_suite(
@@ -395,6 +402,7 @@ sweep:
         torch.device("cpu"),
         tiny,
         on_case_progress=lambda _n, _total, case: seen.append(case),
+        model_config=tiny_model_config,
     )
     assert [c.profile.num_total_requests for c in seen] == [1, 2]
     assert [r.workload.num_total_requests for r in results] == [1, 2]

@@ -24,20 +24,29 @@ from mini_infra.worker import WorkerResourcePool
 
 
 def run_dense_case_once(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     device: torch.device,
     case: BenchmarkCase,
     requests: Sequence[Request] | None = None,
+    *,
+    vocab_size: int | None = None,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> ScheduleResult:
     """执行单一 legacy Dense BenchmarkCase 的单次调度运行（供 run_case / run_suite 内部
     复用）。"""
-    reqs = requests or case.profile.to_payload(model.config.vocab_size)
+    if requests is not None:
+        reqs = requests
+    else:
+        assert vocab_size is not None
+        reqs = case.profile.to_payload(vocab_size)
     res = run_scheduler(
         config=case.engine_config,
-        model=model,
+        model_config=model_config,
+        device=device,
         requests=reqs,
         eos_token_id=-1,
         stop_on_eos=False,
+        resource_pool=resource_pool,
     )
     gc.collect()
     if device.type == "cuda":
@@ -100,11 +109,25 @@ def run_case(
         for i in range(1, warmup + 1):
             if on_step_progress is not None:
                 on_step_progress("warmup", i, warmup)
-            run_dense_case_once(model, device, case, requests=reqs)
+            run_dense_case_once(
+                model_config,
+                device,
+                case,
+                requests=reqs,
+                resource_pool=resource_pool,
+            )
         for i in range(1, repeats + 1):
             if on_step_progress is not None:
                 on_step_progress("measure", i, repeats)
-            runs.append(run_dense_case_once(model, device, case, requests=reqs))
+            runs.append(
+                run_dense_case_once(
+                    model_config,
+                    device,
+                    case,
+                    requests=reqs,
+                    resource_pool=resource_pool,
+                )
+            )
     return SchedulerCaseResult.from_runs(
         case.key, runs, workload=case.profile, warmup=warmup
     )

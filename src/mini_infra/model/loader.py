@@ -106,7 +106,11 @@ def load_model(
     with torch.device("meta"):
         model = Qwen3ForCausalLM(config)
 
-    expected_keys = set(model.state_dict()) - {"lm_head.weight"}
+    expected_keys = (
+        set(model.state_dict()) - {"lm_head.weight"}
+        if config.tie_word_embeddings
+        else set(model.state_dict())
+    )
     loaded_keys: set[str] = set()
     unexpected_keys: set[str] = set()
 
@@ -131,7 +135,8 @@ def load_model(
             + str(sorted(unexpected_keys))
         )
 
-    model.tie_weights()
+    if config.tie_word_embeddings:
+        model.tie_weights()
     # 非持久化 buffer（inv_freq）在目标设备上以 float32 实体化，避免低精度降级旋转频率。
     model.model.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta).to(
         device=target_device

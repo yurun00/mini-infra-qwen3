@@ -95,7 +95,7 @@ def test_parse_args_run_case():
     assert args.repeats == 10
 
 
-def test_run_case_on_cpu():
+def test_run_case_on_cpu(tiny_model_config):
     model = build_tiny_model()
 
     # 1. 单用例标量执行
@@ -109,7 +109,9 @@ def test_run_case_on_cpu():
     )
 
     # 验证 run_case_once
-    once_res = run_case_once(model, torch.device("cpu"), case_scalar)
+    once_res = run_case_once(
+        model, torch.device("cpu"), case_scalar, model_config=tiny_model_config
+    )
     assert once_res.metrics.throughput_tok_s > 0
 
     # 验证 run_case_once 对非 Lockstep 配置快速失败（跑模型前报错）
@@ -123,7 +125,9 @@ def test_run_case_on_cpu():
         engine="scheduler",
     )
     with pytest.raises(ValueError, match="Lockstep 评测不支持调度引擎配置"):
-        run_case_once(model, torch.device("cpu"), bad_case)
+        run_case_once(
+            model, torch.device("cpu"), bad_case, model_config=tiny_model_config
+        )
 
     res_scalar = run_case(
         model=model,
@@ -131,6 +135,7 @@ def test_run_case_on_cpu():
         case=case_scalar,
         warmup=0,
         repeats=1,
+        model_config=tiny_model_config,
     )
     assert res_scalar.key.engine_config == EngineConfig()
     assert isinstance(res_scalar.workload, WorkloadProfile)
@@ -158,6 +163,7 @@ def test_run_case_on_cpu():
         case=case_var,
         warmup=0,
         repeats=1,
+        model_config=tiny_model_config,
     )
     assert res_var.key.engine_config == EngineConfig()
     assert res_var.workload.num_total_requests == 2

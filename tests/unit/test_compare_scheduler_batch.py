@@ -14,9 +14,9 @@ from mini_infra.verification.parity.compare_batch_scheduler import (
 )
 
 
-def test_run_compare_scheduler_batch_on_cpu(diverse_model, tmp_path):
-    """在 CPU 上使用 diverse_model 验证 serialized、fixed 与 continuous 输出完全一致及
-    admission trace。"""
+def test_run_compare_scheduler_batch_on_cpu(diverse_model_config, tmp_path):
+    """在 CPU 上用 diverse_model_config 验证 serialized、fixed 与 continuous 输出完全
+    一致及 admission trace。"""
     device = torch.device("cpu")
     sequences = [
         [1, 2, 3, 4],
@@ -28,7 +28,7 @@ def test_run_compare_scheduler_batch_on_cpu(diverse_model, tmp_path):
     out_file = tmp_path / "compare_sb_result.json"
 
     result = run_compare_scheduler_batch(
-        model=diverse_model,
+        model_config=diverse_model_config,
         sequences=sequences,
         budgets=budgets,
         eos_token_id=-1,

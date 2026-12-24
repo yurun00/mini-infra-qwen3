@@ -19,6 +19,7 @@ from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
     load_model,
     resolve_model_directory,
 )
@@ -105,11 +106,10 @@ def test_compare_paged_cache_scheduler_direct() -> None:
     device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device=device, dtype=torch.float32)
-    model.eval()
+    model_config = ModelConfig(model_dir, dtype="float32")
 
     res = run_compare_paged_cache_scheduler(
-        model=model,
+        model_config=model_config,
         tokenizer=tokenizer,
         device=device,
         prompts=DEFAULT_PROMPTS,

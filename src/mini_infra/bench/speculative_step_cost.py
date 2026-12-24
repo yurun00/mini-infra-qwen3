@@ -14,26 +14,25 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 
 from mini_infra.bench.stats import DistributionStats
-from mini_infra.core import (
-    PagedCacheConfig,
-    RaggedBatchConfig,
-    SchedulerConfig,
-    make_requests,
+from mini_infra.device import resolve_device, synchronize
+from mini_infra.model import (
+    AttentionBackendKind,
+    ModelConfig,
+    parse_attention_backend_kind,
 )
-from mini_infra.device import synchronize
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
-from mini_infra.model import AttentionBackendKind, parse_attention_backend_kind
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphMode,
     PagedRunner,
     SeqInput,
+    WorkerResourcePool,
 )
 
 
@@ -161,7 +160,8 @@ def _measure_runner_step(
 
 
 def _setup_prefilled_runner(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
     prompt_ids: tuple[int, ...],
     *,
     num_req_blocks: int,
@@ -169,42 +169,53 @@ def _setup_prefilled_runner(
     block_size: int,
     attention_backend: AttentionBackendKind,
     cudagraph_mode: CudaGraphMode,
-) -> PagedRunner:
-    """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt。"""
-    runner = PagedRunner.from_models(
-        model,
+    resource_pool: WorkerResourcePool,
+) -> tuple[PagedRunner, int]:
+    """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt，返回 Runner
+    与首步贪心预测 Token。"""
+    runner = PagedRunner(
+        model_config,
+        device,
         block_size=block_size,
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
+        resource_pool=resource_pool,
     )
-    runner.initialize_input_batch(
-        max_blocks_per_req=num_req_blocks,
-        max_num_reqs=1,
-        max_num_tokens=max_num_tokens,
-    )
-    # block 0 固定为 null block，blocks 1..num_req_blocks 供 batch slot 0 独占
-    runner.initialize_kv_cache(num_blocks=num_req_blocks + 1)
-    if cudagraph_mode is not CudaGraphMode.NONE:
-        runner.capture_model()
-    block_ids = tuple(range(1, num_req_blocks + 1))
-    runner.execute_model(
-        [
-            SeqInput(
-                batch_slot_idx=0,
-                token_ids=prompt_ids,
-                start_pos=0,
-                num_sampled_tokens=1,
-            )
-        ],
-        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=((0, block_ids),)),
-    )
-    return runner
+    try:
+        runner.initialize_input_batch(
+            max_blocks_per_req=num_req_blocks,
+            max_num_reqs=1,
+            max_num_tokens=max_num_tokens,
+        )
+        # block 0 固定为 null block，blocks 1..num_req_blocks 供 batch slot 0 独占
+        runner.initialize_kv_cache(num_blocks=num_req_blocks + 1)
+        if cudagraph_mode is not CudaGraphMode.NONE:
+            runner.capture_model()
+        block_ids = tuple(range(1, num_req_blocks + 1))
+        prefill_out = runner.execute_model(
+            [
+                SeqInput(
+                    batch_slot_idx=0,
+                    token_ids=prompt_ids,
+                    start_pos=0,
+                    num_sampled_tokens=1,
+                )
+            ],
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=((0, block_ids),)
+            ),
+        )
+    except Exception:
+        runner.close()
+        raise
+    return runner, prefill_out.next_tokens[0]
 
 
 @torch.inference_mode()
 def run_speculative_step_cost_benchmark(
-    target_model: torch.nn.Module,
-    draft_model: torch.nn.Module,
+    target_model_config: ModelConfig,
+    draft_model_config: ModelConfig,
+    device: torch.device | str,
     prompt_ids: Sequence[int],
     *,
     draft_lengths: Sequence[int] = (1, 2, 4, 8),
@@ -214,6 +225,7 @@ def run_speculative_step_cost_benchmark(
     attention_backend: AttentionBackendKind = "eager",
     cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
     prompt_text: str | None = None,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> SpeculativeStepCostResult:
     """运行 Speculative Decoding 单步开销微基准，拆分 Target/Draft 单步与块验证成本。"""
     prompt_tuple = tuple(int(tok) for tok in prompt_ids)
@@ -229,114 +241,128 @@ def run_speculative_step_cost_benchmark(
     if block_size < 1:
         raise ValueError(f"block_size 必须 >= 1，实际为 {block_size}")
 
-    target_vocab = target_model.config.vocab_size  # type: ignore[attr-defined]
-    draft_vocab = draft_model.config.vocab_size  # type: ignore[attr-defined]
-    if target_vocab != draft_vocab:
-        raise ValueError(
-            f"Target 与 Draft 词表大小不一致：{target_vocab} != {draft_vocab}"
-        )
-
     resolved_backend = parse_attention_backend_kind(attention_backend)
     resolved_cg_mode = CudaGraphMode.from_str(cudagraph_mode)
-    target_device = next(target_model.parameters()).device
-    draft_device = next(draft_model.parameters()).device
+    resolved_device = resolve_device(device)
+    if resolved_cg_mode is not CudaGraphMode.NONE and resolved_device.type != "cuda":
+        raise ValueError(f"cuda graph 仅支持 CUDA 设备，实际为 {resolved_device}")
 
     prompt_len = len(prompt_tuple)
     max_query = max(draft_len_tuple) + 1
-
-    # 先用真实 Target 贪心生成 max_query 个参考 Token，确保块验证输入与真实续写分布一致
-    ref_config = EngineConfig(
-        PagedCacheConfig(block_size=block_size),
-        batching_method=BatchingMethod.CONTINUOUS,
-        scheduler_config=SchedulerConfig(
-            max_running_requests=1,
-            batching_policy=RaggedBatchConfig(max(prompt_len, max_query)),
-        ),
-        attention_backend=resolved_backend,
-        cudagraph_mode=CudaGraphMode.NONE,
-    )
-    ref_result = run_scheduler(
-        ref_config,
-        target_model,
-        make_requests([prompt_tuple], [max_query]),
-        eos_token_id=-1,
-        stop_on_eos=False,
-    )
-    reference_tokens = ref_result.sequences[0].token_ids
-    assert len(reference_tokens) == max_query
-
     total_tokens = prompt_len + max_query
     num_req_blocks = (total_tokens + block_size - 1) // block_size
     max_num_tokens = max(prompt_len, max_query)
 
-    target_runner = _setup_prefilled_runner(
-        target_model,
-        prompt_tuple,
-        num_req_blocks=num_req_blocks,
-        max_num_tokens=max_num_tokens,
-        block_size=block_size,
-        attention_backend=resolved_backend,
-        cudagraph_mode=resolved_cg_mode,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    draft_runner = _setup_prefilled_runner(
-        draft_model,
-        prompt_tuple,
-        num_req_blocks=num_req_blocks,
-        max_num_tokens=max(prompt_len, 1),
-        block_size=block_size,
-        attention_backend=resolved_backend,
-        cudagraph_mode=resolved_cg_mode,
-    )
-
-    single_seq = SeqInput(
-        batch_slot_idx=0,
-        token_ids=(reference_tokens[0],),
-        start_pos=prompt_len,
-        num_sampled_tokens=1,
-    )
-    target_single = _measure_runner_step(
-        target_runner, single_seq, target_device, warmup=warmup, repeats=repeats
-    )
-    draft_single = _measure_runner_step(
-        draft_runner, single_seq, draft_device, warmup=warmup, repeats=repeats
-    )
-
-    t_target_mean = target_single.wall_ms.mean
-    t_draft_mean = draft_single.wall_ms.mean
-    draft_to_target_ratio = t_draft_mean / t_target_mean if t_target_mean > 0 else 0.0
-
-    verification_entries: list[VerifyStepCost] = []
-    for draft_length in draft_len_tuple:
-        query_len = draft_length + 1
-        verify_seq = SeqInput(
-            batch_slot_idx=0,
-            token_ids=tuple(reference_tokens[:query_len]),
-            start_pos=prompt_len,
-            num_sampled_tokens=query_len,
-        )
-        target_block = _measure_runner_step(
-            target_runner, verify_seq, target_device, warmup=warmup, repeats=repeats
-        )
-        t_verify_mean = target_block.wall_ms.mean
-        block_ratio = t_verify_mean / t_target_mean if t_target_mean > 0 else 0.0
-        est_draft_ms = draft_length * t_draft_mean
-        est_round_ms = est_draft_ms + t_verify_mean
-        break_even_tokens = est_round_ms / t_target_mean if t_target_mean > 0 else 0.0
-        break_even_accepted = max(0.0, break_even_tokens - 1.0)
-        break_even_rate = break_even_accepted / draft_length
-        verification_entries.append(
-            VerifyStepCost(
-                draft_length=draft_length,
-                target_query_tokens=query_len,
-                target_block_ms=target_block,
-                target_block_to_single_ratio=block_ratio,
-                estimated_draft_proposal_ms=est_draft_ms,
-                estimated_round_ms_without_control=est_round_ms,
-                break_even_tokens_per_round=break_even_tokens,
-                break_even_accepted_tokens=break_even_accepted,
-                break_even_acceptance_rate=break_even_rate,
+    with ExitStack() as stack:
+        pool = stack.enter_context(pool_ctx)
+        target_vocab = pool.acquire_model(
+            target_model_config, resolved_device
+        ).config.vocab_size
+        draft_vocab = pool.acquire_model(
+            draft_model_config, resolved_device
+        ).config.vocab_size
+        if target_vocab != draft_vocab:
+            raise ValueError(
+                f"Target 与 Draft 词表大小不一致：{target_vocab} != {draft_vocab}"
             )
+
+        target_runner, first_ref_token = _setup_prefilled_runner(
+            target_model_config,
+            resolved_device,
+            prompt_tuple,
+            num_req_blocks=num_req_blocks,
+            max_num_tokens=max_num_tokens,
+            block_size=block_size,
+            attention_backend=resolved_backend,
+            cudagraph_mode=resolved_cg_mode,
+            resource_pool=pool,
         )
+        stack.callback(target_runner.close)
+        # 直接在已 Prefill 的 target_runner 上贪心续步产出 max_query 个参考 Token；
+        # 后续测量均从 start_pos = prompt_len 原地覆写，不污染 Prompt KV。
+        reference_tokens: list[int] = [first_ref_token]
+        for step_offset in range(max_query - 1):
+            step_out = target_runner.execute_model(
+                [
+                    SeqInput(
+                        batch_slot_idx=0,
+                        token_ids=(reference_tokens[-1],),
+                        start_pos=prompt_len + step_offset,
+                        num_sampled_tokens=1,
+                    )
+                ]
+            )
+            reference_tokens.append(step_out.next_tokens[0])
+
+        draft_runner, _ = _setup_prefilled_runner(
+            draft_model_config,
+            resolved_device,
+            prompt_tuple,
+            num_req_blocks=num_req_blocks,
+            max_num_tokens=max(prompt_len, 1),
+            block_size=block_size,
+            attention_backend=resolved_backend,
+            cudagraph_mode=resolved_cg_mode,
+            resource_pool=pool,
+        )
+        stack.callback(draft_runner.close)
+
+        single_seq = SeqInput(
+            batch_slot_idx=0,
+            token_ids=(reference_tokens[0],),
+            start_pos=prompt_len,
+            num_sampled_tokens=1,
+        )
+        target_single = _measure_runner_step(
+            target_runner, single_seq, resolved_device, warmup=warmup, repeats=repeats
+        )
+        draft_single = _measure_runner_step(
+            draft_runner, single_seq, resolved_device, warmup=warmup, repeats=repeats
+        )
+
+        t_target_mean = target_single.wall_ms.mean
+        t_draft_mean = draft_single.wall_ms.mean
+        draft_to_target_ratio = t_draft_mean / t_target_mean if t_target_mean > 0 else 0.0
+
+        verification_entries: list[VerifyStepCost] = []
+        for draft_length in draft_len_tuple:
+            query_len = draft_length + 1
+            verify_seq = SeqInput(
+                batch_slot_idx=0,
+                token_ids=tuple(reference_tokens[:query_len]),
+                start_pos=prompt_len,
+                num_sampled_tokens=query_len,
+            )
+            target_block = _measure_runner_step(
+                target_runner,
+                verify_seq,
+                resolved_device,
+                warmup=warmup,
+                repeats=repeats,
+            )
+            t_verify_mean = target_block.wall_ms.mean
+            block_ratio = t_verify_mean / t_target_mean if t_target_mean > 0 else 0.0
+            est_draft_ms = draft_length * t_draft_mean
+            est_round_ms = est_draft_ms + t_verify_mean
+            break_even_tokens = est_round_ms / t_target_mean if t_target_mean > 0 else 0.0
+            break_even_accepted = max(0.0, break_even_tokens - 1.0)
+            break_even_rate = break_even_accepted / draft_length
+            verification_entries.append(
+                VerifyStepCost(
+                    draft_length=draft_length,
+                    target_query_tokens=query_len,
+                    target_block_ms=target_block,
+                    target_block_to_single_ratio=block_ratio,
+                    estimated_draft_proposal_ms=est_draft_ms,
+                    estimated_round_ms_without_control=est_round_ms,
+                    break_even_tokens_per_round=break_even_tokens,
+                    break_even_accepted_tokens=break_even_accepted,
+                    break_even_acceptance_rate=break_even_rate,
+                )
+            )
 
     return SpeculativeStepCostResult(
         prompt_tokens=prompt_len,

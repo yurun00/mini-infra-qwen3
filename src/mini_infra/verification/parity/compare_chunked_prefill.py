@@ -5,6 +5,7 @@ Logits 与调度轨迹。
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -26,13 +27,15 @@ from mini_infra.engine import (
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
 )
 from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Chunked Prefill。",
@@ -89,7 +92,8 @@ def _summarize_policy_metrics(run: ScheduleResult) -> dict[str, float | int]:
 
 @torch.inference_mode()
 def run_compare_chunked_prefill(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     arrivals: Sequence[float] | None = None,
@@ -99,6 +103,8 @@ def run_compare_chunked_prefill(
     max_running_requests: int = 4,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 token-budget（整段 Prefill）与 chunked-prefill 的输出一致性、首 Token Logits
     误差与调度轨迹。"""
@@ -118,22 +124,30 @@ def run_compare_chunked_prefill(
         ),
     )
 
-    full = run_scheduler(
-        base_config,
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    chunked = run_scheduler(
-        base_config.with_batching_policy(ChunkedPrefillConfig(token_budget)),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
-    )
+    with pool_ctx as pool:
+        full = run_scheduler(
+            base_config,
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
+        chunked = run_scheduler(
+            base_config.with_batching_policy(ChunkedPrefillConfig(token_budget)),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
 
     full_token_ids = [s.token_ids for s in full.sequences]
     chunked_token_ids = [s.token_ids for s in chunked.sequences]
@@ -208,7 +222,7 @@ def execute_compare_chunked_prefill(
     if logits_atol < 0:
         raise ValueError("logits_atol 不能为负数")
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_use]
     if len(prompts_to_use) == len(DEFAULT_PROMPTS):
@@ -241,7 +255,8 @@ def execute_compare_chunked_prefill(
     )
 
     result = run_compare_chunked_prefill(
-        model=model_instance,
+        model_config=model_config,
+        device=device,
         sequences=sequences,
         budgets=budgets,
         arrivals=arrivals,

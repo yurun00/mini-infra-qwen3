@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 import torch
@@ -42,6 +43,7 @@ from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedR
 from mini_infra.verification.parity.compare_cuda_graph import (
     execute_compare_cuda_graph,
 )
+from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphMode,
@@ -50,6 +52,7 @@ from mini_infra.worker import (
     PagedRunner,
     PiecewiseCudaGraphWrapper,
     SeqInput,
+    WorkerResourcePool,
     compute_cudagraph_batch_sizes,
     cudagraph_capture_stream,
 )
@@ -363,12 +366,14 @@ def test_weak_ref_tensor_detaches_storage_and_shares_graph_output_pool() -> None
             torch.testing.assert_close(out, runnable(step_in), atol=0, rtol=0)
 
 
-def test_cuda_graph_engine_is_freed_by_refcount() -> None:
+def test_cuda_graph_engine_is_freed_by_refcount(tmp_path: Path) -> None:
     """run_scheduler 返回后 EngineCore（physical block pool + graph pool）须立即按引用计数
     释放，
     不得依赖循环 GC（否则连续运行会累积旧引擎显存、虚高 peak_allocated_mb）。"""
     device = torch.device("cuda")
-    model = _build_random_model(device)
+    model_config = save_model_dir(
+        _build_random_model(torch.device("cpu")), tmp_path / "random_model"
+    )
     config = EngineConfig(
         PagedCacheConfig(block_size=_BLOCK_SIZE, num_blocks=_NUM_BLOCKS),
         batching_method=BatchingMethod.CONTINUOUS,
@@ -376,12 +381,14 @@ def test_cuda_graph_engine_is_freed_by_refcount() -> None:
         cudagraph_mode="full-decode",
     )
     requests = make_requests([[1, 2, 3, 4, 5]] * 3, [4] * 3)
-    run_scheduler(config, model, requests, stop_on_eos=False)  # 预热 Allocator 与 cuBLAS
+    run_scheduler(
+        config, model_config, device, requests, stop_on_eos=False
+    )  # 预热 Allocator 与 cuBLAS
     gc.disable()
     try:
         torch.cuda.synchronize()
         allocated_before = torch.cuda.memory_allocated()
-        result = run_scheduler(config, model, requests, stop_on_eos=False)
+        result = run_scheduler(config, model_config, device, requests, stop_on_eos=False)
         assert result.cudagraph_capture_profile is not None
         assert result.cudagraph_capture_profile.captured_batch_sizes == (1, 2, 4, 6)
         assert result.cudagraph_capture_profile.capture_ms > 0.0
@@ -444,7 +451,7 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches() -> None:
     assert graph_prof.raw_cuda_activity_event_count > 0
 
 
-def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
+def test_cuda_graph_reduces_decode_host_submit_ms(tmp_path: Path) -> None:
     """CUDA 下 StepTimer 将 Host 提交耗时（host_submit_ms）与设备执行耗时（model_ms）正交
     拆解：
     开启 cuda-graph 后纯 Decode 步平均 Host 提交耗时相对 eager 显著下降。"""
@@ -463,7 +470,8 @@ def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
         torch_dtype="bfloat16",
         tie_word_embeddings=False,
     )
-    model = Qwen3ForCausalLM(config).to(device=device, dtype=torch.bfloat16).eval()
+    model = Qwen3ForCausalLM(config).to(dtype=torch.bfloat16).eval()
+    model_config = save_model_dir(model, tmp_path / "bf16_8l")
     requests = make_requests([[1, 2, 3, 4, 5, 6, 7, 8]] * 2, [12] * 2)
     base_cfg = EngineConfig(
         PagedCacheConfig(block_size=_BLOCK_SIZE, num_blocks=_NUM_BLOCKS),
@@ -471,12 +479,32 @@ def test_cuda_graph_reduces_decode_host_submit_ms() -> None:
         scheduler_config=SchedulerConfig(max_running_requests=2),
         attention_backend="flash",
     )
-    # 预热一次吸收 Triton JIT 与 Allocator 冷启动
-    run_scheduler(base_cfg, model, requests[:1], stop_on_eos=False)
-    eager_res = run_scheduler(base_cfg, model, requests, stop_on_eos=False)
-    graph_res = run_scheduler(
-        base_cfg.with_cudagraph_mode("full-decode"), model, requests, stop_on_eos=False
-    )
+    with WorkerResourcePool() as pool:
+        # 预热一次吸收 Triton JIT 与 Allocator 冷启动
+        run_scheduler(
+            base_cfg,
+            model_config,
+            device,
+            requests[:1],
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
+        eager_res = run_scheduler(
+            base_cfg,
+            model_config,
+            device,
+            requests,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
+        graph_res = run_scheduler(
+            base_cfg.with_cudagraph_mode("full-decode"),
+            model_config,
+            device,
+            requests,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
 
     eager_sm = eager_res.schedule_metrics
     graph_sm = graph_res.schedule_metrics

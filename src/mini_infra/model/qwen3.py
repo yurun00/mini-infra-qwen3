@@ -287,10 +287,12 @@ class Qwen3ForCausalLM(nn.Module):
         self.config = config
         self.model = Qwen3Model(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.tie_weights()
+        if config.tie_word_embeddings:
+            self.tie_weights()
 
     def tie_weights(self) -> None:
-        self.lm_head.weight = self.model.embed_tokens.weight
+        if self.config.tie_word_embeddings:
+            self.lm_head.weight = self.model.embed_tokens.weight
 
     def forward(
         self,

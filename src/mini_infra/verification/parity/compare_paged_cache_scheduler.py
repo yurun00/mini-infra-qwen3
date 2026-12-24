@@ -2,6 +2,7 @@
 致性。"""
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -21,12 +22,14 @@ from mini_infra.engine import (
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
 )
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -40,15 +43,17 @@ DEFAULT_ARRIVALS = [0.0, 0.0, 1.0, 2.0]
 
 @torch.inference_mode()
 def run_compare_paged_cache_scheduler(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     tokenizer: Qwen3Tokenizer,
-    device: torch.device,
+    device: torch.device | str,
     prompts: Sequence[str] | None = None,
     max_new_tokens: int = 8,
     block_sizes: Sequence[int] = (4, 16),
     max_running_requests: int = 2,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """在 Scheduler 调度环境下对比 Dense 与多个 Block Size 的 Paged KV Cache 输出一
     致性。"""
@@ -70,54 +75,64 @@ def run_compare_paged_cache_scheduler(
 
     requests = make_requests(sequences, budgets, arrival_times_ms=arrivals)
 
-    # 1. Dense KV Cache 连续批处理基准
-    dense = run_scheduler(
-        EngineConfig(
-            DenseCacheConfig(),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(max_running_requests=max_running_requests),
-        ),
-        model,
-        requests,
-        eos_token_id=tokenizer.eos_token_id,
-        stop_on_eos=False,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    dense_token_ids = [s.token_ids for s in dense.sequences]
-
-    # 2. 对每个 Block Size 运行 Paged KV Cache 连续批处理
-    paged_results: dict[str, Any] = {}
-    for block_size in block_sizes:
-        paged_run = run_scheduler(
+    with pool_ctx as pool:
+        # 1. Dense KV Cache 连续批处理基准
+        dense = run_scheduler(
             EngineConfig(
-                PagedCacheConfig(block_size=block_size),
+                DenseCacheConfig(),
                 batching_method=BatchingMethod.CONTINUOUS,
                 scheduler_config=SchedulerConfig(
                     max_running_requests=max_running_requests
                 ),
             ),
-            model,
+            model_config,
+            device,
             requests,
             eos_token_id=tokenizer.eos_token_id,
             stop_on_eos=False,
+            resource_pool=pool,
         )
-        paged_token_ids = [s.token_ids for s in paged_run.sequences]
-        matches_dense = paged_token_ids == dense_token_ids
-        admission_trace = [
-            list(event.admitted_request_ids)
-            for event in paged_run.events
-            if event.admitted_request_ids
-        ]
-        paged_profile = paged_run.memory.kv_cache.paged_cache
-        block_reuse_count = (
-            paged_profile.block_reuse_count if paged_profile is not None else 0
-        )
+        dense_token_ids = [s.token_ids for s in dense.sequences]
 
-        paged_results[str(block_size)] = {
-            "token_ids": paged_token_ids,
-            "matches_dense": matches_dense,
-            "admission_trace": admission_trace,
-            "block_reuse_count": block_reuse_count,
-        }
+        # 2. 对每个 Block Size 运行 Paged KV Cache 连续批处理
+        paged_results: dict[str, Any] = {}
+        for block_size in block_sizes:
+            paged_run = run_scheduler(
+                EngineConfig(
+                    PagedCacheConfig(block_size=block_size),
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=SchedulerConfig(
+                        max_running_requests=max_running_requests
+                    ),
+                ),
+                model_config,
+                device,
+                requests,
+                eos_token_id=tokenizer.eos_token_id,
+                stop_on_eos=False,
+                resource_pool=pool,
+            )
+            paged_token_ids = [s.token_ids for s in paged_run.sequences]
+            matches_dense = paged_token_ids == dense_token_ids
+            admission_trace = [
+                list(event.admitted_request_ids)
+                for event in paged_run.events
+                if event.admitted_request_ids
+            ]
+            paged_profile = paged_run.memory.kv_cache.paged_cache
+            block_reuse_count = (
+                paged_profile.block_reuse_count if paged_profile is not None else 0
+            )
+
+            paged_results[str(block_size)] = {
+                "token_ids": paged_token_ids,
+                "matches_dense": matches_dense,
+                "admission_trace": admission_trace,
+                "block_reuse_count": block_reuse_count,
+            }
 
     all_match_dense = all(item["matches_dense"] for item in paged_results.values())
     result: dict[str, Any] = {
@@ -166,7 +181,7 @@ def execute_compare_paged_cache_scheduler(
     if max_running_requests < 1:
         raise ValueError("max_running_requests 必须大于 0")
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     environment = build_environment(
         device,
         model=model,
@@ -180,7 +195,7 @@ def execute_compare_paged_cache_scheduler(
     )
 
     result = run_compare_paged_cache_scheduler(
-        model=model_instance,
+        model_config=model_config,
         tokenizer=tokenizer,
         device=device,
         prompts=prompts,

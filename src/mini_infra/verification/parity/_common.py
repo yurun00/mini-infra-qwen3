@@ -15,7 +15,7 @@ from typing import Any
 import torch
 
 from mini_infra.engine import Qwen3Tokenizer
-from mini_infra.model import load_model, resolve_model_directory
+from mini_infra.model import ModelConfig, load_model, resolve_model_directory
 from mini_infra.verification.numerics import logits_abs_error
 
 _DTYPE_BY_NAME = {
@@ -49,6 +49,19 @@ def _require_cuda() -> torch.device:
         raise RuntimeError("本实验需要可用的 NVIDIA GPU")
     torch.manual_seed(0)
     return torch.device("cuda")
+
+
+def prepare_cuda_model_config(
+    model: str,
+    revision: str | None = None,
+    dtype: str | None = None,
+) -> tuple[torch.device, str, Qwen3Tokenizer, ModelConfig]:
+    """守卫 CUDA、固定种子并解析纯配置 ModelConfig，返回 (device, model_directory,
+    tokenizer, model_config)。"""
+    device = _require_cuda()
+    model_directory = resolve_model_directory(model, revision)
+    tokenizer = Qwen3Tokenizer(model_directory)
+    return device, model_directory, tokenizer, ModelConfig(model_directory, dtype=dtype)
 
 
 def prepare_cuda_model(

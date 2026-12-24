@@ -205,6 +205,7 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     import mini_infra.bench.correctness as correctness_mod
     from mini_infra.core import SequenceOutput
     from mini_infra.engine import EngineConfig
+    from mini_infra.model import ModelConfig
 
     golden_path = tmp_path / "golden.json"
     golden_path.write_text(
@@ -218,7 +219,16 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
         "flash": torch.tensor([1.2, 4.75, 2.1]),
     }
 
-    def fake_generate(config, _model, _prompts, _max_new_tokens, options=None):
+    def fake_generate(
+        config,
+        _model_config,
+        _device,
+        _prompts,
+        _max_new_tokens,
+        options=None,
+        *,
+        resource_pool=None,
+    ):
         should_capture = bool(options and options.logits_capture != "none")
         return SimpleNamespace(
             sequences=[SequenceOutput(0, [10, 20, 99], 3, 3, "max_tokens")],
@@ -231,30 +241,30 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     monkeypatch.setattr(correctness_mod, "generate", fake_generate)
 
     flash_cfg = EngineConfig(attention_backend="flash")
-    bf16_model = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
-    fp32_model = torch.nn.Linear(2, 2, dtype=torch.float32)
+    bf16_cfg = ModelConfig("dummy-bf16", dtype="bfloat16")
+    fp32_cfg = ModelConfig("dummy-fp32", dtype="float32")
 
     with pytest.raises(ValueError, match="eager attention backend"):
         correctness_mod.check_correctness(
-            bf16_model, fake_tokenizer, flash_cfg, torch.device("cpu"), update_golden=True
+            bf16_cfg, fake_tokenizer, flash_cfg, torch.device("cpu"), update_golden=True
         )
 
     # bfloat16 + flash：首 Token 一致且首步 Logits 误差 <= 1.0 时通过
     rep_ok = correctness_mod.check_correctness(
-        bf16_model, fake_tokenizer, flash_cfg, torch.device("cpu")
+        bf16_cfg, fake_tokenizer, flash_cfg, torch.device("cpu")
     )
     assert rep_ok.passed is True
     assert rep_ok.match_ratio == pytest.approx(2 / 3)
 
     # float32 下严格要求 Greedy Token 100% 一致
     rep_fp32 = correctness_mod.check_correctness(
-        fp32_model, fake_tokenizer, flash_cfg, torch.device("cpu")
+        fp32_cfg, fake_tokenizer, flash_cfg, torch.device("cpu")
     )
     assert rep_fp32.passed is False
 
     # bfloat16 下若首步 Logits 误差超阈值则拒绝通过
     logits_by_backend["flash"] = torch.tensor([1.0, 8.0, 2.0])
     rep_bad = correctness_mod.check_correctness(
-        bf16_model, fake_tokenizer, flash_cfg, torch.device("cpu")
+        bf16_cfg, fake_tokenizer, flash_cfg, torch.device("cpu")
     )
     assert rep_bad.passed is False

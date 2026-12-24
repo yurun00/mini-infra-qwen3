@@ -130,7 +130,15 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch):
     tiny_model = build_tiny_model()
     captured_correctness_kwargs = {}
 
-    def fake_check_correctness(model, tokenizer, config, device, update_golden=False):
+    def fake_check_correctness(
+        model_config,
+        tokenizer,
+        config,
+        device,
+        update_golden=False,
+        *,
+        resource_pool=None,
+    ):
         captured_correctness_kwargs["config"] = config
         return CorrectnessReport(
             checked=True, passed=True, match_ratio=1.0, updated_golden=False
@@ -286,7 +294,9 @@ def test_run_scheduler_case_and_step_on_cpu(tiny_model_config):
     )
 
     # 1. 验证 legacy Dense 单步执行与 extract_workload_profile
-    single_res = run_dense_case_once(model, device, case)
+    single_res = run_dense_case_once(
+        tiny_model_config, device, case, vocab_size=model.config.vocab_size
+    )
     assert single_res.metrics.e2e_wall_ms > 0
     assert len(single_res.sequences) == 2
     sw = extract_workload_profile(single_res, workload_id=case.workload_id)
@@ -601,7 +611,15 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
     tiny_model = build_tiny_model()
     captured: dict[str, EngineConfig] = {}
 
-    def fake_check_correctness(model, tokenizer, config, device, update_golden=False):
+    def fake_check_correctness(
+        model_config,
+        tokenizer,
+        config,
+        device,
+        update_golden=False,
+        *,
+        resource_pool=None,
+    ):
         captured["config"] = config
         return CorrectnessReport(
             checked=True, passed=True, match_ratio=1.0, updated_golden=False

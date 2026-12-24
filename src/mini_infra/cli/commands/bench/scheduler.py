@@ -267,11 +267,12 @@ def handle_case(args: argparse.Namespace) -> int:
     with WorkerResourcePool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
         correctness = check_correctness(
-            model,
+            model_config,
             tokenizer,
             target_config,
             device,
             update_golden=False,
+            resource_pool=resource_pool,
         )
         if correctness.passed is False and not args.allow_mismatch:
             sys.exit(

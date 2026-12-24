@@ -577,7 +577,11 @@ def test_draft_proposer_validation_and_empty_step0_sync(
 
 def test_engine_config_speculative_validation_and_pairing(
     diverse_model: Qwen3ForCausalLM,
+    diverse_model_config,
+    tmp_path,
 ) -> None:
+    from mini_infra.verification.smoke import save_model_dir
+
     base = EngineConfig(
         kv_cache_config=PagedCacheConfig(block_size=4),
         batching_method=BatchingMethod.CONTINUOUS,
@@ -604,45 +608,51 @@ def test_engine_config_speculative_validation_and_pairing(
         with pytest.raises(ValueError):
             validate_engine_config(invalid)
 
-    # speculative_config 与 draft_model 必须成对提供
-    with pytest.raises(ValueError, match="必须同时提供"):
-        generate(spec_cfg, diverse_model, [[1, 2, 3]], max_new_tokens=4)
-    with pytest.raises(ValueError, match="必须同时提供"):
-        generate(
-            base,
-            diverse_model,
-            [[1, 2, 3]],
-            max_new_tokens=4,
-            options=GenerationOptions(draft_model=diverse_model),
+    # 启用 speculative_config 时必须指定 speculative_config.model
+    with pytest.raises(ValueError, match="speculative_config.model"):
+        generate(spec_cfg, diverse_model_config, "cpu", [[1, 2, 3]], max_new_tokens=4)
+    with pytest.raises(ValueError, match="speculative_config.model"):
+        run_scheduler(
+            spec_cfg,
+            diverse_model_config,
+            "cpu",
+            [Request(0, (1, 2, 3), max_new_tokens=4)],
         )
-    with pytest.raises(ValueError, match="必须同时提供"):
-        run_scheduler(spec_cfg, diverse_model, [Request(0, (1, 2, 3), max_new_tokens=4)])
 
     # vocab_size 不一致必须在 EngineCore 初始化阶段报错
     bad_draft = _build_heterogeneous_draft_model(
         vocab_size=diverse_model.config.vocab_size + 5
     )
+    bad_draft.config = Qwen3Config(
+        **{**bad_draft.config.__dict__, "tie_word_embeddings": False}
+    )
+    bad_draft_cfg = save_model_dir(bad_draft, tmp_path / "bad_draft")
     with pytest.raises(ValueError, match="vocab_size"):
-        EngineCore.from_models(
-            model=diverse_model,
+        EngineCore(
+            model_config=diverse_model_config,
+            device="cpu",
             num_blocks=16,
             max_blocks_per_req=4,
             max_running_requests=2,
             paged_cache_config=PagedCacheConfig(block_size=4),
             scheduler_config=spec_cfg.scheduler_config,
             batching_method=BatchingMethod.CONTINUOUS,
-            draft_model=bad_draft,
-            speculative_config=SpeculativeConfig(num_speculative_tokens=3),
+            speculative_config=SpeculativeConfig(
+                num_speculative_tokens=3, model=bad_draft_cfg.model
+            ),
         )
 
 
 def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
     diverse_model: Qwen3ForCausalLM,
+    diverse_model_config,
+    small_draft_model_config,
 ) -> None:
     """端到端 generate() / EngineCore：验证同构 100% 接受、异构混批/Chunked/EOS/
     first_token_logits 偏移精确定位、SpeculativeMetrics 统计守恒、双池显存计量与同步步进
     逻辑时钟对齐。"""
-    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
+    from mini_infra.worker import WorkerResourcePool
+
     prompts = [
         [2, 14, 29, 41, 55, 63, 71],  # prompt_len=7, token_budget=6 -> 1-Token 尾块
         [8, 19, 33, 47],  # max_new_tokens=1
@@ -663,122 +673,133 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
     ref_0 = _greedy_reference_tokens(diverse_model, tuple(prompts[0]), budgets[0])
     eos_token_id = ref_0[5]
 
-    baseline = generate(
-        base_cfg,
-        diverse_model,
-        prompts,
-        budgets,
-        GenerationOptions(
+    with WorkerResourcePool() as pool:
+        gen_opts = GenerationOptions(
             eos_token_id=eos_token_id,
             stop_on_eos=True,
             logits_capture="first-token",
-        ),
-    )
-    assert isinstance(baseline, ScheduleResult)
-    assert baseline.speculative_metrics is None
-    assert baseline.first_token_logits is not None
+        )
+        baseline = generate(
+            base_cfg,
+            diverse_model_config,
+            "cpu",
+            prompts,
+            budgets,
+            options=gen_opts,
+            resource_pool=pool,
+        )
+        assert isinstance(baseline, ScheduleResult)
+        assert baseline.speculative_metrics is None
+        assert baseline.first_token_logits is not None
 
-    spec_cfg = base_cfg.with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=4)
-    )
+        # 1. 同构模型：100% 接受率 + 输出与 first_token_logits 严格对齐
+        same_spec_cfg = base_cfg.with_speculative_config(
+            SpeculativeConfig(num_speculative_tokens=4, model=diverse_model_config.model)
+        )
+        same_res = generate(
+            same_spec_cfg,
+            diverse_model_config,
+            "cpu",
+            prompts,
+            budgets,
+            options=gen_opts,
+            resource_pool=pool,
+        )
+        assert isinstance(same_res, ScheduleResult)
+        assert [s.token_ids for s in same_res.sequences] == [
+            s.token_ids for s in baseline.sequences
+        ]
+        assert same_res.first_token_logits is not None
+        for actual_l, ref_l in zip(
+            same_res.first_token_logits, baseline.first_token_logits
+        ):
+            assert torch.allclose(actual_l, ref_l, atol=1e-4)
+        same_m = same_res.speculative_metrics
+        assert same_m is not None
+        assert same_m.num_request_verify_events > 0
+        assert same_m.acceptance_rate == 1.0
+        assert (
+            same_m.mean_acceptance_length == 1.0 + same_m.mean_accepted_tokens_per_round
+        )
+        assert all(rate == 1.0 for rate in same_m.acceptance_rate_per_pos)
+        assert all(event.is_all_accepted for event in same_m.request_verify_events)
 
-    # 1. 同构模型：100% 接受率 + 输出与 first_token_logits 严格对齐
-    same_res = generate(
-        spec_cfg,
-        diverse_model,
-        prompts,
-        budgets,
-        GenerationOptions(
-            eos_token_id=eos_token_id,
-            stop_on_eos=True,
-            logits_capture="first-token",
-            draft_model=diverse_model,
-        ),
-    )
-    assert isinstance(same_res, ScheduleResult)
-    assert [s.token_ids for s in same_res.sequences] == [
-        s.token_ids for s in baseline.sequences
-    ]
-    assert same_res.first_token_logits is not None
-    for actual_l, ref_l in zip(same_res.first_token_logits, baseline.first_token_logits):
-        assert torch.allclose(actual_l, ref_l, atol=1e-4)
-    same_m = same_res.speculative_metrics
-    assert same_m is not None
-    assert same_m.num_request_verify_events > 0
-    assert same_m.acceptance_rate == 1.0
-    assert same_m.mean_acceptance_length == 1.0 + same_m.mean_accepted_tokens_per_round
-    assert all(rate == 1.0 for rate in same_m.acceptance_rate_per_pos)
-    assert all(event.is_all_accepted for event in same_m.request_verify_events)
+        # 2. 异构模型：输出与 first_token_logits 严格对齐 + SpeculativeMetrics 全量守恒
+        het_spec_cfg = base_cfg.with_speculative_config(
+            SpeculativeConfig(
+                num_speculative_tokens=4, model=small_draft_model_config.model
+            )
+        )
+        het_res = generate(
+            het_spec_cfg,
+            diverse_model_config,
+            "cpu",
+            prompts,
+            budgets,
+            options=gen_opts,
+            resource_pool=pool,
+        )
+        assert isinstance(het_res, ScheduleResult)
+        assert [s.token_ids for s in het_res.sequences] == [
+            s.token_ids for s in baseline.sequences
+        ]
+        assert het_res.first_token_logits is not None
+        for actual_l, ref_l in zip(
+            het_res.first_token_logits, baseline.first_token_logits
+        ):
+            assert torch.allclose(actual_l, ref_l, atol=1e-4)
 
-    # 2. 异构模型：输出与 first_token_logits 严格对齐 + SpeculativeMetrics 全量守恒
-    het_res = generate(
-        spec_cfg,
-        diverse_model,
-        prompts,
-        budgets,
-        GenerationOptions(
-            eos_token_id=eos_token_id,
-            stop_on_eos=True,
-            logits_capture="first-token",
-            draft_model=draft_model,
-        ),
-    )
-    assert isinstance(het_res, ScheduleResult)
-    assert [s.token_ids for s in het_res.sequences] == [
-        s.token_ids for s in baseline.sequences
-    ]
-    assert het_res.first_token_logits is not None
-    for actual_l, ref_l in zip(het_res.first_token_logits, baseline.first_token_logits):
-        assert torch.allclose(actual_l, ref_l, atol=1e-4)
+        het_m = het_res.speculative_metrics
+        assert het_m is not None
+        assert het_m.num_speculative_tokens == 4
+        assert het_m.num_request_verify_events == len(het_m.request_verify_events) > 0
+        assert het_m.num_proposed_tokens == sum(
+            e.num_proposed_tokens for e in het_m.request_verify_events
+        )
+        assert het_m.num_accepted_tokens == sum(
+            e.num_accepted_tokens for e in het_m.request_verify_events
+        )
+        assert sum(het_m.num_proposed_tokens_per_pos) == het_m.num_proposed_tokens
+        assert sum(het_m.num_accepted_tokens_per_pos) == het_m.num_accepted_tokens
+        assert het_m.num_draft_forward_steps >= het_m.num_target_verify_steps > 0
+        assert het_m.draft_model_ms > 0.0
+        assert het_m.draft_prepare_ms >= 0.0
+        assert het_m.draft_kv_cache_pool_bytes > 0
+        assert sum(e.num_generated_tokens for e in het_res.events) == sum(
+            s.output_len for s in het_res.sequences
+        )
+        # 双物理池容量等于 Target 池 + Draft 池
+        assert het_res.memory.kv_cache.paged_cache is not None
+        target_pool_bytes = (
+            het_res.memory.kv_cache.paged_cache.num_blocks
+            * het_res.memory.kv_cache.paged_cache.bytes_per_block
+        )
+        assert het_res.events[0].kv_cache_pool_bytes == (
+            target_pool_bytes + het_m.draft_kv_cache_pool_bytes
+        )
 
-    het_m = het_res.speculative_metrics
-    assert het_m is not None
-    assert het_m.num_speculative_tokens == 4
-    assert het_m.num_request_verify_events == len(het_m.request_verify_events) > 0
-    assert het_m.num_proposed_tokens == sum(
-        e.num_proposed_tokens for e in het_m.request_verify_events
-    )
-    assert het_m.num_accepted_tokens == sum(
-        e.num_accepted_tokens for e in het_m.request_verify_events
-    )
-    assert sum(het_m.num_proposed_tokens_per_pos) == het_m.num_proposed_tokens
-    assert sum(het_m.num_accepted_tokens_per_pos) == het_m.num_accepted_tokens
-    assert het_m.num_draft_forward_steps >= het_m.num_target_verify_steps > 0
-    assert het_m.draft_model_ms > 0.0
-    assert het_m.draft_prepare_ms >= 0.0
-    assert het_m.draft_kv_cache_pool_bytes > 0
-    assert sum(e.num_generated_tokens for e in het_res.events) == sum(
-        s.output_len for s in het_res.sequences
-    )
-    # 双物理池容量等于 Target 池 + Draft 池
-    assert het_res.memory.kv_cache.paged_cache is not None
-    target_pool_bytes = (
-        het_res.memory.kv_cache.paged_cache.num_blocks
-        * het_res.memory.kv_cache.paged_cache.bytes_per_block
-    )
-    assert het_res.events[0].kv_cache_pool_bytes == (
-        target_pool_bytes + het_m.draft_kv_cache_pool_bytes
-    )
-
-    # 3. 逻辑时钟校验：同步步进下首步 TTFT 等于含 Target + Draft 的首步总耗时
-    single_res = generate(
-        spec_cfg,
-        diverse_model,
-        [[3, 11, 27, 42]],
-        max_new_tokens=6,
-        options=GenerationOptions(draft_model=draft_model),
-    )
-    assert isinstance(single_res, ScheduleResult)
-    assert single_res.request_metrics[0].ttft_ms == pytest.approx(
-        single_res.events[0].step_ms
-    )
+        # 3. 逻辑时钟校验：同步步进下首步 TTFT 等于含 Target + Draft 的首步总耗时
+        single_res = generate(
+            het_spec_cfg,
+            diverse_model_config,
+            "cpu",
+            [[3, 11, 27, 42]],
+            max_new_tokens=6,
+            resource_pool=pool,
+        )
+        assert isinstance(single_res, ScheduleResult)
+        assert single_res.request_metrics[0].ttft_ms == pytest.approx(
+            single_res.events[0].step_ms
+        )
 
 
 def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config,
+    small_draft_model_config,
 ) -> None:
     """紧缩池 recompute 抢占 + 错峰到达排空再入场：run_scheduler 与基线 100% 等价。"""
-    draft_model = _build_heterogeneous_draft_model(diverse_model.config.vocab_size)
+    from mini_infra.worker import WorkerResourcePool
+
     requests = [
         Request(0, (1, 2, 3, 4, 5, 6), max_new_tokens=10, arrival_ms=0.0),
         Request(1, (7, 8, 9, 10, 11, 12), max_new_tokens=10, arrival_ms=0.0),
@@ -795,11 +816,16 @@ def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
         ),
     )
     spec_cfg = base_cfg.with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=4)
+        SpeculativeConfig(num_speculative_tokens=4, model=small_draft_model_config.model)
     )
 
-    baseline = run_scheduler(base_cfg, diverse_model, requests)
-    spec_res = run_scheduler(spec_cfg, diverse_model, requests, draft_model=draft_model)
+    with WorkerResourcePool() as pool:
+        baseline = run_scheduler(
+            base_cfg, diverse_model_config, "cpu", requests, resource_pool=pool
+        )
+        spec_res = run_scheduler(
+            spec_cfg, diverse_model_config, "cpu", requests, resource_pool=pool
+        )
     assert [s.token_ids for s in spec_res.sequences] == [
         s.token_ids for s in baseline.sequences
     ]

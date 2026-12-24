@@ -14,7 +14,7 @@ from mini_infra.verification.parity.compare_prefix_caching import (
 )
 
 
-def test_run_compare_prefix_caching_on_cpu(diverse_model, tmp_path):
+def test_run_compare_prefix_caching_on_cpu(diverse_model_config, tmp_path):
     """单组 4 序列同时验证：冷启动、块对齐前缀、非对齐前缀截断与同块不同前文隔离。"""
     shared_two_blocks = [3, 5, 7, 11, 13, 17, 19, 23]  # block_size=4 下恰为 2 个满块
     sequences = [
@@ -29,7 +29,8 @@ def test_run_compare_prefix_caching_on_cpu(diverse_model, tmp_path):
     out_file = tmp_path / "compare_prefix_caching_result.json"
 
     result = run_compare_prefix_caching(
-        model=diverse_model,
+        model_config=diverse_model_config,
+        device="cpu",
         sequences=sequences,
         budgets=[4, 4, 4, 2],
         eos_token_id=-1,

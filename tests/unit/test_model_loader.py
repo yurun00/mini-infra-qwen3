@@ -137,6 +137,55 @@ def test_load_model_sharded_with_explicit_lm_head_still_ties_weights(
     assert loaded.lm_head.weight.data_ptr() == loaded.model.embed_tokens.weight.data_ptr()
 
 
+def test_load_model_untied_embeddings_loads_independent_lm_head(
+    tmp_path: Path,
+) -> None:
+    torch.manual_seed(321)
+    config = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=False,
+    )
+    ref_model = Qwen3ForCausalLM(config).eval()
+    assert (
+        ref_model.lm_head.weight.data_ptr()
+        != ref_model.model.embed_tokens.weight.data_ptr()
+    )
+
+    saved_state = {k: v.detach().clone() for k, v in ref_model.state_dict().items()}
+    single_dir = tmp_path / "untied_single"
+    sharded_dir = tmp_path / "untied_sharded"
+    _save_single_checkpoint(single_dir, config, saved_state)
+    _save_sharded_checkpoint(sharded_dir, config, saved_state, num_shards=2)
+
+    single_loaded = load_model(single_dir, torch.device("cpu"), dtype=torch.float32)
+    sharded_loaded = load_model(sharded_dir, torch.device("cpu"), dtype=torch.float32)
+    for loaded in (single_loaded, sharded_loaded):
+        assert (
+            loaded.lm_head.weight.data_ptr()
+            != loaded.model.embed_tokens.weight.data_ptr()
+        )
+        assert torch.equal(loaded.lm_head.weight, ref_model.lm_head.weight)
+        assert torch.equal(
+            loaded.model.embed_tokens.weight, ref_model.model.embed_tokens.weight
+        )
+
+    # tie_word_embeddings=False 时缺少 lm_head.weight 必须报错
+    missing_lm_head_dir = tmp_path / "untied_missing_lm_head"
+    partial_state = {k: v for k, v in saved_state.items() if k != "lm_head.weight"}
+    _save_single_checkpoint(missing_lm_head_dir, config, partial_state)
+    with pytest.raises(RuntimeError, match="lm_head.weight"):
+        load_model(missing_lm_head_dir, torch.device("cpu"))
+
+
 def test_load_model_rejects_missing_shards_and_mismatched_keys(
     tmp_path: Path,
 ) -> None:

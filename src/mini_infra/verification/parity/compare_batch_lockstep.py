@@ -3,6 +3,7 @@
 入口：mini-infra verify batch-lockstep。
 """
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any
 
@@ -17,12 +18,15 @@ from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
 )
 from mini_infra.verification.parity._common import (
+    build_environment,
     compare_logits,
     dump_json,
-    prepare_prompt_compare,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 
 def _synthetic_sequence(length: int, vocab_size: int, salt: int) -> list[int]:
@@ -89,15 +93,17 @@ def _compare_trace(
 
 @torch.inference_mode()
 def _run_compare_lockstep_batch(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     target: list[int],
     vocab_size: int,
     max_new_tokens: int,
     eos_token_id: int,
-    device: torch.device,
+    device: torch.device | str,
     logits_atol: float = 1e-4,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """执行 8 组变种与 2 组隔离对比，返回 (all_rows, failure_rows)。"""
     equal_b = _synthetic_sequence(len(target), vocab_size, 11)
@@ -120,61 +126,69 @@ def _run_compare_lockstep_batch(
     fixed_batch_config = EngineConfig(
         DenseCacheConfig(), batching_method=BatchingMethod.FIXED
     )
-    gen_opts = GenerationOptions(
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        logits_capture="all-steps",
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
+    with pool_ctx as pool:
+        gen_opts = GenerationOptions(
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            logits_capture="all-steps",
+        )
 
-    # 1. 运行 reference (单请求 batch baseline)
-    reference = generate(
-        fixed_batch_config,
-        model,
-        [target],
-        max_new_tokens,
-        options=gen_opts,
-    )
+        # 1. 运行 reference (单请求 batch baseline)
+        reference = generate(
+            fixed_batch_config,
+            model_config,
+            device,
+            [target],
+            max_new_tokens,
+            options=gen_opts,
+            resource_pool=pool,
+        )
 
-    rows: list[dict[str, Any]] = []
-    variant_runs: dict[str, Any] = {}
+        rows: list[dict[str, Any]] = []
+        variant_runs: dict[str, Any] = {}
 
-    # 2. 依次运行各个变种并与 reference 对比
-    for name, sequences, target_idx in variants:
-        candidate = (
-            reference
-            if name == "single"
-            else generate(
-                fixed_batch_config,
-                model,
-                sequences,
-                max_new_tokens,
-                options=gen_opts,
+        # 2. 依次运行各个变种并与 reference 对比
+        for name, sequences, target_idx in variants:
+            candidate = (
+                reference
+                if name == "single"
+                else generate(
+                    fixed_batch_config,
+                    model_config,
+                    device,
+                    sequences,
+                    max_new_tokens,
+                    options=gen_opts,
+                    resource_pool=pool,
+                )
             )
-        )
-        variant_runs[name] = candidate
-        comparison = _compare_trace(reference, candidate, target_idx)
-        comparison.update(
-            {
-                "variant": name,
-                "batch_size": len(sequences),
-                "target_idx": target_idx,
-                "prompt_lengths": [len(sequence) for sequence in sequences],
-            }
-        )
-        rows.append(comparison)
-        print(
-            "%s: batch=%d, top1=%.2f%%, sequence_match=%s, "
-            "first_mismatch=%s, pre_divergence_max_error=%.6f, max_error=%.6f"
-            % (
-                name,
-                len(sequences),
-                comparison["top1_match_rate"] * 100,
-                comparison["sequence_matches"],
-                comparison["first_mismatch_step"],
-                comparison["largest_logits_abs_error_before_divergence"],
-                comparison["largest_logits_abs_error"],
+            variant_runs[name] = candidate
+            comparison = _compare_trace(reference, candidate, target_idx)
+            comparison.update(
+                {
+                    "variant": name,
+                    "batch_size": len(sequences),
+                    "target_idx": target_idx,
+                    "prompt_lengths": [len(sequence) for sequence in sequences],
+                }
             )
-        )
+            rows.append(comparison)
+            print(
+                "%s: batch=%d, top1=%.2f%%, sequence_match=%s, "
+                "first_mismatch=%s, pre_divergence_max_error=%.6f, max_error=%.6f"
+                % (
+                    name,
+                    len(sequences),
+                    comparison["top1_match_rate"] * 100,
+                    comparison["sequence_matches"],
+                    comparison["first_mismatch_step"],
+                    comparison["largest_logits_abs_error_before_divergence"],
+                    comparison["largest_logits_abs_error"],
+                )
+            )
 
     # 3. 隔离性对比（同批不同请求内容隔离、排列顺序隔离）
     isolation_pairs = [
@@ -233,12 +247,24 @@ def execute_compare_lockstep_batch(
     if logits_atol < 0:
         raise ValueError("误差阈值不能小于 0")
 
-    device, tokenizer, model_instance, environment, target = prepare_prompt_compare(
-        model, revision, dtype, prompt, max_new_tokens, logits_atol
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
+    target = tokenizer.encode_chat_prompt(prompt)
+    environment = build_environment(
+        device,
+        model=model,
+        revision=revision,
+        dtype=dtype,
+        prompt_tokens=len(target),
+        max_new_tokens=max_new_tokens,
+        logits_atol=logits_atol,
+        decoding="greedy",
+        thinking=False,
     )
+    print("Prompt Token 数: %d" % len(target))
+    print("对比 dtype: %s, 最大允许 Logits 绝对误差: %.6f" % (dtype, logits_atol))
 
     rows, failures = _run_compare_lockstep_batch(
-        model=model_instance,
+        model_config=model_config,
         target=target,
         vocab_size=len(tokenizer.vocab),
         max_new_tokens=max_new_tokens,

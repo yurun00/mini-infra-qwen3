@@ -10,6 +10,7 @@
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -31,18 +32,17 @@ from mini_infra.model import (
     DEFAULT_DRAFT_MODEL_ID,
     DEFAULT_MODEL_ID,
     AttentionBackendKind,
-    load_model,
+    ModelConfig,
     parse_attention_backend_kind,
     resolve_model_directory,
 )
 from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity._common import (
-    _parse_dtype,
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
-from mini_infra.worker import CudaGraphMode
+from mini_infra.worker import CudaGraphMode, WorkerResourcePool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Speculative Decoding。",
@@ -76,8 +76,9 @@ def _summarize_speculative_metrics(result: ScheduleResult) -> dict[str, Any]:
 
 @torch.inference_mode()
 def run_compare_speculative_decoding(
-    target_model: torch.nn.Module,
-    draft_model: torch.nn.Module,
+    model_config: ModelConfig,
+    draft_model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     *,
     draft_lengths: Sequence[int] = (1, 4),
@@ -91,6 +92,7 @@ def run_compare_speculative_decoding(
     stop_on_eos: bool = True,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 Greedy Speculative Decoding 与标准 ragged-batch 基线的输出与 Logits 对齐。"""
     resolved_cg_mode = CudaGraphMode.from_str(cudagraph_mode)
@@ -109,94 +111,116 @@ def run_compare_speculative_decoding(
     max_logit_error = 0.0
     all_tokens_match = True
 
-    for prompt_idx, seq in enumerate(sequences):
-        single_req = make_requests([seq], [max_new_tokens])
-        baseline = run_scheduler(
-            single_base_config,
-            target_model,
-            single_req,
-            eos_token_id=eos_token_id,
-            stop_on_eos=stop_on_eos,
-            should_capture_first_token_logits=True,
-        )
-        baseline_tokens = baseline.sequences[0].token_ids
-
-        for k in draft_lengths:
-            spec_cfg = single_base_config.with_speculative_config(SpeculativeConfig(k))
-            spec_res = run_scheduler(
-                spec_cfg,
-                target_model,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
+    )
+    with pool_ctx as pool:
+        for prompt_idx, seq in enumerate(sequences):
+            single_req = make_requests([seq], [max_new_tokens])
+            baseline = run_scheduler(
+                single_base_config,
+                model_config,
+                device,
                 single_req,
                 eos_token_id=eos_token_id,
                 stop_on_eos=stop_on_eos,
                 should_capture_first_token_logits=True,
-                draft_model=draft_model,
+                resource_pool=pool,
             )
-            spec_tokens = spec_res.sequences[0].token_ids
-            is_match = spec_tokens == baseline_tokens
-            logit_err = max(first_token_logit_errors(baseline, spec_res).values())
-            max_logit_error = max(max_logit_error, logit_err)
-            all_tokens_match = all_tokens_match and is_match
-            metrics = _summarize_speculative_metrics(spec_res)
-            print(
-                "单请求 prompt=%d k=%d | 一致=%s | 首 Token 误差=%.6f | "
-                "接受率=%.1f%% | 平均接受长度=%.2f"
-                % (
-                    prompt_idx,
-                    k,
-                    is_match,
-                    logit_err,
-                    metrics["acceptance_rate"] * 100.0,
-                    metrics["mean_acceptance_length"],
-                )
-            )
-            single_cases.append(
-                {
-                    "prompt_idx": prompt_idx,
-                    "draft_length": k,
-                    "tokens_match": is_match,
-                    "first_token_logit_error": logit_err,
-                    "baseline_token_ids": list(baseline_tokens),
-                    "speculative_token_ids": list(spec_tokens),
-                    "speculative_metrics": metrics,
-                }
-            )
+            baseline_tokens = baseline.sequences[0].token_ids
 
-    # 多请求并发 ragged-batch（含 prefix caching + 错峰到达 + 变长预算）
-    concurrent_k = max(draft_lengths)
-    budgets = [
-        min(3, max_new_tokens) if idx == len(sequences) - 1 else max_new_tokens
-        for idx in range(len(sequences))
-    ]
-    arrivals = [0.0 if idx == 0 else 1.0 for idx in range(len(sequences))]
-    concurrent_requests = make_requests(sequences, budgets, arrival_times_ms=arrivals)
-    concurrent_base_config = EngineConfig(
-        PagedCacheConfig(block_size=block_size, is_prefix_caching_enabled=True),
-        batching_method=BatchingMethod.CONTINUOUS,
-        scheduler_config=SchedulerConfig(
-            max_running_requests=min(max_running_requests, len(sequences)),
-            batching_policy=RaggedBatchConfig(token_budget),
-        ),
-        attention_backend=attention_backend,
-        cudagraph_mode=resolved_cg_mode,
-    )
-    concurrent_baseline = run_scheduler(
-        concurrent_base_config,
-        target_model,
-        concurrent_requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=stop_on_eos,
-        should_capture_first_token_logits=True,
-    )
-    concurrent_spec = run_scheduler(
-        concurrent_base_config.with_speculative_config(SpeculativeConfig(concurrent_k)),
-        target_model,
-        concurrent_requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=stop_on_eos,
-        should_capture_first_token_logits=True,
-        draft_model=draft_model,
-    )
+            for k in draft_lengths:
+                spec_cfg = single_base_config.with_speculative_config(
+                    SpeculativeConfig(
+                        k,
+                        model=draft_model_config.model,
+                        revision=draft_model_config.revision,
+                    )
+                )
+                spec_res = run_scheduler(
+                    spec_cfg,
+                    model_config,
+                    device,
+                    single_req,
+                    eos_token_id=eos_token_id,
+                    stop_on_eos=stop_on_eos,
+                    should_capture_first_token_logits=True,
+                    resource_pool=pool,
+                )
+                spec_tokens = spec_res.sequences[0].token_ids
+                is_match = spec_tokens == baseline_tokens
+                logit_err = max(first_token_logit_errors(baseline, spec_res).values())
+                max_logit_error = max(max_logit_error, logit_err)
+                all_tokens_match = all_tokens_match and is_match
+                metrics = _summarize_speculative_metrics(spec_res)
+                print(
+                    "单请求 prompt=%d k=%d | 一致=%s | 首 Token 误差=%.6f | "
+                    "接受率=%.1f%% | 平均接受长度=%.2f"
+                    % (
+                        prompt_idx,
+                        k,
+                        is_match,
+                        logit_err,
+                        metrics["acceptance_rate"] * 100.0,
+                        metrics["mean_acceptance_length"],
+                    )
+                )
+                single_cases.append(
+                    {
+                        "prompt_idx": prompt_idx,
+                        "draft_length": k,
+                        "tokens_match": is_match,
+                        "first_token_logit_error": logit_err,
+                        "baseline_token_ids": list(baseline_tokens),
+                        "speculative_token_ids": list(spec_tokens),
+                        "speculative_metrics": metrics,
+                    }
+                )
+
+        # 多请求并发 ragged-batch（含 prefix caching + 错峰到达 + 变长预算）
+        concurrent_k = max(draft_lengths)
+        budgets = [
+            min(3, max_new_tokens) if idx == len(sequences) - 1 else max_new_tokens
+            for idx in range(len(sequences))
+        ]
+        arrivals = [0.0 if idx == 0 else 1.0 for idx in range(len(sequences))]
+        concurrent_requests = make_requests(sequences, budgets, arrival_times_ms=arrivals)
+        concurrent_base_config = EngineConfig(
+            PagedCacheConfig(block_size=block_size, is_prefix_caching_enabled=True),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=min(max_running_requests, len(sequences)),
+                batching_policy=RaggedBatchConfig(token_budget),
+            ),
+            attention_backend=attention_backend,
+            cudagraph_mode=resolved_cg_mode,
+        )
+        concurrent_baseline = run_scheduler(
+            concurrent_base_config,
+            model_config,
+            device,
+            concurrent_requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=stop_on_eos,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
+        concurrent_spec = run_scheduler(
+            concurrent_base_config.with_speculative_config(
+                SpeculativeConfig(
+                    concurrent_k,
+                    model=draft_model_config.model,
+                    revision=draft_model_config.revision,
+                )
+            ),
+            model_config,
+            device,
+            concurrent_requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=stop_on_eos,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
     concurrent_match = [s.token_ids for s in concurrent_spec.sequences] == [
         s.token_ids for s in concurrent_baseline.sequences
     ]
@@ -277,14 +301,9 @@ def execute_compare_speculative_decoding(
     if resolved_atol < 0:
         raise ValueError("logits_atol 不能为负数")
 
-    device, model_directory, tokenizer, target_instance = prepare_cuda_model(
-        model, revision, dtype
-    )
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     draft_directory = resolve_model_directory(draft_model, draft_revision)
-    if draft_directory == model_directory:
-        draft_instance = target_instance
-    else:
-        draft_instance = load_model(draft_directory, device, dtype=_parse_dtype(dtype))
+    draft_model_config = ModelConfig(draft_directory, dtype=dtype)
 
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_use]
@@ -309,8 +328,9 @@ def execute_compare_speculative_decoding(
     )
 
     result = run_compare_speculative_decoding(
-        target_instance,
-        draft_instance,
+        model_config,
+        draft_model_config,
+        device,
         sequences,
         draft_lengths=draft_lengths,
         max_new_tokens=max_new_tokens,

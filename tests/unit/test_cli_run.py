@@ -113,7 +113,7 @@ def test_run_args_build_chunked_prefill_engine_config():
     assert config.scheduler_config.max_running_requests == 4
 
 
-def test_run_config_token_budget_matches_prefill_first(diverse_model):
+def test_run_config_token_budget_matches_prefill_first(diverse_model_config):
     cont = EngineConfig(
         KV,
         batching_method=BatchingMethod.CONTINUOUS,
@@ -122,11 +122,12 @@ def test_run_config_token_budget_matches_prefill_first(diverse_model):
     budgets = [3, 2, 4, 1]
     opts = make_opts()
     prefill_first = run_config(
-        cont, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True
+        cont, diverse_model_config, "cpu", SEQS, SEQS, budgets, opts, via_scheduler=True
     )
     budgeted = run_config(
         cont.with_batching_policy(TokenBudgetConfig(4)),
-        diverse_model,
+        diverse_model_config,
+        "cpu",
         SEQS,
         SEQS,
         budgets,
@@ -143,7 +144,16 @@ def test_run_config_token_budget_matches_prefill_first(diverse_model):
         scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(4)),
     )
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
-        run_config(fixed, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True)
+        run_config(
+            fixed,
+            diverse_model_config,
+            "cpu",
+            SEQS,
+            SEQS,
+            budgets,
+            opts,
+            via_scheduler=True,
+        )
 
 
 def test_uses_scheduler_only_when_continuous_present():
@@ -154,7 +164,7 @@ def test_uses_scheduler_only_when_continuous_present():
 
 
 def test_run_config_uses_scheduler_for_all_methods_when_via_scheduler(
-    diverse_model,
+    diverse_model_config,
 ):
     none_cfg = EngineConfig(
         KV,
@@ -175,16 +185,44 @@ def test_run_config_uses_scheduler_for_all_methods_when_via_scheduler(
     opts = make_opts()
 
     none_sched = run_config(
-        none_cfg, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True
+        none_cfg,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        budgets,
+        opts,
+        via_scheduler=True,
     )
     fixed_sched = run_config(
-        fixed, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True
+        fixed,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        budgets,
+        opts,
+        via_scheduler=True,
     )
     cont_sched = run_config(
-        cont, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True
+        cont,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        budgets,
+        opts,
+        via_scheduler=True,
     )
     fixed_plain = run_config(
-        fixed, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=False
+        fixed,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        budgets,
+        opts,
+        via_scheduler=False,
     )
 
     assert isinstance(none_sched, ScheduleResult)
@@ -203,12 +241,13 @@ def test_run_config_uses_scheduler_for_all_methods_when_via_scheduler(
 
 
 def test_run_config_scheduler_supports_profile_and_rejects_all_steps_or_missing_kv(
-    diverse_model,
+    diverse_model_config,
 ):
     fixed = EngineConfig(KV, batching_method=BatchingMethod.FIXED)
     profiled = run_config(
         fixed,
-        diverse_model,
+        diverse_model_config,
+        "cpu",
         SEQS,
         SEQS,
         2,
@@ -221,7 +260,8 @@ def test_run_config_scheduler_supports_profile_and_rejects_all_steps_or_missing_
     with pytest.raises(ValueError, match="all-steps"):
         run_config(
             fixed,
-            diverse_model,
+            diverse_model_config,
+            "cpu",
             SEQS,
             SEQS,
             2,
@@ -230,16 +270,27 @@ def test_run_config_scheduler_supports_profile_and_rejects_all_steps_or_missing_
         )
     no_kv = EngineConfig(batching_method=BatchingMethod.FIXED)
     with pytest.raises(ValueError, match="KV Cache"):
-        run_config(no_kv, diverse_model, SEQS, SEQS, 2, make_opts(), via_scheduler=True)
+        run_config(
+            no_kv,
+            diverse_model_config,
+            "cpu",
+            SEQS,
+            SEQS,
+            2,
+            make_opts(),
+            via_scheduler=True,
+        )
 
 
-def test_print_result_shows_schedule_metrics(diverse_model, capsys):
+def test_print_result_shows_schedule_metrics(diverse_model_config, capsys):
     cont = EngineConfig(
         KV,
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=2),
     )
-    res = run_config(cont, diverse_model, SEQS, SEQS, [3, 2, 4, 1], make_opts(), True)
+    res = run_config(
+        cont, diverse_model_config, "cpu", SEQS, SEQS, [3, 2, 4, 1], make_opts(), True
+    )
     print_result(cont, res, FakeTokenizer())
     out = capsys.readouterr().out
     for key in (
@@ -253,7 +304,7 @@ def test_print_result_shows_schedule_metrics(diverse_model, capsys):
         assert key in out
 
 
-def test_run_config_and_print_result_dense_vs_paged(diverse_model, capsys):
+def test_run_config_and_print_result_dense_vs_paged(diverse_model_config, capsys):
     dense_cfg = EngineConfig(
         DenseCacheConfig(),
         batching_method=BatchingMethod.CONTINUOUS,
@@ -269,10 +320,24 @@ def test_run_config_and_print_result_dense_vs_paged(diverse_model, capsys):
     budgets = [3, 2, 4, 1]
     opts = make_opts()
     dense_res = run_config(
-        dense_cfg, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True
+        dense_cfg,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        budgets,
+        opts,
+        via_scheduler=True,
     )
     paged_res = run_config(
-        paged_cfg, diverse_model, SEQS, SEQS, budgets, opts, via_scheduler=True
+        paged_cfg,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        budgets,
+        opts,
+        via_scheduler=True,
     )
 
     assert [s.token_ids for s in dense_res.sequences] == [
@@ -284,17 +349,24 @@ def test_run_config_and_print_result_dense_vs_paged(diverse_model, capsys):
     assert "Paged physical block pool: block_size=4" in out
 
 
-def test_print_result_lockstep_has_no_schedule_metrics(diverse_model, capsys):
+def test_print_result_lockstep_has_no_schedule_metrics(diverse_model_config, capsys):
     fixed = EngineConfig(KV, batching_method=BatchingMethod.FIXED)
     res = run_config(
-        fixed, diverse_model, SEQS, SEQS, 2, make_opts(), via_scheduler=False
+        fixed,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        2,
+        make_opts(),
+        via_scheduler=False,
     )
     print_result(fixed, res, FakeTokenizer())
     out = capsys.readouterr().out
     assert "Cache 管理耗时占比" not in out
 
 
-def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model, capsys):
+def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model_config, capsys):
     """其余参数不变，仅切换 prefix caching，输出一致且命中共享前缀。"""
     args = parse_run_args(
         "--caching-method",
@@ -325,7 +397,8 @@ def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model, capsy
     sequences = [shared_prefix + [21, 23], shared_prefix + [25]]
     disabled = run_config(
         disabled_cfg,
-        diverse_model,
+        diverse_model_config,
+        "cpu",
         sequences,
         sequences,
         3,
@@ -334,7 +407,8 @@ def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model, capsy
     )
     enabled = run_config(
         enabled_cfg,
-        diverse_model,
+        diverse_model_config,
+        "cpu",
         sequences,
         sequences,
         3,
@@ -512,7 +586,7 @@ def test_resolve_compare_feature_rejects_invalid(compare):
 
 
 def test_run_args_speculative_flags_compare_feature_and_print_result(
-    diverse_model, capsys
+    diverse_model_config, capsys
 ):
     """验证 --draft-model / --draft-revision / --dtype / --no-stop-on-eos /
     --num-speculative-tokens、--compare-feature 对比与 SpeculativeMetrics 打印。"""
@@ -605,15 +679,26 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
         build_engine_config(parse_run_args("--num-speculative-tokens", "0"))
 
     base_res = run_config(
-        base_cfg, diverse_model, SEQS, SEQS, [4, 3, 5, 2], make_opts(), True
-    )
-    spec_res = run_config(
-        spec_cfg,
-        diverse_model,
+        base_cfg,
+        diverse_model_config,
+        "cpu",
         SEQS,
         SEQS,
         [4, 3, 5, 2],
-        make_opts(draft_model=diverse_model),
+        make_opts(),
+        True,
+    )
+    spec_run_cfg = spec_cfg.with_speculative_config(
+        SpeculativeConfig(4, model=diverse_model_config.model)
+    )
+    spec_res = run_config(
+        spec_run_cfg,
+        diverse_model_config,
+        "cpu",
+        SEQS,
+        SEQS,
+        [4, 3, 5, 2],
+        make_opts(),
         True,
     )
     assert [s.token_ids for s in spec_res.sequences] == [

@@ -15,6 +15,7 @@ eager attention backend 的图捕获兼容性由 tests/gpu/parity/test_cuda_grap
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, NamedTuple
 
@@ -33,15 +34,20 @@ from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
     AttentionBackendKind,
+    ModelConfig,
 )
 from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
 from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
-from mini_infra.worker import CudaGraphMode, compute_cudagraph_batch_sizes
+from mini_infra.worker import (
+    CudaGraphMode,
+    WorkerResourcePool,
+    compute_cudagraph_batch_sizes,
+)
 
 DEFAULT_PROMPTS = [
     "用一句话解释 CUDA Graph。",
@@ -334,7 +340,8 @@ def _compare_runner_stepwise_cudagraph_modes(
 
 @torch.inference_mode()
 def _compare_ragged_schedule_cudagraph_modes(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     arrivals: Sequence[float],
@@ -345,6 +352,7 @@ def _compare_ragged_schedule_cudagraph_modes(
     token_budget: int,
     attention_backend: AttentionBackendKind = "flash",
     cudagraph_modes: Sequence[CudaGraphMode] = _ACTIVE_CUDAGRAPH_MODES,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> list[SchedulerParityCase]:
     """在 ragged-batch 动态调度下共享一次 baseline，对照全部启用模式的端到端一致性。"""
     policy = RaggedBatchConfig(token_budget)
@@ -360,21 +368,25 @@ def _compare_ragged_schedule_cudagraph_modes(
     )
     baseline = run_scheduler(
         base_config,
-        model,
+        model_config,
+        device,
         requests,
         eos_token_id=eos_token_id,
         stop_on_eos=False,
         should_capture_first_token_logits=True,
+        resource_pool=resource_pool,
     )
     cases: list[SchedulerParityCase] = []
     for mode in cudagraph_modes:
         cuda_graph = run_scheduler(
             base_config.with_cudagraph_mode(mode),
-            model,
+            model_config,
+            device,
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
+            resource_pool=resource_pool,
         )
         decode_events = [e for e in cuda_graph.events if e.phase is SchedulePhase.DECODE]
         mixed_events = [e for e in cuda_graph.events if e.phase is SchedulePhase.MIXED]
@@ -400,7 +412,8 @@ def _compare_ragged_schedule_cudagraph_modes(
 
 @torch.inference_mode()
 def run_compare_cuda_graph(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     arrivals: Sequence[float],
@@ -413,6 +426,8 @@ def run_compare_cuda_graph(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
     cudagraph_modes: Sequence[CudaGraphMode] = _ACTIVE_CUDAGRAPH_MODES,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """运行全模式 Runner 级逐步校验与 ragged-batch 动态调度 CUDA Graph 对齐检查。"""
     scenario = _build_runner_parity_scenario(
@@ -421,26 +436,33 @@ def run_compare_cuda_graph(
         block_size=block_size,
         max_running_requests=max_running_requests,
     )
-    runner_cases = _compare_runner_stepwise_cudagraph_modes(
-        model,
-        scenario,
-        block_size=block_size,
-        max_running_requests=max_running_requests,
-        attention_backend=attention_backend,
-        cudagraph_modes=cudagraph_modes,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    scheduler_cases = _compare_ragged_schedule_cudagraph_modes(
-        model,
-        sequences,
-        budgets,
-        arrivals,
-        eos_token_id=eos_token_id,
-        block_size=block_size,
-        max_running_requests=max_running_requests,
-        token_budget=token_budget,
-        attention_backend=attention_backend,
-        cudagraph_modes=cudagraph_modes,
-    )
+    with pool_ctx as pool:
+        model = pool.acquire_model(model_config, device)
+        runner_cases = _compare_runner_stepwise_cudagraph_modes(
+            model,
+            scenario,
+            block_size=block_size,
+            max_running_requests=max_running_requests,
+            attention_backend=attention_backend,
+            cudagraph_modes=cudagraph_modes,
+        )
+        scheduler_cases = _compare_ragged_schedule_cudagraph_modes(
+            model_config,
+            device,
+            sequences,
+            budgets,
+            arrivals,
+            eos_token_id=eos_token_id,
+            block_size=block_size,
+            max_running_requests=max_running_requests,
+            token_budget=token_budget,
+            attention_backend=attention_backend,
+            cudagraph_modes=cudagraph_modes,
+            resource_pool=pool,
+        )
     all_cases: tuple[RunnerParityCase | SchedulerParityCase, ...] = (
         *runner_cases,
         *scheduler_cases,
@@ -496,7 +518,7 @@ def execute_compare_cuda_graph(
     if logits_atol < 0:
         raise ValueError("logits_atol 不能为负数")
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(p) for p in prompts_to_use]
     budgets = (
@@ -521,7 +543,8 @@ def execute_compare_cuda_graph(
         thinking=False,
     )
     result = run_compare_cuda_graph(
-        model=model_instance,
+        model_config=model_config,
+        device=device,
         sequences=sequences,
         budgets=budgets,
         arrivals=arrivals,

@@ -76,14 +76,14 @@ def test_install_scope_hooks():
             h.remove()
 
 
-def test_generate_without_profile():
-    model = build_tiny_model()
+def test_generate_without_profile(tiny_model_config):
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
     res = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         ids,
         max_new_tokens=2,
         options=GenerationOptions(),
@@ -92,21 +92,22 @@ def test_generate_without_profile():
     assert res.padded_output_tokens().shape == (1, 2)
 
 
-def test_generate_with_profile():
-    model = build_tiny_model()
+def test_generate_with_profile(tiny_model_config):
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
     res_no_prof = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         ids,
         max_new_tokens=3,
         options=GenerationOptions(),
     )
     res_prof = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         ids,
         max_new_tokens=3,
         options=GenerationOptions(profiler_config=ProfilerConfig(report_top_kernels=5)),
@@ -140,14 +141,14 @@ def test_generate_with_profile():
         res_prof.op_breakdown.total_ms = 999.0  # type: ignore[misc]
 
 
-def test_generate_profile_breakdown():
-    model = build_tiny_model()
+def test_generate_profile_breakdown(tiny_model_config):
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
     res = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         ids,
         max_new_tokens=2,
         options=GenerationOptions(profiler_config=ProfilerConfig(report_top_kernels=3)),
@@ -162,14 +163,14 @@ def test_generate_profile_breakdown():
     assert len(breakdown.top_kernels) <= 3
 
 
-def test_generate_with_batching_and_profile():
-    model = build_tiny_model()
+def test_generate_with_batching_and_profile(tiny_model_config):
     config = EngineConfig(batching_method=BatchingMethod.FIXED)
     prompts = torch.tensor([[1, 2, 3], [4, 5, 0]])
 
     res = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         prompts,
         max_new_tokens=2,
         options=GenerationOptions(profiler_config=ProfilerConfig()),
@@ -224,8 +225,7 @@ def test_profiler_config_structure_and_validation():
         ProfilerConfig(report_top_kernels=0)
 
 
-def test_profile_with_profiler_config(tmp_path):
-    model = build_tiny_model()
+def test_profile_with_profiler_config(tmp_path, tiny_model_config):
     config = EngineConfig()
     ids = torch.tensor([[1, 2, 3]])
 
@@ -234,7 +234,8 @@ def test_profile_with_profiler_config(tmp_path):
     prof_cfg = ProfilerConfig.for_trace(tb_dir)
     res = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         ids,
         max_new_tokens=2,
         options=GenerationOptions(profiler_config=prof_cfg),
@@ -249,7 +250,8 @@ def test_profile_with_profiler_config(tmp_path):
 
     res_no_profile = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         ids,
         max_new_tokens=2,
         options=GenerationOptions(profiler_config=None),
@@ -268,7 +270,7 @@ def test_profiling_mode_enum():
         ProfilingMode("invalid-mode")
 
 
-def test_bench_run_profiling_modes():
+def test_bench_run_profiling_modes(tiny_model_config):
     # 1. 验证命令行参数解析
     from mini_infra.cli import build_parser
 
@@ -333,6 +335,7 @@ def test_bench_run_profiling_modes():
         case=case,
         warmup=0,
         repeats=1,
+        model_config=tiny_model_config,
     )
     assert res_none.op_breakdown is None
     assert "op_latency_breakdown" not in res_none.to_record_dict()
@@ -345,6 +348,7 @@ def test_bench_run_profiling_modes():
         warmup=0,
         repeats=1,
         profiling_mode=ProfilingMode.DEDICATED_PASS,
+        model_config=tiny_model_config,
     )
     assert res_extra.op_breakdown is not None
     assert res_extra.op_breakdown.total_ms > 0
@@ -359,6 +363,7 @@ def test_bench_run_profiling_modes():
         warmup=0,
         repeats=2,
         profiling_mode=ProfilingMode.ALL_REPEATS,
+        model_config=tiny_model_config,
     )
     assert res_full.op_breakdown is not None
     assert res_full.op_breakdown.total_ms > 0
@@ -883,7 +888,9 @@ def test_install_scope_hooks_supports_custom_scope_mapping():
             handle.remove()
 
 
-def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
+def test_memory_snapshot_tracker_explicit_device_and_engine_close(
+    monkeypatch, tiny_model_config
+):
     """验证 MemorySnapshotTracker 透传显式 device，以及 EngineCore 上下文退出确定性停止快
     照追踪。"""
     seen_devices: list[torch.device] = []
@@ -916,8 +923,9 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
     monkeypatch.setattr(
         MemorySnapshotTracker, "stop", lambda self, *a, **kw: stop_calls.append(True)
     )
-    with EngineCore.from_models(
-        model=build_tiny_model(),
+    with EngineCore(
+        model_config=tiny_model_config,
+        device="cpu",
         num_blocks=8,
         max_blocks_per_req=4,
         max_running_requests=2,
@@ -933,7 +941,9 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(monkeypatch):
     assert stop_calls == [True]
 
 
-def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(monkeypatch):
+def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(
+    monkeypatch, tiny_model_config
+):
     """验证 EngineCore 仅初始化节点独立 dump，运行主循环（Prefill/MIXED/Decode）均
     dump=False 并汇总至 snapshot_full.pickle。"""
     recorded: list[tuple[str, bool]] = []
@@ -945,12 +955,12 @@ def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(monkeyp
         ),
     )
 
-    model = build_tiny_model()
     # token_budget=6 + 两请求 [1..4] & [5..8]：首步 Prefill(4) + 2 tokens chunk，次步
     # MIXED（含 Decode + 剩余 chunk），随后纯 Decode。
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7, 8]], [3, 2])
-    with EngineCore.from_models(
-        model=model,
+    with EngineCore(
+        model_config=tiny_model_config,
+        device="cpu",
         num_blocks=16,
         max_blocks_per_req=4,
         max_running_requests=2,
@@ -976,15 +986,17 @@ def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(monkeyp
     assert all(dump is False for _, dump in runtime_records)
 
 
-def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown():
+def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown(
+    tiny_model_config,
+):
     """验证 EngineCore 按 delay_steps / max_steps 窗口剖析主循环，并在结束后自动停止与回填
     op_breakdown。"""
-    model = build_tiny_model()
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7]], [4, 4])
 
     # 1. 未配置 profiler_config：注入 NULL_PROFILER，op_breakdown 为 None
-    with EngineCore.from_models(
-        model=model,
+    with EngineCore(
+        model_config=tiny_model_config,
+        device="cpu",
         num_blocks=16,
         max_blocks_per_req=4,
         max_running_requests=2,
@@ -1001,8 +1013,9 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
     # 2. delay_steps=1, max_steps=2：跳过步 0（Prefill），仅采集步 1、2（Decode），步 3 自
     #    动停止
     active_trace: list[bool] = []
-    with EngineCore.from_models(
-        model=model,
+    with EngineCore(
+        model_config=tiny_model_config,
+        device="cpu",
         num_blocks=16,
         max_blocks_per_req=4,
         max_running_requests=2,
@@ -1043,10 +1056,11 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
     [PagedCacheConfig(block_size=4), DenseCacheConfig()],
     ids=["paged", "dense"],
 )
-def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tmp_path):
+def test_generate_continuous_batching_with_profile_and_trace(
+    kv_cache_config, tmp_path, tiny_model_config
+):
     """验证 generate() 在 Paged / Dense continuous-batching 路径均支持 profiler_config 与
     Trace 落盘。"""
-    model = build_tiny_model()
     config = EngineConfig(
         kv_cache_config,
         batching_method=BatchingMethod.CONTINUOUS,
@@ -1056,7 +1070,8 @@ def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tm
 
     ref = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         prompts,
         max_new_tokens=3,
         options=GenerationOptions(stop_on_eos=False),
@@ -1067,7 +1082,8 @@ def test_generate_continuous_batching_with_profile_and_trace(kv_cache_config, tm
     prof_cfg = ProfilerConfig.for_trace(trace_dir, report_top_kernels=4)
     res = generate(
         config,
-        model,
+        tiny_model_config,
+        "cpu",
         prompts,
         max_new_tokens=3,
         options=GenerationOptions(
@@ -1221,10 +1237,9 @@ def test_mini_infra_nvtx_env_toggle(monkeypatch):
     assert isinstance(explicit_torch, TorchProfiler)
 
 
-def test_engine_core_emits_step_level_phase_ranges(monkeypatch):
+def test_engine_core_emits_step_level_phase_ranges(monkeypatch, tiny_model_config):
     """验证 EngineCore 在 ragged-batch 混批中按步准确发射 phase:prefill / phase:mixed /
     phase:decode 标签。"""
-    model = build_tiny_model()
     # 请求 0 为 4-token（t=0），请求 1 为 8-token（t=0，超出 token_budget=6 拆为多块，
     # 与请求 0 的 Decode 混批触发 phase:mixed）
     requests = [
@@ -1249,8 +1264,9 @@ def test_engine_core_emits_step_level_phase_ranges(monkeypatch):
 
     # 通过 MINI_INFRA_NVTX=1 零侵入激活（不传 profiler_config）
     monkeypatch.setenv("MINI_INFRA_NVTX", "1")
-    with EngineCore.from_models(
-        model=model,
+    with EngineCore(
+        model_config=tiny_model_config,
+        device="cpu",
         num_blocks=16,
         max_blocks_per_req=4,
         max_running_requests=2,

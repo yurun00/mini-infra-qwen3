@@ -121,7 +121,13 @@ def run_suite(
                     should_reset_prefix_cache=True,
                 )
             else:
-                res = run_dense_case_once(model, device, case, requests=reqs)
+                res = run_dense_case_once(
+                    model_config,
+                    device,
+                    case,
+                    requests=reqs,
+                    resource_pool=resource_pool,
+                )
 
             if planned_run.phase == RunPhase.MEASURE:
                 runs_by_case_key[case.key].append(res)

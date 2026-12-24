@@ -22,33 +22,10 @@ from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
     EngineCore,
-    create_engine_core_from_models,
+    create_engine_core,
 )
-from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
-from mini_infra.worker import PagedRunner
-
-
-def _build_small_draft_model(vocab_size: int) -> Qwen3ForCausalLM:
-    torch.manual_seed(77)
-    cfg = Qwen3Config(
-        vocab_size=vocab_size,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        torch_dtype="float32",
-        tie_word_embeddings=True,
-    )
-    model = Qwen3ForCausalLM(cfg).eval()
-    gen = torch.Generator().manual_seed(2468)
-    model.lm_head.weight = torch.nn.Parameter(
-        torch.randn(model.lm_head.weight.shape, generator=gen)
-    )
-    return model
+from mini_infra.model import ModelConfig, Qwen3ForCausalLM
+from mini_infra.worker import PagedRunner, WorkerResourcePool
 
 
 def test_kv_cache_manager_reset_stats_and_prefix_cache():
@@ -88,7 +65,7 @@ def test_kv_cache_manager_reset_stats_and_prefix_cache():
 
 
 def test_resident_engine_core_multi_run_stats_prefix_cache_and_close(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
 ):
     config = EngineConfig(
         PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
@@ -100,7 +77,7 @@ def test_resident_engine_core_multi_run_stats_prefix_cache_and_close(
     )
     requests = make_requests([[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 7, 8]], [4, 4])
 
-    with create_engine_core_from_models(config, diverse_model, requests) as engine:
+    with create_engine_core(config, diverse_model_config, "cpu", requests) as engine:
         res_cold_1 = engine.run(requests, stop_on_eos=False)
         # 第二轮不清空 prefix cache：首条请求也命中前轮留下的 cached block
         res_warm = engine.run(
@@ -142,9 +119,9 @@ def test_resident_engine_core_multi_run_stats_prefix_cache_and_close(
 
 
 def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
-    diverse_model: Qwen3ForCausalLM,
+    diverse_model_config: ModelConfig,
+    small_draft_model_config: ModelConfig,
 ):
-    draft_model = _build_small_draft_model(diverse_model.config.vocab_size)
     requests = make_requests([[2, 5, 8, 11, 14, 17]], [8])
 
     # 1. Speculative Decoding 连续多轮重入
@@ -155,11 +132,16 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
             max_running_requests=1,
             batching_policy=RaggedBatchConfig(token_budget=16),
         ),
-        speculative_config=SpeculativeConfig(num_speculative_tokens=3),
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=3, model=small_draft_model_config.model
+        ),
     )
-    with create_engine_core_from_models(
-        spec_cfg, diverse_model, requests, draft_model=draft_model
-    ) as engine:
+    with (
+        WorkerResourcePool() as pool,
+        create_engine_core(
+            spec_cfg, diverse_model_config, "cpu", requests, resource_pool=pool
+        ) as engine,
+    ):
         r1 = engine.run(requests, stop_on_eos=False, should_reset_prefix_cache=True)
         r2 = engine.run(requests, stop_on_eos=False, should_reset_prefix_cache=True)
     assert [s.token_ids for s in r1.sequences] == [s.token_ids for s in r2.sequences]
@@ -180,7 +162,7 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
             batching_policy=PrefillFirstConfig(),
         ),
     )
-    with create_engine_core_from_models(legacy_cfg, diverse_model, requests) as engine:
+    with create_engine_core(legacy_cfg, diverse_model_config, "cpu", requests) as engine:
         l1 = engine.run(requests, stop_on_eos=False)
         l2 = engine.run(requests, stop_on_eos=False)
     assert [s.token_ids for s in l1.sequences] == [s.token_ids for s in l2.sequences]

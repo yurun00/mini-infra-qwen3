@@ -14,46 +14,28 @@ from mini_infra.bench.speculative_step_cost import (
     run_speculative_step_cost_benchmark,
 )
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+from mini_infra.verification.smoke import save_model_dir
+from mini_infra.worker import WorkerResourcePool
 
 
-def _build_small_draft_model(vocab_size: int) -> Qwen3ForCausalLM:
-    """构造与 Target 词表一致但更轻量的 Draft Model（CPU）。"""
-    torch.manual_seed(99)
-    cfg = Qwen3Config(
-        vocab_size=vocab_size,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        torch_dtype="float32",
-        tie_word_embeddings=True,
-    )
-    model = Qwen3ForCausalLM(cfg).eval()
-    gen = torch.Generator().manual_seed(4321)
-    model.lm_head.weight = torch.nn.Parameter(
-        torch.randn(model.lm_head.weight.shape, generator=gen)
-    )
-    return model
-
-
-def test_speculative_step_cost_microbenchmark_cpu(diverse_model):
-    draft_model = _build_small_draft_model(diverse_model.config.vocab_size)
+def test_speculative_step_cost_microbenchmark_cpu(
+    diverse_model_config, small_draft_model_config
+):
     prompt_ids = [1, 3, 5, 7, 9, 11]
-    result = run_speculative_step_cost_benchmark(
-        diverse_model,
-        draft_model,
-        prompt_ids,
-        draft_lengths=(1, 2, 4),
-        warmup=1,
-        repeats=3,
-        block_size=4,
-        attention_backend="eager",
-        prompt_text="demo prompt",
-    )
+    with WorkerResourcePool() as pool:
+        result = run_speculative_step_cost_benchmark(
+            diverse_model_config,
+            small_draft_model_config,
+            "cpu",
+            prompt_ids,
+            draft_lengths=(1, 2, 4),
+            warmup=1,
+            repeats=3,
+            block_size=4,
+            attention_backend="eager",
+            prompt_text="demo prompt",
+            resource_pool=pool,
+        )
     assert result.prompt_tokens == len(prompt_ids)
     assert result.draft_lengths == (1, 2, 4)
     assert result.target_single_token.wall_ms.mean > 0.0
@@ -91,22 +73,72 @@ def test_speculative_step_cost_microbenchmark_cpu(diverse_model):
     assert "be_acc_rate" in table
 
 
-def test_speculative_step_cost_validation(diverse_model):
-    draft_model = _build_small_draft_model(diverse_model.config.vocab_size)
-    wrong_vocab_draft = _build_small_draft_model(diverse_model.config.vocab_size + 5)
+def test_speculative_step_cost_validation(
+    diverse_model, diverse_model_config, small_draft_model_config, tmp_path
+):
+    torch.manual_seed(99)
+    wrong_vocab_cfg = Qwen3Config(
+        vocab_size=diverse_model.config.vocab_size + 5,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=False,
+    )
+    wrong_vocab_draft_config = save_model_dir(
+        Qwen3ForCausalLM(wrong_vocab_cfg).eval(), tmp_path / "wrong_vocab_draft"
+    )
 
     with pytest.raises(ValueError, match="prompt_ids 不能为空"):
-        run_speculative_step_cost_benchmark(diverse_model, draft_model, [])
+        run_speculative_step_cost_benchmark(
+            diverse_model_config, small_draft_model_config, "cpu", []
+        )
     with pytest.raises(ValueError, match="draft_lengths"):
         run_speculative_step_cost_benchmark(
-            diverse_model, draft_model, [1, 2], draft_lengths=(0,)
+            diverse_model_config,
+            small_draft_model_config,
+            "cpu",
+            [1, 2],
+            draft_lengths=(0,),
         )
     with pytest.raises(ValueError, match="warmup"):
-        run_speculative_step_cost_benchmark(diverse_model, draft_model, [1, 2], warmup=-1)
+        run_speculative_step_cost_benchmark(
+            diverse_model_config, small_draft_model_config, "cpu", [1, 2], warmup=-1
+        )
     with pytest.raises(ValueError, match="repeats"):
-        run_speculative_step_cost_benchmark(diverse_model, draft_model, [1, 2], repeats=0)
+        run_speculative_step_cost_benchmark(
+            diverse_model_config, small_draft_model_config, "cpu", [1, 2], repeats=0
+        )
     with pytest.raises(ValueError, match="词表大小不一致"):
-        run_speculative_step_cost_benchmark(diverse_model, wrong_vocab_draft, [1, 2])
+        run_speculative_step_cost_benchmark(
+            diverse_model_config, wrong_vocab_draft_config, "cpu", [1, 2]
+        )
+    with pytest.raises(ValueError, match="仅支持 CUDA"):
+        run_speculative_step_cost_benchmark(
+            diverse_model_config,
+            small_draft_model_config,
+            "cpu",
+            [1, 2],
+            cudagraph_mode="full-decode",
+        )
+
+    # 默认不传 resource_pool 时内部自管生命周期也能正常执行
+    standalone = run_speculative_step_cost_benchmark(
+        diverse_model_config,
+        small_draft_model_config,
+        "cpu",
+        [1, 2, 3],
+        draft_lengths=(1,),
+        warmup=0,
+        repeats=1,
+        block_size=4,
+    )
+    assert len(standalone.verification) == 1
 
 
 def test_speculative_step_cost_script_parse_args():

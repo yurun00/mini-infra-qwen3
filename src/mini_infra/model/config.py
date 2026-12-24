@@ -95,8 +95,6 @@ class Qwen3Config:
         """尽早拒绝本期尚未覆盖的模型变体，避免静默地产生错误结果。"""
         if self.num_attention_heads % self.num_key_value_heads != 0:
             raise ValueError("Attention 头数必须能被 KV 头数整除")
-        if not self.tie_word_embeddings:
-            raise ValueError("本期实现只支持共享 Embedding 和 LM Head 权重的模型")
 
 
 def model_dtype_from_config(config: Qwen3Config) -> torch.dtype:

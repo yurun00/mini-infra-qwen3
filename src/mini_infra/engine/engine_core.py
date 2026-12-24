@@ -174,63 +174,6 @@ class EngineCore:
             speculative_config=speculative_config,
         )
 
-    @classmethod
-    def from_models(
-        cls,
-        model: torch.nn.Module,
-        num_blocks: int,
-        max_blocks_per_req: int,
-        max_running_requests: int,
-        paged_cache_config: PagedCacheConfig,
-        scheduler_config: SchedulerConfig,
-        batching_method: BatchingMethod = BatchingMethod.CONTINUOUS,
-        *,
-        pad_token_id: int = 0,
-        attention_backend: AttentionBackendKind = "eager",
-        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-        scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler]
-        | None = None,
-        profiler_config: ProfilerConfig | None = None,
-        draft_model: torch.nn.Module | None = None,
-        speculative_config: SpeculativeConfig | None = None,
-    ) -> EngineCore:
-        """Test-only / legacy-bridge：直接绑定内存中已加载的 Target（与可选 Draft）
-        模型。"""
-        if (draft_model is None) != (speculative_config is None):
-            raise ValueError("draft_model 与 speculative_config 必须同时提供或同时省略")
-        if speculative_config is not None and scheduler_factory is not None:
-            raise ValueError(
-                "speculative decoding 仅支持主干 IterationScheduler，"
-                "不可注入自定义 scheduler_factory"
-            )
-        runner = PagedRunner.from_models(
-            model,
-            paged_cache_config.block_size,
-            pad_token_id,
-            attention_backend,
-            cudagraph_mode=cudagraph_mode,
-            draft_model=draft_model,
-            num_speculative_tokens=(
-                speculative_config.num_speculative_tokens
-                if speculative_config is not None
-                else None
-            ),
-            profiler_config=profiler_config,
-        )
-        obj = cls.__new__(cls)
-        obj._init_runtime(
-            runner=runner,
-            num_blocks=num_blocks,
-            max_blocks_per_req=max_blocks_per_req,
-            max_running_requests=max_running_requests,
-            paged_cache_config=paged_cache_config,
-            scheduler_config=scheduler_config,
-            batching_method=batching_method,
-            scheduler_factory=scheduler_factory,
-            speculative_config=speculative_config,
-        )
-        return obj
-
     def _init_runtime(
         self,
         *,

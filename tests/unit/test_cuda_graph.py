@@ -584,7 +584,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
 
 
 def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tiny_model_config,
 ):
     """在纯 CPU 下模拟 CUDA Graph 录制与显存统计，验证：
     1. capture_model 先对全部 cudagraph batch size 降序 warmup，再统一起止计量 capture_ms
@@ -657,9 +659,9 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         ),
     )
 
-    model = build_tiny_model()
-    engine = EngineCore.from_models(
-        model=model,
+    engine = EngineCore(
+        model_config=tiny_model_config,
+        device="cpu",
         num_blocks=16,
         max_blocks_per_req=4,
         max_running_requests=4,
@@ -1182,7 +1184,7 @@ def test_parity_case_pass_predicates():
 
 
 def test_run_compare_cuda_graph_end_to_end_on_cpu(
-    diverse_model: torch.nn.Module,
+    diverse_model_config,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """在纯 CPU 下端到端驱动 run_compare_cuda_graph（覆盖 PairwisePagedRunner 3 -> 4 +
@@ -1197,7 +1199,8 @@ def test_run_compare_cuda_graph_end_to_end_on_cpu(
         [15, 16, 17],
     ]
     result = run_compare_cuda_graph(
-        diverse_model,
+        diverse_model_config,
+        "cpu",
         sequences,
         budgets=[7, 6, 5, 3, 6],
         arrivals=[0.0, 0.0, 1.0, 1.0, 2.0],

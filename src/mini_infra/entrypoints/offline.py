@@ -11,6 +11,7 @@ from collections.abc import Sequence
 import torch
 
 from mini_infra.core import PagedCacheConfig, make_requests
+from mini_infra.device import resolve_device
 from mini_infra.engine.config import (
     BatchingMethod,
     EngineConfig,
@@ -31,27 +32,29 @@ from mini_infra.engine.results import (
     ScheduleResult,
 )
 from mini_infra.entrypoints.types import GenerationOptions, PromptInput
+from mini_infra.model import ModelConfig
+from mini_infra.worker import WorkerResourcePool
 
 
 @torch.inference_mode()
 def generate(
     config: EngineConfig,
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     prompts: PromptInput | Sequence[PromptInput],
     max_new_tokens: int | Sequence[int],
     options: GenerationOptions | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> GenerationResult:
-    """统一生成入口；config 为 EngineConfig 集中式配置对象。
+    """统一生成入口；config 为 EngineConfig，model_config 为纯描述模型加载配置。
 
-    所有可选执行控制项（eos_token_id、stop_on_eos、profile 等）
-    统一通过 options（GenerationOptions 结构体）传入。
+    请求级可选控制项（eos_token_id、stop_on_eos、logits_capture、profiler_config、
+    tokenizer 等）通过 options（GenerationOptions）传入；跨调用权重共享池通过
+    resource_pool 独立传入。
     """
     opts = options or GenerationOptions()
     validate_engine_config(config)
-    if (config.speculative_config is None) != (opts.draft_model is None):
-        raise ValueError(
-            "config.speculative_config 与 options.draft_model 必须同时提供或同时省略"
-        )
 
     # 1. 规约输入 Prompt 与输出预算
     token_sequences, has_uniform_prompt_len = normalize_token_sequences(
@@ -65,13 +68,47 @@ def generate(
     ):
         return _dispatch_continuous(
             config,
+            model_config,
+            device,
+            token_sequences,
+            budgets,
+            opts,
+            resource_pool=resource_pool,
+        )
+
+    # 3/4. Legacy 串行 baseline / 齐步（Lockstep）执行
+    resolved_device = resolve_device(device)
+    if resource_pool is not None:
+        model = resource_pool.acquire_model(model_config, resolved_device)
+        return _run_lockstep_or_serial(
+            config,
             model,
             token_sequences,
+            has_uniform_prompt_len,
+            budgets,
+            opts,
+        )
+    with WorkerResourcePool() as owned_pool:
+        model = owned_pool.acquire_model(model_config, resolved_device)
+        return _run_lockstep_or_serial(
+            config,
+            model,
+            token_sequences,
+            has_uniform_prompt_len,
             budgets,
             opts,
         )
 
-    # 3. 串行 baseline 分发
+
+def _run_lockstep_or_serial(
+    config: EngineConfig,
+    model: torch.nn.Module,
+    token_sequences: Sequence[Sequence[int]],
+    has_uniform_prompt_len: bool,
+    budgets: Sequence[int],
+    opts: GenerationOptions,
+) -> LockstepResult:
+    """按 batching_method 选择串行 baseline 或齐步（Lockstep）执行。"""
     if config.batching_method == BatchingMethod.NONE and len(token_sequences) > 1:
         return _dispatch_serial_baseline(
             config,
@@ -80,8 +117,6 @@ def generate(
             budgets,
             opts,
         )
-
-    # 4. 齐步（Lockstep）执行（所有请求同时开始，无队列调度）
     return _dispatch_lockstep(
         config,
         model,
@@ -139,10 +174,13 @@ def _dispatch_serial_baseline(
 
 def _dispatch_continuous(
     config: EngineConfig,
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     token_sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     opts: GenerationOptions,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> ScheduleResult:
     """以 Continuous Batching 执行（支持自定义并发上限），直接返回 ScheduleResult。"""
     if opts.logits_capture == "all-steps":
@@ -150,14 +188,15 @@ def _dispatch_continuous(
     requests = make_requests(token_sequences, budgets)
     return run_scheduler(
         config,
-        model,
+        model_config,
+        device,
         requests,
         opts.eos_token_id,
         pad_token_id=opts.pad_token_id,
         stop_on_eos=opts.stop_on_eos,
         should_capture_first_token_logits=(opts.logits_capture == "first-token"),
         profiler_config=opts.profiler_config,
-        draft_model=opts.draft_model,
+        resource_pool=resource_pool,
     )
 
 

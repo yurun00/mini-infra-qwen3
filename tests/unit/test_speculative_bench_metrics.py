@@ -6,7 +6,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from mini_infra.bench.cases import BenchmarkCase, CaseKey, WorkloadProfile
 from mini_infra.bench.efficiency import HardwarePeakSpecs
@@ -34,31 +33,7 @@ from mini_infra.engine.metrics import (
     SpeculativeMetrics,
     compute_request_aggregated_metrics,
 )
-from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
-
-
-def _build_small_draft_model(vocab_size: int) -> Qwen3ForCausalLM:
-    """构造与 Target 词表一致但更轻量的 Draft Model（CPU）。"""
-    torch.manual_seed(99)
-    cfg = Qwen3Config(
-        vocab_size=vocab_size,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        rms_norm_eps=1e-6,
-        rope_theta=10000.0,
-        torch_dtype="float32",
-        tie_word_embeddings=True,
-    )
-    model = Qwen3ForCausalLM(cfg).eval()
-    gen = torch.Generator().manual_seed(4321)
-    model.lm_head.weight = torch.nn.Parameter(
-        torch.randn(model.lm_head.weight.shape, generator=gen)
-    )
-    return model
+from mini_infra.worker import WorkerResourcePool
 
 
 def test_decode_tpot_ms_metric_and_aggregation():
@@ -193,8 +168,9 @@ def test_case_key_and_benchmark_case_for_speculative():
         CaseKey(workload_id="w", num_speculative_tokens=4, draft_revision="rev")
 
 
-def test_speculative_metrics_end_to_end_results_schema_and_report(diverse_model):
-    draft_model = _build_small_draft_model(diverse_model.config.vocab_size)
+def test_speculative_metrics_end_to_end_results_schema_and_report(
+    diverse_model, diverse_model_config, small_draft_model_config
+):
     reqs = make_requests([[1, 3, 5, 7, 9, 11]], [8])
     workload = WorkloadProfile.from_requests("spec_e2e", reqs)
 
@@ -206,23 +182,35 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(diverse_model)
             batching_policy=RaggedBatchConfig(32),
         ),
     )
-    spec_cfg = base_cfg.with_speculative_config(SpeculativeConfig(2))
+    spec_cfg = base_cfg.with_speculative_config(
+        SpeculativeConfig(2, model=small_draft_model_config.model)
+    )
 
-    base_runs = [
-        run_scheduler(base_cfg, diverse_model, reqs, eos_token_id=-1, stop_on_eos=False)
-        for _ in range(2)
-    ]
-    spec_runs = [
-        run_scheduler(
-            spec_cfg,
-            diverse_model,
-            reqs,
-            eos_token_id=-1,
-            stop_on_eos=False,
-            draft_model=draft_model,
-        )
-        for _ in range(2)
-    ]
+    with WorkerResourcePool() as pool:
+        base_runs = [
+            run_scheduler(
+                base_cfg,
+                diverse_model_config,
+                "cpu",
+                reqs,
+                eos_token_id=-1,
+                stop_on_eos=False,
+                resource_pool=pool,
+            )
+            for _ in range(2)
+        ]
+        spec_runs = [
+            run_scheduler(
+                spec_cfg,
+                diverse_model_config,
+                "cpu",
+                reqs,
+                eos_token_id=-1,
+                stop_on_eos=False,
+                resource_pool=pool,
+            )
+            for _ in range(2)
+        ]
 
     # 验证单次 SpeculativeMetrics.to_dict（含/不含事件明细）
     sm0 = spec_runs[0].speculative_metrics

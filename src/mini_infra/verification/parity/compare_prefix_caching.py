@@ -8,6 +8,7 @@ PagedCacheConfig.is_prefix_caching_enabled。
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -27,6 +28,7 @@ from mini_infra.engine import (
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
 )
 from mini_infra.verification.numerics import (
     first_token_logit_errors,
@@ -36,8 +38,9 @@ from mini_infra.verification.numerics import (
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 # 单组 4 条自然语言 Prompt 在 Qwen3Tokenizer 下同时覆盖四种边界（默认 block_size=16）：
 # - Prompt 0：冷启动建立缓存 -> 命中 0；
@@ -114,7 +117,8 @@ def _summarize_run(run: ScheduleResult) -> dict[str, Any]:
 
 @torch.inference_mode()
 def run_compare_prefix_caching(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     arrivals: Sequence[float] | None = None,
@@ -124,6 +128,8 @@ def run_compare_prefix_caching(
     max_running_requests: int = 1,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 prefix caching 关闭 / 开启的逐请求输出、首 Token Logits 误差、命中 Token 数与
     Prefill 计算量。"""
@@ -139,22 +145,30 @@ def run_compare_prefix_caching(
     enabled_config = disabled_config.with_kv_cache_config(
         PagedCacheConfig(block_size=block_size, is_prefix_caching_enabled=True)
     )
-    disabled = run_scheduler(
-        disabled_config,
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    enabled = run_scheduler(
-        enabled_config,
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
-    )
+    with pool_ctx as pool:
+        disabled = run_scheduler(
+            disabled_config,
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
+        enabled = run_scheduler(
+            enabled_config,
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
 
     disabled_token_ids = [s.token_ids for s in disabled.sequences]
     enabled_token_ids = [s.token_ids for s in enabled.sequences]
@@ -229,7 +243,7 @@ def execute_compare_prefix_caching(
         raise ValueError("block_size 必须大于 0")
     resolved_atol = resolve_logits_atol(dtype, logits_atol)
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     if len(prompts_to_use) < 2:
         raise ValueError("prefix caching 对照至少需要 2 条共享前缀的 prompt")
@@ -249,7 +263,8 @@ def execute_compare_prefix_caching(
     )
 
     result = run_compare_prefix_caching(
-        model=model_instance,
+        model_config=model_config,
+        device=device,
         sequences=sequences,
         budgets=[max_new_tokens] * len(sequences),
         eos_token_id=tokenizer.eos_token_id,

@@ -24,17 +24,17 @@ def test_kv_cache_correctness():
     check_kv_cache_correctness(build_tiny_model())
 
 
-def test_fixed_batching():
-    check_fixed_batching(build_tiny_model())
+def test_fixed_batching(tiny_model_config):
+    check_fixed_batching(tiny_model_config)
 
 
-def test_continuous_batching():
-    check_continuous_batching(build_tiny_model())
+def test_continuous_batching(tiny_model_config):
+    check_continuous_batching(tiny_model_config)
 
 
-def test_paged_kv_cache():
-    check_paged_kv_cache(build_tiny_model())
+def test_paged_kv_cache(tiny_model_config):
+    check_paged_kv_cache(tiny_model_config)
 
 
-def test_token_budget_scheduling():
-    check_token_budget_scheduling(build_tiny_model())
+def test_token_budget_scheduling(tiny_model_config):
+    check_token_budget_scheduling(tiny_model_config)

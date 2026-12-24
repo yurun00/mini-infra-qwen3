@@ -15,8 +15,8 @@ from mini_infra.verification.parity.compare_schedulers_token_budget import (
 )
 
 
-def test_run_compare_schedulers_on_cpu(diverse_model, tmp_path):
-    """在 CPU 上用 diverse_model 验证 prefill-first 与 token-budget 输出、decode
+def test_run_compare_schedulers_on_cpu(diverse_model_config, tmp_path):
+    """在 CPU 上用 diverse_model_config 验证 prefill-first 与 token-budget 输出、decode
     protection 与 oversize 轨迹。"""
     sequences = [
         [1, 2, 3],
@@ -39,7 +39,8 @@ def test_run_compare_schedulers_on_cpu(diverse_model, tmp_path):
     out_file = tmp_path / "compare_schedulers_result.json"
 
     result = run_compare_schedulers(
-        model=diverse_model,
+        model_config=diverse_model_config,
+        device="cpu",
         sequences=sequences,
         budgets=budgets,
         arrivals=arrivals,

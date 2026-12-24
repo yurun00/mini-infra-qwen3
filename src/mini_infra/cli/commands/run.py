@@ -318,12 +318,15 @@ def uses_scheduler(configs: Sequence[EngineConfig]) -> bool:
 
 def run_config(
     config: EngineConfig,
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     input_ids,
     sequences: Sequence[Sequence[int]],
     budgets: int | list[int],
     options: GenerationOptions,
     via_scheduler: bool,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> GenerationResult:
     """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用
     generate。"""
@@ -337,16 +340,25 @@ def run_config(
         requests = make_requests(sequences, budgets)
         return run_scheduler(
             config,
-            model,
+            model_config,
+            device,
             requests,
             options.eos_token_id,
             pad_token_id=options.pad_token_id,
             stop_on_eos=options.stop_on_eos,
             should_capture_first_token_logits=(options.logits_capture == "first-token"),
             profiler_config=options.profiler_config,
-            draft_model=options.draft_model,
+            resource_pool=resource_pool,
         )
-    return generate(config, model, input_ids, budgets, options=options)
+    return generate(
+        config,
+        model_config,
+        device,
+        input_ids,
+        budgets,
+        options=options,
+        resource_pool=resource_pool,
+    )
 
 
 def _print_schedule_metrics(result: ScheduleResult) -> None:
@@ -649,14 +661,10 @@ def _handle_run(args: argparse.Namespace) -> int:
                     )
                 )
 
-        # 存在至少一个非 Paged 配置（DenseCacheConfig / NoCacheConfig）时触发：
-        # 1) 纯 legacy 单跑或对比（如默认 dense-kv-cache、none vs dense）：首次加载权重；
-        # 2) legacy vs paged 混合对比（如 dense vs paged）：从 resource_pool 零拷贝复用
-        #    paged_engines 已加载的 Target 权重，供 run_config() 执行非 Paged 路径。
-        legacy_model: torch.nn.Module | None = None
+        # 存在至少一个非 Paged 配置（DenseCacheConfig / NoCacheConfig）时准备输入：
+        # run_config() 经共享 resource_pool 零拷贝复用已加载权重，避免重复读盘。
         input_ids: Any = None
         if len(paged_engines) < len(configs):
-            legacy_model = resource_pool.acquire_model(model_config, device)
             input_ids = (
                 torch.tensor(sequences, dtype=torch.long, device=device)
                 if len(sequences) == 1
@@ -675,7 +683,6 @@ def _handle_run(args: argparse.Namespace) -> int:
                         should_profile=False,
                     )
             else:
-                assert legacy_model is not None
                 warmup_opts = GenerationOptions(
                     eos_token_id=tokenizer.eos_token_id,
                     stop_on_eos=args.stop_on_eos,
@@ -683,12 +690,14 @@ def _handle_run(args: argparse.Namespace) -> int:
                 for _ in range(args.warmup):
                     run_config(
                         cfg,
-                        legacy_model,
+                        model_config,
+                        device,
                         input_ids,
                         sequences,
                         warmup_budgets,
                         warmup_opts,
                         via_scheduler,
+                        resource_pool=resource_pool,
                     )
             synchronize(device)
 
@@ -710,7 +719,6 @@ def _handle_run(args: argparse.Namespace) -> int:
                     should_profile=True,
                 )
             else:
-                assert legacy_model is not None
                 run_opts = GenerationOptions(
                     eos_token_id=tokenizer.eos_token_id,
                     stop_on_eos=args.stop_on_eos,
@@ -718,12 +726,14 @@ def _handle_run(args: argparse.Namespace) -> int:
                 )
                 results[cfg] = run_config(
                     cfg,
-                    legacy_model,
+                    model_config,
+                    device,
                     input_ids,
                     sequences,
                     budgets,
                     run_opts,
                     via_scheduler,
+                    resource_pool=resource_pool,
                 )
             print_result(cfg, results[cfg], tokenizer, tensorboard_dir=tb_dir)
 

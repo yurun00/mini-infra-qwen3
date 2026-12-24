@@ -15,9 +15,9 @@ from mini_infra.verification.parity.compare_ragged_batch import (
 )
 
 
-def test_run_compare_ragged_batch_on_cpu(diverse_model, tmp_path):
-    """在 CPU 上用 diverse_model 验证 chunked-prefill 与 ragged-batch 输出、首 Token
-    Logits 误差与混批轨迹。"""
+def test_run_compare_ragged_batch_on_cpu(diverse_model_config, tmp_path):
+    """在 CPU 上用 diverse_model_config 验证 chunked-prefill 与 ragged-batch 输出、
+    首 Token Logits 误差与混批轨迹。"""
     sequences = [
         [1, 2, 3, 4],
         [
@@ -44,7 +44,8 @@ def test_run_compare_ragged_batch_on_cpu(diverse_model, tmp_path):
     out_file = tmp_path / "compare_ragged_batch_result.json"
 
     result = run_compare_ragged_batch(
-        model=diverse_model,
+        model_config=diverse_model_config,
+        device="cpu",
         sequences=sequences,
         budgets=budgets,
         arrivals=arrivals,

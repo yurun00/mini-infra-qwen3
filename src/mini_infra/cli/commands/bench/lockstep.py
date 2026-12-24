@@ -25,11 +25,12 @@ from mini_infra.core import DenseCacheConfig, NoCacheConfig
 from mini_infra.engine import BatchingMethod, Qwen3Tokenizer
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
-    load_model,
+    ModelConfig,
     parse_attention_backend_kind,
     resolve_model_directory,
 )
 from mini_infra.profiling import ProfilerConfig
+from mini_infra.worker import WorkerResourcePool
 
 
 def _add_lockstep_case_args(
@@ -110,9 +111,9 @@ def _handle_case(args: argparse.Namespace) -> int:
         args.prompt_lens, args.max_new_tokens, args.batch_size
     )
 
+    model_config = ModelConfig(args.model, revision=args.revision)
     model_dir = resolve_model_directory(args.model, args.revision)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device)
 
     kv_cache_config = DenseCacheConfig() if args.kv_cache else NoCacheConfig()
     batching_method = BatchingMethod.from_str(args.batching_method)
@@ -145,73 +146,82 @@ def _handle_case(args: argparse.Namespace) -> int:
         engine="lockstep",
     )
 
-    correctness = check_correctness(
-        model, tokenizer, case.engine_config, device, args.update_golden
-    )
-    if correctness.passed is False and not args.allow_mismatch:
-        sys.exit(
-            "正确性检查失败：输出与 golden 不一致，拒绝记录性能结果（--allow-mismatch 可忽略）"
+    with WorkerResourcePool() as resource_pool:
+        model = resource_pool.acquire_model(model_config, device)
+        correctness = check_correctness(
+            model_config,
+            tokenizer,
+            case.engine_config,
+            device,
+            args.update_golden,
+            resource_pool=resource_pool,
+        )
+        if correctness.passed is False and not args.allow_mismatch:
+            sys.exit(
+                "正确性检查失败：输出与 golden 不一致，拒绝记录性能结果（--allow-mismatch 可忽略）"
+            )
+
+        env = gpu_info()
+        peaks = HardwarePeakSpecs.lookup(
+            env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
+        )
+        cost = ModelCostProfile.from_model(model)
+        if peaks.bandwidth_gbs is None or peaks.tflops is None:
+            print(
+                f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
+            )
+        profiler_config = (
+            ProfilerConfig.for_trace(args.tensorboard_dir)
+            if args.tensorboard_dir is not None
+            else None
         )
 
-    env = gpu_info()
-    peaks = HardwarePeakSpecs.lookup(
-        env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
-    )
-    cost = ModelCostProfile.from_model(model)
-    if peaks.bandwidth_gbs is None or peaks.tflops is None:
         print(
-            f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
-        )
-    profiler_config = (
-        ProfilerConfig.for_trace(args.tensorboard_dir)
-        if args.tensorboard_dir is not None
-        else None
-    )
-
-    print(
-        f"[bench-case] mode={case.engine_config} batch={case.profile.num_total_requests} "
-        f"prompt={format_lengths(case.profile.prompt_lens)} "
-        f"max_new_tokens={format_lengths(case.profile.output_budgets)} ...",
-        flush=True,
-    )
-
-    result = run_case(
-        model=model,
-        device=device,
-        case=case,
-        warmup=args.warmup,
-        repeats=args.repeats,
-        cost=cost,
-        peaks=peaks,
-        profiling_mode=args.profiling_mode,
-        profiler_config=profiler_config,
-    )
-    if (
-        getattr(args, "scale", None) is not None
-        or getattr(args, "seed", None) is not None
-    ):
-        result = replace(
-            result,
-            scale=getattr(args, "scale", None),
-            seed=getattr(args, "seed", None),
+            f"[bench-case] mode={case.engine_config} batch={case.profile.num_total_requests} "
+            f"prompt={format_lengths(case.profile.prompt_lens)} "
+            f"max_new_tokens={format_lengths(case.profile.output_budgets)} ...",
+            flush=True,
         )
 
-    print(result.format_summary())
+        result = run_case(
+            model=model,
+            device=device,
+            case=case,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            cost=cost,
+            peaks=peaks,
+            profiling_mode=args.profiling_mode,
+            profiler_config=profiler_config,
+            model_config=model_config,
+            resource_pool=resource_pool,
+        )
+        if (
+            getattr(args, "scale", None) is not None
+            or getattr(args, "seed", None) is not None
+        ):
+            result = replace(
+                result,
+                scale=getattr(args, "scale", None),
+                seed=getattr(args, "seed", None),
+            )
 
-    git = git_info()
-    record = build_benchmark_record(
-        args=args,
-        model=model,
-        engine_config_label=str(case.engine_config),
-        cases=[result],
-        correctness=correctness,
-        env=env,
-        peaks=peaks,
-        cost=cost,
-        git=git,
-        warmup=args.warmup,
-        repeats=args.repeats,
-    )
+        print(result.format_summary())
+
+        git = git_info()
+        record = build_benchmark_record(
+            args=args,
+            model=model,
+            engine_config_label=str(case.engine_config),
+            cases=[result],
+            correctness=correctness,
+            env=env,
+            peaks=peaks,
+            cost=cost,
+            git=git,
+            warmup=args.warmup,
+            repeats=args.repeats,
+        )
 
     output = (
         args.output or LOCKSTEP_RESULT_HISTORY_DIR / f"{git['commit']}_{args.tag}.json"

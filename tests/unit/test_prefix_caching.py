@@ -32,6 +32,7 @@ from mini_infra.core import (
 )
 from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
 from mini_infra.entrypoints import GenerationOptions, generate
+from mini_infra.worker import WorkerResourcePool
 
 # ---------------------------------------------------------------------------
 # control plane：KVCacheManager / BlockPool
@@ -246,9 +247,15 @@ def test_prefix_caching_config_requires_paged_kv_cache():
 SHARED_PREFIX = [(j * 5) % 90 + 1 for j in range(10)]
 
 
+@pytest.fixture(scope="module")
+def resource_pool():
+    with WorkerResourcePool() as pool:
+        yield pool
+
+
 @pytest.fixture
-def model(diverse_model):
-    return diverse_model
+def model(diverse_model_config, resource_pool):
+    return diverse_model_config, resource_pool
 
 
 def shared_prefix_prompts(suffix_lens: list[int]) -> list[list[int]]:
@@ -259,14 +266,17 @@ def shared_prefix_prompts(suffix_lens: list[int]) -> list[list[int]]:
 
 
 def serial_outputs(model, prompts, budgets) -> list[list[int]]:
+    model_config, pool = model
     opts = GenerationOptions(eos_token_id=-1, stop_on_eos=False)
     return [
         generate(
             EngineConfig(DenseCacheConfig()),
-            model,
+            model_config,
+            "cpu",
             [prompt],
             budget,
             options=opts,
+            resource_pool=pool,
         )
         .sequences[0]
         .token_ids
@@ -285,6 +295,7 @@ def run_paged(
     method=BatchingMethod.CONTINUOUS,
     **config,
 ):
+    model_config, pool = model
     return run_scheduler(
         EngineConfig(
             PagedCacheConfig(**config),
@@ -293,10 +304,12 @@ def run_paged(
                 max_running_requests=capacity, batching_policy=policy
             ),
         ),
-        model,
+        model_config,
+        "cpu",
         requests,
         -1,
         stop_on_eos=False,
+        resource_pool=pool,
     )
 
 
@@ -483,8 +496,10 @@ def test_same_middle_block_under_different_prefix_never_hits(model):
 def test_engine_core_rejects_unreleased_blocks_when_idle(model):
     from mini_infra.engine import EngineCore
 
-    engine = EngineCore.from_models(
-        model=model,
+    model_config, pool = model
+    engine = EngineCore(
+        model_config=model_config,
+        device="cpu",
         num_blocks=4,
         max_blocks_per_req=3,
         max_running_requests=1,
@@ -492,6 +507,7 @@ def test_engine_core_rejects_unreleased_blocks_when_idle(model):
         scheduler_config=SchedulerConfig(
             max_running_requests=1, batching_policy=RaggedBatchConfig(token_budget=4)
         ),
+        resource_pool=pool,
     )
     assert engine.scheduler.kv_cache_manager is engine.kv_cache_manager
     assert engine.kv_cache_manager.allocate_slots(0, 5) == (1, 2)

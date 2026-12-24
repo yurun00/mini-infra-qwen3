@@ -21,6 +21,7 @@
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import Any, NamedTuple
@@ -43,6 +44,7 @@ from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
     Qwen3Config,
     RawAttentionMetadata,
     get_attn_backend,
@@ -61,8 +63,9 @@ from mini_infra.verification.numerics import (
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 FlashAttention。",
@@ -504,95 +507,113 @@ def _summarize_result_logits(
 
 @torch.inference_mode()
 def run_compare_flash_attention_model(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     max_new_tokens: int,
     eos_token_id: int | None = None,
     token_budget: int = 32,
     block_size: int = 16,
     max_running_requests: int = 4,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> list[dict[str, Any]]:
     """同一负载分别以 eager / flash backend 运行三种引擎配置，返回逐配置的 Token 一致性与
     Logits 误差。"""
     scheduler_config = SchedulerConfig(max_running_requests=max_running_requests)
-    first_token_options = GenerationOptions(
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        logits_capture="first-token",
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    targets: tuple[tuple[EngineConfig, GenerationOptions], ...] = (
-        (
-            EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
-            GenerationOptions(
-                eos_token_id=eos_token_id,
-                stop_on_eos=False,
-                logits_capture="all-steps",
-            ),
-        ),
-        (
-            EngineConfig(
-                PagedCacheConfig(block_size=block_size),
-                batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=scheduler_config.with_batching_policy(
-                    ChunkedPrefillConfig(token_budget)
-                ),
-            ),
-            first_token_options,
-        ),
-        (
-            EngineConfig(
-                PagedCacheConfig(block_size=block_size),
-                batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=scheduler_config.with_batching_policy(
-                    RaggedBatchConfig(token_budget)
-                ),
-            ),
-            first_token_options,
-        ),
-    )
-
     rows = []
     prompt_list = list(sequences)
-    for eager_config, options in targets:
-        eager_result = generate(
-            eager_config, model, prompt_list, max_new_tokens, options=options
+    with pool_ctx as pool:
+        first_token_options = GenerationOptions(
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            logits_capture="first-token",
         )
-        flash_result = generate(
-            eager_config.with_attention_backend("flash"),
-            model,
-            prompt_list,
-            max_new_tokens,
-            options=options,
+        targets: tuple[tuple[EngineConfig, GenerationOptions], ...] = (
+            (
+                EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED),
+                GenerationOptions(
+                    eos_token_id=eos_token_id,
+                    stop_on_eos=False,
+                    logits_capture="all-steps",
+                ),
+            ),
+            (
+                EngineConfig(
+                    PagedCacheConfig(block_size=block_size),
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=scheduler_config.with_batching_policy(
+                        ChunkedPrefillConfig(token_budget)
+                    ),
+                ),
+                first_token_options,
+            ),
+            (
+                EngineConfig(
+                    PagedCacheConfig(block_size=block_size),
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=scheduler_config.with_batching_policy(
+                        RaggedBatchConfig(token_budget)
+                    ),
+                ),
+                first_token_options,
+            ),
         )
-        logits_scope, is_logits_finite, max_first_token_logit_error, max_logit_error = (
-            _summarize_result_logits(eager_result, flash_result)
-        )
-        eager_token_ids = [s.token_ids for s in eager_result.sequences]
-        flash_token_ids = [s.token_ids for s in flash_result.sequences]
-        row = {
-            "engine_config": str(eager_config),
-            "tokens_match": eager_token_ids == flash_token_ids,
-            "is_logits_finite": is_logits_finite,
-            "logits_scope": logits_scope,
-            "max_first_token_logit_error": max_first_token_logit_error,
-            "max_logit_error": max_logit_error,
-            "eager_token_ids": eager_token_ids,
-            "flash_token_ids": flash_token_ids,
-            "eager_e2e_model_ms": eager_result.metrics.e2e_model_ms,
-            "flash_e2e_model_ms": flash_result.metrics.e2e_model_ms,
-        }
-        rows.append(row)
-        print(
-            "模型 [%s] | 有限=%s | Token 一致=%s | 首 Token 误差=%.3e | %s 最大误差=%.3e"
-            % (
-                row["engine_config"],
-                is_logits_finite,
-                row["tokens_match"],
-                max_first_token_logit_error,
-                logits_scope,
-                max_logit_error,
+
+        for eager_config, options in targets:
+            eager_result = generate(
+                eager_config,
+                model_config,
+                device,
+                prompt_list,
+                max_new_tokens,
+                options=options,
+                resource_pool=pool,
             )
-        )
+            flash_result = generate(
+                eager_config.with_attention_backend("flash"),
+                model_config,
+                device,
+                prompt_list,
+                max_new_tokens,
+                options=options,
+                resource_pool=pool,
+            )
+            (
+                logits_scope,
+                is_logits_finite,
+                max_first_token_logit_error,
+                max_logit_error,
+            ) = _summarize_result_logits(eager_result, flash_result)
+            eager_token_ids = [s.token_ids for s in eager_result.sequences]
+            flash_token_ids = [s.token_ids for s in flash_result.sequences]
+            row = {
+                "engine_config": str(eager_config),
+                "tokens_match": eager_token_ids == flash_token_ids,
+                "is_logits_finite": is_logits_finite,
+                "logits_scope": logits_scope,
+                "max_first_token_logit_error": max_first_token_logit_error,
+                "max_logit_error": max_logit_error,
+                "eager_token_ids": eager_token_ids,
+                "flash_token_ids": flash_token_ids,
+                "eager_e2e_model_ms": eager_result.metrics.e2e_model_ms,
+                "flash_e2e_model_ms": flash_result.metrics.e2e_model_ms,
+            }
+            rows.append(row)
+            print(
+                "模型 [%s] | 有限=%s | Token 一致=%s | 首 Token 误差=%.3e | %s 最大误差=%.3e"
+                % (
+                    row["engine_config"],
+                    is_logits_finite,
+                    row["tokens_match"],
+                    max_first_token_logit_error,
+                    logits_scope,
+                    max_logit_error,
+                )
+            )
     return rows
 
 
@@ -626,8 +647,12 @@ def execute_compare_flash_attention(
         raise ValueError("block_size 必须大于 0")
     resolved_atol = resolve_logits_atol(dtype, logits_atol)
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
-    model_dtype = next(model_instance.parameters()).dtype
+    device, model_directory, tokenizer, model_config = prepare_cuda_model_config(
+        model, revision, dtype
+    )
+    qwen_config = Qwen3Config.from_model_directory(model_directory)
+    model_dtype = model_config.torch_dtype
+    assert model_dtype is not None
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_use]
     environment = build_environment(
@@ -645,13 +670,14 @@ def execute_compare_flash_attention(
         thinking=False,
     )
 
-    kernel_rows = run_kernel_cases(model_instance.config, device, model_dtype)
+    kernel_rows = run_kernel_cases(qwen_config, device, model_dtype)
     kernel_atol = _KERNEL_ATOL_BY_DTYPE[model_dtype]
     is_kernel_ok = all(
         row["is_finite"] and row["max_abs_error"] <= kernel_atol for row in kernel_rows
     )
     model_rows = run_compare_flash_attention_model(
-        model_instance,
+        model_config,
+        device,
         sequences,
         max_new_tokens,
         eos_token_id=tokenizer.eos_token_id,

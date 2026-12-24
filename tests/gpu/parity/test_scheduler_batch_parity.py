@@ -29,20 +29,21 @@ from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    load_model,
+    ModelConfig,
     resolve_model_directory,
 )
 from mini_infra.verification.numerics import FLOAT32_LOGITS_ATOL, logits_abs_error
+from mini_infra.worker import WorkerResourcePool
 
 pytestmark = pytest.mark.gpu
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
 def test_continuous_batching_gpu_parity() -> None:
+    device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device="cuda", dtype=torch.float32)
-    model.eval()
+    model_config = ModelConfig(model_dir, dtype="float32")
 
     prompts = [
         "你好，请介绍一下 Python 语言的优点。",
@@ -55,125 +56,140 @@ def test_continuous_batching_gpu_parity() -> None:
 
     eos_token_id = tokenizer.eos_token_id or -1
 
-    # 1. 运行连续批处理（容量 2，测试 batch slot 复用）
-    cont_result = run_scheduler(
-        EngineConfig(
-            DenseCacheConfig(),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(max_running_requests=2),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
-
-    # 2. 运行固定批处理作为对比
-    fixed_result = run_scheduler(
-        EngineConfig(
-            DenseCacheConfig(),
-            batching_method=BatchingMethod.FIXED,
-            scheduler_config=SchedulerConfig(max_running_requests=2),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
-
-    paged_result = run_scheduler(
-        EngineConfig(
-            PagedCacheConfig(block_size=16),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(max_running_requests=2),
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
-
-    # token-budget 调度：预算 2（= 并发上限）使每次 Prefill 都是 oversize prefill；预算 32
-    # 可入场多请求
-    token_budget_results = {
-        (kv_cache_config.kind, token_budget): run_scheduler(
+    with WorkerResourcePool() as pool:
+        # 1. 运行连续批处理（容量 2，测试 batch slot 复用）
+        cont_result = run_scheduler(
             EngineConfig(
-                kv_cache_config,
+                DenseCacheConfig(),
                 batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2,
-                    batching_policy=TokenBudgetConfig(token_budget),
-                ),
+                scheduler_config=SchedulerConfig(max_running_requests=2),
             ),
-            model,
+            model_config,
+            device,
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
+            resource_pool=pool,
         )
-        for kv_cache_config in (
-            DenseCacheConfig(),
-            PagedCacheConfig(block_size=16),
-        )
-        for token_budget in (2, 32)
-    }
 
-    # chunked-prefill 调度（仅 Paged）：预算 2（= 并发上限，每请求每步 1 个 Token）、8
-    # （Prompt 被切成多个 chunk）、
-    # 256（整段 Prompt 一步写满，退化为 prefill-first 的 Prefill 形态）
-    chunked_results = {
-        token_budget: run_scheduler(
+        # 2. 运行固定批处理作为对比
+        fixed_result = run_scheduler(
+            EngineConfig(
+                DenseCacheConfig(),
+                batching_method=BatchingMethod.FIXED,
+                scheduler_config=SchedulerConfig(max_running_requests=2),
+            ),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
+
+        paged_result = run_scheduler(
             EngineConfig(
                 PagedCacheConfig(block_size=16),
                 batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2,
-                    batching_policy=ChunkedPrefillConfig(token_budget),
-                ),
+                scheduler_config=SchedulerConfig(max_running_requests=2),
             ),
-            model,
+            model_config,
+            device,
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
+            resource_pool=pool,
         )
-        for token_budget in (2, 8, 256)
-    }
 
-    # ragged-batch 调度（仅 Paged，覆盖 eager 与 flash 两种 attention backend）：
-    # 预算 2（= 并发上限，极限混批）、8（多 chunk 与 Decode 混批）、256（单步吸收长
-    # Prompt）
-    ragged_results = {
-        (attention_backend, token_budget): run_scheduler(
-            EngineConfig(
+        # token-budget 调度：预算 2（= 并发上限）每次 Prefill 均为 oversize prefill；
+        # 预算 32 可入场多请求
+        token_budget_results = {
+            (kv_cache_config.kind, token_budget): run_scheduler(
+                EngineConfig(
+                    kv_cache_config,
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=SchedulerConfig(
+                        max_running_requests=2,
+                        batching_policy=TokenBudgetConfig(token_budget),
+                    ),
+                ),
+                model_config,
+                device,
+                requests,
+                eos_token_id=eos_token_id,
+                stop_on_eos=False,
+                resource_pool=pool,
+            )
+            for kv_cache_config in (
+                DenseCacheConfig(),
                 PagedCacheConfig(block_size=16),
-                batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2,
-                    batching_policy=RaggedBatchConfig(token_budget),
-                ),
-                attention_backend=attention_backend,
-            ),
-            model,
-            requests,
-            eos_token_id=eos_token_id,
-            stop_on_eos=False,
-        )
-        for attention_backend in ("eager", "flash")
-        for token_budget in (2, 8, 256)
-    }
+            )
+            for token_budget in (2, 32)
+        }
 
-    # 3. 逐个请求运行单请求 generate 作为 Golden Truth
-    single_config = EngineConfig(DenseCacheConfig())
-    single_opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=False)
-    golden_tokens: list[list[int]] = []
-    for p_tokens, budget in zip(prompt_tokens, budgets):
-        gen_res = generate(
-            single_config,
-            model,
-            [p_tokens],
-            budget,
-            options=single_opts,
-        )
-        golden_tokens.append(gen_res.sequences[0].token_ids)
+        # chunked-prefill 调度（仅 Paged）：预算 2（= 并发上限，每请求每步 1 个 Token）、8
+        # （Prompt 被切成多个 chunk）、
+        # 256（整段 Prompt 一步写满，退化为 prefill-first 的 Prefill 形态）
+        chunked_results = {
+            token_budget: run_scheduler(
+                EngineConfig(
+                    PagedCacheConfig(block_size=16),
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=SchedulerConfig(
+                        max_running_requests=2,
+                        batching_policy=ChunkedPrefillConfig(token_budget),
+                    ),
+                ),
+                model_config,
+                device,
+                requests,
+                eos_token_id=eos_token_id,
+                stop_on_eos=False,
+                resource_pool=pool,
+            )
+            for token_budget in (2, 8, 256)
+        }
+
+        # ragged-batch 调度（仅 Paged，覆盖 eager 与 flash 两种 attention backend）：
+        # 预算 2（= 并发上限，极限混批）、8（多 chunk 与 Decode 混批）、256（单步吸收长
+        # Prompt）
+        ragged_results = {
+            (attention_backend, token_budget): run_scheduler(
+                EngineConfig(
+                    PagedCacheConfig(block_size=16),
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=SchedulerConfig(
+                        max_running_requests=2,
+                        batching_policy=RaggedBatchConfig(token_budget),
+                    ),
+                    attention_backend=attention_backend,
+                ),
+                model_config,
+                device,
+                requests,
+                eos_token_id=eos_token_id,
+                stop_on_eos=False,
+                resource_pool=pool,
+            )
+            for attention_backend in ("eager", "flash")
+            for token_budget in (2, 8, 256)
+        }
+
+        # 3. 逐个请求运行单请求 generate 作为 Golden Truth
+        single_config = EngineConfig(DenseCacheConfig())
+        single_opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=False)
+        golden_tokens: list[list[int]] = []
+        for p_tokens, budget in zip(prompt_tokens, budgets):
+            gen_res = generate(
+                single_config,
+                model_config,
+                device,
+                [p_tokens],
+                budget,
+                options=single_opts,
+                resource_pool=pool,
+            )
+            golden_tokens.append(gen_res.sequences[0].token_ids)
 
     # 4. 严格逐 Token 比对
     for request_idx, expected in enumerate(golden_tokens):
@@ -323,10 +339,10 @@ def test_compare_prefix_caching_cli(dtype: str):
 def test_prefix_caching_gpu_parity_across_policies() -> None:
     """真实权重 float32：共享前缀负载在三种 batching policy、并发 1/2 下，prefix caching
     与单请求串行逐 Token 一致。"""
+    device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device="cuda", dtype=torch.float32)
-    model.eval()
+    model_config = ModelConfig(model_dir, dtype="float32")
 
     shared = (
         "以下是共同的系统背景：你是一名推理引擎工程师，需要用简洁准确的语言回答关于 KV Cache 的问题。"
@@ -347,60 +363,68 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
     )
     eos_token_id = tokenizer.eos_token_id or -1
 
-    single_opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=False)
-    golden_tokens = [
-        generate(
-            EngineConfig(DenseCacheConfig()),
-            model,
-            [p_tokens],
-            budget,
-            options=single_opts,
-        )
-        .sequences[0]
-        .token_ids
-        for p_tokens, budget in zip(prompt_tokens, budgets)
-    ]
+    with WorkerResourcePool() as pool:
+        single_opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=False)
+        golden_tokens = [
+            generate(
+                EngineConfig(DenseCacheConfig()),
+                model_config,
+                device,
+                [p_tokens],
+                budget,
+                options=single_opts,
+                resource_pool=pool,
+            )
+            .sequences[0]
+            .token_ids
+            for p_tokens, budget in zip(prompt_tokens, budgets)
+        ]
 
-    for policy in (
-        None,
-        TokenBudgetConfig(128),
-        ChunkedPrefillConfig(32),
-        RaggedBatchConfig(32),
-    ):
-        for max_running_requests in (1, 2):
-            scheduler_config = SchedulerConfig(max_running_requests=max_running_requests)
-            if policy is not None:
-                scheduler_config = scheduler_config.with_batching_policy(policy)
-            result = run_scheduler(
-                EngineConfig(
-                    PagedCacheConfig(block_size=16, is_prefix_caching_enabled=True),
-                    batching_method=BatchingMethod.CONTINUOUS,
-                    scheduler_config=scheduler_config,
-                ),
-                model,
-                requests,
-                eos_token_id=eos_token_id,
-                stop_on_eos=False,
-            )
-            label = (
-                f"policy={scheduler_config.batching_policy}, mrr={max_running_requests}"
-            )
-            assert [s.token_ids for s in result.sequences] == golden_tokens, (
-                f"prefix caching divergence: {label}"
-            )
-            assert sum(s.prefix_cache_hit_tokens for s in result.sequences) > 0, (
-                f"no prefix cache hit: {label}"
-            )
+        for policy in (
+            None,
+            TokenBudgetConfig(128),
+            ChunkedPrefillConfig(32),
+            RaggedBatchConfig(32),
+        ):
+            for max_running_requests in (1, 2):
+                scheduler_config = SchedulerConfig(
+                    max_running_requests=max_running_requests
+                )
+                if policy is not None:
+                    scheduler_config = scheduler_config.with_batching_policy(policy)
+                result = run_scheduler(
+                    EngineConfig(
+                        PagedCacheConfig(block_size=16, is_prefix_caching_enabled=True),
+                        batching_method=BatchingMethod.CONTINUOUS,
+                        scheduler_config=scheduler_config,
+                    ),
+                    model_config,
+                    device,
+                    requests,
+                    eos_token_id=eos_token_id,
+                    stop_on_eos=False,
+                    resource_pool=pool,
+                )
+                label = (
+                    f"policy={scheduler_config.batching_policy}, "
+                    f"mrr={max_running_requests}"
+                )
+                assert [s.token_ids for s in result.sequences] == golden_tokens, (
+                    f"prefix caching divergence: {label}"
+                )
+                assert sum(s.prefix_cache_hit_tokens for s in result.sequences) > 0, (
+                    f"no prefix cache hit: {label}"
+                )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
 def test_recompute_preemption_gpu_parity() -> None:
     """真实权重 float32：紧缺 physical block 池强迫触发 recompute 抢占（覆盖 prefix
     caching 与 cuda graph）。"""
+    device = torch.device("cuda")
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device="cuda", dtype=torch.float32)
-    model.eval()
+    model_config = ModelConfig(model_dir, dtype="float32")
 
     prompts = [
         "请简要说明为什么 PagedAttention 可以显著减少 KV Cache 显存碎片。",
@@ -424,66 +448,72 @@ def test_recompute_preemption_gpu_parity() -> None:
     )
     tight_num_blocks = 1 + max_single_req_blocks + 2
 
-    roomy_ref = run_scheduler(
-        EngineConfig(
-            PagedCacheConfig(block_size=block_size),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(
-                max_running_requests=3, batching_policy=RaggedBatchConfig(64)
-            ),
-            attention_backend="flash",
-        ),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
-    )
-    assert roomy_ref.schedule_metrics.num_preemptions == 0
-    assert roomy_ref.first_token_logits is not None
-    expected_tokens = [s.token_ids for s in roomy_ref.sequences]
-
-    for is_prefix_caching_enabled, cudagraph_mode in (
-        (False, "none"),
-        (True, "none"),
-        (True, "full-decode"),
-    ):
-        tight = run_scheduler(
+    with WorkerResourcePool() as pool:
+        roomy_ref = run_scheduler(
             EngineConfig(
-                PagedCacheConfig(
-                    block_size=block_size,
-                    num_blocks=tight_num_blocks,
-                    is_prefix_caching_enabled=is_prefix_caching_enabled,
-                ),
+                PagedCacheConfig(block_size=block_size),
                 batching_method=BatchingMethod.CONTINUOUS,
                 scheduler_config=SchedulerConfig(
                     max_running_requests=3, batching_policy=RaggedBatchConfig(64)
                 ),
                 attention_backend="flash",
-                cudagraph_mode=cudagraph_mode,
             ),
-            model,
+            model_config,
+            device,
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
+            resource_pool=pool,
         )
-        label = (
-            f"prefix_caching={is_prefix_caching_enabled}, cudagraph_mode={cudagraph_mode}"
-        )
-        assert [s.token_ids for s in tight.sequences] == expected_tokens, (
-            f"recompute preemption token mismatch: {label}"
-        )
-        assert tight.schedule_metrics.num_preemptions > 0, (
-            f"expected recompute preemption: {label}"
-        )
-        assert sorted(i for e in tight.events for i in e.admitted_request_ids) == list(
-            range(len(requests))
-        )
-        assert tight.first_token_logits is not None
-        for got, ref in zip(tight.first_token_logits, roomy_ref.first_token_logits):
-            max_err, _ = logits_abs_error(ref, got)
-            assert max_err <= FLOAT32_LOGITS_ATOL, (
-                f"first_token_logits diverged under preemption ({label}): "
-                f"max_err={max_err:.3e} > {FLOAT32_LOGITS_ATOL:.1e}"
+        assert roomy_ref.schedule_metrics.num_preemptions == 0
+        assert roomy_ref.first_token_logits is not None
+        expected_tokens = [s.token_ids for s in roomy_ref.sequences]
+
+        for is_prefix_caching_enabled, cudagraph_mode in (
+            (False, "none"),
+            (True, "none"),
+            (True, "full-decode"),
+        ):
+            tight = run_scheduler(
+                EngineConfig(
+                    PagedCacheConfig(
+                        block_size=block_size,
+                        num_blocks=tight_num_blocks,
+                        is_prefix_caching_enabled=is_prefix_caching_enabled,
+                    ),
+                    batching_method=BatchingMethod.CONTINUOUS,
+                    scheduler_config=SchedulerConfig(
+                        max_running_requests=3, batching_policy=RaggedBatchConfig(64)
+                    ),
+                    attention_backend="flash",
+                    cudagraph_mode=cudagraph_mode,
+                ),
+                model_config,
+                device,
+                requests,
+                eos_token_id=eos_token_id,
+                stop_on_eos=False,
+                should_capture_first_token_logits=True,
+                resource_pool=pool,
             )
+            label = (
+                f"prefix_caching={is_prefix_caching_enabled}, "
+                f"cudagraph_mode={cudagraph_mode}"
+            )
+            assert [s.token_ids for s in tight.sequences] == expected_tokens, (
+                f"recompute preemption token mismatch: {label}"
+            )
+            assert tight.schedule_metrics.num_preemptions > 0, (
+                f"expected recompute preemption: {label}"
+            )
+            assert sorted(
+                i for e in tight.events for i in e.admitted_request_ids
+            ) == list(range(len(requests)))
+            assert tight.first_token_logits is not None
+            for got, ref in zip(tight.first_token_logits, roomy_ref.first_token_logits):
+                max_err, _ = logits_abs_error(ref, got)
+                assert max_err <= FLOAT32_LOGITS_ATOL, (
+                    f"first_token_logits diverged under preemption ({label}): "
+                    f"max_err={max_err:.3e} > {FLOAT32_LOGITS_ATOL:.1e}"
+                )

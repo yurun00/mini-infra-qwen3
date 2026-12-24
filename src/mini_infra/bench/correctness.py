@@ -11,12 +11,19 @@ from mini_infra.bench.env import git_info
 from mini_infra.bench.paths import GOLDEN_OUTPUT_PATH
 from mini_infra.engine import EngineConfig, Qwen3Tokenizer
 from mini_infra.entrypoints import GenerationOptions, generate
+from mini_infra.model import (
+    ModelConfig,
+    Qwen3Config,
+    model_dtype_from_config,
+    resolve_model_directory,
+)
 from mini_infra.verification.numerics import (
     are_tensors_finite,
     first_token_logit_errors,
     is_model_parity_passed,
     resolve_logits_atol,
 )
+from mini_infra.worker import WorkerResourcePool
 
 GOLDEN_PROMPT = "请用一句话介绍 KV Cache。"
 GOLDEN_MAX_OUTPUT_TOKENS = 32
@@ -42,12 +49,28 @@ class CorrectnessReport:
         }
 
 
+def _resolve_model_dtype(
+    model_config: ModelConfig,
+    device: torch.device,
+    resource_pool: WorkerResourcePool | None,
+) -> torch.dtype:
+    if model_config.torch_dtype is not None:
+        return model_config.torch_dtype
+    if resource_pool is not None:
+        model = resource_pool.acquire_model(model_config, device)
+        return next(model.parameters()).dtype
+    model_dir = resolve_model_directory(model_config.model, model_config.revision)
+    return model_dtype_from_config(Qwen3Config.from_model_directory(model_dir))
+
+
 def check_correctness(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
     tokenizer: Qwen3Tokenizer,
     config: EngineConfig,
     device: torch.device,
     update_golden: bool = False,  # infra-legacy(naming): 对齐 CLI --update-golden 参数名
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> CorrectnessReport:
     """正确性门禁：固定 prompt 的 greedy 输出必须与 golden 一致（低精度非 eager 后端按首步
     Logits 对齐）。"""
@@ -64,7 +87,15 @@ def check_correctness(
         if not update_golden and config.attention_backend != "eager"
         else None
     )
-    res = generate(single_config, model, ids, GOLDEN_MAX_OUTPUT_TOKENS, options=options)
+    res = generate(
+        single_config,
+        model_config,
+        device,
+        ids,
+        GOLDEN_MAX_OUTPUT_TOKENS,
+        options=options,
+        resource_pool=resource_pool,
+    )
     tokens = res.padded_output_tokens(0).tolist()
 
     if update_golden:
@@ -95,7 +126,7 @@ def check_correctness(
     matched = sum(a == b for a, b in zip(golden[:n], tokens[:n]))
     ratio = matched / n if n else 0.0
     is_passed = tokens == golden
-    model_dtype = next(model.parameters()).dtype
+    model_dtype = _resolve_model_dtype(model_config, device, resource_pool)
     if (
         not is_passed
         and config.attention_backend != "eager"
@@ -103,10 +134,12 @@ def check_correctness(
     ):
         eager_res = generate(
             single_config.with_attention_backend("eager"),
-            model,
+            model_config,
+            device,
             ids,
             1,
             options=GenerationOptions(logits_capture="first-token"),
+            resource_pool=resource_pool,
         )
         assert eager_res.first_token_logits is not None
         assert res.first_token_logits is not None

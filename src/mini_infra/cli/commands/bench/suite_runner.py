@@ -49,7 +49,12 @@ def _ensure_suite_correctness(
         if cfg not in ctx.correctness_cache:
             assert ctx.tokenizer is not None
             ctx.correctness_cache[cfg] = check_correctness(
-                ctx.model, ctx.tokenizer, cfg, ctx.device, update_golden=False
+                ctx.model_config,
+                ctx.tokenizer,
+                cfg,
+                ctx.device,
+                update_golden=False,
+                resource_pool=ctx.resource_pool,
             )
     correctness = {str(cfg): ctx.correctness_cache[cfg] for cfg in configs}
     if any(c.passed is False for c in correctness.values()) and not allow_mismatch:
@@ -107,6 +112,8 @@ def execute_lockstep_suite(
         profiler_config=profiler_config,
         on_case_progress=on_progress,
         on_case_result=lambda r: print(r.format_summary()),
+        model_config=ctx.model_config,
+        resource_pool=ctx.resource_pool,
     )
 
     record = build_benchmark_record(

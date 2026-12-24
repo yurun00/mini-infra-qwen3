@@ -20,7 +20,6 @@ from mini_infra.engine.config import (
 )
 from mini_infra.engine.dispatch import (
     create_engine_core,
-    create_engine_core_from_models,
     run_scheduler,
 )
 from mini_infra.engine.engine_core import EngineCore
@@ -98,7 +97,6 @@ __all__ = [
     "compute_host_submit_reduction",
     "compute_request_aggregated_metrics",
     "create_engine_core",
-    "create_engine_core_from_models",
     "estimate_capture_break_even_decode_steps",
     "normalize_budgets",
     "normalize_token_sequences",

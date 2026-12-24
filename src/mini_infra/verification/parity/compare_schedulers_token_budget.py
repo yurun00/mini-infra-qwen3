@@ -4,6 +4,7 @@
 """
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -25,12 +26,14 @@ from mini_infra.engine import (
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
 )
 from mini_infra.verification.parity._common import (
     build_environment,
     dump_json,
-    prepare_cuda_model,
+    prepare_cuda_model_config,
 )
+from mini_infra.worker import WorkerResourcePool
 
 DEFAULT_PROMPTS = [
     "用一句话解释推理请求调度器。",
@@ -85,7 +88,8 @@ def _summarize_policy_metrics(run: ScheduleResult) -> dict[str, float | int]:
 
 @torch.inference_mode()
 def run_compare_schedulers(
-    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device | str,
     sequences: Sequence[Sequence[int]],
     budgets: Sequence[int],
     arrivals: Sequence[float] | None = None,
@@ -95,6 +99,8 @@ def run_compare_schedulers(
     max_running_requests: int = 4,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
+    *,
+    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 prefill-first 与 token-budget 两种迭代级调度策略的输出一致性、调度轨迹与聚合指
     标。"""
@@ -114,20 +120,28 @@ def run_compare_schedulers(
         ),
     )
 
-    prefill_first = run_scheduler(
-        base_config,
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
+    pool_ctx = (
+        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
-    budgeted = run_scheduler(
-        base_config.with_batching_policy(TokenBudgetConfig(token_budget)),
-        model,
-        requests,
-        eos_token_id=eos_token_id,
-        stop_on_eos=False,
-    )
+    with pool_ctx as pool:
+        prefill_first = run_scheduler(
+            base_config,
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
+        budgeted = run_scheduler(
+            base_config.with_batching_policy(TokenBudgetConfig(token_budget)),
+            model_config,
+            device,
+            requests,
+            eos_token_id=eos_token_id,
+            stop_on_eos=False,
+            resource_pool=pool,
+        )
 
     prefill_first_token_ids = [s.token_ids for s in prefill_first.sequences]
     token_budget_token_ids = [s.token_ids for s in budgeted.sequences]
@@ -185,7 +199,7 @@ def execute_compare_schedulers(
     if block_size < 1:
         raise ValueError("block_size 必须大于 0")
 
-    device, _, tokenizer, model_instance = prepare_cuda_model(model, revision, dtype)
+    device, _, tokenizer, model_config = prepare_cuda_model_config(model, revision, dtype)
     prompts_to_use = list(prompts) if prompts is not None else DEFAULT_PROMPTS
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts_to_use]
     if len(prompts_to_use) == len(DEFAULT_PROMPTS):
@@ -218,7 +232,8 @@ def execute_compare_schedulers(
     )
 
     result = run_compare_schedulers(
-        model=model_instance,
+        model_config=model_config,
+        device=device,
         sequences=sequences,
         budgets=budgets,
         arrivals=arrivals,

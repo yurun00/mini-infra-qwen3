@@ -1,41 +1,26 @@
 """单元测试共享 fixture。"""
 
 import dataclasses
-import json
 from collections.abc import Callable
 
 import pytest
 import torch
-from safetensors.torch import save_file
 
 from mini_infra.core import SchedulePhase
 from mini_infra.engine import ScheduleResult
-from mini_infra.model import ModelConfig
-from mini_infra.verification.smoke import build_tiny_model
+from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
+from mini_infra.verification.smoke import build_tiny_model, save_model_dir
 
 
 @pytest.fixture(scope="session")
 def tiny_model_config(tmp_path_factory: pytest.TempPathFactory) -> ModelConfig:
     """将 build_tiny_model() 落盘至会话级临时目录，供纯配置 ModelConfig 路径单测共享。"""
-    model = build_tiny_model()
-    directory = tmp_path_factory.mktemp("tiny_model")
-    (directory / "config.json").write_text(
-        json.dumps(dataclasses.asdict(model.config)), encoding="utf-8"
-    )
-    save_file(
-        {
-            k: v.detach().cpu().contiguous()
-            for k, v in model.state_dict().items()
-            if k != "lm_head.weight"
-        },
-        str(directory / "model.safetensors"),
-    )
-    return ModelConfig(str(directory), dtype="float32")
+    return save_model_dir(build_tiny_model(), tmp_path_factory.mktemp("tiny_model"))
 
 
 @pytest.fixture(scope="session")
 def diverse_model():
-    """输出有区分度的 tiny 模型（CPU）。
+    """输出有区分度的 tiny 模型（CPU，tie_word_embeddings=False）。
 
     build_tiny_model 的 lm_head 与 embedding 绑定，随机初始化下贪心输出会退化为“不断重复最
     后一个输入 Token”，
@@ -45,11 +30,49 @@ def diverse_model():
     embedding 完全相同。）
     """
     model = build_tiny_model()
+    model.config = dataclasses.replace(model.config, tie_word_embeddings=False)
     generator = torch.Generator().manual_seed(1234)
     model.lm_head.weight = torch.nn.Parameter(
         torch.randn(model.lm_head.weight.shape, generator=generator)
     )
     return model
+
+
+@pytest.fixture(scope="session")
+def diverse_model_config(
+    diverse_model: Qwen3ForCausalLM,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> ModelConfig:
+    """将 diverse_model（untied lm_head）落盘至会话级临时目录并返回 ModelConfig。"""
+    return save_model_dir(diverse_model, tmp_path_factory.mktemp("diverse_model"))
+
+
+@pytest.fixture(scope="session")
+def small_draft_model_config(
+    diverse_model: Qwen3ForCausalLM,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> ModelConfig:
+    """构造与 diverse_model 词表一致的轻量 Draft Model 落盘目录并返回 ModelConfig。"""
+    torch.manual_seed(77)
+    cfg = Qwen3Config(
+        vocab_size=diverse_model.config.vocab_size,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=10000.0,
+        torch_dtype="float32",
+        tie_word_embeddings=False,
+    )
+    draft = Qwen3ForCausalLM(cfg).eval()
+    gen = torch.Generator().manual_seed(2468)
+    draft.lm_head.weight = torch.nn.Parameter(
+        torch.randn(draft.lm_head.weight.shape, generator=gen)
+    )
+    return save_model_dir(draft, tmp_path_factory.mktemp("small_draft_model"))
 
 
 def _assert_token_budget_invariants(result: ScheduleResult, token_budget: int) -> None:

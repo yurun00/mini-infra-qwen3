@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import gc
+from pathlib import Path
 
 import pytest
 import torch
@@ -38,6 +39,7 @@ from mini_infra.model import (
     DEFAULT_TARGET_MODEL_ID,
     MODEL_REVISIONS,
     AttentionBackendKind,
+    ModelConfig,
     Qwen3Config,
     Qwen3ForCausalLM,
 )
@@ -45,10 +47,12 @@ from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity.compare_speculative_decoding import (
     execute_compare_speculative_decoding,
 )
+from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import (
     CudaGraphMode,
     CudaGraphWrapper,
     PiecewiseCudaGraphWrapper,
+    WorkerResourcePool,
 )
 
 pytestmark = [
@@ -57,10 +61,10 @@ pytestmark = [
 ]
 
 
-def _build_tiny_target_and_draft(
-    device: torch.device,
-) -> tuple[Qwen3ForCausalLM, Qwen3ForCausalLM]:
-    """构造满足 FlashAttention head_dim=16 约束的异构 Target 与 Draft Tiny 模型。"""
+def _build_tiny_target_and_draft_configs(
+    directory: Path,
+) -> tuple[ModelConfig, ModelConfig]:
+    """构造满足 FlashAttention head_dim=16 约束的异构 Target 与 Draft Tiny 模型目录。"""
     torch.manual_seed(0)
     target_cfg = Qwen3Config(
         vocab_size=128,
@@ -75,7 +79,7 @@ def _build_tiny_target_and_draft(
         torch_dtype="float32",
         tie_word_embeddings=False,
     )
-    target = Qwen3ForCausalLM(target_cfg).to(device).eval()
+    target = Qwen3ForCausalLM(target_cfg).eval()
     with torch.no_grad():
         for param in target.parameters():
             param.normal_(std=0.5)
@@ -94,11 +98,14 @@ def _build_tiny_target_and_draft(
         torch_dtype="float32",
         tie_word_embeddings=False,
     )
-    draft = Qwen3ForCausalLM(draft_cfg).to(device).eval()
+    draft = Qwen3ForCausalLM(draft_cfg).eval()
     with torch.no_grad():
         for param in draft.parameters():
             param.normal_(std=0.5)
-    return target, draft
+    return (
+        save_model_dir(target, directory / "target"),
+        save_model_dir(draft, directory / "draft"),
+    )
 
 
 def _is_hf_model_cached(model_id: str) -> bool:
@@ -130,10 +137,11 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
     attention_backend: AttentionBackendKind,
     cudagraph_mode: CudaGraphMode,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """CUDA float32：覆盖 eager/flash × 4 种 CudaGraphMode 的异构 Speculative Parity。"""
     device = torch.device("cuda")
-    target_model, draft_model = _build_tiny_target_and_draft(device)
+    target_model_cfg, draft_model_cfg = _build_tiny_target_and_draft_configs(tmp_path)
 
     requests = make_requests(
         [
@@ -154,48 +162,52 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
         ),
         attention_backend=attention_backend,
     )
-    baseline = run_scheduler(
-        base_cfg,
-        target_model,
-        requests,
-        eos_token_id=-1,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
-    )
+    with WorkerResourcePool() as pool:
+        baseline = run_scheduler(
+            base_cfg,
+            target_model_cfg,
+            device,
+            requests,
+            eos_token_id=-1,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
 
-    full_replays: list[int] = []
-    piecewise_replays: list[int] = []
-    orig_full_replay = CudaGraphWrapper.replay
-    orig_piecewise_replay = PiecewiseCudaGraphWrapper.replay
+        full_replays: list[int] = []
+        piecewise_replays: list[int] = []
+        orig_full_replay = CudaGraphWrapper.replay
+        orig_piecewise_replay = PiecewiseCudaGraphWrapper.replay
 
-    def spy_full_replay(self: CudaGraphWrapper, batch_size: int):  # type: ignore[no-untyped-def]
-        full_replays.append(batch_size)
-        return orig_full_replay(self, batch_size)
+        def spy_full_replay(self: CudaGraphWrapper, batch_size: int):  # type: ignore[no-untyped-def]
+            full_replays.append(batch_size)
+            return orig_full_replay(self, batch_size)
 
-    def spy_piecewise_replay(
-        self: PiecewiseCudaGraphWrapper,
-        num_tokens: int,
-        *args: object,
-        **kwargs: object,
-    ):  # type: ignore[no-untyped-def]
-        piecewise_replays.append(num_tokens)
-        return orig_piecewise_replay(self, num_tokens, *args, **kwargs)
+        def spy_piecewise_replay(
+            self: PiecewiseCudaGraphWrapper,
+            num_tokens: int,
+            *args: object,
+            **kwargs: object,
+        ):  # type: ignore[no-untyped-def]
+            piecewise_replays.append(num_tokens)
+            return orig_piecewise_replay(self, num_tokens, *args, **kwargs)
 
-    monkeypatch.setattr(CudaGraphWrapper, "replay", spy_full_replay)
-    monkeypatch.setattr(PiecewiseCudaGraphWrapper, "replay", spy_piecewise_replay)
+        monkeypatch.setattr(CudaGraphWrapper, "replay", spy_full_replay)
+        monkeypatch.setattr(PiecewiseCudaGraphWrapper, "replay", spy_piecewise_replay)
 
-    spec_cfg = base_cfg.with_cudagraph_mode(cudagraph_mode).with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=4)
-    )
-    spec_res = run_scheduler(
-        spec_cfg,
-        target_model,
-        requests,
-        eos_token_id=-1,
-        stop_on_eos=False,
-        should_capture_first_token_logits=True,
-        draft_model=draft_model,
-    )
+        spec_cfg = base_cfg.with_cudagraph_mode(cudagraph_mode).with_speculative_config(
+            SpeculativeConfig(num_speculative_tokens=4, model=draft_model_cfg.model)
+        )
+        spec_res = run_scheduler(
+            spec_cfg,
+            target_model_cfg,
+            device,
+            requests,
+            eos_token_id=-1,
+            stop_on_eos=False,
+            should_capture_first_token_logits=True,
+            resource_pool=pool,
+        )
 
     assert [s.token_ids for s in spec_res.sequences] == [
         s.token_ids for s in baseline.sequences
@@ -217,10 +229,10 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
         assert len(piecewise_replays) > 0
 
 
-def test_speculative_cudagraph_releases_gpu_memory_without_gc() -> None:
+def test_speculative_cudagraph_releases_gpu_memory_without_gc(tmp_path: Path) -> None:
     """gc.disable() 下验证 Speculative + FULL_AND_PIECEWISE 结束即按引用计数归零释放。"""
     device = torch.device("cuda")
-    target_model, draft_model = _build_tiny_target_and_draft(device)
+    target_model_cfg, draft_model_cfg = _build_tiny_target_and_draft_configs(tmp_path)
     requests = make_requests([[3, 11, 27, 42], [9, 18, 27, 36]], [8, 8])
     cfg = EngineConfig(
         PagedCacheConfig(block_size=4),
@@ -231,11 +243,13 @@ def test_speculative_cudagraph_releases_gpu_memory_without_gc() -> None:
         ),
         attention_backend="flash",
         cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
-        speculative_config=SpeculativeConfig(num_speculative_tokens=3),
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=3, model=draft_model_cfg.model
+        ),
     )
 
     # 先预热一次消除 Triton / cuBLAS 首次上下文一次性分配
-    run_scheduler(cfg, target_model, requests, draft_model=draft_model)
+    run_scheduler(cfg, target_model_cfg, device, requests)
     gc.collect()
     synchronize(device)
 
@@ -243,7 +257,7 @@ def test_speculative_cudagraph_releases_gpu_memory_without_gc() -> None:
     gc.disable()
     try:
         before_bytes = torch.cuda.memory_allocated(device)
-        res = run_scheduler(cfg, target_model, requests, draft_model=draft_model)
+        res = run_scheduler(cfg, target_model_cfg, device, requests)
         assert res.speculative_metrics is not None
         del res
         synchronize(device)

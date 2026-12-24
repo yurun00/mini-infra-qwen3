@@ -21,8 +21,8 @@ from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
+    ModelConfig,
     Qwen3Config,
-    load_model,
     resolve_model_directory,
 )
 from mini_infra.model.legacy import (
@@ -345,11 +345,12 @@ def test_compare_flash_attention_model_direct() -> None:
     完全一致且误差 <= 1e-4。"""
     model_dir = resolve_model_directory(DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION)
     tokenizer = Qwen3Tokenizer(model_dir)
-    model = load_model(model_dir, device=torch.device("cuda"), dtype=torch.float32)
+    model_config = ModelConfig(model_dir, dtype="float32")
     sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in DEFAULT_PROMPTS]
 
     rows = run_compare_flash_attention_model(
-        model,
+        model_config,
+        torch.device("cuda"),
         sequences,
         max_new_tokens=6,
         eos_token_id=tokenizer.eos_token_id,
