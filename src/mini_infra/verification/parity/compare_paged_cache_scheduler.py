@@ -2,7 +2,6 @@
 致性。"""
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -29,7 +28,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Paged KV Cache。",
@@ -52,8 +51,6 @@ def run_compare_paged_cache_scheduler(
     max_running_requests: int = 2,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """在 Scheduler 调度环境下对比 Dense 与多个 Block Size 的 Paged KV Cache 输出一
     致性。"""
@@ -75,10 +72,7 @@ def run_compare_paged_cache_scheduler(
 
     requests = make_requests(sequences, budgets, arrival_times_ms=arrivals)
 
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool():
         # 1. Dense KV Cache 连续批处理基准
         dense = run_scheduler(
             EngineConfig(
@@ -93,7 +87,6 @@ def run_compare_paged_cache_scheduler(
             requests,
             eos_token_id=tokenizer.eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         dense_token_ids = [s.token_ids for s in dense.sequences]
 
@@ -113,7 +106,6 @@ def run_compare_paged_cache_scheduler(
                 requests,
                 eos_token_id=tokenizer.eos_token_id,
                 stop_on_eos=False,
-                resource_pool=pool,
             )
             paged_token_ids = [s.token_ids for s in paged_run.sequences]
             matches_dense = paged_token_ids == dense_token_ids

@@ -24,24 +24,22 @@ from mini_infra.engine import (
 )
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import open_resource_pool
 
 KV_CONFIG = EngineConfig(DenseCacheConfig())
 
 
 def _run_sched(method, model, requests, capacity, eos=-1, **kwargs):
-    model_config, pool = model
     return run_scheduler(
         EngineConfig(
             DenseCacheConfig(),
             batching_method=method,
             scheduler_config=SchedulerConfig(max_running_requests=capacity),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         eos,
-        resource_pool=pool,
         **kwargs,
     )
 
@@ -58,27 +56,25 @@ RUNNERS = {
 
 @pytest.fixture(scope="module")
 def resource_pool():
-    with WorkerResourcePool() as pool:
+    with open_resource_pool() as pool:
         yield pool
 
 
 @pytest.fixture
 def model(diverse_model_config, resource_pool):
-    return diverse_model_config, resource_pool
+    return diverse_model_config
 
 
 def test_fixture_outputs_are_diverse(model):
     """守卫：若输出退化为重复 Token，下面所有 parity 测试都会失去检出能力。"""
-    model_config, pool = model
     opts = GenerationOptions(eos_token_id=-1, stop_on_eos=False)
     tokens = generate(
         KV_CONFIG,
-        model_config,
+        model,
         "cpu",
         [make_prompts([6])[0]],
         10,
         options=opts,
-        resource_pool=pool,
     )
     assert len(set(tokens.sequences[0].token_ids)) >= 5
 
@@ -93,17 +89,15 @@ def make_prompts(lengths: list[int]) -> list[list[int]]:
 def serial_outputs(
     model, prompts, budgets, eos_token_id=-1, stop_on_eos=False
 ) -> list[list[int]]:
-    model_config, pool = model
     opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=stop_on_eos)
     return [
         generate(
             KV_CONFIG,
-            model_config,
+            model,
             "cpu",
             [prompt],
             budget,
             options=opts,
-            resource_pool=pool,
         )
         .sequences[0]
         .token_ids
@@ -239,7 +233,6 @@ def test_timeline_and_metric_invariants(model, method, case):
 def test_fixed_batching_does_not_admit_new_requests_until_the_wave_finishes(
     model,
 ):
-    model_config, pool = model
     requests = make_requests(make_prompts([4, 4, 4]), [2, 6, 3], [0.0, 0.0, 0.0])
 
     result = run_scheduler(
@@ -248,12 +241,11 @@ def test_fixed_batching_does_not_admit_new_requests_until_the_wave_finishes(
             batching_method=BatchingMethod.FIXED,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
 
     prefill_events = [e for e in result.events if e.phase is SchedulePhase.PREFILL]
@@ -278,7 +270,6 @@ def test_fixed_batching_does_not_admit_new_requests_until_the_wave_finishes(
 def test_continuous_batching_refills_freed_slots_while_others_keep_running(
     model,
 ):
-    model_config, pool = model
     requests = make_requests(make_prompts([4, 4, 4]), [2, 8, 3], [0.0, 0.0, 0.0])
 
     result = run_scheduler(
@@ -287,12 +278,11 @@ def test_continuous_batching_refills_freed_slots_while_others_keep_running(
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
 
     prefill_events = [e for e in result.events if e.phase is SchedulePhase.PREFILL]
@@ -313,7 +303,6 @@ def test_continuous_batching_refills_freed_slots_while_others_keep_running(
 
 
 def test_idle_gap_jumps_logical_clock_to_next_arrival(model):
-    model_config, pool = model
     requests = make_requests(make_prompts([4, 4]), [2, 2], [10.0, 90000.0])
 
     result = run_scheduler(
@@ -322,12 +311,11 @@ def test_idle_gap_jumps_logical_clock_to_next_arrival(model):
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
 
     assert result.request_metrics[0].admitted_ms == 10.0  # 初始时钟取最早到达时间
@@ -357,7 +345,6 @@ def test_runners_reject_invalid_arguments(model, runner):
 def test_slots_are_reused_after_all_requests_finish_and_cache_is_released(
     model,
 ):
-    model_config, pool = model
     # 第二个请求在第一个完全结束（Cache 被整块回收）之后才到达
     requests = make_requests(make_prompts([4, 6]), [2, 3], [0.0, 90000.0])
 
@@ -367,12 +354,11 @@ def test_slots_are_reused_after_all_requests_finish_and_cache_is_released(
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=1),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
 
     assert [s.token_ids for s in result.sequences] == serial_outputs(
@@ -455,7 +441,6 @@ def test_prefill_first_event_trajectories(model):
 
 
 def run_token_budget(model, requests, capacity, token_budget, eos=-1, **kwargs):
-    model_config, pool = model
     return run_scheduler(
         EngineConfig(
             DenseCacheConfig(),
@@ -465,11 +450,10 @@ def run_token_budget(model, requests, capacity, token_budget, eos=-1, **kwargs):
                 batching_policy=TokenBudgetConfig(token_budget),
             ),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         eos,
-        resource_pool=pool,
         **kwargs,
     )
 
@@ -604,7 +588,6 @@ def test_token_budget_padding_efficiency_uses_scheduled_tokens(model):
 
 
 def test_run_scheduler_rejects_invalid_token_budget(model):
-    model_config, pool = model
     requests = make_requests(make_prompts([3, 4, 5]), 2)
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
         run_scheduler(
@@ -613,10 +596,9 @@ def test_run_scheduler_rejects_invalid_token_budget(model):
                 batching_method=BatchingMethod.FIXED,
                 scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(8)),
             ),
-            model_config,
+            model,
             "cpu",
             requests,
-            resource_pool=pool,
         )
     # max_running_requests=None 时按请求总数 3 推导，预算 2 小于实际并发上限
     with pytest.raises(ValueError, match="不能小于 max_running_requests=3"):
@@ -627,7 +609,6 @@ class TestGenerateDispatch:
     """generate(config=CONTINUOUS) 不再静默回退到固定批次路径。"""
 
     def test_continuous_mode_matches_serial_and_fixed(self, model):
-        model_config, pool = model
         prompts = make_prompts([3, 6, 4])
         budgets = [5, 2, 4]
         continuous = EngineConfig(
@@ -638,21 +619,19 @@ class TestGenerateDispatch:
         opts = GenerationOptions(eos_token_id=-1, stop_on_eos=False)
         result = generate(
             continuous,
-            model_config,
+            model,
             "cpu",
             prompts,
             budgets,
             options=opts,
-            resource_pool=pool,
         )
         fixed_result = generate(
             fixed,
-            model_config,
+            model,
             "cpu",
             prompts,
             budgets,
             options=opts,
-            resource_pool=pool,
         )
 
         expected = serial_outputs(model, prompts, budgets)
@@ -679,20 +658,18 @@ class TestGenerateDispatch:
         assert result.padded_output_tokens(0).tolist() == expected[0]
 
     def test_continuous_mode_requires_kv_cache(self, model):
-        model_config, _ = model
         config = EngineConfig(batching_method=BatchingMethod.CONTINUOUS)
         with pytest.raises(ValueError, match="KV Cache"):
-            generate(config, model_config, "cpu", make_prompts([3, 4]), 2)
+            generate(config, model, "cpu", make_prompts([3, 4]), 2)
 
     def test_continuous_mode_rejects_all_steps_logits_capture(self, model):
-        model_config, _ = model
         config = EngineConfig(
             DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS
         )
         with pytest.raises(ValueError, match="暂不支持"):
             generate(
                 config,
-                model_config,
+                model,
                 "cpu",
                 make_prompts([3, 4]),
                 2,
@@ -700,7 +677,6 @@ class TestGenerateDispatch:
             )
 
     def test_continuous_mode_respects_max_running_requests(self, model):
-        model_config, pool = model
         prompts = make_prompts([3, 5, 4, 6])
         budgets = [3, 2, 4, 1]
         continuous = EngineConfig(
@@ -711,12 +687,11 @@ class TestGenerateDispatch:
         # 4 个离线请求，并发上限限制为 2，触发 batch slot 排队复用
         result = generate(
             continuous,
-            model_config,
+            model,
             "cpu",
             prompts,
             budgets,
             options=GenerationOptions(eos_token_id=-1, stop_on_eos=False),
-            resource_pool=pool,
         )
         expected = serial_outputs(model, prompts, budgets)
         assert [s.token_ids for s in result.sequences] == expected
@@ -732,7 +707,6 @@ class TestGenerateDispatch:
 
 
 def test_run_scheduler_dispatch(model):
-    model_config, pool = model
     requests = make_requests(make_prompts([3, 4]), max_new_tokens=2)
 
     # 1. 验证枚举分发 CONTINUOUS
@@ -742,12 +716,11 @@ def test_run_scheduler_dispatch(model):
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         eos_token_id=-1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
     assert res_cont.batching_method == BatchingMethod.CONTINUOUS
     assert len(res_cont.request_metrics) == 2
@@ -759,12 +732,11 @@ def test_run_scheduler_dispatch(model):
             batching_method=BatchingMethod.FIXED,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         eos_token_id=-1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
     assert res_fixed.batching_method == BatchingMethod.FIXED
     assert len(res_fixed.request_metrics) == 2
@@ -776,12 +748,11 @@ def test_run_scheduler_dispatch(model):
             batching_method=BatchingMethod.NONE,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         eos_token_id=-1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
     assert res_none.batching_method == BatchingMethod.NONE
     assert res_none.schedule_metrics.max_running_requests == 1

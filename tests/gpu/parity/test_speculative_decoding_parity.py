@@ -52,7 +52,7 @@ from mini_infra.worker import (
     CudaGraphMode,
     CudaGraphWrapper,
     PiecewiseCudaGraphWrapper,
-    WorkerResourcePool,
+    open_resource_pool,
 )
 
 pytestmark = [
@@ -162,7 +162,7 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
         ),
         attention_backend=attention_backend,
     )
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         baseline = run_scheduler(
             base_cfg,
             target_model_cfg,
@@ -171,7 +171,6 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
             eos_token_id=-1,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
 
         full_replays: list[int] = []
@@ -206,7 +205,6 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
             eos_token_id=-1,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
 
     assert [s.token_ids for s in spec_res.sequences] == [

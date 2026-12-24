@@ -663,7 +663,7 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
     """端到端 generate() / EngineCore：验证同构 100% 接受、异构混批/Chunked/EOS/
     first_token_logits 偏移精确定位、SpeculativeMetrics 统计守恒、双池显存计量与同步步进
     逻辑时钟对齐。"""
-    from mini_infra.worker import WorkerResourcePool
+    from mini_infra.worker import open_resource_pool
 
     prompts = [
         [2, 14, 29, 41, 55, 63, 71],  # prompt_len=7, token_budget=6 -> 1-Token 尾块
@@ -685,7 +685,7 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
     ref_0 = _greedy_reference_tokens(diverse_model, tuple(prompts[0]), budgets[0])
     eos_token_id = ref_0[5]
 
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         gen_opts = GenerationOptions(
             eos_token_id=eos_token_id,
             stop_on_eos=True,
@@ -698,7 +698,6 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
             prompts,
             budgets,
             options=gen_opts,
-            resource_pool=pool,
         )
         assert isinstance(baseline, ScheduleResult)
         assert baseline.speculative_metrics is None
@@ -715,7 +714,6 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
             prompts,
             budgets,
             options=gen_opts,
-            resource_pool=pool,
         )
         assert isinstance(same_res, ScheduleResult)
         assert [s.token_ids for s in same_res.sequences] == [
@@ -749,7 +747,6 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
             prompts,
             budgets,
             options=gen_opts,
-            resource_pool=pool,
         )
         assert isinstance(het_res, ScheduleResult)
         assert [s.token_ids for s in het_res.sequences] == [
@@ -797,7 +794,6 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
             "cpu",
             [[3, 11, 27, 42]],
             max_new_tokens=6,
-            resource_pool=pool,
         )
         assert isinstance(single_res, ScheduleResult)
         assert single_res.request_metrics[0].ttft_ms == pytest.approx(
@@ -810,7 +806,7 @@ def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
     small_draft_model_config,
 ) -> None:
     """紧缩池 recompute 抢占 + 错峰到达排空再入场：run_scheduler 与基线 100% 等价。"""
-    from mini_infra.worker import WorkerResourcePool
+    from mini_infra.worker import open_resource_pool
 
     requests = [
         Request(0, (1, 2, 3, 4, 5, 6), max_new_tokens=10, arrival_ms=0.0),
@@ -831,13 +827,9 @@ def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
         SpeculativeConfig(num_speculative_tokens=4, model=small_draft_model_config.model)
     )
 
-    with WorkerResourcePool() as pool:
-        baseline = run_scheduler(
-            base_cfg, diverse_model_config, "cpu", requests, resource_pool=pool
-        )
-        spec_res = run_scheduler(
-            spec_cfg, diverse_model_config, "cpu", requests, resource_pool=pool
-        )
+    with open_resource_pool():
+        baseline = run_scheduler(base_cfg, diverse_model_config, "cpu", requests)
+        spec_res = run_scheduler(spec_cfg, diverse_model_config, "cpu", requests)
     assert [s.token_ids for s in spec_res.sequences] == [
         s.token_ids for s in baseline.sequences
     ]

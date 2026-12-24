@@ -8,7 +8,6 @@ PagedCacheConfig.is_prefix_caching_enabled。
 """
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -40,7 +39,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 # 单组 4 条自然语言 Prompt 在 Qwen3Tokenizer 下同时覆盖四种边界（默认 block_size=16）：
 # - Prompt 0：冷启动建立缓存 -> 命中 0；
@@ -128,8 +127,6 @@ def run_compare_prefix_caching(
     max_running_requests: int = 1,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 prefix caching 关闭 / 开启的逐请求输出、首 Token Logits 误差、命中 Token 数与
     Prefill 计算量。"""
@@ -145,10 +142,7 @@ def run_compare_prefix_caching(
     enabled_config = disabled_config.with_kv_cache_config(
         PagedCacheConfig(block_size=block_size, is_prefix_caching_enabled=True)
     )
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool():
         disabled = run_scheduler(
             disabled_config,
             model_config,
@@ -157,7 +151,6 @@ def run_compare_prefix_caching(
             eos_token_id=eos_token_id,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
         enabled = run_scheduler(
             enabled_config,
@@ -167,7 +160,6 @@ def run_compare_prefix_caching(
             eos_token_id=eos_token_id,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
 
     disabled_token_ids = [s.token_ids for s in disabled.sequences]

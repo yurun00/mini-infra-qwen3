@@ -15,7 +15,6 @@ eager attention backend 的图捕获兼容性由 tests/gpu/parity/test_cuda_grap
 """
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, NamedTuple
 
@@ -45,8 +44,8 @@ from mini_infra.verification.parity._common import (
 from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
 from mini_infra.worker import (
     CudaGraphMode,
-    WorkerResourcePool,
     compute_cudagraph_batch_sizes,
+    ensure_resource_pool,
 )
 
 DEFAULT_PROMPTS = [
@@ -352,7 +351,6 @@ def _compare_ragged_schedule_cudagraph_modes(
     token_budget: int,
     attention_backend: AttentionBackendKind = "flash",
     cudagraph_modes: Sequence[CudaGraphMode] = _ACTIVE_CUDAGRAPH_MODES,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> list[SchedulerParityCase]:
     """在 ragged-batch 动态调度下共享一次 baseline，对照全部启用模式的端到端一致性。"""
     policy = RaggedBatchConfig(token_budget)
@@ -374,7 +372,6 @@ def _compare_ragged_schedule_cudagraph_modes(
         eos_token_id=eos_token_id,
         stop_on_eos=False,
         should_capture_first_token_logits=True,
-        resource_pool=resource_pool,
     )
     cases: list[SchedulerParityCase] = []
     for mode in cudagraph_modes:
@@ -386,7 +383,6 @@ def _compare_ragged_schedule_cudagraph_modes(
             eos_token_id=eos_token_id,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=resource_pool,
         )
         decode_events = [e for e in cuda_graph.events if e.phase is SchedulePhase.DECODE]
         mixed_events = [e for e in cuda_graph.events if e.phase is SchedulePhase.MIXED]
@@ -426,8 +422,6 @@ def run_compare_cuda_graph(
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
     cudagraph_modes: Sequence[CudaGraphMode] = _ACTIVE_CUDAGRAPH_MODES,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """运行全模式 Runner 级逐步校验与 ragged-batch 动态调度 CUDA Graph 对齐检查。"""
     scenario = _build_runner_parity_scenario(
@@ -436,10 +430,7 @@ def run_compare_cuda_graph(
         block_size=block_size,
         max_running_requests=max_running_requests,
     )
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool() as pool:
         model = pool.acquire_model(model_config, device)
         runner_cases = _compare_runner_stepwise_cudagraph_modes(
             model,
@@ -461,7 +452,6 @@ def run_compare_cuda_graph(
             token_budget=token_budget,
             attention_backend=attention_backend,
             cudagraph_modes=cudagraph_modes,
-            resource_pool=pool,
         )
     all_cases: tuple[RunnerParityCase | SchedulerParityCase, ...] = (
         *runner_cases,

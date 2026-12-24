@@ -133,8 +133,6 @@ def test_handle_scheduler_case_paged_on_cpu(tmp_path, monkeypatch, tiny_model_co
         config,
         device,
         update_golden=False,
-        *,
-        resource_pool=None,
     ):
         captured_correctness_kwargs["config"] = config
         return CorrectnessReport(
@@ -594,8 +592,6 @@ def test_handle_scheduler_case_token_budget_on_cpu(
         config,
         device,
         update_golden=False,
-        *,
-        resource_pool=None,
     ):
         captured["config"] = config
         return CorrectnessReport(
@@ -823,7 +819,7 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
         CudaGraphMode,
         PagedBlockCache,
         PagedRunner,
-        WorkerResourcePool,
+        open_resource_pool,
     )
 
     model_dir = _save_tiny_bench_model_dir(tmp_path / "model")
@@ -937,12 +933,11 @@ workload:
     )
     suite = load_benchmark_suite(spec_path, expected_engine="scheduler")
 
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         results = run_suite(
             model_config=model_config,
             device=device,
             suite=suite,
-            resource_pool=pool,
         )
 
     assert len(results) == 4

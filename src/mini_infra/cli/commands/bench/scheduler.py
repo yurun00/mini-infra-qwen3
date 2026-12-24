@@ -11,7 +11,12 @@ from dataclasses import replace
 from mini_infra.bench.cases import BenchmarkCase, WorkloadProfile
 from mini_infra.bench.correctness import check_correctness
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
-from mini_infra.bench.env import git_info, gpu_info, require_cuda
+from mini_infra.bench.env import (
+    capture_cuda_memory_snapshot,
+    git_info,
+    gpu_info,
+    require_cuda,
+)
 from mini_infra.bench.paths import CASE_DIR
 from mini_infra.bench.result import (
     build_benchmark_record,
@@ -26,6 +31,7 @@ from mini_infra.core import (
     DenseCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
+    SpeculativeConfig,
     kv_cache_config_from_str,
     scheduler_config_from_str,
 )
@@ -112,6 +118,24 @@ def _add_scheduler_case_args(
         "非 none 仅支持 paged-kv-cache（默认: %(default)s）",
     )
     p.add_argument(
+        "--num-speculative-tokens",
+        type=int,
+        default=None,
+        help="Speculative Decoding 每轮草稿最大 Token 数（>= 1）；"
+        "非空时仅支持 paged-kv-cache + continuous-batching + ragged-batch，"
+        "并需配合 --draft-model（默认: %(default)s，关闭）",
+    )
+    p.add_argument(
+        "--draft-model",
+        default=None,
+        help="Speculative Decoding 草稿模型 ID 或本地目录（需配合 --num-speculative-tokens）",
+    )
+    p.add_argument(
+        "--draft-revision",
+        default=None,
+        help="草稿模型版本（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    p.add_argument(
         "--prompt-length",
         type=int,
         default=128,
@@ -189,17 +213,55 @@ def handle_case(args: argparse.Namespace) -> int:
         getattr(args, "attention_backend", "eager")
     )
     cudagraph_mode = CudaGraphMode.from_str(getattr(args, "cudagraph_mode", None))
+    num_spec_tokens = getattr(args, "num_speculative_tokens", None)
+    draft_model_id = getattr(args, "draft_model", None)
+    draft_revision = getattr(args, "draft_revision", None)
+    if num_spec_tokens is not None and draft_model_id is None:
+        raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
+    if num_spec_tokens is None and (
+        draft_model_id is not None or draft_revision is not None
+    ):
+        raise ValueError(
+            "指定 --draft-model / --draft-revision 时必须同时指定 --num-speculative-tokens"
+        )
+    speculative_config = (
+        SpeculativeConfig(
+            num_spec_tokens,
+            model=draft_model_id,
+            revision=draft_revision,
+        )
+        if num_spec_tokens is not None
+        else None
+    )
     target_config = EngineConfig(
         kv_cache_config,
         batching_method=method,
         scheduler_config=scheduler_config,
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
+        speculative_config=speculative_config,
     )
     validate_engine_config(target_config)
 
     device = require_cuda()
-    model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
+    model_config = ModelConfig.from_pretrained(
+        args.model,
+        revision=args.revision,
+        dtype=getattr(args, "dtype", None),
+    )
+    draft_model_config: ModelConfig | None = None
+    if speculative_config is not None:
+        assert speculative_config.model is not None
+        draft_model_config = ModelConfig.from_pretrained(
+            speculative_config.model,
+            revision=speculative_config.revision,
+            dtype=model_config.dtype,
+        )
+        if draft_model_config.vocab_size != model_config.vocab_size:
+            raise ValueError(
+                f"draft_model vocab_size={draft_model_config.vocab_size} 必须与 "
+                f"target model vocab_size={model_config.vocab_size} 一致"
+            )
     assert model_config.resolved_dir is not None
     tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
 
@@ -246,6 +308,7 @@ def handle_case(args: argparse.Namespace) -> int:
         scheduler_config=scheduler_config,
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
+        speculative_config=speculative_config,
         suite_name=case_name,
         engine="scheduler",
     )
@@ -266,6 +329,11 @@ def handle_case(args: argparse.Namespace) -> int:
     with open_resource_pool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
         cost = ModelCostProfile.from_model(model)
+        draft_parameter_bytes: int | None = None
+        if draft_model_config is not None:
+            draft_model = resource_pool.acquire_model(draft_model_config, device)
+            draft_parameter_bytes = ModelCostProfile.from_model(draft_model).weight_bytes
+        cuda_memory_after_load = capture_cuda_memory_snapshot(device)
         correctness = check_correctness(
             model_config,
             tokenizer,
@@ -274,9 +342,7 @@ def handle_case(args: argparse.Namespace) -> int:
             update_golden=False,
         )
         if correctness.passed is False and not args.allow_mismatch:
-            sys.exit(
-                "正确性检查失败：输出与 golden 不一致，拒绝记录性能结果（--allow-mismatch 可忽略）"
-            )
+            sys.exit("正确性检查失败，拒绝记录性能结果（--allow-mismatch 可忽略）")
 
         print(
             f"[bench-scheduler-case] case={case_name} mode={target_config}{block_info} "
@@ -321,6 +387,15 @@ def handle_case(args: argparse.Namespace) -> int:
             warmup=warmup,
             repeats=repeats,
             engine="scheduler",
+            draft_model=(
+                speculative_config.model if speculative_config is not None else None
+            ),
+            draft_revision=(
+                speculative_config.revision if speculative_config is not None else None
+            ),
+            target_parameter_bytes=cost.weight_bytes,
+            draft_parameter_bytes=draft_parameter_bytes,
+            cuda_memory_after_load=cuda_memory_after_load,
         )
     output = args.output or CASE_DIR / f"{git['commit']}_{args.tag}.json"
     save_benchmark_record(output, record, is_dirty=bool(git["dirty"]))

@@ -198,6 +198,7 @@ def test_shared_modules_strictly_decoupled_from_engines():
 
 def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     import json
+    from dataclasses import replace
     from types import SimpleNamespace
 
     import torch
@@ -205,7 +206,7 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     import mini_infra.bench.correctness as correctness_mod
     from mini_infra.core import SequenceOutput
     from mini_infra.engine import EngineConfig
-    from mini_infra.model import ModelConfig, Qwen3Config
+    from mini_infra.model import DEFAULT_MODEL_ID, ModelConfig, Qwen3Config
 
     golden_path = tmp_path / "golden.json"
     golden_path.write_text(
@@ -226,8 +227,6 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
         _prompts,
         _max_new_tokens,
         options=None,
-        *,
-        resource_pool=None,
     ):
         should_capture = bool(options and options.logits_capture != "none")
         return SimpleNamespace(
@@ -254,8 +253,9 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
         torch_dtype="bfloat16",
         tie_word_embeddings=True,
     )
-    bf16_cfg = ModelConfig("dummy-bf16", arch_config=dummy_arch, dtype="bfloat16")
-    fp32_cfg = ModelConfig("dummy-fp32", arch_config=dummy_arch, dtype="float32")
+    bf16_cfg = ModelConfig(DEFAULT_MODEL_ID, arch_config=dummy_arch, dtype="bfloat16")
+    fp32_arch = replace(dummy_arch, torch_dtype="float32")
+    fp32_cfg = ModelConfig(DEFAULT_MODEL_ID, arch_config=fp32_arch, dtype="float32")
 
     with pytest.raises(ValueError, match="eager attention backend"):
         correctness_mod.check_correctness(

@@ -739,17 +739,16 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
         SchedulerConfig,
     )
     from mini_infra.verification.numerics import first_token_logit_errors
-    from mini_infra.worker import WorkerResourcePool
+    from mini_infra.worker import open_resource_pool
 
     prompts = [[1, 2, 3], [4, 5, 6, 7, 8]]
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         default_res = generate(
             EngineConfig(),
             diverse_model_config,
             "cpu",
             prompts,
             2,
-            resource_pool=pool,
         )
         assert default_res.first_token_logits is None
         assert default_res.trace.logits_trace is None
@@ -766,7 +765,6 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
             prompts,
             2,
             options=first_opts,
-            resource_pool=pool,
         )
         assert serial_res.first_token_logits is not None
         assert len(serial_res.first_token_logits) == 2
@@ -784,7 +782,6 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
             prompts,
             2,
             options=all_opts,
-            resource_pool=pool,
         )
         assert lockstep_all_res.first_token_logits is not None
         assert lockstep_all_res.trace.logits_trace is not None
@@ -809,7 +806,6 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
                 prompts,
                 2,
                 options=first_opts,
-                resource_pool=pool,
             )
             assert cand_res.first_token_logits is not None
             assert max(first_token_logit_errors(serial_res, cand_res).values()) <= 1e-5

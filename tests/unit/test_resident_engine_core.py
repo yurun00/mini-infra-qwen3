@@ -25,7 +25,7 @@ from mini_infra.engine import (
     create_engine_core,
 )
 from mini_infra.model import ModelConfig
-from mini_infra.worker import PagedRunner, WorkerResourcePool
+from mini_infra.worker import PagedRunner, open_resource_pool
 
 
 def test_kv_cache_manager_reset_stats_and_prefix_cache():
@@ -137,10 +137,8 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
         ),
     )
     with (
-        WorkerResourcePool() as pool,
-        create_engine_core(
-            spec_cfg, diverse_model_config, "cpu", requests, resource_pool=pool
-        ) as engine,
+        open_resource_pool(),
+        create_engine_core(spec_cfg, diverse_model_config, "cpu", requests) as engine,
     ):
         r1 = engine.run(requests, stop_on_eos=False, should_reset_prefix_cache=True)
         r2 = engine.run(requests, stop_on_eos=False, should_reset_prefix_cache=True)

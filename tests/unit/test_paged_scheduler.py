@@ -26,7 +26,7 @@ from mini_infra.engine import (
     run_scheduler,
 )
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import open_resource_pool
 
 KV_CONFIG = EngineConfig(DenseCacheConfig())
 PAGED_CONFIG = EngineConfig(
@@ -36,13 +36,13 @@ PAGED_CONFIG = EngineConfig(
 
 @pytest.fixture(scope="module")
 def resource_pool():
-    with WorkerResourcePool() as pool:
+    with open_resource_pool() as pool:
         yield pool
 
 
 @pytest.fixture
 def model(diverse_model_config, resource_pool):
-    return diverse_model_config, resource_pool
+    return diverse_model_config
 
 
 def make_prompts(lengths: list[int]) -> list[list[int]]:
@@ -55,17 +55,15 @@ def make_prompts(lengths: list[int]) -> list[list[int]]:
 def serial_outputs(
     model, prompts, budgets, eos_token_id=-1, stop_on_eos=False
 ) -> list[list[int]]:
-    model_config, pool = model
     opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=stop_on_eos)
     return [
         generate(
             KV_CONFIG,
-            model_config,
+            model,
             "cpu",
             [prompt],
             budget,
             options=opts,
-            resource_pool=pool,
         )
         .sequences[0]
         .token_ids
@@ -84,7 +82,6 @@ def run_paged(
     ragged=False,
     **config,
 ):
-    model_config, pool = model
     if token_budget is None:
         policy = PrefillFirstConfig()
     elif ragged:
@@ -103,12 +100,11 @@ def run_paged(
                 max_running_requests=capacity, batching_policy=policy
             ),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         eos,
         stop_on_eos=stop_on_eos,
-        resource_pool=pool,
     )
 
 
@@ -130,7 +126,6 @@ CASES = {
 @pytest.mark.parametrize("block_size", [1, 3, 4, 16])
 @pytest.mark.parametrize("case", list(CASES))
 def test_outputs_match_serial_generate_and_dense(model, case, block_size):
-    model_config, pool = model
     lengths, budgets, arrivals, capacity = CASES[case]
     prompts = make_prompts(lengths)
     requests = make_requests(prompts, budgets, arrivals)
@@ -142,12 +137,11 @@ def test_outputs_match_serial_generate_and_dense(model, case, block_size):
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=capacity),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
 
     assert isinstance(paged.kv_cache_config, PagedCacheConfig) and isinstance(
@@ -208,11 +202,10 @@ def test_timeline_and_event_invariants(model):
     assert result.memory.kv_cache.peak_live_kv_cache_mb > 0
 
 
-def test_live_kv_bytes_track_used_blocks_and_stay_within_pool(model):
-    model_config, pool = model
+def test_live_kv_bytes_track_used_blocks_and_stay_within_pool(model, resource_pool):
     block_size = 4
     requests = make_requests(make_prompts([5, 5]), [6, 6], [0.0, 0.0])
-    config = pool.acquire_model(model_config, "cpu").config
+    config = resource_pool.acquire_model(model, "cpu").config
     block_bytes = (
         2
         * config.num_hidden_layers
@@ -407,7 +400,6 @@ def test_concurrent_growth_exhaustion_preempts_and_matches_serial(model):
 
 
 def test_paged_scheduling_rejects_none_batching(model):
-    model_config, pool = model
     requests = make_requests(make_prompts([4]), [2])
     with pytest.raises(ValueError, match="仅支持"):
         run_scheduler(
@@ -416,18 +408,16 @@ def test_paged_scheduling_rejects_none_batching(model):
                 batching_method=BatchingMethod.NONE,
                 scheduler_config=SchedulerConfig(max_running_requests=1),
             ),
-            model_config,
+            model,
             "cpu",
             requests,
             -1,
-            resource_pool=pool,
         )
 
 
 def test_paged_fixed_batching_enforces_wave_barrier_and_matches_serial(model):
     """Paged + FIXED 模式下：波次内短请求提前完成后不立即准入新请求，必须等整波排空才准入
     下一波。"""
-    model_config, pool = model
     prompts = make_prompts([4, 6, 5])
     budgets = [2, 5, 3]
     requests = make_requests(prompts, budgets)
@@ -438,12 +428,11 @@ def test_paged_fixed_batching_enforces_wave_barrier_and_matches_serial(model):
             batching_method=BatchingMethod.FIXED,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
     cont_res = run_scheduler(
         EngineConfig(
@@ -451,12 +440,11 @@ def test_paged_fixed_batching_enforces_wave_barrier_and_matches_serial(model):
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
 
     assert isinstance(fixed_res.kv_cache_config, PagedCacheConfig)
@@ -480,30 +468,27 @@ def test_paged_fixed_batching_enforces_wave_barrier_and_matches_serial(model):
 
 
 def test_generate_dispatches_paged_flag_and_result_mode_reports_it(model):
-    model_config, pool = model
     prompts = make_prompts([4, 7, 5])
     opts = GenerationOptions(eos_token_id=-1, stop_on_eos=False)
 
     result = generate(
         PAGED_CONFIG,
-        model_config,
+        model,
         "cpu",
         prompts,
         [5, 3, 4],
         options=opts,
-        resource_pool=pool,
     )
     fixed_paged_config = EngineConfig(
         PagedCacheConfig(block_size=4), batching_method=BatchingMethod.FIXED
     )
     fixed_result = generate(
         fixed_paged_config,
-        model_config,
+        model,
         "cpu",
         prompts,
         [5, 3, 4],
         options=opts,
-        resource_pool=pool,
     )
 
     assert result.kv_cache_config == PagedCacheConfig(block_size=4)
@@ -518,12 +503,11 @@ def test_generate_dispatches_paged_flag_and_result_mode_reports_it(model):
 
 
 def test_generate_validates_paged_batching_method(model):
-    model_config, _ = model
     opts = GenerationOptions(eos_token_id=-1)
     with pytest.raises(ValueError, match="continuous-batching"):
         generate(
             EngineConfig(PagedCacheConfig()),
-            model_config,
+            model,
             "cpu",
             [[1, 2, 3]],
             2,
@@ -727,7 +711,6 @@ def test_chunked_prefill_eos_stops_request_and_releases_its_blocks(model):
 def test_chunked_prefill_requires_paged_continuous_and_budget_not_below_capacity(
     model,
 ):
-    model_config, pool = model
     requests = make_requests(make_prompts([4]), [2])
     policy = ChunkedPrefillConfig(4)
     with pytest.raises(ValueError, match="仅支持 paged-kv-cache"):
@@ -739,11 +722,10 @@ def test_chunked_prefill_requires_paged_continuous_and_budget_not_below_capacity
                     max_running_requests=2, batching_policy=policy
                 ),
             ),
-            model_config,
+            model,
             "cpu",
             requests,
             -1,
-            resource_pool=pool,
         )
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
         run_scheduler(
@@ -754,23 +736,21 @@ def test_chunked_prefill_requires_paged_continuous_and_budget_not_below_capacity
                     max_running_requests=2, batching_policy=policy
                 ),
             ),
-            model_config,
+            model,
             "cpu",
             requests,
             -1,
-            resource_pool=pool,
         )
     with pytest.raises(ValueError, match="不能小于 max_running_requests"):
         run_paged(model, requests, 8, block_size=4, token_budget=4, chunked=True)
 
 
-def test_run_scheduler_captures_first_token_logits_across_backends(model):
+def test_run_scheduler_captures_first_token_logits_across_backends(model, resource_pool):
     import torch
 
     from mini_infra.verification.smoke import dense_eager_forward
 
-    model_config, pool = model
-    raw_model = pool.acquire_model(model_config, "cpu")
+    raw_model = resource_pool.acquire_model(model, "cpu")
     shared = [3, 5, 7, 9, 11, 13]
     prompts = [[*shared, 17, 19], [*shared, 23], [29, 31, 37, 41, 43]]
     requests = make_requests(prompts, [3, 2, 4], [0.0, 0.1, 0.1])
@@ -786,12 +766,11 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model):
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(max_running_requests=2),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
-        resource_pool=pool,
     )
     assert default_run.first_token_logits is None
 
@@ -821,13 +800,12 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model):
     for cfg in configs:
         res = run_scheduler(
             cfg,
-            model_config,
+            model,
             "cpu",
             requests,
             -1,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
         assert res.first_token_logits is not None
         assert len(res.first_token_logits) == len(prompts)
@@ -987,7 +965,6 @@ def test_ragged_batch_eos_stops_request_and_releases_its_blocks(model):
 
 
 def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(model):
-    model_config, pool = model
     requests = make_requests(make_prompts([4]), [2])
     policy = RaggedBatchConfig(4)
     with pytest.raises(ValueError, match="仅支持 paged-kv-cache"):
@@ -999,11 +976,10 @@ def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(mo
                     max_running_requests=2, batching_policy=policy
                 ),
             ),
-            model_config,
+            model,
             "cpu",
             requests,
             -1,
-            resource_pool=pool,
         )
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
         run_scheduler(
@@ -1014,11 +990,10 @@ def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(mo
                     max_running_requests=2, batching_policy=policy
                 ),
             ),
-            model_config,
+            model,
             "cpu",
             requests,
             -1,
-            resource_pool=pool,
         )
     with pytest.raises(ValueError, match="不能小于 max_running_requests"):
         run_paged(model, requests, 8, block_size=4, token_budget=4, ragged=True)
@@ -1047,7 +1022,6 @@ def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
     首字 Logits 逐位一致。"""
     import torch
 
-    model_config, pool = model
     prompts = make_prompts([8, 8, 8, 8])
     budgets = [
         8,
@@ -1069,13 +1043,12 @@ def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
                 max_running_requests=3, batching_policy=policy
             ),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
         should_capture_first_token_logits=True,
-        resource_pool=pool,
     )
     roomy = run_scheduler(
         EngineConfig(
@@ -1088,13 +1061,12 @@ def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
                 max_running_requests=3, batching_policy=policy
             ),
         ),
-        model_config,
+        model,
         "cpu",
         requests,
         -1,
         stop_on_eos=False,
         should_capture_first_token_logits=True,
-        resource_pool=pool,
     )
 
     assert [s.token_ids for s in tight.sequences] == serial_outputs(

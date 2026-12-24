@@ -25,7 +25,7 @@ from mini_infra.engine import (
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import PagedRunner, WorkerResourcePool
+from mini_infra.worker import PagedRunner, open_resource_pool
 
 
 def _save_tiny_model_dir(
@@ -222,11 +222,9 @@ def test_paged_runner_config_driven_loading_and_guards(tmp_path: Path):
             draft_model_config=bad_vocab_cfg,
         )
 
-    # 5. 外部注入的共享 WorkerResourcePool 不因单个 Runner close() 被清空
-    with WorkerResourcePool() as shared_pool:
-        pooled_runner = PagedRunner(
-            target_cfg, "cpu", block_size=4, resource_pool=shared_pool
-        )
+    # 5. 作用域内共享的 WorkerResourcePool 不因单个 Runner close() 被清空
+    with open_resource_pool() as shared_pool:
+        pooled_runner = PagedRunner(target_cfg, "cpu", block_size=4)
         pooled_runner.close()
         assert len(shared_pool._models) == 1
     assert not shared_pool._models

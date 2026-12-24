@@ -52,9 +52,9 @@ from mini_infra.worker import (
     PagedRunner,
     PiecewiseCudaGraphWrapper,
     SeqInput,
-    WorkerResourcePool,
     compute_cudagraph_batch_sizes,
     cudagraph_capture_stream,
+    open_resource_pool,
 )
 from mini_infra.worker.cuda_graph import weak_ref_tensor
 
@@ -479,7 +479,7 @@ def test_cuda_graph_reduces_decode_host_submit_ms(tmp_path: Path) -> None:
         scheduler_config=SchedulerConfig(max_running_requests=2),
         attention_backend="flash",
     )
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         # 预热一次吸收 Triton JIT 与 Allocator 冷启动
         run_scheduler(
             base_cfg,
@@ -487,7 +487,6 @@ def test_cuda_graph_reduces_decode_host_submit_ms(tmp_path: Path) -> None:
             device,
             requests[:1],
             stop_on_eos=False,
-            resource_pool=pool,
         )
         eager_res = run_scheduler(
             base_cfg,
@@ -495,7 +494,6 @@ def test_cuda_graph_reduces_decode_host_submit_ms(tmp_path: Path) -> None:
             device,
             requests,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         graph_res = run_scheduler(
             base_cfg.with_cudagraph_mode("full-decode"),
@@ -503,7 +501,6 @@ def test_cuda_graph_reduces_decode_host_submit_ms(tmp_path: Path) -> None:
             device,
             requests,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
     eager_sm = eager_res.schedule_metrics

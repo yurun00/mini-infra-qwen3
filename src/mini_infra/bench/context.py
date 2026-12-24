@@ -47,7 +47,11 @@ class BenchmarkExecutionContext:
         """要求 CUDA、打开共享 WorkerResourcePool 加载模型并采集环境信息，退出上下文时先
         还原作用域再释放池内资源。"""
         device = require_cuda()
-        model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
+        model_config = ModelConfig.from_pretrained(
+            args.model,
+            revision=args.revision,
+            dtype=getattr(args, "dtype", None),
+        )
         assert model_config.resolved_dir is not None
         tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
         with open_resource_pool() as resource_pool:

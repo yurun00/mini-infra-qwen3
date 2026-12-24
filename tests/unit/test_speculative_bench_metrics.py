@@ -33,7 +33,7 @@ from mini_infra.engine.metrics import (
     SpeculativeMetrics,
     compute_request_aggregated_metrics,
 )
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import open_resource_pool
 
 
 def test_decode_tpot_ms_metric_and_aggregation():
@@ -186,7 +186,7 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
         SpeculativeConfig(2, model=small_draft_model_config.model)
     )
 
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         base_runs = [
             run_scheduler(
                 base_cfg,
@@ -195,7 +195,6 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
                 reqs,
                 eos_token_id=-1,
                 stop_on_eos=False,
-                resource_pool=pool,
             )
             for _ in range(2)
         ]
@@ -207,7 +206,6 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
                 reqs,
                 eos_token_id=-1,
                 stop_on_eos=False,
-                resource_pool=pool,
             )
             for _ in range(2)
         ]

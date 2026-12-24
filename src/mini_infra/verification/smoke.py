@@ -7,7 +7,6 @@ import dataclasses
 import json
 import tempfile
 from collections.abc import Sequence
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -44,7 +43,8 @@ from mini_infra.worker import (
     BlockTableUpdate,
     PagedRunner,
     SeqInput,
-    WorkerResourcePool,
+    ensure_resource_pool,
+    open_resource_pool,
 )
 from mini_infra.worker.legacy import left_pad_sequences
 
@@ -67,12 +67,6 @@ def save_model_dir(model: Qwen3ForCausalLM, directory: Path) -> ModelConfig:
         arch_config=cfg,
         dtype=cfg.torch_dtype,
         resolved_dir=str(directory.resolve()),
-    )
-
-
-def _pool_scope(resource_pool: WorkerResourcePool | None):
-    return (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
     )
 
 
@@ -191,11 +185,7 @@ def check_kv_cache_correctness(model):
     assert present[0][0].shape[2] == 4
 
 
-def check_fixed_batching(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_fixed_batching(model_config: ModelConfig):
     """验证左 Padding、请求隔离、completion_step 指标与非法 Mask 拒绝。"""
     device = torch.device("cpu")
     request_a = [3, 5, 7, 9]
@@ -211,7 +201,7 @@ def check_fixed_batching(
     assert prompt_lengths.tolist() == [4, 2]
     print("左 Padding、Position IDs、请求隔离、排列不变性检查通过")
 
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool() as pool:
         model = pool.acquire_model(model_config, device)
         config = model.config
         fixed_batching_config = EngineConfig(
@@ -229,7 +219,6 @@ def check_fixed_batching(
             [request_a],
             4,
             options=logits_opts,
-            resource_pool=pool,
         )
         paired = generate(
             fixed_batching_config,
@@ -238,7 +227,6 @@ def check_fixed_batching(
             [request_b, request_a],
             [4, 4],
             options=logits_opts,
-            resource_pool=pool,
         )
         replaced = generate(
             fixed_batching_config,
@@ -247,7 +235,6 @@ def check_fixed_batching(
             [request_c, request_a],
             [4, 4],
             options=logits_opts,
-            resource_pool=pool,
         )
 
         assert (
@@ -275,7 +262,6 @@ def check_fixed_batching(
             [request_a, request_b],
             [2, 4],
             options=base_opts,
-            resource_pool=pool,
         )
         assert batched.trace.num_active_tokens_per_step == [2, 2, 1, 1]
         assert [s.completion_step for s in batched.sequences] == [2, 4]
@@ -305,7 +291,6 @@ def check_fixed_batching(
             [request_a, request_b],
             [2, 4],
             options=base_opts,
-            resource_pool=pool,
         )
         assert [s.token_ids for s in serial.sequences] == [
             s.token_ids for s in batched.sequences
@@ -337,11 +322,7 @@ def check_fixed_batching(
                 raise AssertionError("错误长度的 Attention Mask 未被拒绝")
 
 
-def check_continuous_batching(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_continuous_batching(model_config: ModelConfig):
     """验证 Continuous Batching 动态加入退出、FCFS 队列调度与串行 baseline 输出完全
     一致。"""
     device = torch.device("cpu")
@@ -353,7 +334,7 @@ def check_continuous_batching(
     ]
     budgets = [2, 4, 3, 2]
 
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool():
         # 1. 统一 generate 接口分发验证（多请求异构预算）
         continuous_config = EngineConfig(
             DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS
@@ -368,7 +349,6 @@ def check_continuous_batching(
             sequences,
             budgets,
             options=base_opts,
-            resource_pool=pool,
         )
         serial_gen = generate(
             serial_config,
@@ -377,7 +357,6 @@ def check_continuous_batching(
             sequences,
             budgets,
             options=base_opts,
-            resource_pool=pool,
         )
         assert [s.token_ids for s in cont_gen.sequences] == [
             s.token_ids for s in serial_gen.sequences
@@ -397,7 +376,6 @@ def check_continuous_batching(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         continuous = run_scheduler(
             EngineConfig(
@@ -410,7 +388,6 @@ def check_continuous_batching(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         serialized = run_scheduler(
             EngineConfig(
@@ -423,7 +400,6 @@ def check_continuous_batching(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         assert [s.token_ids for s in fixed.sequences] == [
@@ -473,7 +449,6 @@ def check_continuous_batching(
             staggered_requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         assert [len(s.token_ids) for s in staggered.sequences] == [4, 2]
         assert staggered.request_metrics[1].admitted_ms >= 5.0
@@ -491,7 +466,6 @@ def check_continuous_batching(
             same_arrival_requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         flattened_admissions = [
             request_idx
@@ -504,16 +478,12 @@ def check_continuous_batching(
     print("固定批次、Continuous Batching 与串行单请求输出一致")
 
 
-def check_paged_kv_cache(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_paged_kv_cache(model_config: ModelConfig):
     """验证 Paged KV Cache 的 physical block pool 跨界读写/释放复用与 Continuous Batching
     端到端一致性。"""
     device = torch.device("cpu")
     block_size = 4
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool() as pool:
         model = pool.acquire_model(model_config, device)
         # num_blocks=4: 1 个 null block (0) + 3 个可分配 physical block (1, 2, 3)
         manager = KVCacheManager(block_size=block_size, num_blocks=4)
@@ -630,7 +600,6 @@ def check_paged_kv_cache(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         paged = run_scheduler(
             EngineConfig(
@@ -643,7 +612,6 @@ def check_paged_kv_cache(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         paged_gen = generate(
             EngineConfig(
@@ -655,7 +623,6 @@ def check_paged_kv_cache(
             sequences,
             budgets,
             options=GenerationOptions(eos_token_id=-1, stop_on_eos=False),
-            resource_pool=pool,
         )
 
         assert [s.token_ids for s in dense.sequences] == [
@@ -684,11 +651,7 @@ def _num_padded_prompt_tokens(events: Sequence[ScheduleEvent]) -> int:
     return sum(e.num_scheduled_tokens for e in events if e.phase is SchedulePhase.PREFILL)
 
 
-def check_token_budget_scheduling(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_token_budget_scheduling(model_config: ModelConfig):
     """验证 token-budget 调度：与 prefill-first 逐请求输出一致，Prefill burst 被预算拆分并
     由 decode protection 隔开。"""
     device = torch.device("cpu")
@@ -706,7 +669,7 @@ def check_token_budget_scheduling(
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=4),
     )
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool():
         prefill_first = run_scheduler(
             base_config,
             model_config,
@@ -714,7 +677,6 @@ def check_token_budget_scheduling(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         token_budget_run = run_scheduler(
             base_config.with_batching_policy(TokenBudgetConfig(token_budget)),
@@ -723,7 +685,6 @@ def check_token_budget_scheduling(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
     assert [s.token_ids for s in token_budget_run.sequences] == [
@@ -749,11 +710,7 @@ def check_token_budget_scheduling(
     )
 
 
-def check_chunked_prefill_scheduling(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_chunked_prefill_scheduling(model_config: ModelConfig):
     """验证 chunked-prefill 调度：长 Prompt 被硬预算切成多个 chunk，与 prefill-first 逐请
     求输出一致。"""
     device = torch.device("cpu")
@@ -770,7 +727,7 @@ def check_chunked_prefill_scheduling(
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=3),
     )
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool():
         prefill_first = run_scheduler(
             base_config,
             model_config,
@@ -778,7 +735,6 @@ def check_chunked_prefill_scheduling(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         chunked = run_scheduler(
             base_config.with_batching_policy(ChunkedPrefillConfig(token_budget)),
@@ -787,7 +743,6 @@ def check_chunked_prefill_scheduling(
             requests,
             -1,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
     assert [s.token_ids for s in chunked.sequences] == [
@@ -814,11 +769,7 @@ def check_chunked_prefill_scheduling(
     print("chunked-prefill 调度：Prompt 分块、硬预算与 prefill-first 输出一致性检查通过")
 
 
-def check_ragged_batch_scheduling(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_ragged_batch_scheduling(model_config: ModelConfig):
     """验证 ragged-batch（统一 Token-Budget 混批）：P+D 同一步混批、零 Padding 计费与输出
     完全一致。"""
     device = torch.device("cpu")
@@ -835,7 +786,7 @@ def check_ragged_batch_scheduling(
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=3),
     )
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool():
         prefill_first = run_scheduler(
             base_config,
             model_config,
@@ -844,7 +795,6 @@ def check_ragged_batch_scheduling(
             -1,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
         ragged = run_scheduler(
             base_config.with_batching_policy(RaggedBatchConfig(token_budget)),
@@ -854,7 +804,6 @@ def check_ragged_batch_scheduling(
             -1,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
 
     assert [s.token_ids for s in ragged.sequences] == [
@@ -881,11 +830,7 @@ def check_ragged_batch_scheduling(
     )
 
 
-def check_prefix_caching(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_prefix_caching(model_config: ModelConfig):
     """单组 4 请求复合自检：冷启动、整块 Prompt 保留末块、受限池惰性 LRU 淘汰与根块存活重
     命中。"""
     device = torch.device("cpu")
@@ -912,7 +857,7 @@ def check_prefix_caching(
         ],
         [2, 2, 1, 1],
     )
-    with _pool_scope(resource_pool) as pool:
+    with ensure_resource_pool():
         for policy in (PrefillFirstConfig(), ChunkedPrefillConfig(4)):
             # num_blocks=5（1 个 null block + 4 个可分配块）：
             # 恰好逼出局部 LRU 淘汰且不耗尽活跃块
@@ -931,7 +876,6 @@ def check_prefix_caching(
                 -1,
                 stop_on_eos=False,
                 should_capture_first_token_logits=True,
-                resource_pool=pool,
             )
             enabled = run_scheduler(
                 config.with_kv_cache_config(
@@ -945,7 +889,6 @@ def check_prefix_caching(
                 -1,
                 stop_on_eos=False,
                 should_capture_first_token_logits=True,
-                resource_pool=pool,
             )
 
             assert [s.token_ids for s in enabled.sequences] == [
@@ -976,14 +919,10 @@ def check_prefix_caching(
     print("prefix caching：前缀命中、末块保留、LRU 淘汰与输出一致性检查通过")
 
 
-def check_speculative_decoding(
-    model_config: ModelConfig,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
-):
+def check_speculative_decoding(model_config: ModelConfig):
     """Greedy Speculative Decoding 快速自检：同构 100% 接受 + 异构混批回滚与输出一致。"""
     device = torch.device("cpu")
-    with _pool_scope(resource_pool) as pool, tempfile.TemporaryDirectory() as tmp_dir:
+    with ensure_resource_pool(), tempfile.TemporaryDirectory() as tmp_dir:
         target_vocab_size = model_config.vocab_size
         torch.manual_seed(17)
         draft_config = Qwen3Config(
@@ -1032,7 +971,6 @@ def check_speculative_decoding(
             -1,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
 
         for draft_cfg, expect_full_accept in (
@@ -1054,7 +992,6 @@ def check_speculative_decoding(
                 -1,
                 stop_on_eos=False,
                 should_capture_first_token_logits=True,
-                resource_pool=pool,
             )
             assert [s.token_ids for s in spec.sequences] == [
                 s.token_ids for s in baseline.sequences
@@ -1076,20 +1013,20 @@ def check_speculative_decoding(
 
 
 def run_smoke_test():
-    with tempfile.TemporaryDirectory() as tmp_dir, WorkerResourcePool() as pool:
+    with tempfile.TemporaryDirectory() as tmp_dir, open_resource_pool() as pool:
         model_config = save_model_dir(build_tiny_model(), Path(tmp_dir) / "tiny_model")
         model = pool.acquire_model(model_config, torch.device("cpu"))
         check_output_shape_and_tied_weights(model)
         check_causal_mask(model)
         check_kv_cache_correctness(model)
-        check_fixed_batching(model_config, resource_pool=pool)
-        check_continuous_batching(model_config, resource_pool=pool)
-        check_paged_kv_cache(model_config, resource_pool=pool)
-        check_token_budget_scheduling(model_config, resource_pool=pool)
-        check_chunked_prefill_scheduling(model_config, resource_pool=pool)
-        check_ragged_batch_scheduling(model_config, resource_pool=pool)
-        check_prefix_caching(model_config, resource_pool=pool)
-        check_speculative_decoding(model_config, resource_pool=pool)
+        check_fixed_batching(model_config)
+        check_continuous_batching(model_config)
+        check_paged_kv_cache(model_config)
+        check_token_budget_scheduling(model_config)
+        check_chunked_prefill_scheduling(model_config)
+        check_ragged_batch_scheduling(model_config)
+        check_prefix_caching(model_config)
+        check_speculative_decoding(model_config)
 
 
 __all__ = [

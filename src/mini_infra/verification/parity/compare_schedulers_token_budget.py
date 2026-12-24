@@ -4,7 +4,6 @@
 """
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -33,7 +32,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 DEFAULT_PROMPTS = [
     "用一句话解释推理请求调度器。",
@@ -99,8 +98,6 @@ def run_compare_schedulers(
     max_running_requests: int = 4,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 prefill-first 与 token-budget 两种迭代级调度策略的输出一致性、调度轨迹与聚合指
     标。"""
@@ -120,10 +117,7 @@ def run_compare_schedulers(
         ),
     )
 
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool():
         prefill_first = run_scheduler(
             base_config,
             model_config,
@@ -131,7 +125,6 @@ def run_compare_schedulers(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
         budgeted = run_scheduler(
             base_config.with_batching_policy(TokenBudgetConfig(token_budget)),
@@ -140,7 +133,6 @@ def run_compare_schedulers(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
     prefill_first_token_ids = [s.token_ids for s in prefill_first.sequences]

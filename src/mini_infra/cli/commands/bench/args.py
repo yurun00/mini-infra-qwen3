@@ -8,7 +8,9 @@ from mini_infra.bench.cases import (
     DEFAULT_WARMUP,
     ProfilingMode,
 )
-from mini_infra.model import DEFAULT_MODEL_ID, DEFAULT_MODEL_REVISION
+from mini_infra.model import DEFAULT_MODEL_ID
+
+_DTYPE_CHOICES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 
 
 def add_common_args(p: argparse.ArgumentParser) -> None:
@@ -20,7 +22,17 @@ def add_common_args(p: argparse.ArgumentParser) -> None:
         help="当前版本对应的核心特性名称（如 'no cache'、'KV cache'、'FlashAttention'，可选）",
     )
     p.add_argument("--model", default=DEFAULT_MODEL_ID)
-    p.add_argument("--revision", default=DEFAULT_MODEL_REVISION)
+    p.add_argument(
+        "--revision",
+        default=None,
+        help="模型版本（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    p.add_argument(
+        "--dtype",
+        default=None,
+        choices=_DTYPE_CHOICES,
+        help="模型加载精度（默认按模型 config.json 决定）",
+    )
     p.add_argument(
         "--warmup",
         type=int,

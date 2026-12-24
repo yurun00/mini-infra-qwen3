@@ -18,6 +18,7 @@ from mini_infra.bench.result.schema import (
     LockstepBenchmarkRecord,
     SchedulerBenchmarkRecord,
 )
+from mini_infra.model.config import MODEL_REVISIONS
 
 if TYPE_CHECKING:
     import torch
@@ -31,6 +32,15 @@ _SCALE_ORDER = {"small": 0, "medium": 1, "large": 2}
 _BENCHMARK_RECORD_ADAPTER: TypeAdapter[
     LockstepBenchmarkRecord | SchedulerBenchmarkRecord
 ] = TypeAdapter(AnyBenchmarkRecord)
+
+
+def _resolve_recorded_revision(model: object, revision: str | None) -> str | None:
+    """将显式 revision 或内置模型默认 revision 归一化为落盘字段值。"""
+    if revision is not None:
+        return revision
+    if isinstance(model, str):
+        return MODEL_REVISIONS.get(model)
+    return None
 
 
 def build_benchmark_record(
@@ -48,6 +58,12 @@ def build_benchmark_record(
     suite_info: dict[str, Any] | None = None,
     engine: Literal["lockstep", "scheduler"] | None = None,
     comparisons: Sequence[ComparisonResult] | None = None,
+    *,
+    draft_model: str | None = None,
+    draft_revision: str | None = None,
+    target_parameter_bytes: int | None = None,
+    draft_parameter_bytes: int | None = None,
+    cuda_memory_after_load: dict[str, int] | None = None,
 ) -> LockstepBenchmarkRecord | SchedulerBenchmarkRecord:
     """统一构建 Lockstep 或 Scheduler 标准评测结果信封（由 Pydantic 校验并返回模型）。"""
     if engine is None:
@@ -67,6 +83,31 @@ def build_benchmark_record(
 
     dtype_str = str(dtype) if dtype else "unknown"
 
+    model_id = getattr(args, "model", None)
+    raw_revision = getattr(args, "revision", None)
+    config_payload: dict[str, Any] = {
+        "warmup": warmup,
+        "repeats": repeats,
+        "model": model_id,
+        "revision": _resolve_recorded_revision(model_id, raw_revision),
+        "dtype": dtype_str,
+        "tokenizer_included": False,
+        "profiling_mode": str(args.profiling_mode)
+        if getattr(args, "profiling_mode", None)
+        else None,
+    }
+    if draft_model is not None:
+        config_payload["draft_model"] = draft_model
+        resolved_draft_revision = _resolve_recorded_revision(draft_model, draft_revision)
+        if resolved_draft_revision is not None:
+            config_payload["draft_revision"] = resolved_draft_revision
+    if target_parameter_bytes is not None:
+        config_payload["target_parameter_bytes"] = target_parameter_bytes
+    if draft_parameter_bytes is not None:
+        config_payload["draft_parameter_bytes"] = draft_parameter_bytes
+    if cuda_memory_after_load is not None and cuda_memory_after_load:
+        config_payload["cuda_memory_after_load"] = dict(cuda_memory_after_load)
+
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "engine": engine,
@@ -78,17 +119,7 @@ def build_benchmark_record(
         "env": env,
         "peak_specs": peaks_dict,
         "model_cost": cost_dict,
-        "config": {
-            "warmup": warmup,
-            "repeats": repeats,
-            "model": getattr(args, "model", None),
-            "revision": getattr(args, "revision", None),
-            "dtype": dtype_str,
-            "tokenizer_included": False,
-            "profiling_mode": str(args.profiling_mode)
-            if getattr(args, "profiling_mode", None)
-            else None,
-        },
+        "config": config_payload,
         "correctness": correctness_dict,
         "cases": record_cases,
     }

@@ -10,7 +10,6 @@
 """
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -41,7 +40,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import CudaGraphMode, WorkerResourcePool
+from mini_infra.worker import CudaGraphMode, ensure_resource_pool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Speculative Decoding。",
@@ -91,7 +90,6 @@ def run_compare_speculative_decoding(
     stop_on_eos: bool = True,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """比较 Greedy Speculative Decoding 与标准 ragged-batch 基线的输出与 Logits 对齐。"""
     resolved_cg_mode = CudaGraphMode.from_str(cudagraph_mode)
@@ -110,10 +108,7 @@ def run_compare_speculative_decoding(
     max_logit_error = 0.0
     all_tokens_match = True
 
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool():
         for prompt_idx, seq in enumerate(sequences):
             single_req = make_requests([seq], [max_new_tokens])
             baseline = run_scheduler(
@@ -124,7 +119,6 @@ def run_compare_speculative_decoding(
                 eos_token_id=eos_token_id,
                 stop_on_eos=stop_on_eos,
                 should_capture_first_token_logits=True,
-                resource_pool=pool,
             )
             baseline_tokens = baseline.sequences[0].token_ids
 
@@ -144,7 +138,6 @@ def run_compare_speculative_decoding(
                     eos_token_id=eos_token_id,
                     stop_on_eos=stop_on_eos,
                     should_capture_first_token_logits=True,
-                    resource_pool=pool,
                 )
                 spec_tokens = spec_res.sequences[0].token_ids
                 is_match = spec_tokens == baseline_tokens
@@ -202,7 +195,6 @@ def run_compare_speculative_decoding(
             eos_token_id=eos_token_id,
             stop_on_eos=stop_on_eos,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
         concurrent_spec = run_scheduler(
             concurrent_base_config.with_speculative_config(
@@ -218,7 +210,6 @@ def run_compare_speculative_decoding(
             eos_token_id=eos_token_id,
             stop_on_eos=stop_on_eos,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
     concurrent_match = [s.token_ids for s in concurrent_spec.sequences] == [
         s.token_ids for s in concurrent_baseline.sequences

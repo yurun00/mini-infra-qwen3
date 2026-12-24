@@ -15,14 +15,14 @@ from mini_infra.bench.speculative_step_cost import (
 )
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.verification.smoke import save_model_dir
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import open_resource_pool
 
 
 def test_speculative_step_cost_microbenchmark_cpu(
     diverse_model_config, small_draft_model_config
 ):
     prompt_ids = [1, 3, 5, 7, 9, 11]
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         result = run_speculative_step_cost_benchmark(
             diverse_model_config,
             small_draft_model_config,
@@ -34,7 +34,6 @@ def test_speculative_step_cost_microbenchmark_cpu(
             block_size=4,
             attention_backend="eager",
             prompt_text="demo prompt",
-            resource_pool=pool,
         )
     assert result.prompt_tokens == len(prompt_ids)
     assert result.draft_lengths == (1, 2, 4)

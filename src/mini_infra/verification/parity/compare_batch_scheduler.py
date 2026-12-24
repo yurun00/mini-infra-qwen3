@@ -4,7 +4,6 @@
 """
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -26,7 +25,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Continuous Batching。",
@@ -46,17 +45,12 @@ def run_compare_scheduler_batch(
     max_running_requests: int = 2,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> dict[str, Any]:
     """运行单请求隔离、固定批处理、连续批处理与 Paged KV Cache 连续批处理对比，返回比对统
     计结果字典。"""
     requests = make_requests(sequences, budgets)
 
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool():
         # 1. 串行调度基准（serialized baseline，并发 batch slot 为 1）
         serialized = run_scheduler(
             EngineConfig(
@@ -69,7 +63,6 @@ def run_compare_scheduler_batch(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         # 2. 固定批处理 (Fixed Batching)
@@ -86,7 +79,6 @@ def run_compare_scheduler_batch(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         # 3. 连续批处理 (Continuous Batching)
@@ -103,7 +95,6 @@ def run_compare_scheduler_batch(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         # 4. 连续批处理 + Paged KV Cache（块大小取 4，使短序列也会跨块、块被回收复用）
@@ -120,7 +111,6 @@ def run_compare_scheduler_batch(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
     serialized_token_ids = [s.token_ids for s in serialized.sequences]

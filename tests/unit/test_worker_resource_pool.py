@@ -25,7 +25,11 @@ from mini_infra.engine import (
     create_engine_core,
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
-from mini_infra.worker import PagedBlockCache, WorkerResourcePool
+from mini_infra.worker import (
+    PagedBlockCache,
+    get_active_resource_pool,
+    open_resource_pool,
+)
 
 
 def _save_tiny_model_dir(
@@ -97,7 +101,9 @@ def test_worker_resource_pool_model_and_graph_pool_sharing(
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_graph_pool_handle)
 
     arch = Qwen3Config.from_model_directory(model_dir)
-    with WorkerResourcePool() as pool:
+    assert get_active_resource_pool() is None
+    with open_resource_pool() as pool:
+        assert get_active_resource_pool() is pool
         # 1. dtype=None 与显式匹配 config.json 的 dtype="float32" 命中同一权重缓存；
         #    未带 resolved_dir 时池内仅解析目录一次
         m_default = pool.acquire_model(
@@ -130,7 +136,8 @@ def test_worker_resource_pool_model_and_graph_pool_sharing(
         assert gp1 == gp2 == (0, 1)
         assert graph_pool_calls == 1
 
-    # 退出上下文清空内部引用（close 幂等）
+    # 退出上下文清空内部引用并还原活跃作用域（close 幂等）
+    assert get_active_resource_pool() is None
     assert not pool._models and not pool._graph_pools
     pool.close()
 
@@ -183,13 +190,9 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
     reqs_b = make_requests([[21, 22, 23, 24, 25, 26], [31, 32, 33, 34, 35, 36]], [4, 4])
 
     with (
-        WorkerResourcePool() as pool,
-        create_engine_core(
-            base_cfg, model_cfg, "cpu", reqs_a, resource_pool=pool
-        ) as engine_a,
-        create_engine_core(
-            spec_cfg, model_cfg, "cpu", reqs_b, resource_pool=pool
-        ) as engine_b,
+        open_resource_pool(),
+        create_engine_core(base_cfg, model_cfg, "cpu", reqs_a) as engine_a,
+        create_engine_core(spec_cfg, model_cfg, "cpu", reqs_b) as engine_b,
     ):
         # Target 权重零拷贝共享；各自独占 physical block pool（天然隔离）
         assert engine_a.runner.model is engine_b.runner.model
@@ -335,9 +338,9 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
     )
 
     with (
-        WorkerResourcePool() as pool,
-        create_engine_core(cfg_1, model_cfg, "cpu", reqs, resource_pool=pool) as e1,
-        create_engine_core(cfg_2, model_cfg, "cpu", reqs, resource_pool=pool) as e2,
+        open_resource_pool(),
+        create_engine_core(cfg_1, model_cfg, "cpu", reqs) as e1,
+        create_engine_core(cfg_2, model_cfg, "cpu", reqs) as e2,
     ):
         assert e1.runner.model is e2.runner.model
         assert e1.runner.drafter is not None and e2.runner.drafter is not None

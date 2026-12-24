@@ -33,6 +33,7 @@ from mini_infra.bench.efficiency import (
     ModelCostProfile,
 )
 from mini_infra.bench.env import (
+    capture_cuda_memory_snapshot,
     git_info,
     gpu_info,
     require_cuda,
@@ -112,6 +113,7 @@ __all__ = [
     "SchedulerCaseResult",
     "WorkloadProfile",
     "build_benchmark_record",
+    "capture_cuda_memory_snapshot",
     "check_correctness",
     "compute_comparisons",
     "format_lengths",

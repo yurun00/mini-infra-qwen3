@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             "draft_parameter_bytes": ModelCostProfile.from_model(
                 draft_model
             ).weight_bytes,
-            "cuda_after_load": _cuda_memory_snapshot(device),
+            "cuda_memory_after_load": _cuda_memory_snapshot(device),
         }
 
         result = run_speculative_step_cost_benchmark(

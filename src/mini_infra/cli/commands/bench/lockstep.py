@@ -110,7 +110,11 @@ def _handle_case(args: argparse.Namespace) -> int:
         args.prompt_lens, args.max_new_tokens, args.batch_size
     )
 
-    model_config = ModelConfig.from_pretrained(args.model, revision=args.revision)
+    model_config = ModelConfig.from_pretrained(
+        args.model,
+        revision=args.revision,
+        dtype=getattr(args, "dtype", None),
+    )
     assert model_config.resolved_dir is not None
     tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
 

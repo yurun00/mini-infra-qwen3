@@ -33,7 +33,7 @@ from mini_infra.model import (
     resolve_model_directory,
 )
 from mini_infra.verification.numerics import FLOAT32_LOGITS_ATOL, logits_abs_error
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import open_resource_pool
 
 pytestmark = pytest.mark.gpu
 
@@ -56,7 +56,7 @@ def test_continuous_batching_gpu_parity() -> None:
 
     eos_token_id = tokenizer.eos_token_id or -1
 
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         # 1. 运行连续批处理（容量 2，测试 batch slot 复用）
         cont_result = run_scheduler(
             EngineConfig(
@@ -69,7 +69,6 @@ def test_continuous_batching_gpu_parity() -> None:
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         # 2. 运行固定批处理作为对比
@@ -84,7 +83,6 @@ def test_continuous_batching_gpu_parity() -> None:
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         paged_result = run_scheduler(
@@ -98,7 +96,6 @@ def test_continuous_batching_gpu_parity() -> None:
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            resource_pool=pool,
         )
 
         # token-budget 调度：预算 2（= 并发上限）每次 Prefill 均为 oversize prefill；
@@ -118,7 +115,6 @@ def test_continuous_batching_gpu_parity() -> None:
                 requests,
                 eos_token_id=eos_token_id,
                 stop_on_eos=False,
-                resource_pool=pool,
             )
             for kv_cache_config in (
                 DenseCacheConfig(),
@@ -145,7 +141,6 @@ def test_continuous_batching_gpu_parity() -> None:
                 requests,
                 eos_token_id=eos_token_id,
                 stop_on_eos=False,
-                resource_pool=pool,
             )
             for token_budget in (2, 8, 256)
         }
@@ -169,7 +164,6 @@ def test_continuous_batching_gpu_parity() -> None:
                 requests,
                 eos_token_id=eos_token_id,
                 stop_on_eos=False,
-                resource_pool=pool,
             )
             for attention_backend in ("eager", "flash")
             for token_budget in (2, 8, 256)
@@ -187,7 +181,6 @@ def test_continuous_batching_gpu_parity() -> None:
                 [p_tokens],
                 budget,
                 options=single_opts,
-                resource_pool=pool,
             )
             golden_tokens.append(gen_res.sequences[0].token_ids)
 
@@ -363,7 +356,7 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
     )
     eos_token_id = tokenizer.eos_token_id or -1
 
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         single_opts = GenerationOptions(eos_token_id=eos_token_id, stop_on_eos=False)
         golden_tokens = [
             generate(
@@ -373,7 +366,6 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
                 [p_tokens],
                 budget,
                 options=single_opts,
-                resource_pool=pool,
             )
             .sequences[0]
             .token_ids
@@ -403,7 +395,6 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
                     requests,
                     eos_token_id=eos_token_id,
                     stop_on_eos=False,
-                    resource_pool=pool,
                 )
                 label = (
                     f"policy={scheduler_config.batching_policy}, "
@@ -448,7 +439,7 @@ def test_recompute_preemption_gpu_parity() -> None:
     )
     tight_num_blocks = 1 + max_single_req_blocks + 2
 
-    with WorkerResourcePool() as pool:
+    with open_resource_pool():
         roomy_ref = run_scheduler(
             EngineConfig(
                 PagedCacheConfig(block_size=block_size),
@@ -464,7 +455,6 @@ def test_recompute_preemption_gpu_parity() -> None:
             eos_token_id=eos_token_id,
             stop_on_eos=False,
             should_capture_first_token_logits=True,
-            resource_pool=pool,
         )
         assert roomy_ref.schedule_metrics.num_preemptions == 0
         assert roomy_ref.first_token_logits is not None
@@ -495,7 +485,6 @@ def test_recompute_preemption_gpu_parity() -> None:
                 eos_token_id=eos_token_id,
                 stop_on_eos=False,
                 should_capture_first_token_logits=True,
-                resource_pool=pool,
             )
             label = (
                 f"prefix_caching={is_prefix_caching_enabled}, "

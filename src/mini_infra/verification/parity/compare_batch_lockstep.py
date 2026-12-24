@@ -3,7 +3,6 @@
 入口：mini-infra verify batch-lockstep。
 """
 
-from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any
 
@@ -26,7 +25,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import WorkerResourcePool
+from mini_infra.worker import ensure_resource_pool
 
 
 def _synthetic_sequence(length: int, vocab_size: int, salt: int) -> list[int]:
@@ -102,8 +101,6 @@ def _run_compare_lockstep_batch(
     logits_atol: float = 1e-4,
     output: str | None = None,
     environment_metadata: dict[str, Any] | None = None,
-    *,
-    resource_pool: WorkerResourcePool | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """执行 8 组变种与 2 组隔离对比，返回 (all_rows, failure_rows)。"""
     equal_b = _synthetic_sequence(len(target), vocab_size, 11)
@@ -126,10 +123,7 @@ def _run_compare_lockstep_batch(
     fixed_batch_config = EngineConfig(
         DenseCacheConfig(), batching_method=BatchingMethod.FIXED
     )
-    pool_ctx = (
-        nullcontext(resource_pool) if resource_pool is not None else WorkerResourcePool()
-    )
-    with pool_ctx as pool:
+    with ensure_resource_pool():
         gen_opts = GenerationOptions(
             eos_token_id=eos_token_id,
             stop_on_eos=False,
@@ -144,7 +138,6 @@ def _run_compare_lockstep_batch(
             [target],
             max_new_tokens,
             options=gen_opts,
-            resource_pool=pool,
         )
 
         rows: list[dict[str, Any]] = []
@@ -162,7 +155,6 @@ def _run_compare_lockstep_batch(
                     sequences,
                     max_new_tokens,
                     options=gen_opts,
-                    resource_pool=pool,
                 )
             )
             variant_runs[name] = candidate
