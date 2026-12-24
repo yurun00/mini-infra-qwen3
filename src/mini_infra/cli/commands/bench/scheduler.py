@@ -209,13 +209,11 @@ def handle_case(args: argparse.Namespace) -> int:
         max_running_requests=max_running,
         token_budget=args.token_budget,
     )
-    attention_backend = parse_attention_backend_kind(
-        getattr(args, "attention_backend", "eager")
-    )
-    cudagraph_mode = CudaGraphMode.from_str(getattr(args, "cudagraph_mode", None))
-    num_spec_tokens = getattr(args, "num_speculative_tokens", None)
-    draft_model_id = getattr(args, "draft_model", None)
-    draft_revision = getattr(args, "draft_revision", None)
+    attention_backend = parse_attention_backend_kind(args.attention_backend)
+    cudagraph_mode = CudaGraphMode.from_str(args.cudagraph_mode)
+    num_spec_tokens = args.num_speculative_tokens
+    draft_model_id = args.draft_model
+    draft_revision = args.draft_revision
     if num_spec_tokens is not None and draft_model_id is None:
         raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
     if num_spec_tokens is None and (
@@ -247,7 +245,7 @@ def handle_case(args: argparse.Namespace) -> int:
     model_config = ModelConfig.from_pretrained(
         args.model,
         revision=args.revision,
-        dtype=getattr(args, "dtype", None),
+        dtype=args.dtype,
     )
     draft_model_config: ModelConfig | None = None
     if speculative_config is not None:
@@ -358,14 +356,11 @@ def handle_case(args: argparse.Namespace) -> int:
             repeats=repeats,
             on_step_progress=on_case_step,
         )
-        if (
-            getattr(args, "scale", None) is not None
-            or getattr(args, "seed", None) is not None
-        ):
+        if args.scale is not None or args.seed is not None:
             result = replace(
                 result,
-                scale=getattr(args, "scale", None),
-                seed=getattr(args, "seed", None),
+                scale=args.scale,
+                seed=args.seed,
             )
         print(result.format_summary())
 

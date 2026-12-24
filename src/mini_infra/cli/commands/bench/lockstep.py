@@ -113,7 +113,7 @@ def _handle_case(args: argparse.Namespace) -> int:
     model_config = ModelConfig.from_pretrained(
         args.model,
         revision=args.revision,
-        dtype=getattr(args, "dtype", None),
+        dtype=args.dtype,
     )
     assert model_config.resolved_dir is not None
     tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
@@ -142,9 +142,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         profile=profile,
         batching_method=batching_method,
         kv_cache_config=kv_cache_config,
-        attention_backend=parse_attention_backend_kind(
-            getattr(args, "attention_backend", "eager")
-        ),
+        attention_backend=parse_attention_backend_kind(args.attention_backend),
         suite_name="custom",
         engine="lockstep",
     )
@@ -196,14 +194,11 @@ def _handle_case(args: argparse.Namespace) -> int:
             profiling_mode=args.profiling_mode,
             profiler_config=profiler_config,
         )
-        if (
-            getattr(args, "scale", None) is not None
-            or getattr(args, "seed", None) is not None
-        ):
+        if args.scale is not None or args.seed is not None:
             result = replace(
                 result,
-                scale=getattr(args, "scale", None),
-                seed=getattr(args, "seed", None),
+                scale=args.scale,
+                seed=args.seed,
             )
 
         print(result.format_summary())

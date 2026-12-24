@@ -803,6 +803,7 @@ workload: {{id: w, count: 2, prompt_len: 4, output_len: 2}}
     from_args_ns = SimpleNamespace(
         model=str(model_dir),
         revision=None,
+        dtype=None,
         peak_bandwidth_gbs=None,
         peak_tflops=None,
     )

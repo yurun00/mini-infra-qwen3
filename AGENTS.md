@@ -30,6 +30,7 @@
 
 6. **边界校验，内部信任**
    - 只在 `entrypoints/` 与外部 API 边界做入参校验；内部模块信任自身契约，**严禁加 `None` 兜底、`try/except` 吞异常或冗余校验**。
+   - **CLI 参数直接访问**：`cli/` 子命令 handler 与 `from_args` 对当前 parser 已注册的参数一律直接写 `args.xxx`，**严禁**用 `getattr(args, "xxx", default)` 兜底（跨子命令共享函数优先拆显式具名参数；单测替身须补全字段，不得在生产代码加 `getattr` 迁就 mock）。
 
 ---
 

@@ -50,7 +50,7 @@ class BenchmarkExecutionContext:
         model_config = ModelConfig.from_pretrained(
             args.model,
             revision=args.revision,
-            dtype=getattr(args, "dtype", None),
+            dtype=args.dtype,
         )
         assert model_config.resolved_dir is not None
         tokenizer = Qwen3Tokenizer(model_config.resolved_dir)
