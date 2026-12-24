@@ -17,7 +17,7 @@ from mini_infra.model.legacy import (
     ensure_dense_model,
     get_dense_attn_backend,
 )
-from mini_infra.worker.base_runner import BaseModelRunner
+from mini_infra.worker.legacy.base_runner import BaseModelRunner
 from mini_infra.worker.legacy.padding import left_pad_sequences
 from mini_infra.worker.sampler import greedy_sample
 
