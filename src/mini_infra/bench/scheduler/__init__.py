@@ -20,10 +20,7 @@ from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
     extract_workload_profile,
 )
-from mini_infra.bench.scheduler.run_case import (
-    run_case,
-    run_case_once,
-)
+from mini_infra.bench.scheduler.run_case import run_case
 from mini_infra.bench.scheduler.run_suite import (
     run_suite,
 )
@@ -42,6 +39,5 @@ __all__ = [
     "format_scheduler_run_plan",
     "format_table",
     "run_case",
-    "run_case_once",
     "run_suite",
 ]

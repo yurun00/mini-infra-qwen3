@@ -24,7 +24,7 @@ from mini_infra.engine import (
     EngineCore,
     create_engine_core_from_models,
 )
-from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
+from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.worker import PagedRunner
 
 
@@ -188,6 +188,7 @@ def test_resident_engine_core_speculative_and_legacy_scheduler_reentry(
 
 def test_run_case_paged_reuses_single_resident_engine_core(
     diverse_model: Qwen3ForCausalLM,
+    tiny_model_config: ModelConfig,
     monkeypatch: pytest.MonkeyPatch,
 ):
     init_count = 0
@@ -229,6 +230,7 @@ def test_run_case_paged_reuses_single_resident_engine_core(
         warmup=2,
         repeats=3,
         requests=reqs,
+        model_config=tiny_model_config,
     )
     assert init_count == 1
     assert kv_init_count == 1

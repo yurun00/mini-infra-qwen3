@@ -15,48 +15,22 @@ from mini_infra.bench.scheduler.results import (
 from mini_infra.core import PagedCacheConfig
 from mini_infra.core.request import Request
 from mini_infra.engine import (
-    EngineCore,
     ScheduleResult,
     create_engine_core,
-    create_engine_core_from_models,
     run_scheduler,
 )
 from mini_infra.model import ModelConfig
 from mini_infra.worker import WorkerResourcePool
 
 
-def create_resident_engine(
-    case: BenchmarkCase,
-    model: torch.nn.Module,
-    device: torch.device,
-    requests: Sequence[Request],
-    *,
-    model_config: ModelConfig | None = None,
-    resource_pool: WorkerResourcePool | None = None,
-) -> EngineCore:
-    """按 BenchmarkCase 构造可常驻复用的 EngineCore。
-
-    传入 model_config 时走纯配置路径并经可选 WorkerResourcePool 复用只读权重与 CUDA
-    graph pool；未传 model_config 时退回内存模型桥接（供 CPU tiny_model 单元测试）。
-    """
-    if model_config is not None:
-        return create_engine_core(
-            case.engine_config,
-            model_config,
-            device,
-            requests,
-            resource_pool=resource_pool,
-        )
-    return create_engine_core_from_models(case.engine_config, model, requests)
-
-
-def run_case_once(
+def run_dense_case_once(
     model: torch.nn.Module,
     device: torch.device,
     case: BenchmarkCase,
     requests: Sequence[Request] | None = None,
 ) -> ScheduleResult:
-    """执行单一 BenchmarkCase 的单次调度运行（原子操作）。"""
+    """执行单一 legacy Dense BenchmarkCase 的单次调度运行（供 run_case / run_suite 内部
+    复用）。"""
     reqs = requests or case.profile.to_payload(model.config.vocab_size)
     res = run_scheduler(
         config=case.engine_config,
@@ -80,23 +54,23 @@ def run_case(
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
     *,
-    model_config: ModelConfig | None = None,
+    model_config: ModelConfig,
     resource_pool: WorkerResourcePool | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
 
-    Paged 用例复用单个常驻 EngineCore 完成全部 warmup 与 repeats（KV 池与 CUDA Graph
-    仅初始化一次，每轮入口复位统计与 prefix cache）；legacy Dense 用例保持逐轮执行。
+    主干 Paged 用例经 ModelConfig 构造单个常驻 EngineCore 完成全部 warmup 与 repeats
+    （KV 池与 CUDA Graph 仅初始化一次，每轮入口复位统计与 prefix cache）；legacy Dense
+    用例保持逐轮执行。
     """
     reqs = requests or case.profile.to_payload(model.config.vocab_size)
     runs: list[ScheduleResult] = []
     if isinstance(case.kv_cache_config, PagedCacheConfig):
-        with create_resident_engine(
-            case,
-            model,
+        with create_engine_core(
+            case.engine_config,
+            model_config,
             device,
             reqs,
-            model_config=model_config,
             resource_pool=resource_pool,
         ) as engine:
             for i in range(1, warmup + 1):
@@ -126,18 +100,17 @@ def run_case(
         for i in range(1, warmup + 1):
             if on_step_progress is not None:
                 on_step_progress("warmup", i, warmup)
-            run_case_once(model, device, case, requests=reqs)
+            run_dense_case_once(model, device, case, requests=reqs)
         for i in range(1, repeats + 1):
             if on_step_progress is not None:
                 on_step_progress("measure", i, repeats)
-            runs.append(run_case_once(model, device, case, requests=reqs))
+            runs.append(run_dense_case_once(model, device, case, requests=reqs))
     return SchedulerCaseResult.from_runs(
         case.key, runs, workload=case.profile, warmup=warmup
     )
 
 
 __all__ = [
-    "create_resident_engine",
     "run_case",
-    "run_case_once",
+    "run_dense_case_once",
 ]

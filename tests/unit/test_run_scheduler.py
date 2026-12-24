@@ -13,9 +13,9 @@ from mini_infra.bench.scheduler import (
     extract_workload_profile,
     format_table,
     run_case,
-    run_case_once,
     run_suite,
 )
+from mini_infra.bench.scheduler.run_case import run_dense_case_once
 from mini_infra.bench.suite import load_benchmark_suite
 from mini_infra.core import (
     DenseCacheConfig,
@@ -266,8 +266,8 @@ def test_handle_scheduler_case_default_output_to_case_dir(tmp_path, monkeypatch)
     assert saved_files[0].exists()
 
 
-def test_run_scheduler_case_and_step_on_cpu():
-    """验证原子 step 与单用例 run_case 仅执行单一策略。"""
+def test_run_scheduler_case_and_step_on_cpu(tiny_model_config):
+    """验证 legacy Dense 单步执行与单用例 run_case 仅执行单一策略。"""
     model = build_tiny_model()
     device = torch.device("cpu")
     requests = tuple(make_requests([[1, 2, 3], [4, 5]], [2, 3], [0.0, 10.0]))
@@ -285,8 +285,8 @@ def test_run_scheduler_case_and_step_on_cpu():
         engine="scheduler",
     )
 
-    # 1. 验证原子 run_case_once 与 extract_workload_profile
-    single_res = run_case_once(model, device, case)
+    # 1. 验证 legacy Dense 单步执行与 extract_workload_profile
+    single_res = run_dense_case_once(model, device, case)
     assert single_res.metrics.e2e_wall_ms > 0
     assert len(single_res.sequences) == 2
     sw = extract_workload_profile(single_res, workload_id=case.workload_id)
@@ -299,6 +299,7 @@ def test_run_scheduler_case_and_step_on_cpu():
         case=case,
         warmup=1,
         repeats=2,
+        model_config=tiny_model_config,
     )
 
     assert case_res.key.engine_config == config
@@ -318,7 +319,7 @@ def test_run_scheduler_case_and_step_on_cpu():
     print(case_res.format_summary())
 
 
-def test_run_scheduler_suite_on_cpu(tmp_path):
+def test_run_scheduler_suite_on_cpu(tmp_path, tiny_model_config):
     """验证套件执行器 run_suite 支持 plan 驱动并导出统一 SchedulerBenchmarkRecord。"""
     model = build_tiny_model()
     device = torch.device("cpu")
@@ -354,6 +355,7 @@ workload:
         warmup=0,
         repeats=2,
         interleave=(CaseDimension.BATCHING_METHOD,),
+        model_config=tiny_model_config,
     )
 
     assert len(cases) == 2
@@ -396,8 +398,9 @@ workload:
     assert len(record.cases) == 2
 
 
-def test_run_scheduler_paged_case_on_cpu():
-    """验证 run_case_once 和 run_case 支持 Paged 缓存模式并正确采集 paged_cache 画像。"""
+def test_run_scheduler_paged_case_on_cpu(tiny_model_config):
+    """验证 run_case 经纯配置 ModelConfig 支持 Paged 缓存模式并正确采集 paged_cache
+    画像。"""
     model = build_tiny_model()
     device = torch.device("cpu")
     requests = tuple(make_requests([[1, 2, 3, 4], [5, 6]], [2, 3], [0.0, 5.0]))
@@ -417,30 +420,23 @@ def test_run_scheduler_paged_case_on_cpu():
         engine="scheduler",
     )
 
-    # 1. 单次执行
-    single_res = run_case_once(model, device, case)
-    assert single_res.metrics.e2e_wall_ms > 0
-    assert len(single_res.sequences) == 2
-    assert single_res.memory.kv_cache.paged_cache is not None
-    assert single_res.memory.kv_cache.paged_cache.block_size == 4
-    assert single_res.memory.kv_cache.paged_cache.peak_used_blocks > 0
-
-    # 2. 多轮执行
     case_res = run_case(
         model=model,
         device=device,
         case=case,
         warmup=1,
         repeats=2,
+        model_config=tiny_model_config,
     )
     assert case_res.key.engine_config == config
     assert case_res.key.workload_id == "stress_case"
     assert case_res.memory.kv_cache.paged_cache is not None
     assert case_res.memory.kv_cache.paged_cache.block_size == 4
+    assert case_res.memory.kv_cache.paged_cache.peak_used_blocks > 0
     assert case_res.memory.kv_cache.paged_cache.block_cold_allocation_count > 0
 
 
-def test_run_scheduler_suite_multi_workload_on_cpu():
+def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
     """验证 run_suite 在多 workload_id 情况下能正确归集每个 case 的独立测量结果。"""
     model = build_tiny_model()
     device = torch.device("cpu")
@@ -518,6 +514,7 @@ def test_run_scheduler_suite_multi_workload_on_cpu():
         vocab_size=model.config.vocab_size,
         warmup=0,
         repeats=2,
+        model_config=tiny_model_config,
     )
 
     assert len(results) == 4
@@ -692,7 +689,7 @@ def test_handle_scheduler_case_token_budget_on_cpu(tmp_path, monkeypatch):
         sched_cmd.handle_case(fixed_args)
 
 
-def test_run_scheduler_token_budget_suite_on_cpu(tmp_path):
+def test_run_scheduler_token_budget_suite_on_cpu(tmp_path, tiny_model_config):
     """验证 scheduler_spec 扫描轴端到端：展开、执行、对比与 Record 校验（含 CaseKeyRecord
     新字段）。"""
     from mini_infra.bench.comparison import compute_comparisons
@@ -737,6 +734,7 @@ comparison:
         warmup=0,
         repeats=1,
         interleave=suite.interleave,
+        model_config=tiny_model_config,
     )
     by_policy = {c.key.batching_policy: c for c in cases}
     assert by_policy["prefill-first"].key.token_budget is None

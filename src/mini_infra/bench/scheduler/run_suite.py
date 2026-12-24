@@ -5,7 +5,8 @@
   WorkerResourcePool 复用只读权重与 CUDA graph pool），交错 warmup / repeats 零 KV 池
   重建、零 CUDA Graph 重录；
 - 跨 interleave_group_idx 切换及退出时确定性关闭上一组全部常驻 EngineCore 并回收私有
-  KV 池与 CUDA Graph 显存；legacy Dense 用例复用同一只读模型权重经 run_case_once 执行。
+  KV 池与 CUDA Graph 显存；legacy Dense 用例复用同一只读模型权重经 run_dense_case_once
+  执行。
 """
 
 import gc
@@ -22,13 +23,10 @@ from mini_infra.bench.scheduler.plan import (
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
-from mini_infra.bench.scheduler.run_case import (
-    create_resident_engine,
-    run_case_once,
-)
+from mini_infra.bench.scheduler.run_case import run_dense_case_once
 from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.core import PagedCacheConfig
-from mini_infra.engine import EngineCore, ScheduleResult
+from mini_infra.engine import EngineCore, ScheduleResult, create_engine_core
 from mini_infra.model import ModelConfig
 from mini_infra.worker import WorkerResourcePool
 
@@ -59,7 +57,7 @@ def run_suite(
     interleave: Sequence[CaseDimension] | None = None,
     on_step_progress: Callable[[int, int, PlannedRun], None] | None = None,
     *,
-    model_config: ModelConfig | None = None,
+    model_config: ModelConfig,
     resource_pool: WorkerResourcePool | None = None,
 ) -> list[SchedulerCaseResult]:
     """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的
@@ -109,12 +107,11 @@ def run_suite(
             reqs = requests_by_workload[case.workload_id]
             if isinstance(case.kv_cache_config, PagedCacheConfig):
                 if case.key not in resident_engines:
-                    resident_engines[case.key] = create_resident_engine(
-                        case,
-                        model,
+                    resident_engines[case.key] = create_engine_core(
+                        case.engine_config,
+                        model_config,
                         device,
                         reqs,
-                        model_config=model_config,
                         resource_pool=resource_pool,
                     )
                 res = resident_engines[case.key].run(
@@ -124,7 +121,7 @@ def run_suite(
                     should_reset_prefix_cache=True,
                 )
             else:
-                res = run_case_once(model, device, case, requests=reqs)
+                res = run_dense_case_once(model, device, case, requests=reqs)
 
             if planned_run.phase == RunPhase.MEASURE:
                 runs_by_case_key[case.key].append(res)

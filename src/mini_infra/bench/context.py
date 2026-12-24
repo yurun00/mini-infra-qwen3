@@ -23,6 +23,7 @@ class BenchmarkExecutionContext:
     信息。"""
 
     model: torch.nn.Module
+    model_config: ModelConfig
     tokenizer: Qwen3Tokenizer | None
     device: torch.device
     vocab: int
@@ -31,7 +32,6 @@ class BenchmarkExecutionContext:
     cost: ModelCostProfile | None
     git: dict[str, Any]
     correctness_cache: dict[EngineConfig, CorrectnessReport] = field(default_factory=dict)
-    model_config: ModelConfig | None = None
     resource_pool: WorkerResourcePool | None = None
 
     @property
@@ -82,6 +82,7 @@ class BenchmarkExecutionContext:
             )
         return cls(
             model=model,
+            model_config=model_config,
             tokenizer=tokenizer,
             device=device,
             vocab=model.config.vocab_size,
@@ -89,7 +90,6 @@ class BenchmarkExecutionContext:
             peaks=peaks,
             cost=ModelCostProfile.from_model(model),
             git=git_info(),
-            model_config=model_config,
             resource_pool=resource_pool,
         )
 

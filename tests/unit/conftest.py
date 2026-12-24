@@ -1,13 +1,36 @@
 """单元测试共享 fixture。"""
 
+import dataclasses
+import json
 from collections.abc import Callable
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from mini_infra.core import SchedulePhase
 from mini_infra.engine import ScheduleResult
+from mini_infra.model import ModelConfig
 from mini_infra.verification.smoke import build_tiny_model
+
+
+@pytest.fixture(scope="session")
+def tiny_model_config(tmp_path_factory: pytest.TempPathFactory) -> ModelConfig:
+    """将 build_tiny_model() 落盘至会话级临时目录，供纯配置 ModelConfig 路径单测共享。"""
+    model = build_tiny_model()
+    directory = tmp_path_factory.mktemp("tiny_model")
+    (directory / "config.json").write_text(
+        json.dumps(dataclasses.asdict(model.config)), encoding="utf-8"
+    )
+    save_file(
+        {
+            k: v.detach().cpu().contiguous()
+            for k, v in model.state_dict().items()
+            if k != "lm_head.weight"
+        },
+        str(directory / "model.safetensors"),
+    )
+    return ModelConfig(str(directory), dtype="float32")
 
 
 @pytest.fixture(scope="session")

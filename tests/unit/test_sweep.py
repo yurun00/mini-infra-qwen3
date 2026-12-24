@@ -31,6 +31,7 @@ from mini_infra.cli.commands.bench.suite_runner import (
     execute_lockstep_suite,
     execute_scheduler_suite,
 )
+from mini_infra.model import ModelConfig
 from mini_infra.verification.smoke import build_tiny_model
 
 _SCHEDULER_YAML = """
@@ -353,6 +354,7 @@ def _context(model, configs):
     # 预填 correctness_cache：执行函数命中缓存时不会调用 tokenizer / check_correctness
     return BenchmarkExecutionContext(
         model=model,
+        model_config=ModelConfig("dummy"),
         tokenizer=None,
         device=torch.device("cpu"),
         vocab=model.config.vocab_size,
