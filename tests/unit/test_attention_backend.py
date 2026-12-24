@@ -38,7 +38,7 @@ from mini_infra.model.legacy import (
     get_dense_attn_backend,
 )
 from mini_infra.verification.smoke import build_tiny_model
-from mini_infra.worker import BlockTableUpdate, PagedBlockCache, PagedRunner, SeqInput
+from mini_infra.worker import BlockTableUpdate, ModelRunner, PagedBlockCache, SeqInput
 from mini_infra.worker.legacy import LockstepRunner, SlotRunner
 
 
@@ -176,9 +176,9 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
 
 
 def test_paged_runner_and_eager_backend_mixed_split_matches_serial(tiny_model_config):
-    """PagedRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立
+    """ModelRunner 统计前导单 Token 数，且 EagerAttentionBackend 混批分流输出与逐序列独立
     计算严格一致。"""
-    runner = PagedRunner(tiny_model_config, "cpu", block_size=4)
+    runner = ModelRunner(tiny_model_config, "cpu", block_size=4)
     model = runner.model
     runner.initialize_input_batch(max_blocks_per_req=7, max_num_tokens=28)
     batch = runner.input_batch
@@ -284,7 +284,7 @@ def test_paged_runner_and_eager_backend_mixed_split_matches_serial(tiny_model_co
 def test_decoder_layer_pre_and_post_attention_match_forward(tiny_model_config):
     """Qwen3DecoderLayer.pre_attention + AttentionBackend(out=) + post_attention 与
     forward 严格等价。"""
-    runner = PagedRunner(tiny_model_config, "cpu", block_size=4)
+    runner = ModelRunner(tiny_model_config, "cpu", block_size=4)
     model = runner.model
     layer = model.model.layers[0]
     runner.initialize_input_batch(max_blocks_per_req=4, max_num_tokens=16)
@@ -371,7 +371,7 @@ def test_eager_attention_backend_out_buffer_in_place_and_sentinel_isolation(
 ):
     """EagerAttentionBackend.forward(..., out=) 在 Decode/Prefill/MIXED 原地写回并隔离
     哨兵。"""
-    runner = PagedRunner(tiny_model_config, "cpu", block_size=4)
+    runner = ModelRunner(tiny_model_config, "cpu", block_size=4)
     model = runner.model
     runner.initialize_input_batch(max_blocks_per_req=4, max_num_tokens=16)
     step_inputs = runner.input_batch.prepare_step(
@@ -418,7 +418,7 @@ def test_eager_attention_backend_rejects_invalid_out_without_polluting_kv_pool(
     tiny_model_config,
 ):
     """非法 out 在写池前即拒绝，physical block pool 保持全零不变。"""
-    runner = PagedRunner(tiny_model_config, "cpu", block_size=4)
+    runner = ModelRunner(tiny_model_config, "cpu", block_size=4)
     model = runner.model
     runner.initialize_input_batch(max_blocks_per_req=2, max_num_tokens=8)
     step_inputs = runner.input_batch.prepare_step(
@@ -475,7 +475,7 @@ def test_write_kv_to_paged_pool_validates_slot_mapping_shape():
 
 
 def test_model_and_dense_wrapper_reject_mismatched_backend(tiny_model_config):
-    runner = PagedRunner(tiny_model_config, "cpu", 4)
+    runner = ModelRunner(tiny_model_config, "cpu", 4)
     model = runner.model
     dense_model = ensure_dense_model(model)
     input_ids = torch.tensor([[1, 2, 3, 4]])
@@ -534,13 +534,13 @@ def test_model_and_dense_wrapper_reject_mismatched_backend(tiny_model_config):
 
 
 def test_runners_statically_bind_matching_attention_backends(tiny_model_config):
-    paged_runner = PagedRunner(tiny_model_config, "cpu", 4)
+    paged_runner = ModelRunner(tiny_model_config, "cpu", 4)
     model = paged_runner.model
     assert paged_runner.attn_backend is EAGER_ATTENTION_BACKEND
     assert isinstance(paged_runner.attn_metadata_builder, EagerAttentionMetadataBuilder)
     assert paged_runner.attn_metadata_builder.block_size == 4
     assert (
-        PagedRunner(tiny_model_config, "cpu", 4, 0, "eager").attn_backend
+        ModelRunner(tiny_model_config, "cpu", 4, 0, "eager").attn_backend
         is EAGER_ATTENTION_BACKEND
     )
     slot_runner = SlotRunner(model)
@@ -597,7 +597,7 @@ def test_flash_backends_raise_clear_runtime_error_when_triton_missing(
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         get_attn_backend("flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
-        PagedRunner(tiny_model_config, "cpu", 4, 0, "flash")
+        ModelRunner(tiny_model_config, "cpu", 4, 0, "flash")
     with pytest.raises(RuntimeError, match="需要安装 Triton"):
         SlotRunner(build_tiny_model(), 0, "flash")
     tensor = torch.zeros((1, 4, 4, 16))

@@ -3,7 +3,7 @@
 供 compare_cuda_graph.py（真实权重 CLI 验证）与 tests/gpu/parity/test_cuda_graph_parity.py
 （tiny 模型全场景回归）共用：共享同一份 KVCacheManager 块分配，同步驱动关闭 / 开启
 cuda-graph 的
-两个 PagedRunner，收集每步 Decode Logits 误差，并在终态直接整池比对双侧 physical block
+两个 ModelRunner，收集每步 Decode Logits 误差，并在终态直接整池比对双侧 physical block
 pool
 （排除 padded decode 伪序列独占的 null block slot 0）与未使用 batch slot 隔离性。
 """
@@ -21,7 +21,7 @@ from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphCaptureProfile,
     CudaGraphMode,
-    PagedRunner,
+    ModelRunner,
     SeqInput,
     WorkerResourcePool,
     bind_resource_pool,
@@ -48,7 +48,7 @@ class KVAndIsolationReport(NamedTuple):
 
 
 class PairwisePagedRunner:
-    """共享 KVCacheManager 块分配的双 PagedRunner（关闭 vs 开启 cuda-graph）同步步进比对
+    """共享 KVCacheManager 块分配的双 ModelRunner（关闭 vs 开启 cuda-graph）同步步进比对
     器。"""
 
     def __init__(
@@ -74,14 +74,14 @@ class PairwisePagedRunner:
             active_pool if active_pool is not None else WorkerResourcePool()
         )
         with bind_resource_pool(self._resource_pool):
-            self.baseline_runner = PagedRunner(
+            self.baseline_runner = ModelRunner(
                 model_config,
                 device,
                 block_size=block_size,
                 attention_backend=attention_backend,
                 cudagraph_mode=CudaGraphMode.NONE,
             )
-            self.graph_runner = PagedRunner(
+            self.graph_runner = ModelRunner(
                 model_config,
                 device,
                 block_size=block_size,
@@ -106,7 +106,7 @@ class PairwisePagedRunner:
         self.decode_step_logit_errors: list[float] = []
 
     def close(self) -> None:
-        """释放双侧 PagedRunner 与私有资源池（幂等）。"""
+        """释放双侧 ModelRunner 与私有资源池（幂等）。"""
         self.baseline_runner.close()
         self.graph_runner.close()
         if self._is_pool_owned:

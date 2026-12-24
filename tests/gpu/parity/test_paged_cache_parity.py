@@ -131,14 +131,14 @@ def test_compare_paged_cache_scheduler_direct() -> None:
 def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     attention_backend: str,
 ) -> None:
-    """真实权重 CUDA float32：验证 PagedRunner.execute_model 在 eager/flash 下单步 P+D 混
+    """真实权重 CUDA float32：验证 ModelRunner.execute_model 在 eager/flash 下单步 P+D 混
     批与独立 Dense 等价。"""
     from mini_infra.core import KVCacheManager
     from mini_infra.model.attention import AttentionBackendKind
     from mini_infra.verification.smoke import dense_eager_forward
     from mini_infra.worker import (
         BlockTableUpdate,
-        PagedRunner,
+        ModelRunner,
         SeqInput,
         open_resource_pool,
     )
@@ -165,7 +165,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
     manager = KVCacheManager(block_size=block_size, num_blocks=64)
     with open_resource_pool() as pool:
         model = pool.acquire_model(model_config, device)
-        runner = PagedRunner(
+        runner = ModelRunner(
             model_config, device, block_size=block_size, attention_backend=backend_kind
         )
         try:

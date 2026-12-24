@@ -39,7 +39,7 @@ def parse_attention_backend_kind(value: str) -> AttentionBackendKind:
 
 
 class RawAttentionMetadata(NamedTuple):
-    """PagedRunner 单次 H2D 组装的 backend 无关扁平分页寻址描述（AttentionMetadataBuilder
+    """ModelRunner 单次 H2D 组装的 backend 无关扁平分页寻址描述（AttentionMetadataBuilder
     的输入）。
 
     全部有效输入 Token 展平为一维 [num_tokens] 紧凑序列（无 Padding Token）：
@@ -142,7 +142,7 @@ AttentionMetadataT = TypeVar("AttentionMetadataT", bound=AttentionMetadata)
 class AttentionMetadataBuilder(abc.ABC, Generic[AttentionMetadataT]):
     """按 backend 需要将 RawAttentionMetadata 组装为专属 AttentionMetadata（每步一次）。
 
-    由 PagedRunner 构造时按引擎静态配置实例化一次：
+    由 ModelRunner 构造时按引擎静态配置实例化一次：
     block_size: 每个 physical block 容纳的 Token 数
     dtype:      模型计算 dtype（如 eager 加性 attn_bias 的 dtype）
     """

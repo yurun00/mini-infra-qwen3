@@ -43,4 +43,4 @@ description: "张量维度契约、GPU 热路径纪律、显存布局契约、�
 ## 三、异步流水线与同步计时的边界
 
 1. **吞吐执行态（异步打点）**：Lockstep 等纯吞吐循环在 CUDA 下使用 `PendingStepLatencies`（`with latencies.measure_step():` 记录起止 `torch.cuda.Event(enable_timing=True)`），循环结束后由 `settle()` 一次性 `synchronize` 并批量结算；**严禁在每步 Decode 内插入 `torch.cuda.synchronize()`、在协调层手写裸 `elapsed_time`（GPU 未排空前读取会阻塞 CPU、打断 kernel 发射）或让裸 Event 跨层流转**。
-2. **离散调度仿真与阶段剖析态（显式同步）**：耗时用于推进离散事件调度器逻辑时钟（`clock_ms`）或剖析子阶段开销时，必须在结算前显式调用 `synchronize(device)`；同一步内相邻子阶段（如 `PagedRunner` 的 `prepare` → `model`）允许使用 `StagedStepTimer` 以链式复用 CUDA Event + 步尾单次同步正交拆解，消除步内同步气泡。**正交计时拆解**：纯模型前向耗时（Model Forward Time）与系统管理开销（KV Cache 分配/扩容/拷贝、Decode 输入准备）必须正交分离统计。
+2. **离散调度仿真与阶段剖析态（显式同步）**：耗时用于推进离散事件调度器逻辑时钟（`clock_ms`）或剖析子阶段开销时，必须在结算前显式调用 `synchronize(device)`；同一步内相邻子阶段（如 `ModelRunner` 的 `prepare` → `model`）允许使用 `StagedStepTimer` 以链式复用 CUDA Event + 步尾单次同步正交拆解，消除步内同步气泡。**正交计时拆解**：纯模型前向耗时（Model Forward Time）与系统管理开销（KV Cache 分配/扩容/拷贝、Decode 输入准备）必须正交分离统计。

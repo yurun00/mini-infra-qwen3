@@ -2,7 +2,7 @@
 
 包含：
 1. Runner 级（无需权重）：同一组 seq_inputs（teacher forcing）分别驱动 eager 与 cuda-graph
-   两个 PagedRunner，
+   两个 ModelRunner，
    覆盖补齐伪序列（3 -> 4、5 -> 6）、恰好命中 cudagraph batch size、跨块追加、batch slot
    退场复用与
    混批回落 eager，float32 下逐步 Logits 与逐层落盘 K/V 误差 <= 1e-5、Greedy Token 一致、
@@ -49,7 +49,7 @@ from mini_infra.worker import (
     CudaGraphMode,
     CudaGraphWrapper,
     InputBatch,
-    PagedRunner,
+    ModelRunner,
     PiecewiseCudaGraphWrapper,
     SeqInput,
     compute_cudagraph_batch_sizes,
@@ -256,14 +256,14 @@ def test_cudagraph_partial_sampled_single_token_step_matches_eager(
         return original_replay(self, batch_size)
 
     with open_resource_pool():
-        eager_runner = PagedRunner(
+        eager_runner = ModelRunner(
             random_model_config,
             device,
             block_size=_BLOCK_SIZE,
             attention_backend=attention_backend,
             cudagraph_mode="none",
         )
-        graph_runner = PagedRunner(
+        graph_runner = ModelRunner(
             random_model_config,
             device,
             block_size=_BLOCK_SIZE,
@@ -453,7 +453,7 @@ def test_cuda_graph_launch_profile_reduces_host_kernel_launches(
     )
     with open_resource_pool():
         for mode, cudagraph_mode in mode_pairs:
-            runner = PagedRunner(
+            runner = ModelRunner(
                 random_model_config,
                 device,
                 _BLOCK_SIZE,
@@ -747,14 +747,14 @@ def test_piecewise_chunked_prefill_partial_sampling_and_oversize_fallback(
         return orig_replay(self, num_padded_tokens, *args, **kwargs)
 
     with open_resource_pool():
-        eager_runner = PagedRunner(
+        eager_runner = ModelRunner(
             random_model_config,
             device,
             block_size=16,
             attention_backend=attention_backend,  # type: ignore[arg-type]
             cudagraph_mode="none",
         )
-        pw_runner = PagedRunner(
+        pw_runner = ModelRunner(
             random_model_config,
             device,
             block_size=16,
@@ -845,7 +845,7 @@ def test_full_and_piecewise_shared_pool_and_refcount_cleanup(
     device = torch.device("cuda")
 
     def _run_once() -> None:
-        runner = PagedRunner(
+        runner = ModelRunner(
             random_model_config,
             device,
             block_size=_BLOCK_SIZE,
@@ -917,7 +917,7 @@ def test_piecewise_launch_profile_reduces_mixed_host_kernel_launches(
     )
     with open_resource_pool():
         for label, cg_mode in mode_pairs:
-            runner = PagedRunner(
+            runner = ModelRunner(
                 model_config,
                 device,
                 block_size=16,

@@ -1,7 +1,7 @@
 """Speculative Decoding 单步开销微基准
 （拆分 Target q=1、Draft q=1 与 Target 块验证 q=k+1）。
 
-直接复用 PagedRunner + physical block pool 在固定 Prompt KV 上下文位置原地测量各原子步：
+直接复用 ModelRunner + physical block pool 在固定 Prompt KV 上下文位置原地测量各原子步：
 - Prompt 仅在初始化阶段 Prefill 一次，并一次性为 batch slot 0 预分配覆盖
   `prompt_len + max(draft_lengths) + 1` 的全部 physical block；
 - 后续每次 repeat 均从 `start_pos = prompt_len` 覆写 `[prompt_len .. prompt_len + q - 1]`
@@ -30,7 +30,7 @@ from mini_infra.model import (
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphMode,
-    PagedRunner,
+    ModelRunner,
     SeqInput,
     ensure_resource_pool,
 )
@@ -129,14 +129,14 @@ class SpeculativeStepCostResult:
 
 
 def _measure_runner_step(
-    runner: PagedRunner,
+    runner: ModelRunner,
     seq_input: SeqInput,
     device: torch.device,
     *,
     warmup: int,
     repeats: int,
 ) -> StepLatencyStats:
-    """在恒定 KV 上下文位置预热并重复测量单步 PagedRunner.execute_model 延迟。"""
+    """在恒定 KV 上下文位置预热并重复测量单步 ModelRunner.execute_model 延迟。"""
     for _ in range(warmup):
         runner.execute_model([seq_input])
 
@@ -170,10 +170,10 @@ def _open_prefilled_runner(
     block_size: int,
     attention_backend: AttentionBackendKind,
     cudagraph_mode: CudaGraphMode,
-) -> Iterator[tuple[PagedRunner, int]]:
-    """构造 PagedRunner、预分配固定 physical block 并一次性 Prefill Prompt，退出时确定性
+) -> Iterator[tuple[ModelRunner, int]]:
+    """构造 ModelRunner、预分配固定 physical block 并一次性 Prefill Prompt，退出时确定性
     释放 Runner 资源。"""
-    runner = PagedRunner(
+    runner = ModelRunner(
         model_config,
         device,
         block_size=block_size,

@@ -1,7 +1,7 @@
 """Worker 侧无状态 Draft 提议执行器（DraftModelProposer，归属 ④ worker data plane）。
 
 核心设计：
-- 内部复用独立 PagedRunner（拥有 Draft 专属 physical block pool、InputBatch 与可选
+- 内部复用独立 ModelRunner（拥有 Draft 专属 physical block pool、InputBatch 与可选
   CUDA Graph），但与 Target 消费完全同源的 block table 增量 diff（retired / truncated /
   new），物理块号 b 同时索引 Target 与 Draft 两个 physical block pool 的第 b 块；
 - 无状态设计（零 RequestState、零 request_idx、零 draft_cache_length）：每步 Target
@@ -25,7 +25,7 @@ from mini_infra.model.config import ModelConfig
 from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
-from mini_infra.worker.model_runner import PagedRunner
+from mini_infra.worker.model_runner import ModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
 
 
@@ -98,7 +98,7 @@ class DraftModelProposer:
                     f"设备 {target_device} 一致"
                 )
         self.num_speculative_tokens = num_speculative_tokens
-        self.runner = PagedRunner(
+        self.runner = ModelRunner(
             model_config,
             resolved_device,
             block_size,

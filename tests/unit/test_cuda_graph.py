@@ -51,7 +51,7 @@ from mini_infra.worker import (
     CudaGraphMode,
     FullCaptureInputs,
     InputBatch,
-    PagedRunner,
+    ModelRunner,
     PiecewiseCaptureInputs,
     SeqInput,
     compute_cudagraph_batch_sizes,
@@ -286,8 +286,8 @@ def test_prepare_dummy_full_decode_guards_capacity():
 def test_paged_runner_cudagraph_guards(tiny_model_config):
     for mode in ("full-decode", "piecewise", "full-and-piecewise"):
         with pytest.raises(ValueError, match="CUDA"):
-            PagedRunner(tiny_model_config, "cpu", 4, cudagraph_mode=mode)
-    runner = PagedRunner(tiny_model_config, "cpu", 4)
+            ModelRunner(tiny_model_config, "cpu", 4, cudagraph_mode=mode)
+    runner = ModelRunner(tiny_model_config, "cpu", 4)
     with pytest.raises(RuntimeError, match="initialize_input_batch"):
         runner.execute_model([SeqInput(0, (1,), start_pos=0)])
     runner.initialize_input_batch(max_blocks_per_req=2, max_num_reqs=2, max_num_tokens=8)
@@ -622,10 +622,10 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
             runnable, static_inputs = self._captured[batch_size]
             return runnable(static_inputs)  # type: ignore[operator]
 
-    import mini_infra.worker.model_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as model_runner_mod
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: (0, 1))
-    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
+    monkeypatch.setattr(model_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
     monkeypatch.setattr(
         torch.cuda, "memory_allocated", lambda _device=None: mem_state["allocated"]
     )
@@ -633,7 +633,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         torch.cuda, "memory_reserved", lambda _device=None: mem_state["reserved"]
     )
 
-    orig_init = PagedRunner.__init__
+    orig_init = ModelRunner.__init__
 
     def _allow_cpu_cudagraph_init(
         self,
@@ -650,7 +650,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         )
         self.cudagraph_mode = resolved_mode
 
-    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(ModelRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(
         MemorySnapshotTracker,
         "record_stage",
@@ -779,9 +779,9 @@ def _enable_cpu_fake_cudagraph(
     call_log: list[tuple[str, str, int]] | None = None,
     pools_seen: list[tuple[int, int] | None] | None = None,
 ) -> None:
-    """在 CPU 单测中放行 PagedRunner(cudagraph_mode!=none)，并以可执行真实段逻辑的替身替
+    """在 CPU 单测中放行 ModelRunner(cudagraph_mode!=none)，并以可执行真实段逻辑的替身替
     代 CudaGraphWrapper / PiecewiseCudaGraphWrapper。"""
-    import mini_infra.worker.model_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as model_runner_mod
 
     fake_pool_counter = [0]
 
@@ -909,7 +909,7 @@ def _enable_cpu_fake_cudagraph(
                     _run_piecewise_final_segment(backbone, ws, num_padded_tokens)
             return ws.hidden_states[:num_actual_tokens]
 
-    orig_init = PagedRunner.__init__
+    orig_init = ModelRunner.__init__
 
     def _allow_cpu_cudagraph_init(
         self,
@@ -927,11 +927,11 @@ def _enable_cpu_fake_cudagraph(
         self.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
-    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
+    monkeypatch.setattr(model_runner_mod, "CudaGraphWrapper", _FakeCudaGraphWrapper)
     monkeypatch.setattr(
-        paged_runner_mod, "PiecewiseCudaGraphWrapper", _FakePiecewiseCudaGraphWrapper
+        model_runner_mod, "PiecewiseCudaGraphWrapper", _FakePiecewiseCudaGraphWrapper
     )
-    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(ModelRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
 
@@ -943,10 +943,10 @@ def test_cudagraph_backbone_decouples_lm_head_for_partial_sampling(
     """骨干 CUDA Graph 与图外 compute_logits 解耦：单 Token 部分采样与全不采样步均重放图并
     精确匹配 eager。"""
     _enable_cpu_fake_cudagraph(monkeypatch)
-    eager_runner = PagedRunner(
+    eager_runner = ModelRunner(
         diverse_model_config, "cpu", block_size=4, cudagraph_mode="none"
     )
-    graph_runner = PagedRunner(
+    graph_runner = ModelRunner(
         diverse_model_config, "cpu", block_size=4, cudagraph_mode="full-decode"
     )
     for runner in (eager_runner, graph_runner):
@@ -1499,10 +1499,10 @@ def test_piecewise_and_full_and_piecewise_capture_order_and_cpu_parity(
     pools_seen: list[tuple[int, int] | None] = []
     _enable_cpu_fake_cudagraph(monkeypatch, call_log=call_log, pools_seen=pools_seen)
 
-    eager_runner = PagedRunner(
+    eager_runner = ModelRunner(
         diverse_model_config, "cpu", block_size=4, cudagraph_mode="none"
     )
-    graph_runner = PagedRunner(
+    graph_runner = ModelRunner(
         diverse_model_config,
         "cpu",
         block_size=4,

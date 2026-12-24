@@ -25,7 +25,7 @@ from mini_infra.engine import (
     create_engine_core,
 )
 from mini_infra.model import ModelConfig
-from mini_infra.worker import PagedRunner, open_resource_pool
+from mini_infra.worker import ModelRunner, open_resource_pool
 
 
 def test_kv_cache_manager_reset_stats_and_prefix_cache():
@@ -179,7 +179,7 @@ def test_run_case_paged_reuses_single_resident_engine_core(
         return orig_init_runtime(self, *args, **kwargs)
 
     kv_init_count = 0
-    orig_kv_init = PagedRunner.initialize_kv_cache
+    orig_kv_init = ModelRunner.initialize_kv_cache
 
     def _counted_kv_init(self, num_blocks: int):
         nonlocal kv_init_count
@@ -187,7 +187,7 @@ def test_run_case_paged_reuses_single_resident_engine_core(
         return orig_kv_init(self, num_blocks)
 
     monkeypatch.setattr(EngineCore, "_init_runtime", _counted_init_runtime)
-    monkeypatch.setattr(PagedRunner, "initialize_kv_cache", _counted_kv_init)
+    monkeypatch.setattr(ModelRunner, "initialize_kv_cache", _counted_kv_init)
 
     reqs = tuple(make_requests([[1, 2, 3, 4, 5], [1, 2, 3, 4, 6]], [3, 3]))
     case = BenchmarkCase(

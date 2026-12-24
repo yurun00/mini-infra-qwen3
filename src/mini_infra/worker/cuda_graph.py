@@ -15,7 +15,7 @@
   后录制；Full Decode 输出经 weak_ref_tensor 脱钩 StorageImpl 引用计数后归还 pool 跨桶
   复用；Piecewise 段间中间状态经独立静态工作区（_PiecewiseWorkspace，位于 graph pool 之
   外）传递，每段录制函数返回 None 使图内临时激活即时归还 graph pool，避免跨段覆写；
-- 零引用环：两类 wrapper 均不持有 model / PagedRunner 绑定引用，确保 gc.disable() 下
+- 零引用环：两类 wrapper 均不持有 model / ModelRunner 绑定引用，确保 gc.disable() 下
   引用计数即时释放 physical block pool 与 graph pool 显存。
 """
 
@@ -356,7 +356,7 @@ class PiecewiseCudaGraphWrapper:
 
     每桶持有 L + 1 段独立 CUDAGraph（共享外部 graph pool），段间经 _PiecewiseWorkspace
     传递状态，层间在图外仅对真实前缀 [:num_actual_tokens] 调用 AttentionBackend.forward
-    (..., out=...)。不持有 model / PagedRunner 引用，确保零引用环。
+    (..., out=...)。不持有 model / ModelRunner 引用，确保零引用环。
     """
 
     def __init__(

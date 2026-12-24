@@ -3,7 +3,7 @@
 核心职责与边界：
 - 在同一进程 / 设备内为多个并存常驻 EngineCore 零拷贝共享只读模型权重与单一 CUDA
   graph pool 句柄；
-- 每个 EngineCore / PagedRunner 独占自己的 physical block pool（PagedBlockCache），
+- 每个 EngineCore / ModelRunner 独占自己的 physical block pool（PagedBlockCache），
   不在实例间共享可变 KV 显存，天然保证 prefix cache 与显存测量严格隔离；
 - 通过模块级 ContextVar 实现动态作用域，并将「作用域绑定」与「资源生命周期」正交拆离：
   - ``WorkerResourcePool`` 本身仅管理资源缓存与 ``close()``，不操作 ContextVar；

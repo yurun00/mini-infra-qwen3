@@ -23,7 +23,7 @@ from mini_infra.verification.parity._common import (
 from mini_infra.verification.smoke import dense_eager_forward
 from mini_infra.worker import (
     BlockTableUpdate,
-    PagedRunner,
+    ModelRunner,
     SeqInput,
     ensure_resource_pool,
     open_resource_pool,
@@ -65,7 +65,7 @@ def compare_paged_prompt(
         if prefill_blocks is None:
             raise RuntimeError("分配 Prefill 物理块失败")
 
-        runner = PagedRunner(model_config, device, block_size)
+        runner = ModelRunner(model_config, device, block_size)
         try:
             runner.initialize_input_batch(
                 max_blocks_per_req=blocks_needed,

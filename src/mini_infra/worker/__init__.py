@@ -1,5 +1,5 @@
-"""GPU data plane 执行与物理显存池域（Worker）：主干承载 PagedRunner、持久化 InputBatch、
-physical block pool、CUDA Graph（Full Decode / Piecewise）与设备端采样。"""
+"""GPU data plane 执行与物理显存池域（Worker）：主干承载 Worker、ModelRunner、持久化
+InputBatch、physical block pool、CUDA Graph（Full Decode / Piecewise）与设备端采样。"""
 
 from mini_infra.worker.cuda_graph import (
     CudaGraphCaptureProfile,
@@ -26,8 +26,8 @@ from mini_infra.worker.input_batch import (
     SeqInput,
 )
 from mini_infra.worker.model_runner import (
-    PagedRunner,
-    PagedStepOutput,
+    ModelRunner,
+    ModelRunnerOutput,
 )
 from mini_infra.worker.paged_block_cache import PagedBlockCache, PagedBlockPoolSpec
 from mini_infra.worker.rejection_sampler import (
@@ -60,11 +60,11 @@ __all__ = [
     "InputBatch",
     "KVCachePoolSpecs",
     "ModelInputs",
+    "ModelRunner",
+    "ModelRunnerOutput",
     "PLACEHOLDER_TOKEN_ID",
     "PagedBlockCache",
     "PagedBlockPoolSpec",
-    "PagedRunner",
-    "PagedStepOutput",
     "PiecewiseCaptureInputs",
     "PiecewiseCaptureProfile",
     "PiecewiseCudaGraphWrapper",

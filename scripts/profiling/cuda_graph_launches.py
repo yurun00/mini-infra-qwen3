@@ -2,7 +2,7 @@
 r"""用 PyTorch Profiler 对比单步稳态 Decode 在 eager 与 cuda-graph 下的 Host CUDA Runtime
 提交事件数。
 
-复用 mini_infra.profiling（profile_scope + LaunchProfile）与主干 PagedRunner：
+复用 mini_infra.profiling（profile_scope + LaunchProfile）与主干 ModelRunner：
 - 关闭 module 级 scope hooks（model=None），避免 mi_scope::* 的 CPU 事件干扰
   eager/cuda-graph 对照；
 - Prefill、capture_model() 与至少 1 步预热 Decode 均在 Profiler 之外完成，确保仅捕获单步稳
@@ -42,7 +42,7 @@ from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphCaptureProfile,
     CudaGraphMode,
-    PagedRunner,
+    ModelRunner,
     SeqInput,
     open_resource_pool,
 )
@@ -173,7 +173,7 @@ def profile_single_decode_step(
     num_blocks = 1 + batch_size * max_blocks_per_req
 
     manager = KVCacheManager(block_size=block_size, num_blocks=num_blocks)
-    runner = PagedRunner(
+    runner = ModelRunner(
         model_config,
         resolved_device,
         block_size=block_size,

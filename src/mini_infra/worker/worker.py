@@ -36,7 +36,7 @@ from mini_infra.worker.draft_proposer import (
     DraftProposalOutput,
 )
 from mini_infra.worker.input_batch import BlockTableUpdate, InputBatch, SeqInput
-from mini_infra.worker.model_runner import PagedRunner, PagedStepOutput
+from mini_infra.worker.model_runner import ModelRunner, ModelRunnerOutput
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
 from mini_infra.worker.resource_pool import (
     WorkerResourcePool,
@@ -98,13 +98,13 @@ class Worker:
         self._resource_pool: WorkerResourcePool = (
             active_pool if active_pool is not None else WorkerResourcePool()
         )
-        self._model_runner: PagedRunner | None = None
+        self._model_runner: ModelRunner | None = None
         self.drafter: DraftModelProposer | None = None
         self.profiler: BaseProfiler = NULL_PROFILER
 
         try:
             with bind_resource_pool(self._resource_pool):
-                self._model_runner = PagedRunner(
+                self._model_runner = ModelRunner(
                     model_config,
                     self.device,
                     block_size,
@@ -158,7 +158,7 @@ class Worker:
         return True
 
     @property
-    def model_runner(self) -> PagedRunner:
+    def model_runner(self) -> ModelRunner:
         """返回 Target 单模型 Runner。"""
         if self._model_runner is None:
             raise RuntimeError("Worker 尚未完成初始化，无法访问 model_runner")
@@ -257,7 +257,7 @@ class Worker:
         block_table_update: BlockTableUpdate | None = None,
         draft_tokens_by_batch_slot: Mapping[int, Sequence[int]] | None = None,
         should_capture_logits: bool = False,
-    ) -> PagedStepOutput:
+    ) -> ModelRunnerOutput:
         """执行单步 Target 模型前向与采样（及可选设备端 Speculative Verify）。"""
         return self.model_runner.execute_model(
             seq_inputs,

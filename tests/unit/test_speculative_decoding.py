@@ -4,7 +4,7 @@
 - rejection_sampler：longest_matching_prefix、greedy_rejection_sample（全接受/部分
   接受/首拒/拒绝后巧合匹配/变长 k_i 含 k=0/空 batch）、verify_flat_target_tokens 与
   extract_sampled_token_ids；
-- PagedRunner.execute_model：启用 draft_tokens_by_batch_slot 时的设备端块验证、
+- ModelRunner.execute_model：启用 draft_tokens_by_batch_slot 时的设备端块验证、
   truncated_blocks_by_batch_slot 同步与未启用时零额外字段；
 - DraftModelProposer：
   - 同构 Draft（100% 接受率，验证全接受 a==k 与 Bonus 追平）；
@@ -49,7 +49,7 @@ from mini_infra.worker import (
     PLACEHOLDER_TOKEN_ID,
     BlockTableUpdate,
     DraftModelProposer,
-    PagedRunner,
+    ModelRunner,
     SeqInput,
     extract_sampled_token_ids,
     greedy_rejection_sample,
@@ -94,11 +94,11 @@ def _greedy_reference_tokens(
     eos_token_id: int | None = None,
     stop_on_eos: bool = True,
 ) -> list[int]:
-    """使用独立单请求 PagedRunner 计算纯贪心参考输出 Token 序列。"""
+    """使用独立单请求 ModelRunner 计算纯贪心参考输出 Token 序列。"""
     block_size = 4
     total_kv = len(prompt_ids) + max_new_tokens - 1
     num_blocks = (total_kv + block_size - 1) // block_size
-    runner = PagedRunner(model_config, "cpu", block_size=block_size)
+    runner = ModelRunner(model_config, "cpu", block_size=block_size)
     try:
         runner.initialize_input_batch(
             max_blocks_per_req=max(1, num_blocks),
@@ -147,11 +147,11 @@ def _run_stage2_speculative_loop(
     dict[int, list[int]],
     int,
     int,
-    PagedRunner,
+    ModelRunner,
     DraftModelProposer,
     KVCacheManager,
 ]:
-    """用 Stage 1 Scheduler + Stage 2 PagedRunner & DraftModelProposer 驱动端到端闭环。"""
+    """用 Stage 1 Scheduler + Stage 2 ModelRunner & DraftModelProposer 驱动端到端闭环。"""
     from mini_infra.core import RequestState
 
     manager = KVCacheManager(
@@ -171,7 +171,7 @@ def _run_stage2_speculative_loop(
     max_kv = max(req.prompt_len + req.max_new_tokens - 1 for req in requests)
     max_blocks_per_req = max(1, (max_kv + block_size - 1) // block_size)
 
-    target_runner = PagedRunner(target_model_config, "cpu", block_size=block_size)
+    target_runner = ModelRunner(target_model_config, "cpu", block_size=block_size)
     target_runner.initialize_input_batch(
         max_blocks_per_req,
         max_num_reqs=max_running_requests,
@@ -470,7 +470,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
         hash_block_tokens(None, cached_4_prefix)
     )
     assert cached_block_id is not None
-    ref_draft_runner = PagedRunner(diverse_model_config, "cpu", block_size=4)
+    ref_draft_runner = ModelRunner(diverse_model_config, "cpu", block_size=4)
     ref_draft_runner.initialize_input_batch(1, max_num_reqs=1, max_num_tokens=4)
     ref_draft_runner.initialize_kv_cache(2)
     with torch.inference_mode():

@@ -161,7 +161,7 @@ class _CpuGpuBuffer:
 
 
 class InputBatch:
-    """PagedRunner 内部持有的持久化有状态输入批次容器（CPU pinned memory + GPU 静态
+    """ModelRunner 内部持有的持久化有状态输入批次容器（CPU pinned memory + GPU 静态
     buffer）。
 
     不变量：

@@ -811,14 +811,14 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
 ):
     """交错多组 Paged run_suite：跨组权重加载仅 1 次、同组每用例仅构引擎/分 KV 池/录图
     1 次，跨组切换前先 close() 上一组实例并共享同一 CUDA graph pool。"""
-    import mini_infra.worker.model_runner as paged_runner_mod
+    import mini_infra.worker.model_runner as model_runner_mod
     import mini_infra.worker.resource_pool as resource_pool_mod
     from mini_infra.engine import EngineCore
     from mini_infra.model import ModelConfig
     from mini_infra.worker import (
         CudaGraphMode,
+        ModelRunner,
         PagedBlockCache,
-        PagedRunner,
         open_resource_pool,
     )
 
@@ -852,7 +852,7 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
             runnable, inputs = self._captured[batch_size]
             return runnable(inputs)  # type: ignore[operator]
 
-    orig_init = PagedRunner.__init__
+    orig_init = ModelRunner.__init__
 
     def _allow_cpu_cudagraph_init(self, *args, cudagraph_mode="none", **kwargs):
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
@@ -860,8 +860,8 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
         self.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
-    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
-    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(model_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
+    monkeypatch.setattr(ModelRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
 

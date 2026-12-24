@@ -248,8 +248,8 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
 ):
     """两个带不同 k 与 CUDA Graph 模式的 Speculative EngineCore 并存时，复用 Target/Draft
     权重与单一 graph pool handle，且各自独占 KV 池。"""
-    import mini_infra.worker.model_runner as paged_runner_mod
-    from mini_infra.worker import CudaGraphMode, PagedRunner
+    import mini_infra.worker.model_runner as model_runner_mod
+    from mini_infra.worker import CudaGraphMode, ModelRunner
 
     pool_counter = [0]
     pools_seen: list[tuple[int, int] | None] = []
@@ -300,7 +300,7 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
                 kv_pools=kv_pools,
             )
 
-    orig_init = PagedRunner.__init__
+    orig_init = ModelRunner.__init__
 
     def _allow_cpu_cudagraph_init(self, *args, cudagraph_mode="none", **kwargs):
         resolved_mode = CudaGraphMode.from_str(cudagraph_mode)
@@ -308,11 +308,11 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
         self.cudagraph_mode = resolved_mode
 
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", _fake_pool_handle)
-    monkeypatch.setattr(paged_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
+    monkeypatch.setattr(model_runner_mod, "CudaGraphWrapper", _FakeFullWrapper)
     monkeypatch.setattr(
-        paged_runner_mod, "PiecewiseCudaGraphWrapper", _FakePiecewiseWrapper
+        model_runner_mod, "PiecewiseCudaGraphWrapper", _FakePiecewiseWrapper
     )
-    monkeypatch.setattr(PagedRunner, "__init__", _allow_cpu_cudagraph_init)
+    monkeypatch.setattr(ModelRunner, "__init__", _allow_cpu_cudagraph_init)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device=None: 0)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device=None: 0)
 

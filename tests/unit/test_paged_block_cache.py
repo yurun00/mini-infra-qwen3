@@ -1,4 +1,4 @@
-"""PagedBlockCache 与统一 PagedRunner 单元测试（CPU，tiny 模型，float32）：
+"""PagedBlockCache 与统一 ModelRunner 单元测试（CPU，tiny 模型，float32）：
 验证 physical block pool 布局、统一 Paged Prefill / Chunked Prefill / Decode 层内就地写
 池、
 按需 lm_head 切片（logits_indices）与 Dense 参考的数值等价。
@@ -12,9 +12,9 @@ from mini_infra.model.legacy import PastKeyValue
 from mini_infra.verification.smoke import dense_eager_forward
 from mini_infra.worker import (
     BlockTableUpdate,
+    ModelRunner,
     PagedBlockCache,
     PagedBlockPoolSpec,
-    PagedRunner,
     SeqInput,
 )
 from mini_infra.worker.legacy import SlotRunner, left_pad_sequences
@@ -28,8 +28,8 @@ def model(diverse_model):
     return diverse_model
 
 
-def make_paged_runner(model_config, num_blocks=16, block_size=BLOCK_SIZE) -> PagedRunner:
-    runner = PagedRunner(model_config, CPU, block_size)
+def make_paged_runner(model_config, num_blocks=16, block_size=BLOCK_SIZE) -> ModelRunner:
+    runner = ModelRunner(model_config, CPU, block_size)
     runner.initialize_input_batch(
         max_blocks_per_req=num_blocks - 1,
         max_num_tokens=(num_blocks - 1) * block_size,
@@ -51,7 +51,7 @@ def prefill_dense_reference(model, prompts: list[list[int]]) -> list[PastKeyValu
 
 
 def gather_request_kv(
-    runner: PagedRunner,
+    runner: ModelRunner,
     layer_idx: int,
     block_table: list[int],
     length: int,
@@ -98,10 +98,10 @@ def test_pool_layout_and_byte_accounting(model):
 def test_runner_owns_kv_cache_lifecycle_and_guards_uninitialized_access(
     model, diverse_model_config
 ):
-    """PagedRunner 私有持有物理池（不暴露公开访问入口），初始化前拒绝前向，初始化返回纯元
+    """ModelRunner 私有持有物理池（不暴露公开访问入口），初始化前拒绝前向，初始化返回纯元
     数据 PagedBlockPoolSpec。"""
     config = model.config
-    runner = PagedRunner(diverse_model_config, CPU, BLOCK_SIZE)
+    runner = ModelRunner(diverse_model_config, CPU, BLOCK_SIZE)
     assert not hasattr(runner, "block_cache")
     assert not hasattr(runner, "kv_pools")
     seq_inputs = [SeqInput(0, [3, 5, 7], 0)]
@@ -315,7 +315,7 @@ def test_paged_decode_ignores_stale_data_in_recycled_blocks(diverse_model_config
 
     def prefill_and_decode_once(
         target_manager: KVCacheManager,
-        target_runner: PagedRunner,
+        target_runner: ModelRunner,
         request_idx: int,
         prompt: list[int],
     ) -> torch.Tensor:
@@ -445,7 +445,7 @@ def test_chunked_prefill_matches_one_shot_prefill_kv_and_skips_intermediate_lm_h
 def test_paged_prefill_matches_slot_runner_prefill_tokens_and_logits(
     model, diverse_model_config
 ):
-    """全部行 start 为 0：PagedRunner 与 SlotRunner 的首 Token 及末位 Logits 误差 <=
+    """全部行 start 为 0：ModelRunner 与 SlotRunner 的首 Token 及末位 Logits 误差 <=
     1e-5。"""
     prompts = [[3, 5, 7, 9, 11, 13], [17, 19, 23]]
     paged_runner = make_paged_runner(diverse_model_config)
@@ -650,7 +650,7 @@ def test_multi_logit_sampling_matches_dense_reference_per_position(
     prompt_3 = [67, 71]  # 常规单点采样（1 位）
 
     manager = KVCacheManager(block_size, num_blocks=32)
-    runner = PagedRunner(diverse_model_config, CPU, block_size)
+    runner = ModelRunner(diverse_model_config, CPU, block_size)
     # 故意收紧 max_num_reqs=4，使本步 num_sampled = 4 + 0 + 2 + 1 = 7 > max_num_reqs
     runner.initialize_input_batch(max_blocks_per_req=8, max_num_reqs=4, max_num_tokens=32)
     runner.initialize_kv_cache(num_blocks=32)

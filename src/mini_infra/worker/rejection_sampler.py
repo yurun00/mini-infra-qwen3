@@ -8,7 +8,7 @@
   时为 Bonus Token），总计产出 `a + 1` 个有效 Token；
 - 拒绝位 `[a + 1, max_spec_len]` 填充 `PLACEHOLDER_TOKEN_ID = -1`。
 
-全部设备端计算零 CPU-GPU 同步，供 `PagedRunner.execute_model` 在步尾单次同步前调用。
+全部设备端计算零 CPU-GPU 同步，供 `ModelRunner.execute_model` 在步尾单次同步前调用。
 """
 
 from collections.abc import Sequence

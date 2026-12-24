@@ -61,7 +61,7 @@ from mini_infra.worker.resource_pool import (
 from mini_infra.worker.sampler import greedy_sample
 
 
-class PagedStepOutput(NamedTuple):
+class ModelRunnerOutput(NamedTuple):
     """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / Verify 混批共用）。
 
     next_tokens:       按 logits_indices 次序采样的下一个 Token ID 列表（启用块验证时
@@ -85,7 +85,7 @@ class PagedStepOutput(NamedTuple):
     sampled_token_ids: tuple[tuple[int, ...], ...] | None = None
 
 
-class PagedRunner:
+class ModelRunner:
     """单模型专职执行器：持有单个模型、physical block pool 与持久化 InputBatch，驱动任意
     变长混批前向。
 
@@ -147,21 +147,21 @@ class PagedRunner:
     def model(self) -> torch.nn.Module:
         """返回已加载的模型（close() 后访问报错）。"""
         if self._model is None:
-            raise RuntimeError("PagedRunner 已关闭，无法访问 model")
+            raise RuntimeError("ModelRunner 已关闭，无法访问 model")
         return self._model
 
     @property
     def dtype(self) -> torch.dtype:
         """返回已加载模型的权重精度（close() 后访问报错）。"""
         if self._dtype is None:
-            raise RuntimeError("PagedRunner 已关闭，无法访问 dtype")
+            raise RuntimeError("ModelRunner 已关闭，无法访问 dtype")
         return self._dtype
 
     @property
     def attn_metadata_builder(self) -> AttentionMetadataBuilder:
         """返回与模型精度配对的 attention metadata builder（close() 后报错）。"""
         if self._attn_metadata_builder is None:
-            raise RuntimeError("PagedRunner 已关闭，无法访问 attn_metadata_builder")
+            raise RuntimeError("ModelRunner 已关闭，无法访问 attn_metadata_builder")
         return self._attn_metadata_builder
 
     @property
@@ -415,7 +415,7 @@ class PagedRunner:
         block_table_update: BlockTableUpdate | None = None,
         draft_tokens_by_batch_slot: Mapping[int, Sequence[int]] | None = None,
         should_capture_logits: bool = False,
-    ) -> PagedStepOutput:
+    ) -> ModelRunnerOutput:
         """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与图外按
         需采样（及可选设备端 Speculative Verify）。
 
@@ -484,7 +484,7 @@ class PagedRunner:
         else:
             sampled_token_ids = None
             next_tokens = next_token.squeeze(-1).tolist()
-        return PagedStepOutput(
+        return ModelRunnerOutput(
             next_tokens=next_tokens,
             model_ms=timings.model_ms,
             prepare_ms=timings.prepare_ms,
@@ -497,7 +497,7 @@ class PagedRunner:
 __all__ = [
     "BlockTableUpdate",
     "ModelInputs",
-    "PagedRunner",
-    "PagedStepOutput",
+    "ModelRunner",
+    "ModelRunnerOutput",
     "SeqInput",
 ]

@@ -3,11 +3,11 @@ slot 物理索引。
 
 注意：本模块处于纯 GPU data plane，严禁 import RequestState、KVCacheManager 等 control
 plane 对象；
-物理池生命周期由 PagedRunner.initialize_kv_cache 分配与持有，纯元数据规格
+物理池生命周期由 ModelRunner.initialize_kv_cache 分配与持有，纯元数据规格
 PagedBlockPoolSpec 不含任何张量，
 可安全传递至 Engine 层用于显存计量；请求到物理块的映射（block table）由
 core/block_manager.py 维护并经
-PagedRunner 在 Host 侧组装为张量后下发，Prefill / Chunked Prefill / Decode 的新 K/V 均在模
+ModelRunner 在 Host 侧组装为张量后下发，Prefill / Chunked Prefill / Decode 的新 K/V 均在模
 型层按
 slot_mapping 就地写入本池。
 """
