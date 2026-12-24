@@ -892,7 +892,7 @@ def check_prefix_caching(
     prefix = [3, 5, 7, 11, 13, 17, 19, 23]  # 2 个满块：A0=[3,5,7,11], A1=[13,17,19,23]
     requests = make_requests(
         [
-            prefix + [29, 31],  # Req 0: 冷启动写满 A0、A1 -> 命中 0
+            [*prefix, 29, 31],  # Req 0: 冷启动写满 A0、A1 -> 命中 0
             prefix,  # Req 1: 完全相同整块 Prompt -> 保留末块算 logits，命中 4 并刷新 A0 LRU 次序
             [
                 47,
@@ -905,8 +905,10 @@ def check_prefix_caching(
                 79,
                 83,
             ],  # Req 2: 占 3 块触发淘汰旧块 A1，A0 留存 -> 命中 0
-            prefix
-            + [89],  # Req 3: 命中存活根块 A0（4 Token），重算已淘汰的 A1 并再次触发淘汰
+            [
+                *prefix,
+                89,
+            ],  # Req 3: 命中存活根块 A0（4 Token），重算已淘汰的 A1 并再次触发淘汰
         ],
         [2, 2, 1, 1],
     )

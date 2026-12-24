@@ -34,7 +34,7 @@ _UniqueKeyLoader.add_constructor(
 
 def _read_yaml_mapping(path: Path) -> dict[str, Any]:
     with path.open(encoding="utf-8") as f:
-        data = yaml.load(f, Loader=_UniqueKeyLoader)  # noqa: S506 - 自定义 SafeLoader 子类
+        data = yaml.load(f, Loader=_UniqueKeyLoader)  # 自定义 SafeLoader 子类
     if not isinstance(data, dict):
         raise ValueError(f"{path}: 顶层必须是映射，实际为 {type(data).__name__}")
     return data

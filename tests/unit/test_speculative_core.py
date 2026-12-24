@@ -576,7 +576,10 @@ def test_core_modules_never_import_torch() -> None:
                 for alias in node.names:
                     if alias.name == "torch" or alias.name.startswith("torch."):
                         violations.append(f"{py_path.name}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module == "torch" or node.module.startswith("torch."):
-                    violations.append(f"{py_path.name}: from {node.module} import ...")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and (node.module == "torch" or node.module.startswith("torch."))
+            ):
+                violations.append(f"{py_path.name}: from {node.module} import ...")
     assert not violations, "core/ 严禁导入 torch: " + ", ".join(violations)

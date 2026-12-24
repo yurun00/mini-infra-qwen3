@@ -161,7 +161,7 @@ def plot_profiling_and_optimization(
 def _resolve_present_scales(wide_df: pd.DataFrame) -> list[str]:
     unique_scales = set(wide_df["scale"].unique())
     ordered = [s for s in SCALE_ORDER if s in unique_scales]
-    return ordered if ordered else list(dict.fromkeys(wide_df["scale"]))
+    return ordered or list(dict.fromkeys(wide_df["scale"]))
 
 
 def _plot_metric_evolution_panel(

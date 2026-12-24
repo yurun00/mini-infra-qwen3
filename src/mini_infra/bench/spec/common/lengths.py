@@ -33,7 +33,7 @@ def sample_log_uniform_lengths(
         u_low = i / count
         u_high = (i + 1) / count
         u = rng.uniform(u_low, u_high)
-        val = int(round(math.exp(log_min + u * (log_max - log_min))))
+        val = round(math.exp(log_min + u * (log_max - log_min)))
         values.append(max(min_len, min(max_len, val)))
     rng.shuffle(values)
     return tuple(values)

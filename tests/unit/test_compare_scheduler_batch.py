@@ -71,9 +71,11 @@ def test_execute_validations():
     with pytest.raises(ValueError, match="max_running_requests 必须大于 0"):
         execute_compare_scheduler_batch(max_running_requests=0)
 
-    with patch("torch.cuda.is_available", return_value=False):
-        with pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"):
-            execute_compare_scheduler_batch()
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"),
+    ):
+        execute_compare_scheduler_batch()
 
 
 def test_default_prompts():

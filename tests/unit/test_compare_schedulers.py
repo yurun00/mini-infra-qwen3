@@ -92,9 +92,11 @@ def test_execute_compare_schedulers_validations():
     with pytest.raises(ValueError, match="block_size 必须大于 0"):
         execute_compare_schedulers(block_size=0)
 
-    with patch("torch.cuda.is_available", return_value=False):
-        with pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"):
-            execute_compare_schedulers()
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"),
+    ):
+        execute_compare_schedulers()
 
 
 def test_default_constants():

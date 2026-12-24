@@ -772,7 +772,7 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model):
     model_config, pool = model
     raw_model = pool.acquire_model(model_config, "cpu")
     shared = [3, 5, 7, 9, 11, 13]
-    prompts = [shared + [17, 19], shared + [23], [29, 31, 37, 41, 43]]
+    prompts = [[*shared, 17, 19], [*shared, 23], [29, 31, 37, 41, 43]]
     requests = make_requests(prompts, [3, 2, 4], [0.0, 0.1, 0.1])
     with torch.inference_mode():
         expected = [

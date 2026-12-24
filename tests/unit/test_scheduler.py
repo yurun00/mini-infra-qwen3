@@ -2,6 +2,7 @@
 Python，无需模型）。"""
 
 from collections.abc import Sequence
+from itertools import pairwise
 
 import pytest
 
@@ -95,21 +96,33 @@ def test_next_arrival_and_len():
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    ("kwargs", "match"),
     [
-        {"request_idx": -1, "token_ids": (1,), "max_new_tokens": 1},
-        {"request_idx": 0, "token_ids": (), "max_new_tokens": 1},
-        {"request_idx": 0, "token_ids": (1,), "max_new_tokens": 0},
-        {
-            "request_idx": 0,
-            "token_ids": (1,),
-            "max_new_tokens": 1,
-            "arrival_ms": -1.0,
-        },
+        (
+            {"request_idx": -1, "token_ids": (1,), "max_new_tokens": 1},
+            "request_idx 不能为负数",
+        ),
+        (
+            {"request_idx": 0, "token_ids": (), "max_new_tokens": 1},
+            "Prompt Token 不能为空",
+        ),
+        (
+            {"request_idx": 0, "token_ids": (1,), "max_new_tokens": 0},
+            "max_new_tokens 必须大于 0",
+        ),
+        (
+            {
+                "request_idx": 0,
+                "token_ids": (1,),
+                "max_new_tokens": 1,
+                "arrival_ms": -1.0,
+            },
+            "arrival_ms 不能小于 0",
+        ),
     ],
 )
-def test_request_rejects_invalid_fields(kwargs):
-    with pytest.raises(ValueError):
+def test_request_rejects_invalid_fields(kwargs, match):
+    with pytest.raises(ValueError, match=match):
         Request(**kwargs)
 
 
@@ -461,7 +474,7 @@ def test_ragged_batch_liveness_at_minimal_budget_and_exact_prompt_coverage():
     assert saw_mixed
     for request_idx, ranges in covered.items():
         assert ranges[0][0] == 0 and ranges[-1][1] == prompt_lens[request_idx]
-        assert all(left[1] == right[0] for left, right in zip(ranges, ranges[1:]))
+        assert all(left[1] == right[0] for left, right in pairwise(ranges))
 
 
 def test_ragged_batch_reserves_decode_boundary_blocks_before_admitting_waiting():

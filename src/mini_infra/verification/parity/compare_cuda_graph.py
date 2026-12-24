@@ -228,7 +228,7 @@ def _build_runner_parity_scenario(
     active_sequences = tuple(list(seq) for seq in sequences[: plan.active_batch_size])
     mixed_sequence = (
         list(sequences[plan.active_batch_size])
-        if plan.active_batch_size >= 2 and len(sequences) > plan.active_batch_size
+        if 2 <= plan.active_batch_size < len(sequences)
         else None
     )
     extra_decode_after_mixed = 1 if mixed_sequence is not None else 0

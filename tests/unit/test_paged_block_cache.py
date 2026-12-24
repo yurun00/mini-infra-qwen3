@@ -541,11 +541,11 @@ def test_mixed_prefill_chunk_and_decode_matches_dense_reference(model, block_siz
 
         # 对照独立 Dense 前向（混批步 1）
         ref_0_logits, ref_0_kv = dense_eager_forward(
-            model, torch.tensor([prompt_0 + [tok_0]])
+            model, torch.tensor([[*prompt_0, tok_0]])
         )
         ref_2_logits, ref_2_kv = dense_eager_forward(model, torch.tensor([prompt_2]))
         ref_3_logits, ref_3_kv = dense_eager_forward(
-            model, torch.tensor([prompt_3 + [tok_3]])
+            model, torch.tensor([[*prompt_3, tok_3]])
         )
         for sample_idx, ref_logits in enumerate(
             (ref_0_logits[0, -1], ref_2_logits[0, -1], ref_3_logits[0, -1])

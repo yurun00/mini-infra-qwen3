@@ -109,8 +109,8 @@ def test_flash_kernel_rejects_invalid_inputs() -> None:
     valid = torch.ones((1, 8), dtype=torch.bool, device=device)
     with pytest.raises(ValueError, match="head_dim"):
         flash_attention_forward(query, key, key, valid, 0)
+    cpu = torch.randn((1, 4, 8, 64))
     with pytest.raises(RuntimeError, match="CUDA"):
-        cpu = torch.randn((1, 4, 8, 64))
         flash_attention_forward(cpu, cpu, cpu, valid.cpu(), 0)
     with pytest.raises(ValueError, match="head_dim"):
         paged_flash_attention_forward(

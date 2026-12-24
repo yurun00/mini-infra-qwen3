@@ -98,9 +98,11 @@ def test_execute_compare_ragged_batch_validations():
     with pytest.raises(ValueError, match="logits_atol 不能为负数"):
         execute_compare_ragged_batch(logits_atol=-1e-4)
 
-    with patch("torch.cuda.is_available", return_value=False):
-        with pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"):
-            execute_compare_ragged_batch()
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"),
+    ):
+        execute_compare_ragged_batch()
 
 
 def test_default_constants():

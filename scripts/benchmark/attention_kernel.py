@@ -248,7 +248,7 @@ def run_suite(args: argparse.Namespace) -> None:
                     "warmup",
                     "repeats",
                 )
-            },  # fmt: skip
+            },
             "results": rows,
             "comparisons": comparisons,
         }

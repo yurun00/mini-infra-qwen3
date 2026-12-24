@@ -58,8 +58,7 @@ def _extract_imported_modules(py_path: Path) -> set[str]:
     imported: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                imported.add(alias.name)
+            imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 ascend = node.level - 1

@@ -18,11 +18,15 @@ def test_run_compare_prefix_caching_on_cpu(diverse_model_config, tmp_path):
     """单组 4 序列同时验证：冷启动、块对齐前缀、非对齐前缀截断与同块不同前文隔离。"""
     shared_two_blocks = [3, 5, 7, 11, 13, 17, 19, 23]  # block_size=4 下恰为 2 个满块
     sequences = [
-        shared_two_blocks + [31, 32],
-        shared_two_blocks + [41, 42],  # 与序列 0 共享精确 8 Token 对齐前缀 -> 命中 8
-        shared_two_blocks
-        + [41, 51, 52],  # 与序列 1 共享 9 Token 非对齐前缀 -> 截断命中 8
-        [61, 62, 63, 64] + shared_two_blocks[4:] + [71],  # 首块不同、次块相同 -> 命中 0
+        [*shared_two_blocks, 31, 32],
+        [*shared_two_blocks, 41, 42],  # 与序列 0 共享精确 8 Token 对齐前缀 -> 命中 8
+        [
+            *shared_two_blocks,
+            41,
+            51,
+            52,
+        ],  # 与序列 1 共享 9 Token 非对齐前缀 -> 截断命中 8
+        [61, 62, 63, 64, *shared_two_blocks[4:], 71],  # 首块不同、次块相同 -> 命中 0
     ]
     expected_hits = _expected_sequential_hits(sequences, block_size=4)
     assert expected_hits == [0, 8, 8, 0]
@@ -76,9 +80,11 @@ def test_execute_compare_prefix_caching_validations():
         execute_compare_prefix_caching(block_size=0)
     with pytest.raises(ValueError, match="logits_atol 不能为负数"):
         execute_compare_prefix_caching(logits_atol=-0.1)
-    with patch("torch.cuda.is_available", return_value=False):
-        with pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"):
-            execute_compare_prefix_caching()
+    with (
+        patch("torch.cuda.is_available", return_value=False),
+        pytest.raises(RuntimeError, match="需要可用的 NVIDIA GPU"),
+    ):
+        execute_compare_prefix_caching()
 
 
 def test_default_prompts_cover_shared_prefix_and_distinct_header():

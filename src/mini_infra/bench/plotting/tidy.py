@@ -289,8 +289,8 @@ def wide_to_tidy_df(
         tidy["std"] = 0.0
 
     tidy["unit_scale"] = tidy["metric_key"].map(lambda k: spec_by_key[k].scale)
-    tidy["median"] = tidy["median"] * tidy["unit_scale"]
-    tidy["std"] = tidy["std"] * tidy["unit_scale"]
+    tidy["median"] *= tidy["unit_scale"]
+    tidy["std"] *= tidy["unit_scale"]
     tidy["title"] = tidy["metric_key"].map(lambda k: spec_by_key[k].title)
     tidy["ylabel"] = tidy["metric_key"].map(lambda k: spec_by_key[k].ylabel)
 

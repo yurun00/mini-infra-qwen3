@@ -61,10 +61,10 @@ def test_broadcast_case_lengths_shape_mismatches():
         broadcast_case_lengths([16], [8, 16], batch_size=3)
 
     # 长度非法
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="prompt_lens 必须非空"):
         broadcast_case_lengths([], [8])
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_new_tokens 必须非空"):
         broadcast_case_lengths([16], [1])  # max_new_tokens 至少为 2
 
 

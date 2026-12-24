@@ -226,8 +226,8 @@ def test_continuous_batching_gpu_parity() -> None:
         assert ragged.schedule_metrics.max_prefill_step_tokens <= token_budget
         assert ragged.schedule_metrics.num_oversize_prefill_steps == 0
         assert ragged.batch_info.padding_efficiency == pytest.approx(1.0)
-    assert ragged_results[("eager", 8)].schedule_metrics.num_mixed_steps > 0
-    assert ragged_results[("flash", 8)].schedule_metrics.num_mixed_steps > 0
+    assert ragged_results["eager", 8].schedule_metrics.num_mixed_steps > 0
+    assert ragged_results["flash", 8].schedule_metrics.num_mixed_steps > 0
     # 预算 2 把每个 Prompt 逐 Token 切分：chunk 数远多于请求数
     assert chunked_results[2].schedule_metrics.num_prefill_chunks > len(requests)
     assert chunked_results[256].schedule_metrics.num_prefill_chunks == len(requests)

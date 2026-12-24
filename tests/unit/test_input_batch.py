@@ -345,7 +345,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
             2, (1, 2, 3, 4, 7), max_new_tokens=1, arrival_ms=10.0
         ),  # 命中 Req 0 首块 + 新增 1 块
     ]
-    states, arrival_queue, clock_ms = prepare_schedule(requests, max_running_requests=2)
+    _, arrival_queue, clock_ms = prepare_schedule(requests, max_running_requests=2)
 
     # 步 0：接纳 Req 0 (slot 0) 与 Req 1 (slot 1)，全量下发初始块；无退场槽位
     scheduler.add_requests(arrival_queue.pop_arrived(clock_ms))

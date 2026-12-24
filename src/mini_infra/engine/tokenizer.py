@@ -6,6 +6,7 @@ tokenizers 库。它只覆盖文本编码、文本解码和单轮聊天模板。
 
 import json
 import unicodedata
+from itertools import pairwise
 from pathlib import Path
 
 import regex
@@ -96,7 +97,7 @@ class Qwen3Tokenizer:
 
         pieces = list(byte_text)
         while len(pieces) > 1:
-            adjacent_pairs = set(zip(pieces[:-1], pieces[1:]))
+            adjacent_pairs = set(pairwise(pieces))
 
             best_pair = None
             best_rank = None

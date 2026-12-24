@@ -71,9 +71,45 @@ target-version = "py310"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "W505"]
-# 教学代码统一使用 % 格式化；zip 不需要 strict；代码行宽由 ruff format 控制，注释与 docstring 由 W505 限制
-ignore = ["UP031", "B905", "E501"]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "W505",
+    "C4",
+    "PIE",
+    "SIM",
+    "RET505",
+    "RET506",
+    "RET507",
+    "RET508",
+    "FURB110",
+    "PLR1714",
+    "PLR1730",
+    "RUF005",
+    "RUF007",
+    "RUF012",
+    "RUF013",
+    "RUF028",
+    "RUF046",
+    "RUF059",
+    "RUF100",
+    "PT",
+    "TID251",
+]
+# 教学代码统一使用 % 格式化；zip 不需要 strict；代码行宽由 ruff format 控制，注释与 docstring 由 W505 限制；
+# SIM108/SIM300/PT018 风格主观性强或影响可读性，刻意关闭
+ignore = ["UP031", "B905", "E501", "SIM108", "SIM300", "PT018"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"transformers".msg = "核心运行时严禁依赖 transformers，仅 verification/parity/ 与 tests/gpu/parity/ 可作 Golden Reference"
+"tokenizers".msg = "核心运行时严禁依赖 tokenizers，仅 verification/parity/ 与 tests/gpu/parity/ 可作 Golden Reference"
+
+[tool.ruff.lint.per-file-ignores]
+"src/mini_infra/verification/parity/**/*.py" = ["TID251"]
+"tests/gpu/parity/**/*.py" = ["TID251"]
 
 [tool.ruff.lint.pycodestyle]
 max-doc-length = 90

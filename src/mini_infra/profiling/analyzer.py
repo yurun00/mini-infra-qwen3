@@ -186,7 +186,7 @@ def merge_op_latency_breakdowns(
     # 1. 聚合 kernel 耗时与调用次数（优先取全量 all_kernels，若无则降级取 top_kernels）
     sum_kernel_stats: dict[tuple[str, str], dict[str, float]] = {}
     for b in valid:
-        kernel_list = b.all_kernels if b.all_kernels else b.top_kernels
+        kernel_list = b.all_kernels or b.top_kernels
         for k in kernel_list:
             key = (k.name, k.category)
             if key not in sum_kernel_stats:

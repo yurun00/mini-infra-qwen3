@@ -3,6 +3,7 @@
 
 import json
 import random
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -105,7 +106,7 @@ def test_samplers_are_deterministic_and_within_bounds():
     assert arrivals == sample_poisson_arrivals(random.Random(1), 10, 3, 50.0)
     assert arrivals[:3] == (0.0, 0.0, 0.0)
     assert list(arrivals) == sorted(arrivals)
-    gaps = [b - a for a, b in zip(arrivals[3:], arrivals[4:])]
+    gaps = [b - a for a, b in pairwise(arrivals[3:])]
     assert all(g >= 0 for g in gaps)
     # 突发数超过请求数时全部同时到达
     assert sample_poisson_arrivals(random.Random(1), 3, 10, 50.0) == (

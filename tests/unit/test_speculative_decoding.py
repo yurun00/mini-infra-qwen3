@@ -597,15 +597,27 @@ def test_engine_config_speculative_validation_and_pairing(
     assert "speculative(draft-model,k=4)" in str(spec_cfg)
 
     # 非 paged / 非 continuous / 非 ragged-batch 必须拒绝
-    for invalid in (
-        spec_cfg.with_kv_cache_config(NoCacheConfig()),
-        spec_cfg.with_kv_cache_config(DenseCacheConfig()),
-        spec_cfg.with_batching_method(BatchingMethod.FIXED),
-        spec_cfg.with_batching_policy(PrefillFirstConfig()),
-        spec_cfg.with_batching_policy(TokenBudgetConfig(token_budget=16)),
-        spec_cfg.with_batching_policy(ChunkedPrefillConfig(token_budget=16)),
+    for invalid, match in (
+        (spec_cfg.with_kv_cache_config(NoCacheConfig()), "依赖 KV Cache"),
+        (spec_cfg.with_kv_cache_config(DenseCacheConfig()), "仅支持 paged-kv-cache"),
+        (
+            spec_cfg.with_batching_method(BatchingMethod.FIXED),
+            "仅支持 continuous-batching",
+        ),
+        (
+            spec_cfg.with_batching_policy(PrefillFirstConfig()),
+            "仅支持 ragged-batch",
+        ),
+        (
+            spec_cfg.with_batching_policy(TokenBudgetConfig(token_budget=16)),
+            "仅支持 ragged-batch",
+        ),
+        (
+            spec_cfg.with_batching_policy(ChunkedPrefillConfig(token_budget=16)),
+            "仅支持 ragged-batch",
+        ),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=match):
             validate_engine_config(invalid)
 
     # 启用 speculative_config 时必须指定 speculative_config.model

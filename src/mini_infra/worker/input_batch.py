@@ -536,10 +536,8 @@ class InputBatch:
                 )
 
             step_batch_slots.append(batch_slot_idx)
-            if num_blocks > max_blocks:
-                max_blocks = num_blocks
-            if query_len > max_query_len:
-                max_query_len = query_len
+            max_blocks = max(max_blocks, num_blocks)
+            max_query_len = max(max_query_len, query_len)
             if is_leading_decode and query_len == 1:
                 num_decode_seqs += 1
             else:

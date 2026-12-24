@@ -73,11 +73,11 @@ def broadcast_case_lengths(
     else:
         if batch_size < 1:
             raise ValueError(f"batch_size 必须为正整数，得到 {batch_size}")
-        if len_p != 1 and len_p != batch_size:
+        if len_p not in (1, batch_size):
             raise ValueError(
                 f"prompt_lens 数量 ({len_p}) 既不为 1，也不等于指定的 batch_size ({batch_size})"
             )
-        if len_o != 1 and len_o != batch_size:
+        if len_o not in (1, batch_size):
             raise ValueError(
                 f"max_new_tokens 数量 ({len_o}) 既不为 1，也不等于指定的 batch_size ({batch_size})"
             )

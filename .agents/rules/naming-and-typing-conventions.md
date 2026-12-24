@@ -2,7 +2,7 @@
 trigger: glob
 alwaysApply: false
 globs: "src/mini_infra/**/*.py"
-description: "标识符命名与类型标注纪律：概念唯一名、索引/耗时/布尔后缀、私有前缀、property 与方法一致性、落盘契约名联动改名、命名简短与方法名不重复参数语义、类型标注从严（尽量不用 Any）"
+description: "标识符命名与类型标注纪律：概念唯一名、索引/耗时/布尔后缀、私有前缀、property 与方法一致性、落盘契约名联动改名、命名简短与方法名不重复参数语义、类型标注从严（尽量不用 Any）及判空真值纪律"
 ---
 
 # 命名与类型标注纪律专项规则
@@ -61,3 +61,4 @@ description: "标识符命名与类型标注纪律：概念唯一名、索引/�
 
 - 能用精确类型时**严禁**用 `typing.Any`（或 `-> dict[str, Any]`）逃避静态检查。`Any` 仅限四类边界：① 反序列化/外部输入（JSON、CLI/配置）；② 无类型第三方库交互；③ 无法用联合类型表达的异构值；④ 点分路径反射工具。
 - **类型选择优先级**：精确类型/结构（标量、类、Pydantic、`TypedDict`） → 封闭联合（`T | None`、`A | B`、`Literal`） → 泛型与协议（`TypeVar`、`Generic`、`Protocol`、`Sequence`、`Mapping`） → 顶层黑盒（`object`） → 边界逃生（`Any`）。`@overload`、`TypeGuard`/`TypeIs`、`cast` 属类型收窄与分派手段。
+- **判空与真值纪律**：对 `T | None` 判空**统一显式使用 `is None` / `is not None`**，严禁用隐式真值（`if x:`）替代；仅对**非 Optional 的容器/序列与 `bool`** 使用隐式真值（`if seq:` / `if not seq:`），避免 `len(seq) > 0` / `len(seq) == 0`（PyTorch Tensor 仍显式检查 `.numel()` / `.shape`）。

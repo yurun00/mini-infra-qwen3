@@ -394,7 +394,7 @@ def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model_config
     )
 
     shared_prefix = [3, 5, 7, 9, 11, 13, 15, 17, 19]
-    sequences = [shared_prefix + [21, 23], shared_prefix + [25]]
+    sequences = [[*shared_prefix, 21, 23], [*shared_prefix, 25]]
     disabled = run_config(
         disabled_cfg,
         diverse_model_config,

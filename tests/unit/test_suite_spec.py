@@ -121,7 +121,7 @@ def test_lockstep_yaml_matches_legacy_golden(name):
 
 def test_bases_are_not_discoverable_or_loadable_as_suites():
     assert "fixed_vs_continuous" not in discover_suite_specs("scheduler")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Field required"):
         load_suite_spec(SPECS_DIR / "scheduler" / "_bases" / "fixed_vs_continuous.yaml")
 
 
@@ -744,7 +744,7 @@ def test_negative_arrival_and_unknown_length_kind_are_rejected():
         GroupSpec.model_validate(
             {"count": 1, "prompt_len": 8, "output_len": 4, "arrival_ms": -1}
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unable to extract tag"):
         GroupSpec.model_validate({"count": 1, "prompt_len": {"zipf": 1}, "output_len": 4})
 
 
@@ -803,7 +803,7 @@ def test_system_spec_caching_spec_discriminated_union():
     assert s_paged_dict.caching_spec.kv_cache_config.block_size == 32
 
     # 4. 非法状态不可表达：dense-kv-cache 下传入 block_size 被拒绝
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         SystemSpec.model_validate(
             {
                 "engine_mode": "scheduler",

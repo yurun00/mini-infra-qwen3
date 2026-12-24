@@ -372,7 +372,7 @@ if triton is not None:
         lse_base = partial_lse + seq_idx * stride_lse_s + head_idx * stride_lse_h
         po_base = partial_out + seq_idx * stride_po_s + head_idx * stride_po_h
         # Online LSE 归约：O = sum_i(exp2(lse_i - m) * O_i) / sum_i(exp2(lse_i - m))。
-        for split_idx in range(0, num_splits):
+        for split_idx in range(num_splits):
             if split_idx * split_kv_len < context_len:
                 split_lse = tl.load(lse_base + split_idx)
                 split_out = tl.load(po_base + split_idx * stride_po_k + dim_offsets)

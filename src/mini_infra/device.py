@@ -215,10 +215,9 @@ class PendingStepLatencies:
             latencies = [start.elapsed_time(end) for start, end in self._cuda_events]
             self._cuda_events.clear()
             return latencies
-        else:
-            latencies = list(self._cpu_times_ms)
-            self._cpu_times_ms.clear()
-            return latencies
+        latencies = list(self._cpu_times_ms)
+        self._cpu_times_ms.clear()
+        return latencies
 
 
 def reset_peak_memory(device: torch.device) -> None:

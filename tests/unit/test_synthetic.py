@@ -128,9 +128,9 @@ def test_make_arrival_times():
 
     assert make_arrival_times(4, 150.0) == [0.0, 150.0, 300.0, 450.0]
     assert make_arrival_times(1, 0.0) == [0.0]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="count 必须大于 0"):
         make_arrival_times(0, 10.0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="interval_ms 不能小于 0"):
         make_arrival_times(3, -5.0)
 
 

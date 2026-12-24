@@ -2,6 +2,7 @@
 token-budget / chunked-prefill）的单元测试（纯 Python，无需模型）。"""
 
 from collections.abc import Sequence
+from itertools import pairwise
 
 import pytest
 
@@ -526,7 +527,7 @@ def test_chunked_prefill_never_exceeds_hard_budget_and_covers_every_prompt_once(
     # 每个请求的 chunk 首尾相接、恰好覆盖 [0, prompt_len)
     for request_idx, ranges in covered.items():
         assert ranges[0][0] == 0 and ranges[-1][1] == prompt_lens[request_idx]
-        assert all(left[1] == right[0] for left, right in zip(ranges, ranges[1:]))
+        assert all(left[1] == right[0] for left, right in pairwise(ranges))
 
 
 def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefilling():

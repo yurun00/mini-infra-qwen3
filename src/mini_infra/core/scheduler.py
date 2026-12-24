@@ -502,8 +502,7 @@ class BaseIterationScheduler(abc.ABC):
                 # cache_length 并登记满块。
                 state.num_recomputed_tokens += _item_recomputed_tokens(item)
                 state.cache_length = item.end
-                if item.end > state.max_computed_tokens:
-                    state.max_computed_tokens = item.end
+                state.max_computed_tokens = max(state.max_computed_tokens, item.end)
                 self.kv_cache_manager.cache_blocks(state)
                 if item.should_sample:
                     # 即使本步因 token_budget 截断退化为 1-Token Decode，旧候选也已
@@ -531,8 +530,7 @@ class BaseIterationScheduler(abc.ABC):
             )
             valid_cache_length = item.start + num_emitted
             state.cache_length = valid_cache_length
-            if valid_cache_length > state.max_computed_tokens:
-                state.max_computed_tokens = valid_cache_length
+            state.max_computed_tokens = max(state.max_computed_tokens, valid_cache_length)
             if is_finished:
                 self.kv_cache_manager.cache_blocks(state)
                 finished.append(state)

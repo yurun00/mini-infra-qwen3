@@ -263,7 +263,7 @@ def execute_compare_lockstep_batch(
     print("Prompt Token 数: %d" % len(target))
     print("对比 dtype: %s, 最大允许 Logits 绝对误差: %.6f" % (dtype, logits_atol))
 
-    rows, failures = _run_compare_lockstep_batch(
+    _, failures = _run_compare_lockstep_batch(
         model_config=model_config,
         target=target,
         vocab_size=len(tokenizer.vocab),

@@ -587,11 +587,11 @@ def test_release_spec_validation():
     }
     with pytest.raises(ValueError, match="必须.*提供 max_running_requests"):
         ReleaseSpec.model_validate(_release_raw(system=system_without_mrr))
+    bad_lockstep_sys = {
+        **_release_raw("lockstep")["system"],
+        "scheduler_spec": {"max_running_requests": 4},
+    }
     with pytest.raises(ValueError, match="不支持"):
-        bad_lockstep_sys = {
-            **_release_raw("lockstep")["system"],
-            "scheduler_spec": {"max_running_requests": 4},
-        }
         ReleaseSpec.model_validate(_release_raw(system=bad_lockstep_sys))
     with pytest.raises(ValueError, match="interleave"):
         ReleaseSpec.model_validate(

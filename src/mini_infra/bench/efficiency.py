@@ -36,10 +36,11 @@ class HardwarePeakSpecs:
         `L40S`。"""
         best_key: str | None = None
         for key in GPU_PEAK_SPECS:
-            if re.search(rf"(?<![0-9A-Za-z]){re.escape(key)}(?![0-9])", gpu_name):
-                if best_key is None or len(key) > len(best_key):
-                    best_key = key
-        return GPU_PEAK_SPECS[best_key] if best_key else (None, None)
+            if re.search(rf"(?<![0-9A-Za-z]){re.escape(key)}(?![0-9])", gpu_name) and (
+                best_key is None or len(key) > len(best_key)
+            ):
+                best_key = key
+        return GPU_PEAK_SPECS[best_key] if best_key is not None else (None, None)
 
     @classmethod
     def lookup(

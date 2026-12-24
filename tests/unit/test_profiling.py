@@ -266,7 +266,7 @@ def test_profiling_mode_enum():
     assert str(ProfilingMode.ALL_REPEATS) == "all-repeats"
     assert ProfilingMode("dedicated-pass") == ProfilingMode.DEDICATED_PASS
     assert ProfilingMode("all-repeats") == ProfilingMode.ALL_REPEATS
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="invalid-mode"):
         ProfilingMode("invalid-mode")
 
 
@@ -731,9 +731,8 @@ def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
     cpu = torch.device("cpu")
 
     # 1. model=None：仅开 Profiler，不挂 scope hooks
-    with profile_scope(device=cpu) as profiler_no_model:
-        with torch.inference_mode():
-            model.model.embed_tokens(x)
+    with profile_scope(device=cpu) as profiler_no_model, torch.inference_mode():
+        model.model.embed_tokens(x)
     launch_no_model = profiler_no_model.get_launch_profile(top_cpu=5)
     assert launch_no_model is not None
     assert launch_no_model.cuda_runtime_events == ()
@@ -748,22 +747,23 @@ def test_profile_scope_skip_scope_hooks_and_get_launch_profile():
 
     # 2. 传入 model 但在 ProfilerConfig 中显式关闭 should_install_scope_hooks：不得注册
     #    mi_scope::*
-    with profile_scope(
-        model,
-        device=cpu,
-        config=ProfilerConfig(should_install_scope_hooks=False),
-    ) as profiler_no_hooks:
-        with torch.inference_mode():
-            model.model.embed_tokens(x)
+    with (
+        profile_scope(
+            model,
+            device=cpu,
+            config=ProfilerConfig(should_install_scope_hooks=False),
+        ) as profiler_no_hooks,
+        torch.inference_mode(),
+    ):
+        model.model.embed_tokens(x)
     assert all(
         not e.key.startswith("mi_scope::") for e in profiler_no_hooks.prof.key_averages()
     )
 
     # 3. 默认 should_install_scope_hooks=True：保留既有模块归因能力，同时
     #    get_launch_profile 仍自动排除 mi_scope::*
-    with profile_scope(model, device=cpu) as profiler_with_hooks:
-        with torch.inference_mode():
-            model.model.embed_tokens(x)
+    with profile_scope(model, device=cpu) as profiler_with_hooks, torch.inference_mode():
+        model.model.embed_tokens(x)
     breakdown = profiler_with_hooks.get_latency_breakdown(top=5)
     assert breakdown is not None
     assert "embedding" in breakdown.time_share_by_module
@@ -852,11 +852,21 @@ def test_torch_profiler_cleans_up_hooks_on_exception():
     embed = model.model.embed_tokens
     profiler = TorchProfiler(ProfilerConfig(), device=torch.device("cpu"), model=model)
 
-    with pytest.raises(RuntimeError, match="boom"):
+    was_active_inside = False
+    hooks_inside = 0
+
+    def _enter_and_fail() -> None:
+        nonlocal was_active_inside, hooks_inside
         with profiler:
-            assert profiler.is_active
-            assert len(embed._forward_pre_hooks) == 1
+            was_active_inside = profiler.is_active
+            hooks_inside = len(embed._forward_pre_hooks)
             raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _enter_and_fail()
+
+    assert was_active_inside
+    assert hooks_inside == 1
 
     assert not profiler.is_active
     assert len(embed._forward_pre_hooks) == 0
@@ -873,9 +883,11 @@ def test_install_scope_hooks_supports_custom_scope_mapping():
     )
     try:
         assert len(handles) == 2
-        with profile_scope(device=torch.device("cpu")) as profiler:
-            with torch.inference_mode():
-                model.model.embed_tokens(torch.tensor([[1, 2]]))
+        with (
+            profile_scope(device=torch.device("cpu")) as profiler,
+            torch.inference_mode(),
+        ):
+            model.model.embed_tokens(torch.tensor([[1, 2]]))
         breakdown = profiler.get_latency_breakdown()
         assert breakdown is not None
         assert "custom_embed" in breakdown.time_share_by_module
@@ -1119,9 +1131,11 @@ def test_profiler_config_for_cuda_and_backend_validation():
     with pytest.raises(ValueError, match="TorchProfiler 仅支持 backend='torch'"):
         TorchProfiler(default_cuda)
 
-    with pytest.raises(ValueError, match="TorchProfiler 仅支持 backend='torch'"):
-        with profile_scope(config=default_cuda):
-            pass
+    with (
+        pytest.raises(ValueError, match="TorchProfiler 仅支持 backend='torch'"),
+        profile_scope(config=default_cuda),
+    ):
+        pass
 
     with pytest.raises(ValueError, match="CudaProfiler 仅支持 backend='cuda'"):
         CudaProfiler(ProfilerConfig())
@@ -1182,18 +1196,19 @@ def test_cuda_profiler_lifecycle_nvtx_and_cleanup(monkeypatch):
         ProfilerConfig.for_cuda(should_toggle_cuda_profiler=False),
         device=target_device,
     )
-    with nvtx_profiler:
-        with nvtx_profiler.range("phase:mixed"):
-            pass
+    with nvtx_profiler, nvtx_profiler.range("phase:mixed"):
+        pass
     assert events == [("nvtx_push", "phase:mixed"), ("nvtx_pop", None)]
 
     # 3. 异常路径：NVTX range_pop 与 cudaProfilerStop 均须配对释放
     events.clear()
     err_profiler = create_profiler(ProfilerConfig.for_cuda(), device=target_device)
-    with pytest.raises(RuntimeError, match="boom"):
-        with err_profiler:
-            with err_profiler.range("phase:decode"):
-                raise RuntimeError("boom")
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        err_profiler,
+        err_profiler.range("phase:decode"),
+    ):
+        raise RuntimeError("boom")
     assert events == [
         ("sync", target_device),
         ("profiler_start", None),
@@ -1207,9 +1222,8 @@ def test_cuda_profiler_lifecycle_nvtx_and_cleanup(monkeypatch):
     # 4. CPU 设备：全部 CUDA/NVTX 调用为安全 no-op
     events.clear()
     cpu_profiler = create_profiler(ProfilerConfig.for_cuda(), device=torch.device("cpu"))
-    with cpu_profiler:
-        with cpu_profiler.range("phase:prefill"):
-            pass
+    with cpu_profiler, cpu_profiler.range("phase:prefill"):
+        pass
     assert events == []
 
 

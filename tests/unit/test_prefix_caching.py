@@ -472,8 +472,8 @@ def test_same_middle_block_under_different_prefix_never_hits(model):
     """不同历史上下文下的相同中间块：链式 block hash 不同，端到端调度绝不误命中。"""
     same_second_block = [53, 59, 61, 67]
     prompts = [
-        [2, 3, 5, 7] + same_second_block + [71],
-        [11, 13, 17, 19] + same_second_block + [73],
+        [2, 3, 5, 7, *same_second_block, 71],
+        [11, 13, 17, 19, *same_second_block, 73],
     ]
     budgets = [3, 3]
     requests = make_requests(prompts, budgets)

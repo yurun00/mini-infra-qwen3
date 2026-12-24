@@ -245,8 +245,7 @@ class CudaGraphDispatcher:
         for _, token_ids, _, _ in seq_inputs:
             q_len = len(token_ids)
             num_actual_tokens += q_len
-            if q_len > max_query_len:
-                max_query_len = q_len
+            max_query_len = max(max_query_len, q_len)
         return self._dispatch(
             num_seqs=len(seq_inputs),
             num_actual_tokens=num_actual_tokens,

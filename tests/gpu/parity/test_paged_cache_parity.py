@@ -217,7 +217,7 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
 
         ref_0_logits, _ = dense_eager_forward(
             model,
-            torch.tensor([prompt_0 + [tok_0]], dtype=torch.long, device=device),
+            torch.tensor([[*prompt_0, tok_0]], dtype=torch.long, device=device),
         )
         ref_2_logits, _ = dense_eager_forward(
             model,

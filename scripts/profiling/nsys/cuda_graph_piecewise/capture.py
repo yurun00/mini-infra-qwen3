@@ -501,8 +501,7 @@ def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> int:
     cur_s, cur_e = valid[0]
     for s, e in valid[1:]:
         if s <= cur_e:
-            if e > cur_e:
-                cur_e = e
+            cur_e = max(cur_e, e)
         else:
             total += cur_e - cur_s
             cur_s, cur_e = s, e

@@ -236,7 +236,7 @@ def test_load_model_rejects_missing_shards_and_mismatched_keys(
         {"model.norm.weight": saved_state["model.norm.weight"]},
         str(dup_dir / "model-00002-of-00002.safetensors"),
     )
-    weight_map = {k: "model-00001-of-00002.safetensors" for k in saved_state}
+    weight_map = dict.fromkeys(saved_state, "model-00001-of-00002.safetensors")
     weight_map["model.norm.weight"] = "model-00002-of-00002.safetensors"
     (dup_dir / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {}, "weight_map": weight_map}), encoding="utf-8"

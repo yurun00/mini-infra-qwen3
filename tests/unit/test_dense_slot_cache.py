@@ -209,7 +209,7 @@ def test_release_and_reset(model):
 
 
 def test_capacity_must_be_positive():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="capacity 必须大于 0"):
         DenseSlotCache(capacity=0, device=CPU)
 
 
