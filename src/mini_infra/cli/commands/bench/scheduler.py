@@ -201,6 +201,11 @@ def _add_scheduler_case_args(
         default=None,
         help="逐请求到达时间列表 ms（可选）",
     )
+    p.add_argument(
+        "--update-golden",
+        action="store_true",
+        help="用当前 (model, dtype) 的 eager 输出写入/更新 golden_output_tokens.json",
+    )
     return p
 
 
@@ -385,7 +390,7 @@ def handle_case(args: argparse.Namespace) -> int:
             tokenizer,
             target_config,
             device,
-            update_golden=False,
+            update_golden=args.update_golden,
         )
         if correctness.passed is False and not args.allow_mismatch:
             sys.exit("正确性检查失败，拒绝记录性能结果（--allow-mismatch 可忽略）")

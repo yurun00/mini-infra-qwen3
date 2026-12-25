@@ -60,9 +60,9 @@
     "profiling_mode": null
   },
   "correctness": {
-    "checked": false,
-    "passed": null,
-    "match_ratio": null,
+    "checked": true,
+    "passed": true,
+    "match_ratio": 1.0,
     "updated_golden": false
   },
   "engine": "scheduler",

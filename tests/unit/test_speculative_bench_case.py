@@ -86,55 +86,82 @@ def _spec_engine_config(
     )
 
 
-def test_check_correctness_non_default_model_skips_golden(monkeypatch):
+def test_check_correctness_multi_model_and_dtype_golden(tmp_path, monkeypatch):
+    import json
+
+    from mini_infra.core import SequenceOutput
+
+    golden_path = tmp_path / "golden.json"
+    golden_path.write_text(
+        json.dumps(
+            {
+                "prompt": "p",
+                "max_output_tokens": 3,
+                "entries": {
+                    DEFAULT_MODEL_ID: {"bfloat16": {"tokens": [1, 2, 3], "commit": "old"}}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(correctness_mod, "GOLDEN_OUTPUT_PATH", golden_path)
+
     arch = _make_dummy_arch()
     other_model_cfg = ModelConfig("Qwen/Qwen3-4B", arch_config=arch, dtype="float16")
+    fp16_override_cfg = ModelConfig(DEFAULT_MODEL_ID, arch_config=arch, dtype="float16")
     fake_tokenizer = SimpleNamespace(encode_chat_prompt=lambda _p: [1, 2, 3])
 
     def _forbid_generate(*_args, **_kwargs):
-        raise AssertionError("非默认模型跳过 golden 时不应触发 generate")
+        raise AssertionError("缺失 (model, dtype) golden 时不应触发 generate")
 
     monkeypatch.setattr(correctness_mod, "generate", _forbid_generate)
 
-    report = correctness_mod.check_correctness(
+    # 未登记的 (model, dtype) 跳过校验且不调用 generate
+    for cfg in (other_model_cfg, fp16_override_cfg):
+        report = correctness_mod.check_correctness(
+            cfg,
+            fake_tokenizer,
+            EngineConfig(),
+            torch.device("cpu"),
+        )
+        assert report.checked is False
+        assert report.passed is None
+        assert report.match_ratio is None
+
+    # --update-golden 可为任意 (model, dtype) 写入新条目并保留既有条目
+    def _fake_generate(*_args, **_kwargs):
+        return SimpleNamespace(
+            sequences=[SequenceOutput(0, [7, 8, 9], 3, 3, "max_tokens")],
+            padded_output_tokens=lambda _idx: torch.tensor([7, 8, 9]),
+            first_token_logits=None,
+        )
+
+    monkeypatch.setattr(correctness_mod, "generate", _fake_generate)
+    updated = correctness_mod.check_correctness(
+        other_model_cfg,
+        fake_tokenizer,
+        EngineConfig(),
+        torch.device("cpu"),
+        update_golden=True,
+    )
+    assert updated.checked is True
+    assert updated.passed is True
+    assert updated.updated_golden is True
+
+    saved = json.loads(golden_path.read_text(encoding="utf-8"))
+    assert saved["entries"][DEFAULT_MODEL_ID]["bfloat16"]["tokens"] == [1, 2, 3]
+    assert saved["entries"]["Qwen/Qwen3-4B"]["float16"]["tokens"] == [7, 8, 9]
+
+    # 写入后立即命中并通过校验
+    checked = correctness_mod.check_correctness(
         other_model_cfg,
         fake_tokenizer,
         EngineConfig(),
         torch.device("cpu"),
     )
-    assert report.checked is False
-    assert report.passed is None
-    assert report.match_ratio is None
-
-    with pytest.raises(ValueError, match=DEFAULT_MODEL_ID):
-        correctness_mod.check_correctness(
-            other_model_cfg,
-            fake_tokenizer,
-            EngineConfig(),
-            torch.device("cpu"),
-            update_golden=True,
-        )
-
-    # 默认模型但显式覆盖为非默认 dtype（如 bfloat16 模型切 float16）同样跳过 golden
-    fp16_override_cfg = ModelConfig(DEFAULT_MODEL_ID, arch_config=arch, dtype="float16")
-    report_dtype_skip = correctness_mod.check_correctness(
-        fp16_override_cfg,
-        fake_tokenizer,
-        EngineConfig(),
-        torch.device("cpu"),
-    )
-    assert report_dtype_skip.checked is False
-    assert report_dtype_skip.passed is None
-    assert report_dtype_skip.match_ratio is None
-
-    with pytest.raises(ValueError, match="默认精度"):
-        correctness_mod.check_correctness(
-            fp16_override_cfg,
-            fake_tokenizer,
-            EngineConfig(),
-            torch.device("cpu"),
-            update_golden=True,
-        )
+    assert checked.checked is True
+    assert checked.passed is True
+    assert checked.match_ratio == pytest.approx(1.0)
 
 
 def test_check_correctness_update_golden_rejects_speculative():

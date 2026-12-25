@@ -210,7 +210,19 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
 
     golden_path = tmp_path / "golden.json"
     golden_path.write_text(
-        json.dumps({"prompt": "p", "tokens": [10, 20, 30]}), encoding="utf-8"
+        json.dumps(
+            {
+                "prompt": "p",
+                "max_output_tokens": 3,
+                "entries": {
+                    DEFAULT_MODEL_ID: {
+                        "bfloat16": {"tokens": [10, 20, 30], "commit": "abc"},
+                        "float32": {"tokens": [10, 20, 30], "commit": "abc"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
     )
     monkeypatch.setattr(correctness_mod, "GOLDEN_OUTPUT_PATH", golden_path)
 

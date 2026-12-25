@@ -11,11 +11,7 @@ from mini_infra.bench.env import git_info
 from mini_infra.bench.paths import GOLDEN_OUTPUT_PATH
 from mini_infra.engine import EngineConfig, Qwen3Tokenizer
 from mini_infra.entrypoints import GenerationOptions, generate
-from mini_infra.model import (
-    DEFAULT_MODEL_ID,
-    ModelConfig,
-    model_dtype_from_config,
-)
+from mini_infra.model import ModelConfig
 from mini_infra.verification.numerics import (
     are_tensors_finite,
     first_token_logit_errors,
@@ -118,6 +114,47 @@ def _check_speculative_self_parity(
     )
 
 
+def _dtype_key(dtype: torch.dtype) -> str:
+    """将 PyTorch dtype 转为 golden 索引键（如 'bfloat16' / 'float16' / 'float32'）。"""
+    return str(dtype).removeprefix("torch.")
+
+
+def _load_golden_entries() -> dict[str, dict[str, dict[str, object]]]:
+    """读取多模型多精度 golden 索引表 `entries[model][dtype]`；文件不存在返回空表。"""
+    if not GOLDEN_OUTPUT_PATH.exists():
+        return {}
+    raw = json.loads(GOLDEN_OUTPUT_PATH.read_text(encoding="utf-8"))
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        raise ValueError(
+            f"{GOLDEN_OUTPUT_PATH.name} 缺少合法的 entries 索引表（期望按 model -> dtype 组织）"
+        )
+    return entries
+
+
+def _write_golden_entry(
+    model_name: str,
+    dtype_key: str,
+    tokens: list[int],
+    commit: str,
+) -> None:
+    """写入或更新单个 `(model, dtype)` 的 golden 输出条目，保留其余已有条目。"""
+    entries = _load_golden_entries()
+    model_entries = dict(entries.get(model_name, {}))
+    model_entries[dtype_key] = {"tokens": tokens, "commit": commit}
+    entries[model_name] = dict(sorted(model_entries.items()))
+    payload = {
+        "prompt": GOLDEN_PROMPT,
+        "max_output_tokens": GOLDEN_MAX_OUTPUT_TOKENS,
+        "entries": dict(sorted(entries.items())),
+    }
+    GOLDEN_OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    GOLDEN_OUTPUT_PATH.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
 def check_correctness(
     model_config: ModelConfig,
     tokenizer: Qwen3Tokenizer,
@@ -125,26 +162,18 @@ def check_correctness(
     device: torch.device,
     update_golden: bool = False,  # infra-legacy(naming): 对齐 CLI --update-golden 参数名
 ) -> CorrectnessReport:
-    """正确性门禁：默认模型按 golden 对齐；Speculative 路径与同配置 Target-only 自对
-    齐。"""
-    native_dtype = model_dtype_from_config(model_config.arch_config)
+    """正确性门禁：按 `(model, dtype)` 查表比对 golden；Speculative 路径与同配置
+    Target-only 自对齐。"""
     model_dtype = model_config.torch_dtype
+    model_key = model_config.model
+    dtype_key = _dtype_key(model_dtype)
     if update_golden:
         if config.attention_backend != "eager":
             raise ValueError("golden 基准只能由 eager attention backend 生成")
         if config.speculative_config is not None:
             raise ValueError("golden 基准不能由 speculative decoding 生成")
-        if model_config.model != DEFAULT_MODEL_ID:
-            raise ValueError(
-                f"golden 基准仅支持默认模型 {DEFAULT_MODEL_ID}，实际为 {model_config.model}"
-            )
-        if model_dtype != native_dtype:
-            raise ValueError(
-                f"golden 基准仅支持默认精度 {native_dtype}，实际为 {model_dtype}"
-            )
 
-    # Golden 基准为单请求（batch=1）bfloat16 输出；单请求校验时将并发容量置空（按请求数推
-    # 导为 1），
+    # Golden 基准为单请求（batch=1）输出；单请求校验时将并发容量置空（按请求数推导为 1），
     # 避免 DenseSlotCache 因预分配空闲 batch slot 触发 cuBLAS GEMV -> Tensor Core GEMM 算
     # 子切换舍入翻转
     single_config = config.with_max_running_requests(None)
@@ -154,22 +183,26 @@ def check_correctness(
             model_config, single_config, device, prompt_ids
         )
 
-    if not update_golden and model_config.model != DEFAULT_MODEL_ID:
-        print(
-            f"[golden] 非默认模型 {model_config.model}（golden 仅对应 {DEFAULT_MODEL_ID}），"
-            "跳过正确性检查"
-        )
-        return CorrectnessReport(
-            checked=False, passed=None, match_ratio=None, updated_golden=False
-        )
-    if not update_golden and model_dtype != native_dtype:
-        print(
-            f"[golden] 非默认精度 {model_dtype}（golden 仅对应默认精度 {native_dtype}），"
-            "跳过正确性检查"
-        )
-        return CorrectnessReport(
-            checked=False, passed=None, match_ratio=None, updated_golden=False
-        )
+    golden: list[int] | None = None
+    if not update_golden:
+        if not GOLDEN_OUTPUT_PATH.exists():
+            print(
+                "[golden] 未找到 golden 文件，跳过正确性检查（先用 --update-golden 生成）"
+            )
+            return CorrectnessReport(
+                checked=False, passed=None, match_ratio=None, updated_golden=False
+            )
+        entries = _load_golden_entries()
+        entry = entries.get(model_key, {}).get(dtype_key)
+        if entry is None:
+            print(
+                f"[golden] 未找到 ({model_key}, {dtype_key}) 的 golden 基准，"
+                "跳过正确性检查（可用 --update-golden 生成）"
+            )
+            return CorrectnessReport(
+                checked=False, passed=None, match_ratio=None, updated_golden=False
+            )
+        golden = list(entry["tokens"])  # type: ignore[arg-type]
 
     prompt_ids = tokenizer.encode_chat_prompt(GOLDEN_PROMPT)
     options = (
@@ -188,34 +221,20 @@ def check_correctness(
     tokens = res.padded_output_tokens(0).tolist()
 
     if update_golden:
-        GOLDEN_OUTPUT_PATH.write_text(
-            json.dumps(
-                {
-                    "prompt": GOLDEN_PROMPT,
-                    "tokens": tokens,
-                    "commit": git_info()["commit"],
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        _write_golden_entry(model_key, dtype_key, tokens, str(git_info()["commit"]))
+        print(
+            f"[golden] 已写入 {GOLDEN_OUTPUT_PATH.name} "
+            f"[({model_key}, {dtype_key}), {len(tokens)} tokens]"
         )
-        print(f"[golden] 已写入 {GOLDEN_OUTPUT_PATH.name}（{len(tokens)} tokens）")
         return CorrectnessReport(
             checked=True, passed=True, match_ratio=1.0, updated_golden=True
         )
 
-    if not GOLDEN_OUTPUT_PATH.exists():
-        print("[golden] 未找到 golden 文件，跳过正确性检查（先用 --update-golden 生成）")
-        return CorrectnessReport(
-            checked=False, passed=None, match_ratio=None, updated_golden=False
-        )
-
-    golden = json.loads(GOLDEN_OUTPUT_PATH.read_text(encoding="utf-8"))["tokens"]
+    assert golden is not None
     n = min(len(golden), len(tokens))
     matched = sum(a == b for a, b in zip(golden[:n], tokens[:n]))
     ratio = matched / n if n else 0.0
     is_passed = tokens == golden
-    model_dtype = model_config.torch_dtype
     if (
         not is_passed
         and config.attention_backend != "eager"
