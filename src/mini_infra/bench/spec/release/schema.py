@@ -70,9 +70,9 @@ class ReleaseSpec(_Strict):
     def _check_engine(self) -> "ReleaseSpec":
         if self.execution.interleave:
             raise ValueError("release 负载不支持 execution.interleave")
-        if self.system.speculative_spec is not None:
-            raise ValueError("release 负载暂不支持 speculative_spec")
         if isinstance(self.system.engine_mode, LockstepEngineSpec):
+            if self.system.speculative_spec is not None:
+                raise ValueError("lockstep release 不支持 speculative_spec")
             if isinstance(self.system.caching_spec, PagedCacheSpec):
                 raise ValueError("lockstep release 不支持 paged-kv-cache")
             if self.system.cudagraph_mode != "none":
@@ -98,6 +98,19 @@ class ReleaseSpec(_Strict):
             ):
                 raise ValueError("cudagraph_mode 要求 caching_spec 为 paged-kv-cache")
             policy = self.system.scheduler_spec.batching_policy
+            if self.system.speculative_spec is not None:
+                if not isinstance(self.system.caching_spec, PagedCacheSpec):
+                    raise ValueError(
+                        "speculative_spec 要求 caching_spec 为 paged-kv-cache"
+                    )
+                if self.system.batching_method is not BatchingMethod.CONTINUOUS:
+                    raise ValueError(
+                        "speculative_spec 要求 batching_method 为 continuous-batching"
+                    )
+                if not isinstance(policy, RaggedBatchSpec):
+                    raise ValueError(
+                        "speculative_spec 要求 batching_policy 为 ragged-batch"
+                    )
             if isinstance(policy, BudgetedBatchingPolicySpec):
                 if self.system.batching_method is not BatchingMethod.CONTINUOUS:
                     raise ValueError(

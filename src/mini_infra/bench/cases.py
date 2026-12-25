@@ -7,10 +7,12 @@ YAML suite 声明（bench.spec）与 Scheduler 执行层共同依赖本模块，
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NoReturn, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from mini_infra.bench.format import format_lengths
 from mini_infra.core import (
@@ -31,6 +33,7 @@ from mini_infra.core import (
 )
 from mini_infra.engine.config import BatchingMethod, EngineConfig
 from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
+from mini_infra.utils import assert_never
 from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 if TYPE_CHECKING:
@@ -413,10 +416,6 @@ def _check_request_groups(
             )
 
 
-def _assert_never(value: NoReturn) -> NoReturn:
-    raise AssertionError(f"不可达的枚举/联合分支: {value!r}")
-
-
 @dataclass(frozen=True, slots=True)
 class SyntheticPrompts:
     """合成伪随机 Prompt 来源：由逐请求长度与可选公共前缀长度决定。"""
@@ -442,23 +441,93 @@ class SyntheticPrompts:
     def num_requests(self) -> int:
         return len(self.prompt_lens)
 
+    @classmethod
+    def from_parts(cls, parts: Sequence[SyntheticPrompts]) -> SyntheticPrompts:
+        """将多个合成 Prompt 分片合并为单个 SyntheticPrompts（要求公共前缀长度一致）。"""
+        if not parts:
+            raise ValueError("SyntheticPrompts.from_parts 至少需要一个分片")
+        prefix_len = parts[0].global_shared_prefix_len
+        if any(part.global_shared_prefix_len != prefix_len for part in parts[1:]):
+            prefix_lens = [part.global_shared_prefix_len for part in parts]
+            raise ValueError(
+                "SyntheticPrompts.from_parts 要求所有分片的 global_shared_prefix_len 一致，"
+                f"实际为 {prefix_lens}"
+            )
+        return cls(
+            prompt_lens=tuple(length for part in parts for length in part.prompt_lens),
+            global_shared_prefix_len=prefix_len,
+        )
+
+
+def load_prompts_jsonl(path: Path) -> tuple[str, ...]:
+    """读取受控自然语言 Prompt JSONL（每行 JSON 对象须含非空字符串字段 `prompt`）。"""
+    if not path.is_file():
+        raise FileNotFoundError(f"prompts_file 不存在: {path}")
+    prompts: list[str] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, raw_line in enumerate(f, 1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"{path}:{line_no} 不是合法 JSON: {err}") from err
+            if not isinstance(record, dict) or not isinstance(record.get("prompt"), str):
+                raise ValueError(
+                    f"{path}:{line_no} 必须是包含字符串字段 'prompt' 的 JSON 对象"
+                )
+            prompt_text = record["prompt"]
+            if not prompt_text.strip():
+                raise ValueError(f"{path}:{line_no} 的 'prompt' 不能为空白字符串")
+            prompts.append(prompt_text)
+    if not prompts:
+        raise ValueError(f"prompts_file 不包含任何有效提示词: {path}")
+    return tuple(prompts)
+
 
 @dataclass(frozen=True, slots=True)
 class TextPrompts:
-    """自然语言文本 Prompt 来源：执行期按需经 Tokenizer 编码为真实 Token 序列。"""
+    """自然语言文本 Prompt 来源：执行期按需经 Tokenizer 编码为真实 Token 序列。
+
+    当由受控 JSONL 语料文件展开时，可选记录 `source_file` 与 `source_indices`，供 CLI
+    以文件路径与下标透传而无需在命令行中展开长文本。
+    """
 
     kind: ClassVar[Literal["text"]] = "text"
     prompts: tuple[str, ...]
+    source_file: Path | None = None
+    source_indices: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.prompts:
             raise ValueError("TextPrompts.prompts 不能为空")
         if any(not p.strip() for p in self.prompts):
             raise ValueError("TextPrompts.prompts 中每项都必须是非空字符串")
+        if self.source_indices:
+            if self.source_file is None:
+                raise ValueError("TextPrompts 指定 source_indices 时必须提供 source_file")
+            if len(self.source_indices) != len(self.prompts):
+                raise ValueError(
+                    f"TextPrompts.source_indices 长度 ({len(self.source_indices)}) "
+                    f"必须等于 prompts 长度 ({len(self.prompts)})"
+                )
 
     @property
     def num_requests(self) -> int:
         return len(self.prompts)
+
+    @classmethod
+    def from_parts(cls, parts: Sequence[TextPrompts]) -> TextPrompts:
+        """将多个自然语言 Prompt 分片按序合并为单个 TextPrompts。
+
+        单分片时原样保留 `source_file` 与 `source_indices`；多分片拼接时清空文件溯源。
+        """
+        if not parts:
+            raise ValueError("TextPrompts.from_parts 至少需要一个分片")
+        if len(parts) == 1:
+            return parts[0]
+        return cls(prompts=tuple(prompt for part in parts for prompt in part.prompts))
 
 
 PromptSource = SyntheticPrompts | TextPrompts
@@ -521,7 +590,7 @@ class WorkloadProfile:
                     raise ValueError("自然语言 prompts 工作负载材质化需要传入 tokenizer")
                 sequences = [tokenizer.encode_chat_prompt(prompt) for prompt in prompts]
             case unreachable:
-                _assert_never(unreachable)
+                assert_never(unreachable)
         return tuple(make_requests(sequences, self.output_budgets, self.arrival_ms))
 
     @classmethod
@@ -631,7 +700,7 @@ class BenchmarkCase:
             case TextPrompts(prompts=prompts):
                 prompt_desc = f"prompts={len(prompts)}"
             case unreachable:
-                _assert_never(unreachable)
+                assert_never(unreachable)
         return (
             f"[{self.workload_id}] | {self.engine_config} | batch={self.workload_profile.num_total_requests} "
             f"{prompt_desc} "
@@ -652,4 +721,5 @@ __all__ = [
     "SyntheticPrompts",
     "TextPrompts",
     "WorkloadProfile",
+    "load_prompts_jsonl",
 ]

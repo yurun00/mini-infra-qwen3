@@ -36,7 +36,13 @@ class LoadedReleaseSpec:
         self, seed: int | None = None
     ) -> dict[ReleaseScale, ResolvedReleaseScale]:
         """以指定 seed 重新展开三档负载（seed 缺省即 `scales`，取 default_seed）。"""
-        return self.scales if seed is None else resolve_release_spec(self.spec, seed)
+        return (
+            self.scales
+            if seed is None
+            else resolve_release_spec(
+                self.spec, seed, base_dir=self.path.resolve().parent
+            )
+        )
 
 
 def load_release_spec(path: Path) -> LoadedReleaseSpec:
@@ -52,7 +58,7 @@ def load_release_spec(path: Path) -> LoadedReleaseSpec:
         path=path,
         raw=raw,
         sha256=spec_sha256(raw),
-        scales=resolve_release_spec(spec),
+        scales=resolve_release_spec(spec, base_dir=path.resolve().parent),
     )
 
 
@@ -77,7 +83,9 @@ def release_workloads(
     """三档标准负载规格（small / medium / large）；seed 缺省取 YAML 的 default_seed。专供
     测试使用（Test-only）。"""
     loaded = get_release_spec(engine, specs_dir=specs_dir)
-    return expand_release_scales(loaded.spec, seed=seed)
+    return expand_release_scales(
+        loaded.spec, seed=seed, base_dir=loaded.path.resolve().parent
+    )
 
 
 __all__ = [

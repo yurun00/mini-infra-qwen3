@@ -1,6 +1,7 @@
 """Release 标准负载展开：把 ReleaseSpec 展开为确定性负载与运行期规格（纯 CPU）。"""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from mini_infra.bench.spec.common.checks import run_check
 from mini_infra.bench.spec.common.workload import (
@@ -24,7 +25,10 @@ class ResolvedReleaseScale:
 
 
 def resolve_release_spec(
-    spec: ReleaseSpec, seed: int | None = None
+    spec: ReleaseSpec,
+    seed: int | None = None,
+    *,
+    base_dir: Path | None = None,
 ) -> dict[ReleaseScale, ResolvedReleaseScale]:
     """展开三档负载；seed 缺省取 default_seed。"""
     effective_seed = spec.default_seed if seed is None else seed
@@ -42,6 +46,7 @@ def resolve_release_spec(
             body,
             {},
             context=f"release {spec.engine}/{scale} (seed={effective_seed})",
+            base_dir=base_dir,
         )
         for check in spec.checks:
             run_check(
@@ -60,11 +65,14 @@ def resolve_release_spec(
 
 
 def expand_release_scales(
-    spec: ReleaseSpec, *, seed: int | None = None
+    spec: ReleaseSpec,
+    *,
+    seed: int | None = None,
+    base_dir: Path | None = None,
 ) -> dict[ReleaseScale, ResolvedWorkloadSpec]:
     """把 ReleaseSpec 转换为三档 ResolvedWorkloadSpec（seed 缺省取 default_seed，
     Test-only）。"""
-    scales = resolve_release_spec(spec, seed=seed)
+    scales = resolve_release_spec(spec, seed=seed, base_dir=base_dir)
     return {scale: resolved.workload for scale, resolved in scales.items()}
 
 

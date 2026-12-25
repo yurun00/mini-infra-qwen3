@@ -144,6 +144,8 @@ def _make_single_case_scheduler_dict(
                     "ttft_ms_p95": stat(ttft_p50 * 4.0),
                     "end_to_end_ms_p50": stat(makespan * 0.5),
                     "end_to_end_ms_p95": stat(makespan),
+                    "decode_tpot_ms_p50": stat(46.0),
+                    "decode_tpot_ms_p95": stat(52.0),
                     "itl_ms_p50": stat(42.0),
                     "itl_ms_p95": stat(45.0),
                     "itl_ms_max": stat(50.0),
@@ -233,19 +235,29 @@ def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
     assert isinstance(extract_primary_case(lockstep_rec), LockstepCaseRecord)
     assert isinstance(extract_primary_case(sched_rec_1), SchedulerCaseRecord)
 
-    # 2. 纯 Scheduler：包含 SHARED + SCHEDULER_ONLY (含对齐后的 tpot_ms，以及 itl_ms_p95 /
-    #    makespan_ms 等)
+    # 2. 纯 Scheduler：共享 TTFT/TPOT 标明为 P50，加上 SCHEDULER_ONLY（含独立 ITL P50 /
+    #    P95 / Max 及 makespan_ms 等），且不重复绘制第二个 TPOT 面板
     sched_specs = resolve_plot_specs([sched_rec_1, sched_rec_2])
-    assert sched_specs == [*SHARED_PLOT_SPECS, *SCHEDULER_ONLY_PLOT_SPECS]
-    assert any(s.metric_key == "tpot_ms" for s in sched_specs)
-    assert any(s.metric_key == "itl_ms_p95" for s in sched_specs)
-    assert any(s.metric_key == "makespan_ms" for s in sched_specs)
+    assert [s.metric_key for s in sched_specs] == [
+        *[s.metric_key for s in SHARED_PLOT_SPECS],
+        *[s.metric_key for s in SCHEDULER_ONLY_PLOT_SPECS],
+    ]
+    sched_by_key = {s.metric_key: s for s in sched_specs}
+    assert sched_by_key["ttft_ms"].title == "TTFT P50 Latency (ms)"
+    assert sched_by_key["tpot_ms"].title == "TPOT P50 Latency (ms/token)"
+    assert sched_by_key["itl_ms_p50"].title == "ITL P50 Latency (ms/token)"
+    assert "decode_tpot_ms_p50" not in sched_by_key
+    assert "itl_ms_p95" in sched_by_key
+    assert "makespan_ms" in sched_by_key
 
-    # 3. 跨越 Lockstep <-> Scheduler 边界：保留 SHARED_PLOT_SPECS（ttft_ms <->
-    #    ttft_ms_p50，tpot_ms <-> itl_ms_p50）
+    # 3. 跨越 Lockstep <-> Scheduler 边界：仅保留严格同口径的共享指标（ttft_ms <->
+    #    ttft_ms_p50，tpot_ms <-> decode_tpot_ms_p50，绝不用 itl_ms_p50 冒充 TPOT）
     cross_specs = resolve_plot_specs([lockstep_rec, sched_rec_2])
-    assert cross_specs == list(SHARED_PLOT_SPECS)
-    assert any(s.metric_key == "tpot_ms" for s in cross_specs)
+    assert [s.metric_key for s in cross_specs] == [
+        s.metric_key for s in SHARED_PLOT_SPECS
+    ]
+    assert cross_specs[1].title == "TPOT (P50) Latency (ms/token)"
+    assert not any(s.metric_key == "itl_ms_p50" for s in cross_specs)
     assert not any(s.metric_key == "itl_ms_p95" for s in cross_specs)
 
     wide_df = records_to_wide_df([lockstep_rec, sched_rec_2])
@@ -256,12 +268,27 @@ def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
     assert wide_df.loc[wide_df["engine"] == "scheduler", "ttft_ms.median"].iloc[
         0
     ] == pytest.approx(44.0)
-    # 验证 Lockstep 的 tpot_ms 与 Scheduler 的 schedule.itl_ms_p50 对齐在同一列
-    # tpot_ms.median
+    # 验证 Lockstep 的 tpot_ms 与 Scheduler 的 schedule.decode_tpot_ms_p50（46.0）而非
+    # itl_ms_p50（42.0）对齐在同一列 tpot_ms.median
     assert wide_df["tpot_ms.median"].notna().all()
     assert wide_df.loc[wide_df["engine"] == "scheduler", "tpot_ms.median"].iloc[
         0
-    ] == pytest.approx(42.0)
+    ] == pytest.approx(46.0)
+    # 旧版 Scheduler 记录若缺失 decode_tpot_ms_p50，绝不以 itl_ms_p50 顶替
+    legacy_sched_dict = _make_single_case_scheduler_dict(
+        "v0.4.0-legacy", "kv-cache+continuous-batching", 2100.0, 44.0
+    )
+    del legacy_sched_dict["cases"][0]["schedule"]["decode_tpot_ms_p50"]
+    del legacy_sched_dict["cases"][0]["schedule"]["decode_tpot_ms_p95"]
+    legacy_sched_rec = validate_benchmark_record(
+        legacy_sched_dict, require_single_case=True
+    )
+    legacy_wide = records_to_wide_df([lockstep_rec, legacy_sched_rec])
+    assert (
+        legacy_wide.loc[legacy_wide["engine"] == "scheduler", "tpot_ms.median"]
+        .isna()
+        .all()
+    )
     # 验证 slot_utilization 对齐
     assert wide_df["slot_utilization.median"].notna().all()
 
@@ -318,8 +345,8 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     rec_lock = load_benchmark_record(lockstep_path, require_single_case=True)
     lbl_lock = resolve_record_label(rec_lock)
     cross_md = generate_comparison_table(rec_lock, rec_cont, lbl_lock, lbl_cont)
-    assert "TTFT / Prefill Latency (ms)" in cross_md
-    assert "TPOT / ITL P50 Latency (ms/token)" in cross_md
+    assert "TTFT (P50) Latency (ms)" in cross_md
+    assert "TPOT (P50) Latency (ms/token)" in cross_md
     assert "ITL P95 Latency (ms/token)" not in cross_md
     out_cross_png = tmp_path / "cross_compare.png"
     plot_mode_comparison(rec_lock, rec_cont, lbl_lock, lbl_cont, out_cross_png)
@@ -338,7 +365,7 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     assert len(records) >= 5
     hist_md = markdown_table(records, records[0])
     assert "v0.4.0-cont" in hist_md
-    assert "TPOT / ITL P50 (ms)" in hist_md
+    assert "TPOT (ms)" in hist_md
     guidance = generate_optimization_guidance(records[-1])
     assert "v0.4.0-cont" in guidance
 
@@ -355,6 +382,37 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     sched_prof_png = tmp_path / "scheduler_profiling.png"
     plot_profiling_and_optimization(sched_records, sched_records[-1], sched_prof_png)
     assert sched_prof_png.exists()
+
+
+def test_history_figure_suptitles_use_model_name_without_category_or_baseline(
+    tmp_path: Path, monkeypatch
+):
+    """验证演进图与剖析图总标题使用模型名，不含 mini-infra-qwen3 / Category /
+    Baseline。"""
+    import mini_infra.bench.plotting.history as history_mod
+
+    captured_titles: list[str] = []
+    orig_save_figure = history_mod.save_figure
+
+    def _capture_save(fig, out_path, suptitle, **kwargs):
+        captured_titles.append(suptitle)
+        return orig_save_figure(fig, out_path, suptitle, **kwargs)
+
+    monkeypatch.setattr(history_mod, "save_figure", _capture_save)
+    sched_records = load_results(Path("benchmarks/results/history/scheduler"))
+    plot_evolution_and_scaling(sched_records, sched_records[0], tmp_path / "evo.png")
+    plot_profiling_and_optimization(
+        sched_records, sched_records[-1], tmp_path / "prof.png"
+    )
+
+    assert len(captured_titles) == 2
+    model_name = sched_records[-1].model.model
+    for title in captured_titles:
+        assert title.startswith(f"{model_name}: ")
+        assert "mini-infra-qwen3" not in title
+        assert "Category" not in title
+        assert "Baseline" not in title
+        assert "baseline" not in title.lower()
 
 
 def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
@@ -684,6 +742,91 @@ def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
         assert "feature-0*" in cell_texts
         assert "v0.11.0" in cell_texts
         assert "feature-11" in cell_texts
+    finally:
+        for fig in captured_figs:
+            orig_close(fig)
+
+
+def test_legacy_scheduler_records_without_tpot_skip_empty_panel_and_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """全部缺失 decode_tpot_ms_p50 的旧版 Scheduler 记录绘图不留空面板、
+    汇总表不生成全空 TPOT 列。"""
+    import matplotlib.pyplot as plt
+
+    captured_figs = []
+    orig_close = plt.close
+    monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
+
+    try:
+        legacy_records = []
+        for tag, makespan in (("baseline", 2400.0), ("v0.4.0", 1800.0)):
+            d = _make_single_case_scheduler_dict(
+                tag, "dense-kv-cache+continuous-batching", makespan, 40.0
+            )
+            del d["cases"][0]["schedule"]["decode_tpot_ms_p50"]
+            del d["cases"][0]["schedule"]["decode_tpot_ms_p95"]
+            legacy_records.append(validate_benchmark_record(d, require_single_case=True))
+
+        md = markdown_table(legacy_records, legacy_records[0])
+        assert "TPOT P50 (ms)" not in md
+        assert "ITL P95 (ms)" in md
+
+        out_png = tmp_path / "legacy_evo.png"
+        plot_evolution_and_scaling(legacy_records, legacy_records[0], out_png)
+        assert out_png.exists()
+        titles = [ax.get_title() for ax in captured_figs[0].axes if ax.get_title()]
+        assert "1. TTFT P50 Latency (ms)" in titles
+        assert not any("TPOT" in t for t in titles)
+        assert any("ITL P50 Latency (ms/token)" in t for t in titles)
+        # 确认前 15 个数据子图连续编号且无空白跳过
+        assert titles[1].startswith("2. Output Throughput")
+    finally:
+        for fig in captured_figs:
+            orig_close(fig)
+
+
+def test_legacy_scheduler_records_without_tpot_omit_empty_panel_and_column(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """全部缺失 decode_tpot_ms_p50 的旧版 Scheduler 归档：跳过空 TPOT 面板（不留空白槽），
+    同时正常绘制 ITL P50/P95/Max 且 Markdown 表不输出全 — 的 TPOT 列。"""
+    import matplotlib.pyplot as plt
+
+    captured_figs = []
+    orig_close = plt.close
+    monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
+
+    try:
+        legacy_recs = []
+        for tag, makespan in (("baseline", 2400.0), ("v0.14.0", 600.0)):
+            d = _make_single_case_scheduler_dict(
+                tag, "paged-kv-cache+continuous-batching", makespan, 40.0
+            )
+            del d["cases"][0]["schedule"]["decode_tpot_ms_p50"]
+            del d["cases"][0]["schedule"]["decode_tpot_ms_p95"]
+            legacy_recs.append(validate_benchmark_record(d, require_single_case=True))
+
+        md = markdown_table(legacy_recs, legacy_recs[0])
+        assert "TPOT P50 (ms)" not in md
+        assert "ITL P95 (ms)" in md
+
+        out_png = tmp_path / "legacy_evo.png"
+        plot_evolution_and_scaling(legacy_recs, legacy_recs[0], out_png)
+        assert out_png.exists()
+        assert len(captured_figs) == 1
+
+        titles = [ax.get_title() for ax in captured_figs[0].axes if ax.axison]
+        assert "1. TTFT P50 Latency (ms)" in titles
+        assert not any("TPOT" in t for t in titles)
+        assert any("ITL P50 Latency (ms/token)" in t for t in titles)
+        # 面板编号连续（无被隐藏的空洞跳号）
+        numbered = [t for t in titles if t and t[0].isdigit()]
+        assert [int(t.split(".", 1)[0]) for t in numbered] == list(
+            range(1, len(numbered) + 1)
+        )
     finally:
         for fig in captured_figs:
             orig_close(fig)

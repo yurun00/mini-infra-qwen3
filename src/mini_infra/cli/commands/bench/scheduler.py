@@ -7,6 +7,7 @@ scheduler`。
 import argparse
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 from mini_infra.bench.cases import (
     BenchmarkCase,
@@ -14,6 +15,7 @@ from mini_infra.bench.cases import (
     SyntheticPrompts,
     TextPrompts,
     WorkloadProfile,
+    load_prompts_jsonl,
 )
 from mini_infra.bench.correctness import check_correctness
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
@@ -157,7 +159,20 @@ def _add_scheduler_case_args(
         "--prompts",
         nargs="+",
         default=None,
-        help="自然语言输入提示词列表（与 --prompt-lens 互斥，经 Tokenizer 编码为真实请求）",
+        help="自然语言输入提示词列表（与 --prompts-file / --prompt-lens 互斥，经 Tokenizer 编码为真实请求）",
+    )
+    p.add_argument(
+        "--prompts-file",
+        type=Path,
+        default=None,
+        help="受控自然语言 Prompt JSONL 文件路径（每行含 'prompt' 字段；与 --prompts / --prompt-lens 互斥）",
+    )
+    p.add_argument(
+        "--prompt-indices",
+        type=int,
+        nargs="+",
+        default=None,
+        help="从 --prompts-file 中选取的 0-based 行下标列表（缺省按序读取全部条目）",
     )
     p.add_argument("--request-count", type=int, default=8, help="请求总数（默认: 8）")
     p.add_argument(
@@ -242,8 +257,13 @@ def handle_case(args: argparse.Namespace) -> int:
         if num_spec_tokens is not None
         else None
     )
-    if args.prompts is not None and args.prompt_lens is not None:
-        raise ValueError("--prompts 与 --prompt-lens 不能同时指定")
+    prompt_modes_specified = sum(
+        x is not None for x in (args.prompts, args.prompts_file, args.prompt_lens)
+    )
+    if prompt_modes_specified > 1:
+        raise ValueError("--prompts、--prompts-file 与 --prompt-lens 互斥，不能同时指定")
+    if args.prompt_indices is not None and args.prompts_file is None:
+        raise ValueError("指定 --prompt-indices 时必须同时提供 --prompts-file")
     if args.prompts is not None and any(not p.strip() for p in args.prompts):
         raise ValueError("--prompts 中每项都必须是非空字符串")
 
@@ -280,6 +300,25 @@ def handle_case(args: argparse.Namespace) -> int:
 
     if args.prompts is not None:
         prompt_source: PromptSource = TextPrompts(prompts=tuple(args.prompts))
+    elif args.prompts_file is not None:
+        resolved_prompts_file = args.prompts_file.resolve()
+        pool = load_prompts_jsonl(resolved_prompts_file)
+        if args.prompt_indices is not None:
+            for idx in args.prompt_indices:
+                if idx < 0 or idx >= len(pool):
+                    raise ValueError(
+                        f"--prompt-indices 含越界下标 {idx}，语料池大小 {len(pool)}"
+                    )
+            indices = tuple(args.prompt_indices)
+            selected = tuple(pool[idx] for idx in indices)
+        else:
+            indices = tuple(range(len(pool)))
+            selected = pool
+        prompt_source = TextPrompts(
+            prompts=selected,
+            source_file=resolved_prompts_file,
+            source_indices=indices,
+        )
     elif args.prompt_lens is not None:
         prompt_source = SyntheticPrompts(prompt_lens=tuple(args.prompt_lens))
     else:

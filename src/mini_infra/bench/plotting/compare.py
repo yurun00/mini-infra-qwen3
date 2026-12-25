@@ -22,12 +22,15 @@ _LATENCY_KEYS = frozenset(
     {
         "ttft_ms",
         "tpot_ms",
+        "decode_tpot_ms_p50",
+        "decode_tpot_ms_p95",
         "e2e_wall_ms",
         "makespan_ms",
         "queue_ms_p95",
         "prefill_ms_p50",
         "prefill_ms_p95",
         "ttft_ms_p95",
+        "itl_ms_p50",
         "itl_ms_p95",
         "itl_ms_max",
     }
@@ -164,6 +167,8 @@ def _prepare_comparison_data(
         wide_df = wide_df[wide_df["scale"] == "medium"].reset_index(drop=True)
     specs = resolve_plot_specs([rec1, rec2])
     tidy_df = wide_to_tidy_df(wide_df, specs)
+    present_keys = set(tidy_df["metric_key"].unique()) if not tidy_df.empty else set()
+    specs = [s for s in specs if s.metric_key in present_keys]
     return wide_df, specs, tidy_df
 
 

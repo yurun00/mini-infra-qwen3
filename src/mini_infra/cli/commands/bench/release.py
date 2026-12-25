@@ -63,7 +63,6 @@ from mini_infra.bench.cases import (
     SyntheticPrompts,
     TextPrompts,
     WorkloadProfile,
-    _assert_never,
 )
 from mini_infra.bench.env import git_info
 from mini_infra.bench.paths import (
@@ -79,6 +78,7 @@ from mini_infra.core import (
     KV_CACHE_KINDS,
     BudgetedBatchingPolicy,
     PagedCacheConfig,
+    SpeculativeConfig,
     kv_cache_config_from_str,
     scheduler_config_from_str,
 )
@@ -88,6 +88,7 @@ from mini_infra.engine import (
     validate_engine_config,
 )
 from mini_infra.model import ATTENTION_BACKEND_KINDS, parse_attention_backend_kind
+from mini_infra.utils import assert_never
 from mini_infra.worker import CudaGraphMode
 
 
@@ -110,6 +111,9 @@ def _build_lockstep_case_cmd(
     scale: str | None = None,
     seed: int | None = None,
     profiling_mode: str | None = "dedicated-pass",
+    model: str | None = None,
+    revision: str | None = None,
+    dtype: str | None = None,
 ) -> list[str]:
     """将 WorkloadProfile 转换为 `mini-infra bench lockstep case` CLI 命令参数列表。"""
     assert isinstance(workload.prompt_source, SyntheticPrompts)
@@ -143,6 +147,12 @@ def _build_lockstep_case_cmd(
         "--repeats",
         str(repeats),
     ]
+    if model is not None:
+        cmd.extend(["--model", model])
+    if revision is not None:
+        cmd.extend(["--revision", revision])
+    if dtype is not None:
+        cmd.extend(["--dtype", dtype])
     if scale is not None:
         cmd.extend(["--scale", str(scale)])
     if seed is not None:
@@ -150,6 +160,14 @@ def _build_lockstep_case_cmd(
     if profiling_mode and profiling_mode != "none":
         cmd.extend(["--profiling-mode", profiling_mode])
     return cmd
+
+
+def _format_cli_path(path: Path) -> str:
+    """将仓库内路径格式化为相对 REPO_ROOT 的紧凑路径以保持 CLI 命令简洁可读。"""
+    resolved = path.resolve()
+    if resolved.is_relative_to(REPO_ROOT):
+        return str(resolved.relative_to(REPO_ROOT))
+    return str(resolved)
 
 
 def _build_scheduler_case_cmd(
@@ -164,6 +182,9 @@ def _build_scheduler_case_cmd(
     seed: int | None = None,
     block_size: int | None = None,
     output: Path | str | None = None,
+    model: str | None = None,
+    revision: str | None = None,
+    dtype: str | None = None,
 ) -> list[str]:
     """将 WorkloadProfile 转换为 `mini-infra bench scheduler case` CLI 命令参数列表。"""
     cmd = [
@@ -193,6 +214,12 @@ def _build_scheduler_case_cmd(
         "--repeats",
         str(repeats),
     ]
+    if model is not None:
+        cmd.extend(["--model", model])
+    if revision is not None:
+        cmd.extend(["--revision", revision])
+    if dtype is not None:
+        cmd.extend(["--dtype", dtype])
     if isinstance(config.kv_cache_config, PagedCacheConfig):
         if block_size is not None:
             cmd.extend(["--block-size", str(block_size)])
@@ -200,6 +227,17 @@ def _build_scheduler_case_cmd(
             cmd.extend(["--prefix-caching", "enabled"])
     if config.cudagraph_mode != "none":
         cmd.extend(["--cudagraph-mode", config.cudagraph_mode])
+    if config.speculative_config is not None:
+        cmd.extend(
+            [
+                "--num-speculative-tokens",
+                str(config.speculative_config.num_speculative_tokens),
+            ]
+        )
+        if config.speculative_config.model is not None:
+            cmd.extend(["--draft-model", config.speculative_config.model])
+        if config.speculative_config.revision is not None:
+            cmd.extend(["--draft-revision", config.speculative_config.revision])
     policy = config.scheduler_config.batching_policy
     if isinstance(policy, BudgetedBatchingPolicy):
         cmd.extend(
@@ -218,10 +256,21 @@ def _build_scheduler_case_cmd(
     match workload.prompt_source:
         case SyntheticPrompts(prompt_lens=prompt_lens):
             cmd.extend(["--prompt-lens", *[str(x) for x in prompt_lens]])
-        case TextPrompts(prompts=prompts):
-            cmd.extend(["--prompts", *prompts])
+        case TextPrompts(
+            prompts=prompts,
+            source_file=source_file,
+            source_indices=source_indices,
+        ):
+            if source_file is not None:
+                cmd.extend(["--prompts-file", _format_cli_path(source_file)])
+                if source_indices:
+                    cmd.extend(
+                        ["--prompt-indices", *[str(idx) for idx in source_indices]]
+                    )
+            else:
+                cmd.extend(["--prompts", *prompts])
         case unreachable:
-            _assert_never(unreachable)
+            assert_never(unreachable)
     cmd.extend(["--output-budgets", *[str(x) for x in workload.output_budgets]])
     cmd.extend(["--arrival-times-ms", *[str(x) for x in workload.arrival_ms]])
 
@@ -276,6 +325,22 @@ def _add_release_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--release-feature",
         required=True,
         help="当前版本对应的核心特性描述，如 'fixed batching'、'continuous batching'",
+    )
+    p.add_argument(
+        "--model",
+        default=None,
+        help="覆盖被测目标模型 ID 或本地目录（默认沿用 bench case 默认模型）",
+    )
+    p.add_argument(
+        "--revision",
+        default=None,
+        help="目标模型版本 revision（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    p.add_argument(
+        "--dtype",
+        choices=["bfloat16", "float16", "float32"],
+        default=None,
+        help="覆盖模型加载精度（默认沿用模型 config.json 中的 torch_dtype）",
     )
     p.add_argument(
         "--scales",
@@ -345,6 +410,23 @@ def _add_release_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="覆盖 CUDA Graph 模式（默认: none，仅 scheduler + paged-kv-cache 生效）",
     )
     p.add_argument(
+        "--num-speculative-tokens",
+        type=int,
+        default=None,
+        help="Speculative Decoding 每轮草稿最大 Token 数（仅 scheduler + paged-kv-cache + "
+        "continuous-batching + ragged-batch 生效，需配合 --draft-model）",
+    )
+    p.add_argument(
+        "--draft-model",
+        default=None,
+        help="Speculative Decoding 草稿模型 ID 或本地目录（需配合 --num-speculative-tokens）",
+    )
+    p.add_argument(
+        "--draft-revision",
+        default=None,
+        help="草稿模型版本 revision（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    p.add_argument(
         "--profiling-mode",
         choices=["dedicated-pass", "all-repeats", "none"],
         default=None,
@@ -393,8 +475,22 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
         )
     scales: list[ReleaseScale] = list(getattr(args, "scales", None) or RELEASE_SCALES)
     custom_seed: int | None = getattr(args, "seed", None)
+    model_name: str | None = args.model
+    model_revision: str | None = args.revision
+    model_dtype: str | None = args.dtype
+    num_spec_tokens: int | None = args.num_speculative_tokens
+    draft_model_name: str | None = args.draft_model
+    draft_revision: str | None = args.draft_revision
 
     if args.engine == "lockstep":
+        if (
+            num_spec_tokens is not None
+            or draft_model_name is not None
+            or draft_revision is not None
+        ):
+            raise ValueError(
+                "lockstep 引擎不支持 --num-speculative-tokens / --draft-model"
+            )
         loaded = get_release_spec("lockstep")
         default_bm = loaded.default_engine_config.batching_method
         bm = BatchingMethod(args.batching_method) if args.batching_method else default_bm
@@ -434,6 +530,9 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
                         scale=sc,
                         seed=res_scale.seed,
                         profiling_mode=scale_prof,
+                        model=model_name,
+                        revision=model_revision,
+                        dtype=model_dtype,
                     ),
                     artifacts=(
                         LOCKSTEP_RESULT_HISTORY_DIR / f"<commit>_{args.tag}.json",
@@ -453,6 +552,14 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             )
         )
     else:
+        if num_spec_tokens is not None and draft_model_name is None:
+            raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
+        if num_spec_tokens is None and (
+            draft_model_name is not None or draft_revision is not None
+        ):
+            raise ValueError(
+                "指定 --draft-model / --draft-revision 时必须同时指定 --num-speculative-tokens"
+            )
         loaded = get_release_spec("scheduler")
         default_bm = loaded.default_engine_config.batching_method
         bm = BatchingMethod(args.batching_method) if args.batching_method else default_bm
@@ -480,12 +587,22 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             if raw_cg is not None
             else loaded.default_engine_config.cudagraph_mode
         )
+        speculative_config = (
+            SpeculativeConfig(
+                num_spec_tokens,
+                model=draft_model_name,
+                revision=draft_revision,
+            )
+            if num_spec_tokens is not None
+            else loaded.default_engine_config.speculative_config
+        )
         target_config = EngineConfig(
             kv_cache_config,
             batching_method=bm,
             scheduler_config=scheduler_config,
             attention_backend=attn_backend,
             cudagraph_mode=cudagraph_mode,
+            speculative_config=speculative_config,
         )
         validate_engine_config(target_config)
         block_size = getattr(args, "block_size", None)
@@ -510,6 +627,9 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
                         seed=res_scale.seed,
                         block_size=block_size,
                         output=hist_file,
+                        model=model_name,
+                        revision=model_revision,
+                        dtype=model_dtype,
                     ),
                     artifacts=(
                         SCHEDULER_RESULT_HISTORY_DIR / f"<commit>_{args.tag}.json",

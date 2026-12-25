@@ -1,6 +1,7 @@
 """release 标准负载 YAML 与旧手写 `make_*_workload` 的 parity，以及 log_uniform / poisson
 分布的确定性（纯 CPU）。"""
 
+import hashlib
 import json
 import random
 from itertools import pairwise
@@ -9,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from mini_infra.bench.cases import SyntheticPrompts
+from mini_infra.bench.cases import SyntheticPrompts, TextPrompts
 from mini_infra.bench.spec import (
     RELEASE_SCALES,
     ResolvedWorkloadSpec,
@@ -35,10 +36,9 @@ def _encode(
         return list(x) if isinstance(x, tuple) else x
 
     loaded = get_release_spec(engine)
-    return {
+    encoded: dict[str, Any] = {
         "engine_config": str(loaded.default_engine_config),
         "num_total_requests": w.num_total_requests,
-        "prompt_len": as_list(w.prompt_source.prompt_lens),
         "max_new_tokens": as_list(w.output_budgets),
         "seed": seed,
         "scale": scale,
@@ -47,6 +47,16 @@ def _encode(
         "warmup": loaded.spec.execution.warmup,
         "repeats": loaded.spec.execution.repeats,
     }
+    if isinstance(w.prompt_source, SyntheticPrompts):
+        encoded["prompt_len"] = as_list(w.prompt_source.prompt_lens)
+    else:
+        assert isinstance(w.prompt_source, TextPrompts)
+        encoded["prompt_indices"] = as_list(w.prompt_source.source_indices)
+        encoded["prompts_sha256"] = [
+            hashlib.sha256(p.encode("utf-8")).hexdigest()[:16]
+            for p in w.prompt_source.prompts
+        ]
+    return encoded
 
 
 @pytest.mark.parametrize("engine", ["lockstep", "scheduler"])
@@ -77,16 +87,17 @@ def test_release_default_modes():
     )
     assert (
         str(get_release_spec("scheduler").default_engine_config)
-        == "dense-kv-cache+continuous-batching+mrr=16"
+        == "dense-kv-cache+continuous-batching+mrr=8"
     )
 
 
 def test_release_seed_changes_workload():
     base = release_workloads("scheduler", seed=42)["medium"]
     other = release_workloads("scheduler", seed=43)["medium"]
-    assert isinstance(base.prompt_source, SyntheticPrompts)
-    assert isinstance(other.prompt_source, SyntheticPrompts)
-    assert base.prompt_source.prompt_lens != other.prompt_source.prompt_lens
+    assert isinstance(base.prompt_source, TextPrompts)
+    assert isinstance(other.prompt_source, TextPrompts)
+    assert base.prompt_source.prompts != other.prompt_source.prompts
+    assert base.prompt_source.source_indices != other.prompt_source.source_indices
     assert base.arrival_ms != other.arrival_ms
 
 

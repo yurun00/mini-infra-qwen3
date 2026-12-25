@@ -1,37 +1,41 @@
 # yaml-language-server: $schema=../release.schema.json
-# Scheduler 版本发布标准负载（small / medium / large）。
-# 每档随机分布共用 random.Random(seed * 1000 + seed_salt)：先抽 prompt_len，再 output_len，最后 arrival_ms。
-# `mini-infra bench release --seed N` 只覆盖 seed。
+# Scheduler 版本发布标准负载（v1：受控自然语言 Prompt 语料 + 对数均匀输出预算 + 泊松到达）。
+# 每档共用 random.Random(seed * 1000 + seed_salt)：先从对应长度分桶 JSONL 语料无放回抽样 Prompt，
+# 再抽 output_len，最后抽 arrival_ms；`mini-infra bench release --seed N` 只覆盖 seed。
 # 修改本文件会改变所有版本归档的可比性，仅在受控基准更新流程中变更（见 RELEASE.md）。
-description: Scheduler 标准伪随机负载：对数均匀的长度分布 + 带初始突发的泊松到达。
+description: Scheduler v1 标准自然语言负载：三档受控公开语料（16-64 / 64-256 / 256-1024 tokens）+ 对数均匀输出预算 + 泊松到达。
 default_seed: 42
-execution: {warmup: 2, repeats: 5}
+execution: {warmup: 1, repeats: 3}
 # system 定义缺省基线配置；实际发布评测时，`mini-infra bench release` 会按版本通过 CLI 参数
-# （如 --batching-method、--caching-method、--batching-policy、--token-budget）覆盖对应字段（见 RELEASE.md）。
+# （如 --model Qwen/Qwen3-4B --dtype float16 --batching-method --caching-method --batching-policy
+# --token-budget --num-speculative-tokens --draft-model）覆盖对应字段（见 RELEASE.md）。
 system:
   engine_mode: scheduler
   batching_method: continuous-batching
   caching_spec: dense-kv-cache
-  scheduler_spec: {max_running_requests: 16}
+  scheduler_spec: {max_running_requests: 8}
 scales:
   small:
     seed_salt: 601
     workload:
+      prompts_file: corpora/scheduler_small.jsonl
       count: 16
-      prompt_len: {log_uniform: {min: 16, max: 64}}
+      sampling: random_without_replacement
       output_len: {log_uniform: {min: 8, max: 32}}
       arrival_ms: {poisson: {initial_burst: 4, mean_interval_ms: 55}}
   medium:
     seed_salt: 702
     workload:
+      prompts_file: corpora/scheduler_medium.jsonl
       count: 32
-      prompt_len: {log_uniform: {min: 64, max: 256}}
+      sampling: random_without_replacement
       output_len: {log_uniform: {min: 32, max: 96}}
       arrival_ms: {poisson: {initial_burst: 8, mean_interval_ms: 110}}
   large:
     seed_salt: 803
     workload:
+      prompts_file: corpora/scheduler_large.jsonl
       count: 64
-      prompt_len: {log_uniform: {min: 256, max: 1024}}
+      sampling: random_without_replacement
       output_len: {log_uniform: {min: 64, max: 192}}
       arrival_ms: {poisson: {initial_burst: 16, mean_interval_ms: 180}}

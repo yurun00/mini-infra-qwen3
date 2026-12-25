@@ -52,7 +52,9 @@ mini-infra verify scheduler-batch
 ---
 
 ### 步骤 3：全量基准测量与演进图表生成
-在固定的 GPU 测试机（如 GCP L4 实例）上通过 [`src/mini_infra/cli/commands/bench/release.py`](src/mini_infra/cli/commands/bench/release.py)（即 `mini-infra bench release`）执行，该子命令读取 [`benchmarks/specs/release/`](benchmarks/specs/release/) 中基于固定随机种子（`default_seed: 42`）声明的多规模真实伪随机 Traffic 负载（`lockstep.yaml` 与 `scheduler.yaml`，涵盖 `small`、`medium`、`large` 三档；由 [`bench.spec.release`](src/mini_infra/bench/spec/release/) 加载与展开），一键完成多规模基准测量、演进报告生成与回归基线更新：
+在固定的 GPU 测试机（如 GCP L4 实例）上通过 [`src/mini_infra/cli/commands/bench/release.py`](src/mini_infra/cli/commands/bench/release.py)（即 `mini-infra bench release`）执行，该子命令读取 [`benchmarks/specs/release/`](benchmarks/specs/release/) 中声明的多规模标准负载（`lockstep.yaml` 为合成伪随机负载；`scheduler.yaml` 自 v1 基线代际起采用三档受控自然语言 JSONL 语料库 `benchmarks/specs/release/corpora/scheduler_{small,medium,large}.jsonl` 按 `default_seed: 42` 无放回抽样，并统一在 `Qwen/Qwen3-4B` `float16` + `mrr=8` 上评测；由 [`bench.spec.release`](src/mini_infra/bench/spec/release/) 加载与展开），一键完成多规模基准测量、演进报告生成与回归基线更新：
+
+> 📦 **Scheduler 基线代际说明**：旧版基于合成随机 Token ID 与 `Qwen/Qwen3-0.6B`（`mrr=16`）的 v0 历史归档与报告完整保留在 `benchmarks/results/history/scheduler/archive_v0_synthetic/` 与 `benchmarks/reports/scheduler/archive_v0_synthetic/`，不与 v1 自然语言 `Qwen/Qwen3-4B` 历史混图。
 
 ```bash
 # 安装绘图与基准依赖
@@ -65,124 +67,97 @@ mini-infra bench release \
   --release-feature "fixed batching" \
   --batching-method fixed-batching
 
-# 方式 B：若为队列调度器特性（如 v0.4.0 Continuous Batching）：
-# 1) 若 benchmarks/results/history/scheduler/ 尚无 baseline，先用同构 Workload（仅 Mode 为 fixed-batching）生成 baseline 的 small/medium/large 基准：
+# 方式 B：Scheduler v1 自然语言基线（统一 --model Qwen/Qwen3-4B --dtype float16 --skip-regression）：
+# 1) baseline（Fixed Batching + Dense KV Cache）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "baseline" \
-  --release-feature "fixed batching" \
-  --batching-method fixed-batching \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "baseline" --release-feature "fixed batching" \
+  --batching-method fixed-batching --caching-method dense-kv-cache \
   --skip-regression
 
-# 2) 一键生成当前版本的 Scheduler 多规模（small/medium/large）结果、演进报告与回归基线：
+# 2) v0.4.0（Continuous Batching + Dense KV Cache）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.4.0" \
-  --release-feature "continuous batching"
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.4.0" --release-feature "continuous batching" \
+  --batching-method continuous-batching --caching-method dense-kv-cache \
+  --skip-regression
 
-# 3) 若为分页内存管理特性（如 v0.5.0 Paged KV Cache）：
+# 3) v0.5.0（Paged KV Cache）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.5.0" \
-  --release-feature "paged kv cache" \
-  --caching-method paged-kv-cache
-
-# 4) 若为迭代级 Token Budget 调度特性（如 v0.6.0 Token Budget）：
-mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.6.0" \
-  --release-feature "token budget" \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.5.0" --release-feature "paged kv cache" \
   --caching-method paged-kv-cache \
-  --batching-policy token-budget \
-  --token-budget 512
+  --skip-regression
 
-# 5) 若为迭代级 Chunked Prefill 调度特性（如 v0.7.0 Chunked Prefill）：
+# 4) v0.6.0（Token Budget）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.7.0" \
-  --release-feature "chunked prefill" \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.6.0" --release-feature "token budget" \
   --caching-method paged-kv-cache \
-  --batching-policy chunked-prefill \
-  --token-budget 512
+  --batching-policy token-budget --token-budget 512 \
+  --skip-regression
 
-# 6) 若为前缀缓存复用特性（如 v0.8.0 Prefix Caching）：
+# 5) v0.7.0（Chunked Prefill）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.8.0" \
-  --release-feature "prefix caching" \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.7.0" --release-feature "chunked prefill" \
   --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy chunked-prefill \
-  --token-budget 512
+  --batching-policy chunked-prefill --token-budget 512 \
+  --skip-regression
 
-# 7) 若为 FlashAttention 算子融合特性（如 v0.9.0 Flash Attention）：
+# 6) v0.8.0（Prefix Caching）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.9.0" \
-  --release-feature "flash attention" \
-  --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy chunked-prefill \
-  --token-budget 512 \
-  --attention-backend flash
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.8.0" --release-feature "prefix caching" \
+  --caching-method paged-kv-cache --prefix-caching enabled \
+  --batching-policy chunked-prefill --token-budget 512 \
+  --skip-regression
 
-# 8) 若为 Paged Varlen Attention & Split-KV FlashDecoding 特性（如 v0.10.0 Varlen Attention）：
+# 7) v0.10.0（Flash + Varlen Attention）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.10.0" \
-  --release-feature "varlen attention" \
-  --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy chunked-prefill \
-  --token-budget 512 \
-  --attention-backend flash
-
-# 9) 若为 Ragged Batch（P+D 统一混批调度）特性（如 v0.11.0 Ragged Batch）：
-mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.11.0" \
-  --release-feature "ragged batch" \
-  --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy ragged-batch \
-  --token-budget 512 \
-  --attention-backend flash
-
-# 10) 若为 CUDA Graph（整步 Decode 图捕获）特性（如 v0.12.0 CUDA Graph）：
-mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.12.0" \
-  --release-feature "cuda graph" \
-  --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy ragged-batch \
-  --token-budget 512 \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.10.0" --release-feature "flash + varlen attention" \
+  --caching-method paged-kv-cache --prefix-caching enabled \
+  --batching-policy chunked-prefill --token-budget 512 \
   --attention-backend flash \
-  --cudagraph-mode full-decode
+  --skip-regression
 
-# 11) 若为 Recompute Preemption（抢占驱逐与重算恢复）特性（如 v0.13.0 Recompute Preemption）：
+# 8) v0.11.0（Ragged Batch）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.13.0" \
-  --release-feature "recompute preemption" \
-  --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy ragged-batch \
-  --token-budget 512 \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.11.0" --release-feature "ragged batch" \
+  --caching-method paged-kv-cache --prefix-caching enabled \
+  --batching-policy ragged-batch --token-budget 512 \
   --attention-backend flash \
-  --cudagraph-mode full-decode
+  --skip-regression
 
-# 12) 若为 Piecewise CUDA Graph（分段图捕获与全场景混合重放）特性（如 v0.14.0 Piecewise CUDA Graph）：
+# 9) v0.12.0（CUDA Graph: Full Decode）
 mini-infra bench release \
-  --engine scheduler \
-  --tag "v0.14.0" \
-  --release-feature "piecewise cuda graph" \
-  --caching-method paged-kv-cache \
-  --prefix-caching enabled \
-  --batching-policy ragged-batch \
-  --token-budget 512 \
-  --attention-backend flash \
-  --cudagraph-mode full-and-piecewise
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.12.0" --release-feature "cuda graph" \
+  --caching-method paged-kv-cache --prefix-caching enabled \
+  --batching-policy ragged-batch --token-budget 512 \
+  --attention-backend flash --cudagraph-mode full-decode \
+  --skip-regression
+
+# 10) v0.14.0（Piecewise CUDA Graph）
+mini-infra bench release \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.14.0" --release-feature "piecewise cuda graph" \
+  --caching-method paged-kv-cache --prefix-caching enabled \
+  --batching-policy ragged-batch --token-budget 512 \
+  --attention-backend flash --cudagraph-mode full-and-piecewise \
+  --skip-regression
+
+# 11) v0.15.0（Greedy Speculative Decoding: Target 4B + Draft 0.6B）
+mini-infra bench release \
+  --engine scheduler --model Qwen/Qwen3-4B --dtype float16 \
+  --tag "v0.15.0" --release-feature "speculative decoding" \
+  --caching-method paged-kv-cache --prefix-caching enabled \
+  --batching-policy ragged-batch --token-budget 512 \
+  --attention-backend flash --cudagraph-mode full-and-piecewise \
+  --num-speculative-tokens 4 --draft-model Qwen/Qwen3-0.6B \
+  --skip-regression
 ```
 
 > 💡 **支持 `--dry-run` 预览**：在无 GPU 环境或执行前可附加 `--dry-run` 参数查看完整的子命令展开与预期生成的全部产物清单。

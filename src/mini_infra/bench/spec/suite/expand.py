@@ -8,6 +8,7 @@ vocab 与 torch）。
 import itertools
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from mini_infra.bench.cases import TextPrompts
@@ -52,17 +53,30 @@ def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:
     ]
 
 
-def _resolve_workload(spec: SuiteSpec, point: dict[str, Any]) -> ResolvedWorkloadSpec:
+def _resolve_workload(
+    spec: SuiteSpec, point: dict[str, Any], *, base_dir: Path | None = None
+) -> ResolvedWorkloadSpec:
     """在一个 sweep 点上解析 suite 的 workload 模板。"""
     variables = {**spec.workload.vars, **point}
     context = f"suite {spec.name} (sweep 点 {point or '{}'})"
-    return resolve_workload_body(spec.workload.id, spec.workload.body, variables, context)
+    return resolve_workload_body(
+        spec.workload.id,
+        spec.workload.body,
+        variables,
+        context,
+        base_dir=base_dir,
+    )
 
 
-def expand_workload(spec: SuiteSpec) -> list[ResolvedWorkloadSpec]:
+def expand_workload(
+    spec: SuiteSpec, *, base_dir: Path | None = None
+) -> list[ResolvedWorkloadSpec]:
     """把 SuiteSpec 的 workload 模板按 sweep.workload 展开为 ResolvedWorkloadSpec
     列表。"""
-    return [_resolve_workload(spec, point) for point in _expand_workload_points(spec)]
+    return [
+        _resolve_workload(spec, point, base_dir=base_dir)
+        for point in _expand_workload_points(spec)
+    ]
 
 
 _SystemCase = tuple[
@@ -109,9 +123,9 @@ def _validate_checks(
             )
 
 
-def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
+def expand_suite_spec(spec: SuiteSpec, *, base_dir: Path | None = None) -> list[CaseSpec]:
     """把 SuiteSpec 展开为有序的 CaseSpec 列表。"""
-    workloads = expand_workload(spec)
+    workloads = expand_workload(spec, base_dir=base_dir)
     if spec.engine == "lockstep" and any(w.request_groups for w in workloads):
         raise ValueError("lockstep suite 不支持具名请求组（workload.groups[].name）")
     if spec.engine == "lockstep" and any(

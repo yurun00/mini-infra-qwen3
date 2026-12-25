@@ -224,10 +224,52 @@ def test_suite_spec_speculative_cross_field_validation(
         SuiteSpec.model_validate(payload)
 
 
-def test_release_spec_rejects_speculative_spec():
+def test_release_spec_speculative_validation():
     from mini_infra.bench.spec.release.schema import ReleaseSpec
 
-    with pytest.raises(ValueError, match="release 负载暂不支持 speculative_spec"):
+    scales = {
+        scale: {
+            "seed_salt": idx,
+            "workload": {"count": 1, "prompt_len": 8, "output_len": 4},
+        }
+        for idx, scale in enumerate(("small", "medium", "large"))
+    }
+    valid = ReleaseSpec.model_validate(
+        {
+            "default_seed": 42,
+            "system": {
+                "engine_mode": "scheduler",
+                "batching_method": "continuous-batching",
+                "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
+                "scheduler_spec": {
+                    "max_running_requests": 4,
+                    "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
+                },
+                "speculative_spec": {"num_speculative_tokens": 2},
+            },
+            "scales": scales,
+        }
+    )
+    assert valid.default_engine_config.speculative_config is not None
+    assert valid.default_engine_config.speculative_config.num_speculative_tokens == 2
+
+    with pytest.raises(ValueError, match="lockstep release 不支持 speculative_spec"):
+        ReleaseSpec.model_validate(
+            {
+                "default_seed": 42,
+                "system": {
+                    "engine_mode": "lockstep",
+                    "batching_method": "fixed-batching",
+                    "caching_spec": "dense-kv-cache",
+                    "speculative_spec": {"num_speculative_tokens": 2},
+                },
+                "scales": scales,
+            }
+        )
+
+    with pytest.raises(
+        ValueError, match="speculative_spec 要求 batching_policy 为 ragged-batch"
+    ):
         ReleaseSpec.model_validate(
             {
                 "default_seed": 42,
@@ -235,19 +277,10 @@ def test_release_spec_rejects_speculative_spec():
                     "engine_mode": "scheduler",
                     "batching_method": "continuous-batching",
                     "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
-                    "scheduler_spec": {
-                        "max_running_requests": 4,
-                        "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
-                    },
+                    "scheduler_spec": {"max_running_requests": 4},
                     "speculative_spec": {"num_speculative_tokens": 2},
                 },
-                "scales": {
-                    scale: {
-                        "seed_salt": idx,
-                        "workload": {"count": 1, "prompt_len": 8, "output_len": 4},
-                    }
-                    for idx, scale in enumerate(("small", "medium", "large"))
-                },
+                "scales": scales,
             }
         )
 

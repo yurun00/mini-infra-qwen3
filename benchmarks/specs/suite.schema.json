@@ -947,6 +947,118 @@
       "title": "PoissonArrival",
       "type": "object"
     },
+    "PromptsFileRequestGroupSpec": {
+      "additionalProperties": false,
+      "description": "受控 JSONL 自然语言语料文件请求组（持有必填 prompts_file，不含 prompt_len /\nprompts）。\n\ncount 缺省时读取文件全部条目；sampling=\"sequential\" 按序循环广播或截断，\nsampling=\"random_without_replacement\" 使用 workload 共享 RNG 无放回确定性抽样。",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z_][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "output_len": {
+          "discriminator": {
+            "mapping": {
+              "alternating": "#/$defs/AlternatingLength",
+              "constant": "#/$defs/ConstantLength",
+              "explicit": "#/$defs/ExplicitLength",
+              "ladder": "#/$defs/LadderLength",
+              "log_uniform": "#/$defs/LogUniformLength"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ConstantLength"
+            },
+            {
+              "$ref": "#/$defs/ExplicitLength"
+            },
+            {
+              "$ref": "#/$defs/AlternatingLength"
+            },
+            {
+              "$ref": "#/$defs/LadderLength"
+            },
+            {
+              "$ref": "#/$defs/LogUniformLength"
+            }
+          ],
+          "title": "Output Len"
+        },
+        "arrival_ms": {
+          "default": {
+            "kind": "constant",
+            "value": 0.0
+          },
+          "discriminator": {
+            "mapping": {
+              "constant": "#/$defs/ConstantArrival",
+              "explicit": "#/$defs/ExplicitArrival",
+              "interval": "#/$defs/IntervalArrival",
+              "poisson": "#/$defs/PoissonArrival"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ConstantArrival"
+            },
+            {
+              "$ref": "#/$defs/ExplicitArrival"
+            },
+            {
+              "$ref": "#/$defs/IntervalArrival"
+            },
+            {
+              "$ref": "#/$defs/PoissonArrival"
+            }
+          ],
+          "title": "Arrival Ms"
+        },
+        "prompts_file": {
+          "minLength": 1,
+          "title": "Prompts File",
+          "type": "string"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Count"
+        },
+        "sampling": {
+          "default": "sequential",
+          "enum": [
+            "sequential",
+            "random_without_replacement"
+          ],
+          "title": "Sampling",
+          "type": "string"
+        }
+      },
+      "required": [
+        "output_len",
+        "prompts_file"
+      ],
+      "title": "PromptsFileRequestGroupSpec",
+      "type": "object"
+    },
     "SyntheticRequestGroupSpec": {
       "additionalProperties": false,
       "description": "合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。",
@@ -1182,6 +1294,9 @@
         },
         {
           "$ref": "#/$defs/TextRequestGroupSpec"
+        },
+        {
+          "$ref": "#/$defs/PromptsFileRequestGroupSpec"
         }
       ]
     }

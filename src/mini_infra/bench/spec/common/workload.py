@@ -7,7 +7,8 @@ import random
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from mini_infra.bench.cases import (
     PromptSource,
@@ -15,14 +16,18 @@ from mini_infra.bench.cases import (
     SyntheticPrompts,
     TextPrompts,
     _check_request_groups,
+    load_prompts_jsonl,
 )
 from mini_infra.bench.spec.common.lengths import expand_arrival, expand_length
 from mini_infra.bench.spec.common.schema import (
+    PromptsFileRequestGroupSpec,
+    RequestGroupSpec,
     SyntheticRequestGroupSpec,
     TextRequestGroupSpec,
     WorkloadSpec,
     normalize_workload_body,
 )
+from mini_infra.utils import assert_never
 
 if TYPE_CHECKING:
     from mini_infra.bench.cases import WorkloadProfile
@@ -74,6 +79,51 @@ class ResolvedWorkloadSpec:
             request_groups=self.request_groups,
         )
 
+    @classmethod
+    def from_spec(
+        cls,
+        workload_id: str,
+        spec: WorkloadSpec,
+        *,
+        context: str,
+        base_dir: Path | None = None,
+    ) -> ResolvedWorkloadSpec:
+        """将已校验的 WorkloadSpec 按组顺序确定性抽样展开为 ResolvedWorkloadSpec。"""
+        rng = (
+            random.Random(spec.seed * 1000 + spec.seed_salt)
+            if spec.seed is not None
+            else None
+        )
+        group_sources: list[PromptSource] = []
+        budgets: list[int] = []
+        arrivals: list[float] = []
+        request_groups: list[RequestGroup] = []
+
+        for group in spec.groups:
+            start = len(budgets)
+            source = _expand_group_prompt_source(
+                group,
+                global_shared_prefix_len=spec.global_shared_prefix_len,
+                rng=rng,
+                base_dir=base_dir,
+                context=context,
+            )
+            count = source.num_requests
+            group_sources.append(source)
+            budgets.extend(expand_length(group.output_len, count, rng))
+            arrivals.extend(expand_arrival(group.arrival_ms, count, rng))
+            if group.name is not None:
+                request_groups.append(RequestGroup(group.name, start, len(budgets)))
+
+        prompt_source = _build_prompt_source(group_sources)
+        return cls(
+            workload_id=workload_id,
+            prompt_source=prompt_source,
+            output_budgets=tuple(budgets),
+            arrival_ms=tuple(arrivals),
+            request_groups=tuple(request_groups),
+        )
+
 
 def interpolate(node: Any, variables: dict[str, Any]) -> Any:
     """递归展开 ${var}：整值引用保留原类型（可替换为整个结构），内嵌引用按字符串拼接。"""
@@ -101,15 +151,93 @@ def expand_prompts(prompts: Sequence[str], count: int) -> tuple[str, ...]:
     return tuple(prompts[i % num_prompts] for i in range(count))
 
 
+def _resolve_prompts_file_path(raw_path: str, base_dir: Path | None) -> Path:
+    path = Path(raw_path)
+    if path.is_absolute():
+        return path.resolve()
+    root = base_dir if base_dir is not None else Path.cwd()
+    return (root / path).resolve()
+
+
+def _are_all_synthetic(
+    parts: Sequence[PromptSource],
+) -> TypeGuard[Sequence[SyntheticPrompts]]:
+    return bool(parts) and all(isinstance(part, SyntheticPrompts) for part in parts)
+
+
+def _are_all_text(parts: Sequence[PromptSource]) -> TypeGuard[Sequence[TextPrompts]]:
+    return bool(parts) and all(isinstance(part, TextPrompts) for part in parts)
+
+
+def _build_prompt_source(parts: Sequence[PromptSource]) -> PromptSource:
+    """校验整组 PromptSource 同质性并按阵营归并为单个 PromptSource。"""
+    if _are_all_synthetic(parts):
+        return SyntheticPrompts.from_parts(parts)
+    if _are_all_text(parts):
+        return TextPrompts.from_parts(parts)
+    raise ValueError("同一 workload 中不可混用自然语言 prompts 与合成 prompt_len")
+
+
+def _expand_group_prompt_source(
+    group: RequestGroupSpec,
+    *,
+    global_shared_prefix_len: int,
+    rng: random.Random | None,
+    base_dir: Path | None,
+    context: str,
+) -> PromptSource:
+    """按请求组类型将单组 Prompt 规格展开为对应的 PromptSource。"""
+    match group:
+        case SyntheticRequestGroupSpec():
+            return SyntheticPrompts(
+                prompt_lens=expand_length(group.prompt_len, group.count, rng),
+                global_shared_prefix_len=global_shared_prefix_len,
+            )
+        case TextRequestGroupSpec():
+            return TextPrompts(
+                prompts=expand_prompts(group.prompts, group.effective_count)
+            )
+        case PromptsFileRequestGroupSpec():
+            resolved_file = _resolve_prompts_file_path(group.prompts_file, base_dir)
+            pool = load_prompts_jsonl(resolved_file)
+            count = group.count if group.count is not None else len(pool)
+            if group.count is None:
+                group._validate_common_shapes(count)
+            match group.sampling:
+                case "random_without_replacement":
+                    assert rng is not None
+                    if count > len(pool):
+                        raise ValueError(
+                            f"{context}: count={count} 超过语料池大小 {len(pool)} ({resolved_file})"
+                        )
+                    indices = tuple(rng.sample(range(len(pool)), count))
+                    prompts = tuple(pool[idx] for idx in indices)
+                case "sequential":
+                    indices = tuple(i % len(pool) for i in range(count))
+                    prompts = expand_prompts(pool, count)
+                case unreachable:
+                    assert_never(unreachable)
+            return TextPrompts(
+                prompts=prompts,
+                source_file=resolved_file,
+                source_indices=indices,
+            )
+        case unreachable:
+            assert_never(unreachable)
+
+
 def resolve_workload_body(
     workload_id: str,
     body: dict[str, Any],
     variables: dict[str, Any],
     context: str,
+    *,
+    base_dir: Path | None = None,
 ) -> ResolvedWorkloadSpec:
     """插值、校验并展开一份 workload（id 与 body 均可含 ${var}），返回逐请求数值。
 
-    context 仅用于错误信息（如 `suite demo` 或 `release scheduler/small`）。
+    context 仅用于错误信息（如 `suite demo` 或 `release scheduler/small`）；
+    base_dir 用于解析 `prompts_file` 相对路径（缺省取当前工作目录）。
     """
     try:
         resolved_id = interpolate(workload_id, variables)
@@ -123,48 +251,8 @@ def resolve_workload_body(
     except ValueError as err:
         raise ValueError(f"{context}: workload 非法: {err}") from err
 
-    rng = (
-        random.Random(parsed.seed * 1000 + parsed.seed_salt)
-        if parsed.seed is not None
-        else None
-    )
-    budgets: list[int] = []
-    arrivals: list[float] = []
-    request_groups: list[RequestGroup] = []
-
-    if isinstance(parsed.groups[0], SyntheticRequestGroupSpec):
-        prompt_lens: list[int] = []
-        for group in parsed.groups:
-            assert isinstance(group, SyntheticRequestGroupSpec)
-            start = len(budgets)
-            prompt_lens.extend(expand_length(group.prompt_len, group.count, rng))
-            budgets.extend(expand_length(group.output_len, group.count, rng))
-            arrivals.extend(expand_arrival(group.arrival_ms, group.count, rng))
-            if group.name is not None:
-                request_groups.append(RequestGroup(group.name, start, len(budgets)))
-        prompt_source: PromptSource = SyntheticPrompts(
-            prompt_lens=tuple(prompt_lens),
-            global_shared_prefix_len=parsed.global_shared_prefix_len,
-        )
-    else:
-        prompts: list[str] = []
-        for group in parsed.groups:
-            assert isinstance(group, TextRequestGroupSpec)
-            start = len(budgets)
-            count = group.effective_count
-            prompts.extend(expand_prompts(group.prompts, count))
-            budgets.extend(expand_length(group.output_len, count, rng))
-            arrivals.extend(expand_arrival(group.arrival_ms, count, rng))
-            if group.name is not None:
-                request_groups.append(RequestGroup(group.name, start, len(budgets)))
-        prompt_source = TextPrompts(prompts=tuple(prompts))
-
-    return ResolvedWorkloadSpec(
-        workload_id=resolved_id,
-        prompt_source=prompt_source,
-        output_budgets=tuple(budgets),
-        arrival_ms=tuple(arrivals),
-        request_groups=tuple(request_groups),
+    return ResolvedWorkloadSpec.from_spec(
+        resolved_id, parsed, context=context, base_dir=base_dir
     )
 
 

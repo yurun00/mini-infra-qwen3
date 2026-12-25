@@ -55,7 +55,7 @@ def load_suite_spec(
         path=path,
         raw=raw,
         sha256=spec_sha256(raw),
-        cases=tuple(expand_suite_spec(spec)),
+        cases=tuple(expand_suite_spec(spec, base_dir=path.resolve().parent)),
         overrides=dict(overrides or {}),
     )
 

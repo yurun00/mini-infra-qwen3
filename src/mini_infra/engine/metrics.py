@@ -582,7 +582,9 @@ def compute_request_aggregated_metrics(
 ) -> RequestAggregatedMetrics[float]:
     """计算一组请求的延迟分位数与实际计算 Prompt Token 数（全量与具名请求组共用）。"""
     itls = [itl for r in requests for itl in r.inter_token_latencies_ms]
-    decode_tpots = [r.decode_tpot_ms for r in requests]
+    # 业界标准（vLLM / GenAI-Perf）：仅对产出 >1 个 Token 的请求定义 TPOT，
+    # 跳过单 Token 请求（无 Decode 阶段）避免 0.0 ms 污染分位数。
+    decode_tpots = [r.decode_tpot_ms for r in requests if r.num_output_tokens > 1]
     num_computed_prompt_tokens = sum(
         s.prompt_len - s.prefix_cache_hit_tokens for s in sequences
     )

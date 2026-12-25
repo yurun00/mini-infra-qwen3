@@ -46,6 +46,12 @@ from mini_infra.bench.result import (
 )
 
 
+def _resolve_model_title(records: Sequence[BenchmarkRecord]) -> str:
+    """提取记录集合中的去重模型名列表，用于图表总标题。"""
+    names = list(dict.fromkeys(r.model.model for r in records if r.model.model))
+    return " / ".join(names) if names else "Model"
+
+
 def load_results(history_dir: Path | None = None) -> list[BenchmarkRecord]:
     """加载指定历史目录中的 `*.json` 并强制校验每个文件只包含 1 个标杆 Case。"""
     target_dir = history_dir or LOCKSTEP_RESULT_HISTORY_DIR
@@ -60,7 +66,7 @@ def plot_evolution_and_scaling(
     base: RecordInput,
     out_path: Path,
 ) -> None:
-    """绘制第一类图表：跨版本多规模（small / medium / large）演化趋势图。"""
+    """绘制跨版本多规模（small / medium / large）演化趋势图。"""
     if not records:
         return
 
@@ -73,15 +79,21 @@ def plot_evolution_and_scaling(
     base_df = records_to_wide_df([validated_base])
     specs = resolve_plot_specs(validated_records)
     tidy_df = wide_to_tidy_df(wide_df, specs)
+    present_keys = set(tidy_df["metric_key"].unique()) if not tidy_df.empty else set()
+    specs = [s for s in specs if s.metric_key in present_keys]
+    present_keys = set(tidy_df["metric_key"].unique()) if not tidy_df.empty else set()
+    active_specs = [spec for spec in specs if spec.metric_key in present_keys]
 
     release_entries = [extract_version_and_tag(rec) for rec in validated_records]
     version_labels = [ver for ver, _ in release_entries]
     present_scales = _resolve_present_scales(wide_df)
 
     # 指标子图 + 吞吐加速比 + 正确性门禁 + 版本 Tag 对照面板
-    fig, flat_axes = create_panel_grid(len(specs) + 3, ncols=3, panel_size=(6.2, 4.4))
+    fig, flat_axes = create_panel_grid(
+        len(active_specs) + 3, ncols=3, panel_size=(6.2, 4.4)
+    )
 
-    for spec_idx, spec in enumerate(specs):
+    for spec_idx, spec in enumerate(active_specs):
         _plot_metric_evolution_panel(
             flat_axes[spec_idx],
             tidy_df=tidy_df,
@@ -92,27 +104,25 @@ def plot_evolution_and_scaling(
         )
 
     _plot_speedup_panel(
-        flat_axes[len(specs)],
+        flat_axes[len(active_specs)],
         wide_df=wide_df,
         base_df=base_df,
-        panel_number=len(specs) + 1,
+        panel_number=len(active_specs) + 1,
         present_scales=present_scales,
         version_labels=version_labels,
     )
     _plot_correctness_panel(
-        flat_axes[len(specs) + 1],
+        flat_axes[len(active_specs) + 1],
         wide_df=wide_df,
-        panel_number=len(specs) + 2,
+        panel_number=len(active_specs) + 2,
         version_labels=version_labels,
     )
-    _plot_release_tag_panel(flat_axes[len(specs) + 2], release_entries)
+    _plot_release_tag_panel(flat_axes[len(active_specs) + 2], release_entries)
 
-    suptitle = (
-        "mini-infra-qwen3 Category 1: Release Evolution & Multi-Scale Analysis "
-        f"(Baseline: {resolve_record_label(validated_base)})"
-    )
+    model_label = _resolve_model_title(validated_records)
+    suptitle = f"{model_label}: Release Evolution & Multi-Scale Analysis"
     save_figure(fig, out_path, suptitle)
-    print(f"第一类图表（版本演进与多规模趋势）已保存：{out_path}")
+    print(f"版本演进与多规模趋势图已保存：{out_path}")
 
 
 def plot_profiling_and_optimization(
@@ -120,8 +130,7 @@ def plot_profiling_and_optimization(
     target_rec: RecordInput,
     out_path: Path,
 ) -> None:
-    """绘制第二类图表：当前版本深度剖析与优化指引（2x2 面板，支持 Lockstep 与 Scheduler 双
-    域）。"""
+    """绘制当前版本深度剖析与优化指引（2x2 面板，支持 Lockstep 与 Scheduler 双域）。"""
     plt = import_pyplot()
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
     validated_history = (
@@ -145,16 +154,17 @@ def plot_profiling_and_optimization(
         lockstep_case = extract_primary_case(validated_target)
         _plot_lockstep_op_breakdown_panels(ax_mod, ax_cat, lockstep_case)
 
+    model_label = _resolve_model_title([validated_target])
     suptitle = (
-        "mini-infra-qwen3 Category 2: Current Model Profiling & Optimization Guidance "
+        f"{model_label}: Profiling & Optimization Guidance "
         f"({resolve_record_label(validated_target)})"
     )
     save_figure(fig, out_path, suptitle)
-    print(f"第二类图表（当前模型剖析与优化指引）已保存：{out_path}")
+    print(f"当前版本剖析与优化指引图已保存：{out_path}")
 
 
 # ============================================================================
-# 第一类图表（Category 1）单面板渲染函数
+# 版本演进图单面板渲染函数
 # ============================================================================
 
 
@@ -299,14 +309,18 @@ def _plot_correctness_panel(
         for v in rel_df["correctness_match_ratio"]
     ]
     colors = [
-        "gray" if p is None else ("#2ecc71" if p else "#e74c3c")
+        "gray" if (p is None or pd.isna(p)) else ("#2ecc71" if bool(p) else "#e74c3c")
         for p in rel_df["correctness_passed"]
     ]
     bars = ax.bar(
         rel_df["release_idx"].tolist(), ratios, color=colors, alpha=0.85, width=0.55
     )
     for bar_idx, (bar, passed_flag) in enumerate(zip(bars, rel_df["correctness_passed"])):
-        text = "n/a" if passed_flag is None else f"{ratios[bar_idx]:.2f}"
+        text = (
+            "n/a"
+            if (passed_flag is None or pd.isna(passed_flag))
+            else f"{ratios[bar_idx]:.2f}"
+        )
         ax.annotate(
             text,
             xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()),
@@ -399,7 +413,7 @@ def _plot_release_tag_panel(
 
 
 # ============================================================================
-# 第二类图表（Category 2）单面板渲染函数
+# 单点剖析图单面板渲染函数
 # ============================================================================
 
 
@@ -426,7 +440,7 @@ def _plot_ceiling_panel(ax: "Axes", target_rec: BenchmarkRecord) -> None:
             ("Cache Mgmt", 100.0 * cache_frac, "#e74c3c"),
         ]
         title = (
-            "2.1 Scheduler & GPU Utilization "
+            "1. Scheduler & GPU Utilization "
             "(Slot / Capacity / Padding / Busy / Cache Mgmt)"
         )
     else:
@@ -441,7 +455,7 @@ def _plot_ceiling_panel(ax: "Axes", target_rec: BenchmarkRecord) -> None:
             ("Decode MBU", 100.0 * ((eff.decode_mbu if eff else None) or 0.0), "#2980b9"),
             ("GPU Busy", 100.0 * gpu_busy, "#27ae60"),
         ]
-        title = "2.1 Hardware Ceiling Utilization (MFU / MBU / Busy)"
+        title = "1. Hardware Ceiling Utilization (MFU / MBU / Busy)"
 
     names = [name for name, _, _ in ceil_items]
     vals = [val for _, val, _ in ceil_items]
@@ -522,9 +536,9 @@ def _plot_memory_footprint_panel(ax: "Axes", wide_df: pd.DataFrame) -> None:
     ax.set_xticklabels(group_labels, rotation=15, ha="right", fontsize=8.5)
     ax.legend(fontsize=8)
     title = (
-        "2.2 Memory Footprint Breakdown (S / M / L per Release)"
+        "2. Memory Footprint Breakdown (S / M / L per Release)"
         if has_multi_scale
-        else "2.2 Memory Footprint Breakdown"
+        else "2. Memory Footprint Breakdown"
     )
     style_axis(ax, title=title, ylabel="Memory (MiB)", title_size=None)
 
@@ -567,7 +581,7 @@ def _plot_scheduler_step_trace_panel(
     )
     style_axis(
         ax,
-        title=f"2.3 Iteration Step Latency & Active Slots ({len(events)} steps)",
+        title=f"3. Iteration Step Latency & Active Slots ({len(events)} steps)",
         ylabel="Step Latency (ms)",
         xlabel=xlabel,
         title_size=None,
@@ -599,10 +613,13 @@ def _plot_scheduler_latency_percentiles_panel(
     if sched.prefill_ms_p50 is not None:
         pf_p95 = sched.prefill_ms_p95.median if sched.prefill_ms_p95 else 0.0
         entries.append(("Prefill", sched.prefill_ms_p50.median, pf_p95))
+    entries.append(("TTFT", sched.ttft_ms_p50.median, sched.ttft_ms_p95.median))
+    if sched.decode_tpot_ms_p50 is not None:
+        tpot_p95 = sched.decode_tpot_ms_p95.median if sched.decode_tpot_ms_p95 else 0.0
+        entries.append(("TPOT", sched.decode_tpot_ms_p50.median, tpot_p95))
     entries.extend(
         [
-            ("TTFT", sched.ttft_ms_p50.median, sched.ttft_ms_p95.median),
-            ("ITL (per tok)", sched.itl_ms_p50.median, sched.itl_ms_p95.median),
+            ("ITL", sched.itl_ms_p50.median, sched.itl_ms_p95.median),
             (
                 "End-to-End",
                 sched.end_to_end_ms_p50.median,
@@ -637,7 +654,7 @@ def _plot_scheduler_latency_percentiles_panel(
     ax.legend(fontsize=8.5)
     style_axis(
         ax,
-        title="2.4 Request Latency Percentiles (P50 vs P95)",
+        title="4. Request Latency Percentiles (P50 vs P95)",
         ylabel="Latency (ms)",
         title_size=None,
     )
@@ -667,13 +684,13 @@ def _plot_lockstep_op_breakdown_panels(
         (
             ax_mod,
             breakdown.get("time_share_by_module", {}),
-            "2.3 Module Attribution",
+            "3. Module Attribution",
             "tab:cyan",
         ),
         (
             ax_cat,
             breakdown.get("time_share_by_kernel_category", {}),
-            "2.4 Kernel Category",
+            "4. Kernel Category",
             "tab:olive",
         ),
     ):

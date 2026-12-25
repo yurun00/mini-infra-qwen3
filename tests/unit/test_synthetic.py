@@ -1,6 +1,6 @@
 """Unit tests for synthetic sequence generation and arrival times."""
 
-from mini_infra.bench.cases import SyntheticPrompts
+from mini_infra.bench.cases import SyntheticPrompts, TextPrompts
 from mini_infra.bench.correctness import GOLDEN_MAX_OUTPUT_TOKENS, GOLDEN_PROMPT
 from mini_infra.bench.spec.common.lengths import make_arrival_times
 from mini_infra.bench.spec.common.workload import ResolvedWorkloadSpec
@@ -164,12 +164,11 @@ def test_canonical_workloads_and_build_payload():
 
         sw = scheduler_workloads[scale]
         assert isinstance(sw, ResolvedWorkloadSpec)
-        assert isinstance(sw.prompt_source, SyntheticPrompts)
+        assert isinstance(sw.prompt_source, TextPrompts)
         assert sw.workload_id == f"scheduler_{scale}"
-        assert (
-            isinstance(sw.prompt_source.prompt_lens, tuple)
-            and len(sw.prompt_source.prompt_lens) == sw.num_total_requests
-        )
+        assert len(sw.prompt_source.prompts) == sw.num_total_requests
+        assert sw.prompt_source.source_file is not None
+        assert len(sw.prompt_source.source_indices) == sw.num_total_requests
         assert (
             isinstance(sw.output_budgets, tuple)
             and len(sw.output_budgets) == sw.num_total_requests
@@ -179,10 +178,13 @@ def test_canonical_workloads_and_build_payload():
             and len(sw.arrival_ms) == sw.num_total_requests
         )
 
+        class _StubTokenizer:
+            def encode_chat_prompt(self, text: str) -> list[int]:
+                return [1 + (b % 100) for b in text.encode("utf-8")[:16]]
+
         profile = sw.to_profile()
-        specs = profile.to_payload(vocab_size=32000)
+        specs = profile.to_payload(vocab_size=32000, tokenizer=_StubTokenizer())
         assert len(specs) == sw.num_total_requests
-        assert tuple(s.prompt_len for s in specs) == sw.prompt_source.prompt_lens
         assert tuple(s.max_new_tokens for s in specs) == sw.output_budgets
         assert tuple(s.arrival_ms for s in specs) == sw.arrival_ms
         assert profile.workload_id == sw.workload_id

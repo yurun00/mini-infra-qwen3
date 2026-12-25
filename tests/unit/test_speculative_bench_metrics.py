@@ -72,11 +72,16 @@ def test_decode_tpot_ms_metric_and_aggregation():
         ),
     ]
     agg = compute_request_aggregated_metrics([rm_single, rm_multi], seqs)
-    # nearest-rank 分位数：p50([0.0, 5.0]) = 0.0，p95([0.0, 5.0]) = 5.0
-    assert agg.decode_tpot_ms_p50 == pytest.approx(0.0)
+    # 业界标准：单 Token 请求无 Decode 阶段，聚合 TPOT 时自动跳过，不被 0.0 拉低 P50
+    assert agg.decode_tpot_ms_p50 == pytest.approx(5.0)
     assert agg.decode_tpot_ms_p95 == pytest.approx(5.0)
-    assert agg.to_dict()["decode_tpot_ms_p50"] == pytest.approx(0.0)
+    assert agg.to_dict()["decode_tpot_ms_p50"] == pytest.approx(5.0)
     assert agg.to_dict()["decode_tpot_ms_p95"] == pytest.approx(5.0)
+
+    # 全为单 Token 请求时安全回退为 0.0
+    agg_single_only = compute_request_aggregated_metrics([rm_single], [seqs[0]])
+    assert agg_single_only.decode_tpot_ms_p50 == pytest.approx(0.0)
+    assert agg_single_only.decode_tpot_ms_p95 == pytest.approx(0.0)
 
 
 def test_case_key_and_benchmark_case_for_speculative():

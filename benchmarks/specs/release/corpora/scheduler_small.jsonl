@@ -1,0 +1,32 @@
+{"id": "small_000", "source": "alpaca_en", "category": "qa_en", "token_len": 24, "prompt": "Offer a 5 step plan for managing a crisis situation."}
+{"id": "small_001", "source": "dolly", "category": "context_analysis", "token_len": 25, "prompt": "What are the best vegetables for new gardeners to try growing?"}
+{"id": "small_002", "source": "dolly", "category": "context_analysis", "token_len": 25, "prompt": "What is the best way to get faster at running long distances?"}
+{"id": "small_003", "source": "alpaca_en", "category": "qa_en", "token_len": 44, "prompt": "Given a dataset, predict the sales of product X in the next 5 years\n\nA dataset containing product prices and sales trends over the past 10 years"}
+{"id": "small_004", "source": "alpaca_en", "category": "qa_en", "token_len": 28, "prompt": "Explain how adversarial examples can reduce the performance of a machine learning model."}
+{"id": "small_005", "source": "dolly", "category": "context_analysis", "token_len": 40, "prompt": "Why do some scholars think that campaigns do not matter much for presidential election outcomes? Why do other scholars and practitioners think that campaigns do matter?"}
+{"id": "small_006", "source": "alpaca_zh", "category": "qa_zh", "token_len": 54, "prompt": "在下面的段落中的空格中插入句子\n\n最近的疫情对每个人来说都是非常困难的时期。____随着痛苦和苦难席卷全球，许多人经历了他们从未想过要面对的困境。____"}
+{"id": "small_007", "source": "alpaca_en", "category": "qa_en", "token_len": 25, "prompt": "Compare the given two cars.\n\nToyota Highlander vs Mazda CX-5"}
+{"id": "small_008", "source": "dolly", "category": "context_analysis", "token_len": 60, "prompt": "Who is considered the greatest rock drummer?\n\nJohn Bonham is considered the most influential drummers in rock. Bonham was ranked no. 1 on Classic Rock's 2005 list of 50 Greatest Drummers in Rock"}
+{"id": "small_009", "source": "code_alpaca", "category": "code", "token_len": 36, "prompt": "Create a program to determine the type of triangle given 3 side lengths\n\n[5, 4, 3]"}
+{"id": "small_010", "source": "alpaca_zh", "category": "qa_zh", "token_len": 47, "prompt": "为以下文章写一个有力的结论\n\n在这篇文章中，我们讨论了最新的研究，即增加办公室自然光的数量可以降低压力水平并提高员工的生产力。"}
+{"id": "small_011", "source": "alpaca_zh", "category": "qa_zh", "token_len": 21, "prompt": "分析美国言论自由的含义和影响。"}
+{"id": "small_012", "source": "alpaca_en", "category": "qa_en", "token_len": 63, "prompt": "Analyze the user's writing style in the given text snippet and provide 3 suggestions to improve it.\n\nWeather now bad outside also it is cold. People no have fun time, always grumble because of cold weather. Use warm clothes protect from freezing."}
+{"id": "small_013", "source": "code_alpaca", "category": "code", "token_len": 35, "prompt": "Write a Python script that takes in a string and prints out the frequency distribution of the letters in the string.\n\napple"}
+{"id": "small_014", "source": "code_alpaca", "category": "code", "token_len": 46, "prompt": "Write an R program to check if an array is in ascending order.\n\nx <- c(2, 4, 8, 10, 15)"}
+{"id": "small_015", "source": "dolly", "category": "context_analysis", "token_len": 54, "prompt": "Jill, a 60-year-old personal training client, wants to improve her hip flexibility. Jill complains that her low back aches after prolonged sitting. Suggest two ways she could minimize this discomfort."}
+{"id": "small_016", "source": "code_alpaca", "category": "code", "token_len": 46, "prompt": "Implement a function in C that given inputs x, y and z, return the largest of them.\n\nx = 3, y = 4, z = 6"}
+{"id": "small_017", "source": "alpaca_zh", "category": "qa_zh", "token_len": 25, "prompt": "计算以下方程式：10 + 4 * 3"}
+{"id": "small_018", "source": "alpaca_en", "category": "qa_en", "token_len": 41, "prompt": "What is the area of a triangle with vertices at (0, 0), (6, 0), and (3, 7)?"}
+{"id": "small_019", "source": "code_alpaca", "category": "code", "token_len": 20, "prompt": "How can you handle errors in Python?"}
+{"id": "small_020", "source": "code_alpaca", "category": "code", "token_len": 24, "prompt": "Define a class in C++ to represent a movie theater."}
+{"id": "small_021", "source": "alpaca_en", "category": "qa_en", "token_len": 20, "prompt": "Construct a story about a robotic pet."}
+{"id": "small_022", "source": "alpaca_zh", "category": "qa_zh", "token_len": 60, "prompt": "计算给定数据集的平均工资。\n\n数据集：员工1：$56,000 员工2：$45,000 员工3：$50,000"}
+{"id": "small_023", "source": "alpaca_zh", "category": "qa_zh", "token_len": 21, "prompt": "比较磁力和重力的特性。"}
+{"id": "small_024", "source": "code_alpaca", "category": "code", "token_len": 59, "prompt": "Create a method which receives a list of names and outputs the name which occurs the most in that list.\n\nlist = ['Jon', 'Arya', 'Jon', 'Tyrion', 'Cersei', 'Jon']"}
+{"id": "small_025", "source": "code_alpaca", "category": "code", "token_len": 53, "prompt": "Create a Java program that takes an array of six elements and prints out the sum of the three largest values.\n\n[3, 8, 4, 16, 1, 7]"}
+{"id": "small_026", "source": "alpaca_zh", "category": "qa_zh", "token_len": 34, "prompt": "给定一个名字列表，创建一个函数来找到最长的名字。\n\n詹姆斯，玛丽亚，罗伯特"}
+{"id": "small_027", "source": "dolly", "category": "context_analysis", "token_len": 20, "prompt": "What was Seward's Folly?"}
+{"id": "small_028", "source": "alpaca_zh", "category": "qa_zh", "token_len": 39, "prompt": "使用数据驱动的洞见生成一份简历\n\n姓名：约翰·史密斯 经验：拥有5年软件工程师经验"}
+{"id": "small_029", "source": "dolly", "category": "context_analysis", "token_len": 20, "prompt": "Why do we love movies so much?"}
+{"id": "small_030", "source": "alpaca_en", "category": "qa_en", "token_len": 52, "prompt": "Create a basic character profile of someone who follows the advice in the article.\n\nIn a recent survey, 90% of participants indicated that self-care is important for their overall health and well-being."}
+{"id": "small_031", "source": "dolly", "category": "context_analysis", "token_len": 37, "prompt": "What are the names of popular Alternative music bands from the 1980s and 1990s."}

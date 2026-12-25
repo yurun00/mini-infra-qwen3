@@ -37,7 +37,10 @@ def markdown_table(records: Sequence[RecordInput], base: RecordInput) -> str:
     base_by_scale = {str(r["scale"]): r for _, r in base_df.iterrows()}
 
     engines = set(wide_df["engine"].unique())
-    columns = _resolve_table_columns(engines)
+    has_scheduler_tpot = "decode_tpot_ms_p50.median" in wide_df.columns and bool(
+        wide_df["decode_tpot_ms_p50.median"].notna().any()
+    )
+    columns = _resolve_table_columns(engines, has_scheduler_tpot=has_scheduler_tpot)
 
     lines = [
         f"基准版本：`{default_base_row['label']}` (`{default_base_row['commit']}`)，"
@@ -116,7 +119,11 @@ def _render_correctness_cell(row: pd.Series, _base_row: pd.Series) -> str:
     return "✅" if bool(passed) else "❌"
 
 
-def _resolve_table_columns(engines: set[str]) -> list[_TableColumnSpec]:
+def _resolve_table_columns(
+    engines: set[str],
+    *,
+    has_scheduler_tpot: bool = True,
+) -> list[_TableColumnSpec]:
     is_pure_lockstep = engines == {"lockstep"}
     is_pure_scheduler = engines == {"scheduler"}
 
@@ -156,17 +163,37 @@ def _resolve_table_columns(engines: set[str]) -> list[_TableColumnSpec]:
             _TableColumnSpec(
                 "TTFT P50 (ms)", ":-:", _format_latency_cell("ttft_ms.median")
             ),
+        ]
+        if has_scheduler_tpot:
+            latency_cols.append(
+                _TableColumnSpec(
+                    "TPOT P50 (ms)",
+                    ":-:",
+                    lambda r, b: (
+                        _format_latency_cell("decode_tpot_ms_p50.median")(r, b)
+                        if _col_float(r, "decode_tpot_ms_p50.median") > 0
+                        else "—"
+                    ),
+                )
+            )
+        latency_cols.append(
             _TableColumnSpec(
                 "ITL P95 (ms)",
                 ":-:",
                 lambda r, _b: f"{_col_float(r, 'itl_ms_p95.median'):.2f}",
-            ),
-        ]
+            )
+        )
     else:
         latency_cols = [
             _TableColumnSpec("TTFT (ms)", ":-:", _format_latency_cell("ttft_ms.median")),
             _TableColumnSpec(
-                "TPOT / ITL P50 (ms)", ":-:", _format_latency_cell("tpot_ms.median")
+                "TPOT (ms)",
+                ":-:",
+                lambda r, b: (
+                    _format_latency_cell("tpot_ms.median")(r, b)
+                    if _col_float(r, "tpot_ms.median") > 0
+                    else "—"
+                ),
             ),
             _TableColumnSpec(
                 "E2E (ms)", ":-:", _format_latency_cell("e2e_wall_ms.median")
@@ -255,6 +282,17 @@ def _format_scheduler_guidance(
         if sched.prefill_ms_p50 is not None
         else ""
     )
+    tpot_line: list[str] = []
+    if sched.decode_tpot_ms_p50 is not None:
+        tpot_p95 = (
+            sched.decode_tpot_ms_p95.median
+            if sched.decode_tpot_ms_p95 is not None
+            else 0.0
+        )
+        tpot_line.append(
+            f"- 🔹 **请求级每 Token 解码延迟（TPOT）**："
+            f"P50 = `{sched.decode_tpot_ms_p50.median:.2f} ms`，P95 = `{tpot_p95:.2f} ms`。"
+        )
     lines.extend(
         [
             "### 2. 请求排队与尾延迟诊断（P50 vs P95）",
@@ -262,7 +300,8 @@ def _format_scheduler_guidance(
             f"P95 = `{sched.queue_ms_p95.median:.1f} ms`；"
             f"{pf_text}**TTFT**：P50 = `{sched.ttft_ms_p50.median:.1f} ms`，"
             f"P95 = `{sched.ttft_ms_p95.median:.1f} ms`。",
-            f"- 🔹 **Decode 步间延迟（ITL）**：P50 = `{itl_p50:.2f} ms`，"
+            *tpot_line,
+            f"- 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `{itl_p50:.2f} ms`，"
             f"P95 = `{itl_p95:.2f} ms`，Max = `{itl_max:.2f} ms`。",
         ]
     )
@@ -309,7 +348,7 @@ def _format_scheduler_guidance(
     if sched_case.speculative_metrics is not None:
         sm = sched_case.speculative_metrics
         tpot_text = (
-            f"Decode TPOT P50 = `{sched.decode_tpot_ms_p50.median:.2f} ms`，"
+            f"TPOT P50 = `{sched.decode_tpot_ms_p50.median:.2f} ms`，"
             if sched.decode_tpot_ms_p50 is not None
             else ""
         )
@@ -322,7 +361,7 @@ def _format_scheduler_guidance(
             f"Target 验证 `{sm.num_target_verify_steps.median:.0f}` 步）。"
         )
 
-    if itl_max > itl_p50 * 1.4:
+    if itl_p50 > 0 and itl_max > itl_p50 * 1.4:
         lines.append(
             "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："
             f"建议引入 {_resolve_itl_spike_advice(sched_case.engine_config)}"

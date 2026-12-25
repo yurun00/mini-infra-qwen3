@@ -268,6 +268,9 @@ class SyntheticRequestGroupSpec(_BaseRequestGroupSpec):
         return self
 
 
+PromptSamplingMode = Literal["sequential", "random_without_replacement"]
+
+
 class TextRequestGroupSpec(_BaseRequestGroupSpec):
     """自然语言提示词请求组（持有必填 prompts，不含 prompt_len）。
 
@@ -290,14 +293,38 @@ class TextRequestGroupSpec(_BaseRequestGroupSpec):
         return self
 
 
-RequestGroupSpec = SyntheticRequestGroupSpec | TextRequestGroupSpec
+class PromptsFileRequestGroupSpec(_BaseRequestGroupSpec):
+    """受控 JSONL 自然语言语料文件请求组（持有必填 prompts_file，不含 prompt_len /
+    prompts）。
+
+    count 缺省时读取文件全部条目；sampling="sequential" 按序循环广播或截断，
+    sampling="random_without_replacement" 使用 workload 共享 RNG 无放回确定性抽样。
+    """
+
+    prompts_file: NonEmptyStr
+    count: PositiveInt | None = None
+    sampling: PromptSamplingMode = "sequential"
+
+    @model_validator(mode="after")
+    def _check_prompts_file_shapes(self) -> "PromptsFileRequestGroupSpec":
+        if not self.prompts_file.strip():
+            raise ValueError("prompts_file 不能为空白字符串")
+        if self.count is not None:
+            self._validate_common_shapes(self.count)
+        return self
+
+
+RequestGroupSpec = (
+    SyntheticRequestGroupSpec | TextRequestGroupSpec | PromptsFileRequestGroupSpec
+)
 
 
 class WorkloadSpec(_Strict):
     """插值之后的具体请求负载（包含至少一个同类型请求组）。
 
-    seed / seed_salt：随机分布（log_uniform / poisson）共用一个 `random.Random(seed * 1000
-    + seed_salt)`，按组顺序依次抽样，因此结果由种子严格确定。
+    seed / seed_salt：随机分布（log_uniform / poisson / random_without_replacement）共用
+    一个 `random.Random(seed * 1000 + seed_salt)`，按组顺序依次抽样，因此结果由种子严格确
+    定。
     global_shared_prefix_len：全体合成请求跨组共享的公共前缀 Token 数（仅支持合成
     prompt_len 工作负载，不可与自然语言 prompts 混用）。
     """
@@ -309,7 +336,10 @@ class WorkloadSpec(_Strict):
 
     @model_validator(mode="after")
     def _check_workload(self) -> "WorkloadSpec":
-        has_text = any(isinstance(g, TextRequestGroupSpec) for g in self.groups)
+        has_text = any(
+            isinstance(g, (TextRequestGroupSpec, PromptsFileRequestGroupSpec))
+            for g in self.groups
+        )
         has_synthetic = any(isinstance(g, SyntheticRequestGroupSpec) for g in self.groups)
         if has_text and has_synthetic:
             raise ValueError("同一 workload 中不可混用自然语言 prompts 与合成 prompt_len")
@@ -321,12 +351,18 @@ class WorkloadSpec(_Strict):
                 isinstance(g, SyntheticRequestGroupSpec)
                 and isinstance(g.prompt_len, LogUniformLength)
             )
+            or (
+                isinstance(g, PromptsFileRequestGroupSpec)
+                and g.sampling == "random_without_replacement"
+            )
             or isinstance(g.output_len, LogUniformLength)
             or isinstance(g.arrival_ms, PoissonArrival)
             for g in self.groups
         )
         if stochastic and self.seed is None:
-            raise ValueError("使用 log_uniform / poisson 时必须提供 workload.seed")
+            raise ValueError(
+                "使用 log_uniform / poisson / random_without_replacement 时必须提供 workload.seed"
+            )
 
         names = [g.name for g in self.groups if g.name is not None]
         if len(names) != len(set(names)):
@@ -334,8 +370,10 @@ class WorkloadSpec(_Strict):
         return self
 
 
-_REQUEST_GROUP_FIELDS = frozenset(SyntheticRequestGroupSpec.model_fields) | frozenset(
-    TextRequestGroupSpec.model_fields
+_REQUEST_GROUP_FIELDS = (
+    frozenset(SyntheticRequestGroupSpec.model_fields)
+    | frozenset(TextRequestGroupSpec.model_fields)
+    | frozenset(PromptsFileRequestGroupSpec.model_fields)
 )
 
 
@@ -650,6 +688,8 @@ __all__ = [
     "PoissonArrival",
     "PositiveInt",
     "PrefillFirstSpec",
+    "PromptSamplingMode",
+    "PromptsFileRequestGroupSpec",
     "PromptsSpec",
     "RaggedBatchSpec",
     "RequestGroupName",

@@ -32,7 +32,7 @@ _STAT_SUFFIXES: tuple[str, ...] = (
 
 _CROSS_BOUNDARY_ALIGNMENTS: tuple[tuple[str, str, str], ...] = (
     ("ttft_ms", "lockstep.ttft_ms", "schedule.ttft_ms_p50"),
-    ("tpot_ms", "lockstep.tpot_ms", "schedule.itl_ms_p50"),
+    ("tpot_ms", "lockstep.tpot_ms", "schedule.decode_tpot_ms_p50"),
 )
 
 _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
@@ -90,10 +90,11 @@ class MetricPlotSpec:
     scale: float = 1.0  # 数值缩放系数（如利用率 * 100 转为百分比）
 
 
-# 1. 跨边界共享指标（Lockstep 与 Scheduler 均可提取并对齐）
+# 1. 跨边界共享指标（Lockstep 与 Scheduler 严格同口径对齐：TTFT <-> TTFT P50，
+#    TPOT <-> TPOT P50；绝不用 ITL 冒充 TPOT）
 SHARED_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
-    MetricPlotSpec("ttft_ms", "TTFT / Prefill Latency (ms)", "TTFT (ms)"),
-    MetricPlotSpec("tpot_ms", "TPOT / ITL P50 Latency (ms/token)", "Latency (ms/token)"),
+    MetricPlotSpec("ttft_ms", "TTFT Latency (ms)", "TTFT (ms)"),
+    MetricPlotSpec("tpot_ms", "TPOT Latency (ms/token)", "TPOT (ms/token)"),
     MetricPlotSpec(
         "throughput_tok_s",
         "Output Throughput (tokens/s)",
@@ -119,19 +120,21 @@ SHARED_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
     ),
 )
 
-# 2. Scheduler 专属指标（仅当待比较记录全部为 scheduler 时显示）
+# 2. Scheduler 专属指标（仅当待比较记录全部为 scheduler 时显示；ITL P50/P95/Max 独立成排，
+#    与面板 #2 的请求级 TPOT P50 明确区分）
 SCHEDULER_ONLY_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
     MetricPlotSpec("makespan_ms", "Schedule Makespan (ms)", "Makespan (ms)"),
     MetricPlotSpec("queue_ms_p95", "Queue Latency P95 (ms)", "Queue P95 (ms)"),
     MetricPlotSpec("ttft_ms_p95", "TTFT P95 Latency (ms)", "TTFT P95 (ms)"),
-    MetricPlotSpec("itl_ms_p95", "ITL P95 Latency (ms/token)", "ITL P95 (ms/token)"),
-    MetricPlotSpec("itl_ms_max", "ITL Max Latency (ms/token)", "ITL Max (ms/token)"),
     MetricPlotSpec(
         "running_capacity_utilization",
         "Running Capacity Utilization (%)",
         "Capacity Utilization (%)",
         scale=100.0,
     ),
+    MetricPlotSpec("itl_ms_p50", "ITL P50 Latency (ms/token)", "ITL P50 (ms/token)"),
+    MetricPlotSpec("itl_ms_p95", "ITL P95 Latency (ms/token)", "ITL P95 (ms/token)"),
+    MetricPlotSpec("itl_ms_max", "ITL Max Latency (ms/token)", "ITL Max (ms/token)"),
     MetricPlotSpec(
         "cache_management_fraction",
         "Cache Management Overhead (% of busy time)",
@@ -191,14 +194,28 @@ def extract_primary_case(rec: BenchmarkRecord) -> CaseRecord:
 def resolve_plot_specs(records: Sequence[RecordInput]) -> list[MetricPlotSpec]:
     """根据记录集合的 engine 类型解析应绘制的指标面板：
 
-    - 全为 scheduler：SHARED_PLOT_SPECS + SCHEDULER_ONLY_PLOT_SPECS
-    - 全为 lockstep 或跨 lockstep <-> scheduler 边界：SHARED_PLOT_SPECS
+    - 全为 scheduler：将共享 TTFT/TPOT 标明为 P50 分位数，并追加 SCHEDULER_ONLY_PLOT_SPECS
+    - 全为 lockstep：SHARED_PLOT_SPECS
+    - 跨 lockstep <-> scheduler 边界：SHARED_PLOT_SPECS（标明 TTFT (P50) / TPOT (P50)）
     """
     validated = [validate_benchmark_record(r, require_single_case=True) for r in records]
     engines = {r.engine for r in validated}
     if engines == {"scheduler"}:
-        return [*SHARED_PLOT_SPECS, *SCHEDULER_ONLY_PLOT_SPECS]
-    return list(SHARED_PLOT_SPECS)
+        scheduler_shared = [
+            MetricPlotSpec("ttft_ms", "TTFT P50 Latency (ms)", "TTFT P50 (ms)"),
+            MetricPlotSpec(
+                "tpot_ms", "TPOT P50 Latency (ms/token)", "TPOT P50 (ms/token)"
+            ),
+            *SHARED_PLOT_SPECS[2:],
+        ]
+        return [*scheduler_shared, *SCHEDULER_ONLY_PLOT_SPECS]
+    if engines == {"lockstep"}:
+        return list(SHARED_PLOT_SPECS)
+    return [
+        MetricPlotSpec("ttft_ms", "TTFT (P50) Latency (ms)", "TTFT (ms)"),
+        MetricPlotSpec("tpot_ms", "TPOT (P50) Latency (ms/token)", "TPOT (ms/token)"),
+        *SHARED_PLOT_SPECS[2:],
+    ]
 
 
 def records_to_wide_df(
