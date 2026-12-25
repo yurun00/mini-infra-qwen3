@@ -284,6 +284,185 @@ def test_release_spec_speculative_validation():
             }
         )
 
+    for bad_system, match in [
+        (
+            {
+                "engine_mode": "scheduler",
+                "batching_method": "continuous-batching",
+                "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
+                "scheduler_spec": {
+                    "max_running_requests": 4,
+                    "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
+                },
+                "speculative_spec": {"draft_model": "Qwen/Qwen3-0.6B"},
+            },
+            "必须提供 num_speculative_tokens",
+        ),
+        (
+            {
+                "engine_mode": "scheduler",
+                "batching_method": "continuous-batching",
+                "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
+                "scheduler_spec": {
+                    "max_running_requests": 4,
+                    "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
+                },
+                "speculative_spec": {
+                    "num_speculative_tokens": 2,
+                    "draft_revision": "rev-only",
+                },
+            },
+            "同时指定 draft_model",
+        ),
+        (
+            {
+                "engine_mode": "scheduler",
+                "batching_method": "continuous-batching",
+                "caching_spec": "dense-kv-cache",
+                "scheduler_spec": {
+                    "max_running_requests": 4,
+                    "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
+                },
+                "speculative_spec": {"num_speculative_tokens": 2},
+            },
+            "paged-kv-cache",
+        ),
+        (
+            {
+                "engine_mode": "scheduler",
+                "batching_method": "fixed-batching",
+                "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
+                "scheduler_spec": {
+                    "max_running_requests": 4,
+                    "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
+                },
+                "speculative_spec": {"num_speculative_tokens": 2},
+            },
+            "continuous-batching",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            ReleaseSpec.model_validate(
+                {"default_seed": 42, "system": bad_system, "scales": scales}
+            )
+
+
+def test_release_cli_speculative_dry_run_and_validation(
+    capsys: pytest.CaptureFixture[str],
+):
+    assert (
+        main(
+            [
+                "bench",
+                "release",
+                "--engine",
+                "scheduler",
+                "--tag",
+                "v0.15.0",
+                "--release-feature",
+                "speculative decoding",
+                "--scales",
+                "small",
+                "--model",
+                "Qwen/Qwen3-4B",
+                "--dtype",
+                "float16",
+                "--caching-method",
+                "paged-kv-cache",
+                "--batching-policy",
+                "ragged-batch",
+                "--token-budget",
+                "256",
+                "--attention-backend",
+                "flash",
+                "--num-speculative-tokens",
+                "4",
+                "--draft-model",
+                "Qwen/Qwen3-0.6B",
+                "--draft-revision",
+                "rev-draft",
+                "--skip-regression",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "--model Qwen/Qwen3-4B" in out
+    assert "--dtype float16" in out
+    assert "--num-speculative-tokens 4" in out
+    assert "--draft-model Qwen/Qwen3-0.6B" in out
+    assert "--draft-revision rev-draft" in out
+    assert "--batching-policy ragged-batch --token-budget 256" in out
+
+    for extra_args, engine, match in [
+        (
+            ["--num-speculative-tokens", "4", "--draft-model", "Qwen/Qwen3-0.6B"],
+            "lockstep",
+            "lockstep 引擎不支持",
+        ),
+        (
+            ["--draft-revision", "rev-1"],
+            "lockstep",
+            "lockstep 引擎不支持",
+        ),
+        (
+            [
+                "--caching-method",
+                "paged-kv-cache",
+                "--batching-policy",
+                "ragged-batch",
+                "--token-budget",
+                "256",
+                "--num-speculative-tokens",
+                "4",
+            ],
+            "scheduler",
+            "必须同时指定 --draft-model",
+        ),
+        (
+            ["--draft-model", "Qwen/Qwen3-0.6B"],
+            "scheduler",
+            "必须同时指定 --num-speculative-tokens",
+        ),
+        (
+            ["--draft-revision", "rev-1"],
+            "scheduler",
+            "必须同时指定 --num-speculative-tokens",
+        ),
+        (
+            [
+                "--caching-method",
+                "paged-kv-cache",
+                "--batching-policy",
+                "chunked-prefill",
+                "--token-budget",
+                "256",
+                "--num-speculative-tokens",
+                "4",
+                "--draft-model",
+                "Qwen/Qwen3-0.6B",
+            ],
+            "scheduler",
+            "ragged-batch",
+        ),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            main(
+                [
+                    "bench",
+                    "release",
+                    "--engine",
+                    engine,
+                    "--tag",
+                    "dev",
+                    "--release-feature",
+                    "bad",
+                    "--dry-run",
+                    *extra_args,
+                ]
+            )
+
 
 def test_multi_draft_sweep_expansion_and_default_draft_binding(tmp_path: Path):
     spec_path = tmp_path / "multi-draft.yaml"

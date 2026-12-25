@@ -98,7 +98,12 @@ class ReleaseSpec(_Strict):
             ):
                 raise ValueError("cudagraph_mode 要求 caching_spec 为 paged-kv-cache")
             policy = self.system.scheduler_spec.batching_policy
-            if self.system.speculative_spec is not None:
+            spec = self.system.speculative_spec
+            if spec is not None:
+                if spec.num_speculative_tokens is None:
+                    raise ValueError("speculative_spec 必须提供 num_speculative_tokens")
+                if spec.draft_revision is not None and spec.draft_model is None:
+                    raise ValueError("指定 draft_revision 时必须同时指定 draft_model")
                 if not isinstance(self.system.caching_spec, PagedCacheSpec):
                     raise ValueError(
                         "speculative_spec 要求 caching_spec 为 paged-kv-cache"
