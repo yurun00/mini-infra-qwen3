@@ -256,6 +256,7 @@ def test_fixed_batching_does_not_admit_new_requests_until_the_wave_finishes(
     )
     # 已结束的短请求 batch slot 空转：第一波 6 步均以 2 行执行
     assert [e.physical_batch_size for e in result.events[:6]] == [2] * 6
+    assert [e.num_scheduled_requests for e in result.events[:6]] == [2, 2, 1, 1, 1, 1]
     assert [e.num_active_requests for e in result.events[:6]] == [
         2,
         2,
@@ -287,6 +288,20 @@ def test_continuous_batching_refills_freed_slots_while_others_keep_running(
 
     prefill_events = [e for e in result.events if e.phase is SchedulePhase.PREFILL]
     assert [e.admitted_request_ids for e in prefill_events] == [(0, 1), (2,)]
+    # P/D 互斥下插队 Prefill 仅执行新入场请求，num_scheduled_requests 不得混用
+    # num_active_requests（后者包含被挂起的 Decode 请求）
+    assert prefill_events[1].physical_batch_size == 1
+    assert prefill_events[1].num_scheduled_requests == 1
+    assert prefill_events[1].num_active_requests == 2
+    assert all(
+        0 < e.num_scheduled_requests <= e.physical_batch_size for e in result.events
+    )
+    assert result.batch_info is not None
+    assert 0 < result.batch_info.slot_utilization <= 1.0
+    assert result.batch_info.slot_utilization == pytest.approx(
+        sum(e.num_scheduled_requests for e in result.events)
+        / sum(e.physical_batch_size for e in result.events)
+    )
     # 请求 2 在请求 0 结束后立即补位，早于请求 1 完成
     assert (
         result.request_metrics[2].admitted_ms >= result.request_metrics[0].completion_ms

@@ -35,8 +35,10 @@ from mini_infra.core import (
 )
 from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
 from mini_infra.engine.metrics import (
+    ScheduleEvent,
     SpeculativeMetrics,
     compute_request_aggregated_metrics,
+    summarize_schedule,
 )
 from mini_infra.worker import open_resource_pool
 
@@ -224,7 +226,12 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
             for _ in range(2)
         ]
 
-    # 验证单次 SpeculativeMetrics.to_dict（含/不含事件明细）
+    # 验证单次 SpeculativeMetrics.to_dict（含/不含事件明细）与 slot_utilization 不破百
+    assert spec_runs[0].batch_info is not None
+    assert spec_runs[0].batch_info.slot_utilization == pytest.approx(1.0)
+    assert all(
+        e.num_scheduled_requests == e.physical_batch_size for e in spec_runs[0].events
+    )
     sm0 = spec_runs[0].speculative_metrics
     assert sm0 is not None
     d_no_ev = sm0.to_dict()
@@ -252,6 +259,8 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     spec_res = SchedulerCaseResult.from_runs(spec_case.key, workload, spec_runs)
 
     assert base_res.speculative_metrics is None
+    assert spec_res.packing is not None
+    assert spec_res.packing.slot_utilization.mean == pytest.approx(1.0)
     assert "tpot_p50" not in base_res.format_summary()
     assert isinstance(spec_res.speculative_metrics, SpeculativeMetrics)
     assert isinstance(spec_res.speculative_metrics.draft_model_ms, DistributionStats)
@@ -349,3 +358,57 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     assert "Speculative Decoding（k=2）" in guidance
     assert "草稿接受率" in guidance
     assert "CUDA Graph" in guidance
+
+
+def test_slot_utilization_uses_scheduled_requests_not_output_tokens():
+    """Speculative 多 Token 验证步按调度请求行数计 slot_utilization，不因产出数破百。"""
+    from mini_infra.core import Request, RequestState, RequestStatus, SchedulePhase
+
+    # 1 条请求在 2 步内产出 6 个 Token（模拟 Prefill + Speculative 一次接受 5 Token），
+    # 但总执行物理行数只有 2，slot_utilization 必须恒为 1.0 而非 3.0。
+    state = RequestState(
+        request=Request(request_idx=0, token_ids=(1, 2, 3, 4), max_new_tokens=6),
+        status=RequestStatus.FINISHED,
+        admitted_ms=0.0,
+        first_token_ms=5.0,
+        completion_ms=10.0,
+        token_times_ms=[5.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+        finish_reason="max_tokens",
+    )
+    state.all_token_ids.extend([10, 11, 12, 13, 14, 15])
+    events = [
+        ScheduleEvent(
+            phase=SchedulePhase.PREFILL,
+            admitted_request_ids=(0,),
+            finished_request_ids=(),
+            physical_batch_size=1,
+            num_scheduled_requests=1,
+            num_active_requests=1,
+            num_generated_tokens=1,
+            num_scheduled_tokens=4,
+            step_ms=5.0,
+            model_ms=4.5,
+            cache_management_ms=0.5,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+        ),
+        ScheduleEvent(
+            phase=SchedulePhase.DECODE,
+            admitted_request_ids=(),
+            finished_request_ids=(0,),
+            physical_batch_size=1,
+            num_scheduled_requests=1,
+            num_active_requests=1,
+            num_generated_tokens=5,
+            num_scheduled_tokens=5,
+            step_ms=5.0,
+            model_ms=4.5,
+            cache_management_ms=0.5,
+            scheduler_ms=0.1,
+            live_kv_cache_bytes=0,
+        ),
+    ]
+    summary = summarize_schedule(BatchingMethod.CONTINUOUS, [state], events, 2, 0.0, 0.0)
+    assert summary.batch_info is not None
+    assert summary.batch_info.slot_utilization == pytest.approx(1.0)
+    assert summary.batch_info.running_capacity_utilization == pytest.approx(0.5)

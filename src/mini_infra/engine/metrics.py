@@ -499,9 +499,8 @@ class ScheduleEvent:
     phase: SchedulePhase
     admitted_request_ids: tuple[int, ...]  # 本事件入场的 request_idx
     finished_request_ids: tuple[int, ...]  # 本事件结束的 request_idx
-    physical_batch_size: (
-        int  # 模型实际执行的行数（含空闲/已结束 batch slot；PREFILL 为本步 chunk 数）
-    )
+    physical_batch_size: int  # 模型实际执行的物理批行数（含 Dense 空闲/已结束 batch slot；PREFILL/PAGED 为本步执行行数）
+    num_scheduled_requests: int  # 本步实际参与前向计算的活跃请求数（len(scheduled_items)，恒满足 <= physical_batch_size）
     num_active_requests: int  # 事件期间仍在占用 batch slot 的请求数
     num_generated_tokens: int  # 本事件产出的有效 Token 数
     num_scheduled_tokens: int  # 本事件计费 Token 数（透传 SchedulerOutput：PREFILL 为 padded prompt token 数）
@@ -779,10 +778,13 @@ def summarize_schedule(
     e2e_wall_ms = e2e_wall_ms if e2e_wall_ms is not None else busy_ms
     num_output_tokens = sum(r.num_output_tokens for r in requests)
     total_executed_slots = sum(e.physical_batch_size for e in events)
+    total_scheduled_requests = sum(e.num_scheduled_requests for e in events)
     capacity_area = sum(e.num_active_requests * e.step_ms for e in events)
     mib = 1024**2
 
-    slot_util = num_output_tokens / total_executed_slots if total_executed_slots else 0.0
+    slot_util = (
+        total_scheduled_requests / total_executed_slots if total_executed_slots else 0.0
+    )
     running_capacity_util = (
         capacity_area / (max_running_requests * busy_ms) if busy_ms else 0.0
     )

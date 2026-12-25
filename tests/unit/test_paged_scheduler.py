@@ -548,6 +548,10 @@ def _assert_chunked_prefill_invariants(result, token_budget: int) -> None:
     assert sm.max_prefill_step_tokens <= token_budget
     assert sm.max_prefill_step_ms == max(e.step_ms for e in prefill_events)
     assert sm.num_oversize_prefill_steps == 0
+    # Chunked Prefill 非末尾 chunk 虽产出 0 个输出 Token，但物理批行全部在执行有效计算
+    assert all(e.num_scheduled_requests == e.physical_batch_size for e in result.events)
+    assert result.batch_info is not None
+    assert result.batch_info.slot_utilization == pytest.approx(1.0)
     for request in result.request_metrics:
         assert (
             request.arrival_ms

@@ -565,6 +565,7 @@ class EngineCore:
                             s.request.request_idx for s in finished
                         ),
                         physical_batch_size=step_exec.physical_batch_size,
+                        num_scheduled_requests=len(output.scheduled_items),
                         num_active_requests=num_active_requests,
                         num_generated_tokens=num_generated_tokens,
                         num_scheduled_tokens=output.num_scheduled_tokens,
