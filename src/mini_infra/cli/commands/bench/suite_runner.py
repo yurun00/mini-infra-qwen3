@@ -35,7 +35,35 @@ from mini_infra.bench.scheduler.run_suite import (
 from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.bench.sweep import SuiteRunSummary
 from mini_infra.engine import EngineConfig
+from mini_infra.model import ModelConfig
 from mini_infra.profiling import ProfilerConfig
+
+
+def _validate_speculative_suite_vocabs(
+    ctx: BenchmarkExecutionContext,
+    suite: BenchmarkSuite,
+) -> None:
+    """对含 Speculative 用例的 suite 执行纯 CPU 词表一致性前置校验（不加载模型权重）。"""
+    seen_specs: set[tuple[str, str | None]] = set()
+    for case in suite.cases:
+        sc = case.speculative_config
+        if sc is None:
+            continue
+        assert sc.model is not None
+        spec = (sc.model, sc.revision)
+        if spec in seen_specs:
+            continue
+        seen_specs.add(spec)
+        draft_cfg = ModelConfig.from_pretrained(
+            sc.model,
+            revision=sc.revision,
+            dtype=ctx.model_config.dtype,
+        )
+        if draft_cfg.vocab_size != ctx.model_config.vocab_size:
+            raise ValueError(
+                f"draft_model ({sc.model}) vocab_size={draft_cfg.vocab_size} "
+                f"必须与 target model vocab_size={ctx.model_config.vocab_size} 一致"
+            )
 
 
 def _ensure_suite_correctness(
@@ -157,6 +185,7 @@ def execute_scheduler_suite(
     表格。"""
     configs = suite.engine_configs()
     engine_config_label = ",".join(str(c) for c in configs)
+    _validate_speculative_suite_vocabs(ctx, suite)
     correctness = _ensure_suite_correctness(
         ctx, configs, allow_mismatch=args.allow_mismatch
     )
@@ -164,7 +193,7 @@ def execute_scheduler_suite(
     warmup = args.warmup if args.warmup is not None else suite.warmup
     repeats = args.repeats if args.repeats is not None else suite.repeats
     interleave_dims = CaseDimension.from_interleave_args(
-        getattr(args, "interleave", None), suite.interleave
+        args.interleave, suite.interleave
     )
 
     print(
@@ -242,7 +271,7 @@ def print_scheduler_dry_run(args: argparse.Namespace, suite: BenchmarkSuite) -> 
     warmup = args.warmup if args.warmup is not None else suite.warmup
     repeats = args.repeats if args.repeats is not None else suite.repeats
     interleave_dims = CaseDimension.from_interleave_args(
-        getattr(args, "interleave", None), suite.interleave
+        args.interleave, suite.interleave
     )
     cases = suite.cases
     plan = build_scheduler_run_plan(

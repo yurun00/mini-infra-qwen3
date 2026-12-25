@@ -66,10 +66,11 @@ def test_scheduler_suites_registry():
             "chunked-prefill-vs-ragged-batch",
             "eager-vs-cuda-graph-decode-scaling",
             "eager-vs-cuda-graph-serving",
+            "target-only-vs-speculative-draft-lengths",
         ]
     )
     suites = get_all_benchmark_suites("scheduler")
-    assert len(suites) == 18
+    assert len(suites) == 19
     for suite in suites:
         assert isinstance(suite, BenchmarkSuite)
         assert isinstance(suite.cases, tuple)

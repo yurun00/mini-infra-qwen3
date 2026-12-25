@@ -254,6 +254,14 @@ class PagedCacheConfigRecord(_RecordModel):
     prefix_caching: bool = False
 
 
+class SpeculativeConfigRecord(_RecordModel):
+    """Speculative Decoding 用例级配置记录。"""
+
+    num_speculative_tokens: int
+    draft_model: str | None = None
+    draft_revision: str | None = None
+
+
 class PiecewiseCaptureRecord(_RecordModel):
     """Piecewise 分段 CUDA Graph 录制专属元数据 Schema（对应
     `worker.cuda_graph.PiecewiseCaptureProfile.to_dict()`）。"""
@@ -336,6 +344,7 @@ class SchedulerCaseRecord(BaseCaseRecord):
     repeat_samples: list[dict[str, Any]] = Field(default_factory=list)
     sample_event_trace: list[dict[str, Any]] = Field(default_factory=list)
     paged_cache_config: PagedCacheConfigRecord | None = None
+    speculative_config: SpeculativeConfigRecord | None = None
     cudagraph_capture_profile: CudaGraphCaptureRecord | None = None
     speculative_metrics: SpeculativeMetricsRecord | None = None
     group_metrics: dict[str, RequestAggregatedMetricsRecord] | None = None
@@ -424,5 +433,6 @@ __all__ = [
     "ScheduleMetricsRecord",
     "SchedulerBenchmarkRecord",
     "SchedulerCaseRecord",
+    "SpeculativeConfigRecord",
     "SpeculativeMetricsRecord",
 ]

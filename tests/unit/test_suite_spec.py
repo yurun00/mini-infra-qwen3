@@ -9,6 +9,7 @@ from typing import Any
 import pydantic
 import pytest
 
+from mini_infra.bench.cases import SyntheticPrompts, TextPrompts
 from mini_infra.bench.paths import SPECS_DIR
 from mini_infra.bench.spec import (
     deep_merge,
@@ -38,32 +39,44 @@ def _digest(token_ids: tuple[int, ...]) -> str:
 def _scheduler_entry(name: str) -> dict[str, Any]:
     loaded = get_suite_spec("scheduler", name)
     suite = BenchmarkSuite.from_spec(loaded)
-    cases = [
-        {
-            "workload_id": c.workload_id,
-            "engine_config": str(c.engine_config),
-            "max_running_requests": c.scheduler_config.max_running_requests,
-            "paged_cache_config": (
-                {
-                    "block_size": c.kv_cache_config.block_size,
-                    "num_blocks": c.kv_cache_config.num_blocks,
-                }
-                if isinstance(c.kv_cache_config, PagedCacheConfig)
-                else None
-            ),
-            "specs": [
-                [
-                    s.request_idx,
-                    _digest(s.token_ids),
-                    len(s.token_ids),
-                    s.max_new_tokens,
-                    s.arrival_ms,
+    cases = []
+    for c in suite.cases:
+        prof = c.workload_profile
+        match prof.prompt_source:
+            case SyntheticPrompts():
+                specs = [
+                    [
+                        s.request_idx,
+                        _digest(s.token_ids),
+                        len(s.token_ids),
+                        s.max_new_tokens,
+                        s.arrival_ms,
+                    ]
+                    for s in prof.to_payload(VOCAB)
                 ]
-                for s in c.workload_profile.to_payload(VOCAB)
-            ],
-        }
-        for c in suite.cases
-    ]
+            case TextPrompts(prompts=prompts):
+                specs = [
+                    [request_idx, prompt, max_new_tokens, arrival_ms]
+                    for request_idx, (prompt, max_new_tokens, arrival_ms) in enumerate(
+                        zip(prompts, prof.output_budgets, prof.arrival_ms)
+                    )
+                ]
+        cases.append(
+            {
+                "workload_id": c.workload_id,
+                "engine_config": str(c.engine_config),
+                "max_running_requests": c.scheduler_config.max_running_requests,
+                "paged_cache_config": (
+                    {
+                        "block_size": c.kv_cache_config.block_size,
+                        "num_blocks": c.kv_cache_config.num_blocks,
+                    }
+                    if isinstance(c.kv_cache_config, PagedCacheConfig)
+                    else None
+                ),
+                "specs": specs,
+            }
+        )
     assert suite.comparison is not None
     return {
         "warmup": suite.warmup,

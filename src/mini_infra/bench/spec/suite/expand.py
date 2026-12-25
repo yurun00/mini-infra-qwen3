@@ -12,7 +12,11 @@ from typing import Any
 
 from mini_infra.bench.cases import TextPrompts
 from mini_infra.bench.spec.common.checks import run_check
-from mini_infra.bench.spec.common.schema import CachingSpec, SchedulerSpec
+from mini_infra.bench.spec.common.schema import (
+    CachingSpec,
+    SchedulerSpec,
+    SpeculativeSpec,
+)
 from mini_infra.bench.spec.common.workload import (
     ResolvedWorkloadSpec,
     resolve_workload_body,
@@ -33,6 +37,7 @@ class CaseSpec:
     scheduler_spec: SchedulerSpec
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
+    speculative_spec: SpeculativeSpec | None = None
 
 
 def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:
@@ -61,19 +66,25 @@ def expand_workload(spec: SuiteSpec) -> list[ResolvedWorkloadSpec]:
 
 
 _SystemCase = tuple[
-    BatchingMethod, CachingSpec, SchedulerSpec, AttentionBackendKind, CudaGraphMode
+    BatchingMethod,
+    CachingSpec,
+    SchedulerSpec,
+    AttentionBackendKind,
+    CudaGraphMode,
+    SpeculativeSpec | None,
 ]
 
 
 def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
     """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec,
-    attention_backend, cudagraph_mode)。"""
+    attention_backend, cudagraph_mode, speculative_spec)。"""
     yield from itertools.product(
         spec.effective_sweep_batching_methods,
         spec.effective_sweep_caching_specs,
         spec.effective_sweep_scheduler_specs,
         spec.effective_sweep_attention_backends,
         spec.effective_sweep_cudagraph_modes,
+        spec.effective_sweep_speculative_specs,
     )
 
 
@@ -85,7 +96,7 @@ def _validate_checks(
     if not spec.checks:
         return
     mrr_axis = list(
-        dict.fromkeys(sched.max_running_requests for _, _, sched, _, _ in sys_cases)
+        dict.fromkeys(sched.max_running_requests for _, _, sched, _, _, _ in sys_cases)
     )
     for workload, mrr in itertools.product(workloads, mrr_axis):
         for check in spec.checks:
@@ -118,6 +129,7 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             scheduler_spec=scheduler_spec,
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
+            speculative_spec=speculative_spec,
         )
         for workload in workloads
         for (
@@ -126,6 +138,7 @@ def expand_suite_spec(spec: SuiteSpec) -> list[CaseSpec]:
             scheduler_spec,
             attention_backend,
             cudagraph_mode,
+            speculative_spec,
         ) in sys_cases
     ]
 

@@ -36,7 +36,6 @@ from mini_infra.bench.efficiency import (
     ModelCostProfile,
 )
 from mini_infra.bench.env import (
-    capture_cuda_memory_snapshot,
     git_info,
     gpu_info,
     require_cuda,
@@ -56,6 +55,7 @@ from mini_infra.bench.result import (
     LockstepMetricsRecord,
     PagedCacheConfigRecord,
     SchedulerBenchmarkRecord,
+    SpeculativeConfigRecord,
     build_benchmark_record,
     load_benchmark_record,
     save_benchmark_record,
@@ -115,11 +115,11 @@ __all__ = [
     "SCHEMA_VERSION",
     "SchedulerBenchmarkRecord",
     "SchedulerCaseResult",
+    "SpeculativeConfigRecord",
     "SyntheticPrompts",
     "TextPrompts",
     "WorkloadProfile",
     "build_benchmark_record",
-    "capture_cuda_memory_snapshot",
     "check_correctness",
     "compute_comparisons",
     "format_lengths",

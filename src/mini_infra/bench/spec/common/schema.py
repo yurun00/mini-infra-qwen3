@@ -23,6 +23,8 @@ from mini_infra.core import (
     PrefillFirstConfig,
     RaggedBatchConfig,
     SchedulerConfig,
+    SpeculativeConfig,
+    SpeculativeMethod,
     TokenBudgetConfig,
 )
 from mini_infra.engine import BatchingMethod, EngineConfig
@@ -35,6 +37,7 @@ SuiteEngine = Literal["scheduler", "lockstep"]
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeFloat = Annotated[float, Field(ge=0.0)]
 NonEmptyStr = Annotated[str, Field(strict=True, min_length=1)]
+NonBlankStr = Annotated[str, Field(strict=True, pattern=r"\S")]
 RequestGroupName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z0-9_-]*$")]
 
 _LADDER_REQUESTS = 4
@@ -522,6 +525,60 @@ class SchedulerSpec(_Strict):
         )
 
 
+class SpeculativeSpec(_Strict):
+    """Greedy Speculative Decoding 配置声明（与 core.SpeculativeConfig 对齐）。"""
+
+    method: SpeculativeMethod = "draft-model"
+    num_speculative_tokens: PositiveInt | None = None
+    draft_model: NonBlankStr | None = None
+    draft_revision: NonBlankStr | None = None
+
+    def inherit_from(self, base: "_Strict | None") -> "SpeculativeSpec":
+        """从基线 SpeculativeSpec 继承未显式指定的字段；切换不同 draft_model 时不跨模型
+        继承 base.draft_revision。"""
+        if not isinstance(base, SpeculativeSpec):
+            return self
+        method = self.method if "method" in self.model_fields_set else base.method
+        num_spec = (
+            self.num_speculative_tokens
+            if "num_speculative_tokens" in self.model_fields_set
+            and self.num_speculative_tokens is not None
+            else base.num_speculative_tokens
+        )
+        if "draft_model" in self.model_fields_set and self.draft_model is not None:
+            draft_model: str | None = self.draft_model
+            if "draft_revision" in self.model_fields_set:
+                draft_revision = self.draft_revision
+            elif draft_model == base.draft_model:
+                draft_revision = base.draft_revision
+            else:
+                draft_revision = None
+        else:
+            draft_model = base.draft_model
+            draft_revision = (
+                self.draft_revision
+                if "draft_revision" in self.model_fields_set
+                else base.draft_revision
+            )
+        return SpeculativeSpec(
+            method=method,
+            num_speculative_tokens=num_spec,
+            draft_model=draft_model,
+            draft_revision=draft_revision,
+        )
+
+    @property
+    def speculative_config(self) -> SpeculativeConfig:
+        if self.num_speculative_tokens is None:
+            raise ValueError("speculative_spec 必须提供 num_speculative_tokens")
+        return SpeculativeConfig(
+            self.num_speculative_tokens,
+            method=self.method,
+            model=self.draft_model,
+            revision=self.draft_revision,
+        )
+
+
 class SystemSpec(_Strict):
     engine_mode: EngineModeSpec
     batching_method: BatchingMethod
@@ -529,6 +586,7 @@ class SystemSpec(_Strict):
     scheduler_spec: SchedulerSpec = SchedulerSpec()
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
+    speculative_spec: SpeculativeSpec | None = None
 
     @property
     def default_engine_config(self) -> EngineConfig:
@@ -539,6 +597,11 @@ class SystemSpec(_Strict):
             scheduler_config=self.scheduler_spec.scheduler_config,
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
+            speculative_config=(
+                self.speculative_spec.speculative_config
+                if self.speculative_spec is not None
+                else None
+            ),
         )
 
 
@@ -593,6 +656,7 @@ __all__ = [
     "RequestGroupSpec",
     "SchedulerEngineSpec",
     "SchedulerSpec",
+    "SpeculativeSpec",
     "SuiteEngine",
     "SyntheticRequestGroupSpec",
     "SystemSpec",

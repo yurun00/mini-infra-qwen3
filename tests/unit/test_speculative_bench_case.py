@@ -1,5 +1,4 @@
-"""Stage 3 单元测试：Speculative 单用例基准、正确性门禁、显存快照与 CLI 贯通（CPU 可运
-行）。"""
+"""Stage 3 单元测试：Speculative 单用例基准、正确性门禁与 CLI 贯通（CPU 可运行）。"""
 
 from __future__ import annotations
 
@@ -17,7 +16,6 @@ from mini_infra.bench.cases import (
 )
 from mini_infra.bench.context import BenchmarkExecutionContext
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
-from mini_infra.bench.env import capture_cuda_memory_snapshot
 from mini_infra.bench.result import build_benchmark_record, load_benchmark_record
 from mini_infra.bench.scheduler import run_case
 from mini_infra.cli import build_parser
@@ -79,27 +77,6 @@ def _spec_engine_config(
             revision=draft_revision,
         ),
     )
-
-
-def test_capture_cuda_memory_snapshot_cpu_and_mocked_cuda(monkeypatch):
-    assert capture_cuda_memory_snapshot(torch.device("cpu")) == {}
-
-    synced: list[torch.device] = []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: synced.append(dev))
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 1024)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 2048)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _dev: 4096)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _dev: 8192)
-
-    cuda_dev = torch.device("cuda:0")
-    snap = capture_cuda_memory_snapshot(cuda_dev)
-    assert synced == [cuda_dev]
-    assert snap == {
-        "allocated_bytes": 1024,
-        "reserved_bytes": 2048,
-        "max_allocated_bytes": 4096,
-        "max_reserved_bytes": 8192,
-    }
 
 
 def test_check_correctness_non_default_model_skips_golden(monkeypatch):
@@ -315,9 +292,7 @@ def test_build_benchmark_record_writes_optional_speculative_config(
     )
     with open_resource_pool() as pool:
         target_model = pool.acquire_model(diverse_model_config, torch.device("cpu"))
-        draft_model = pool.acquire_model(small_draft_model_config, torch.device("cpu"))
         target_cost = ModelCostProfile.from_model(target_model)
-        draft_bytes = ModelCostProfile.from_model(draft_model).weight_bytes
         case_res = run_case(
             model_config=diverse_model_config,
             device=torch.device("cpu"),
@@ -347,35 +322,41 @@ def test_build_benchmark_record_writes_optional_speculative_config(
         warmup=0,
         repeats=1,
         engine="scheduler",
-        draft_model="Qwen/Qwen3-0.6B",
-        draft_revision=None,
-        target_parameter_bytes=target_cost.weight_bytes,
-        draft_parameter_bytes=draft_bytes,
-        cuda_memory_after_load={"allocated_bytes": 123, "reserved_bytes": 456},
     )
+    # 顶层 config 只保留全文件共享元数据（不重复记录 per-case draft_model / 权重字节）
     assert rec.config["revision"] == MODEL_REVISIONS["Qwen/Qwen3-4B"]
-    assert rec.config["draft_model"] == "Qwen/Qwen3-0.6B"
-    assert rec.config["draft_revision"] == MODEL_REVISIONS["Qwen/Qwen3-0.6B"]
-    assert rec.config["target_parameter_bytes"] == target_cost.weight_bytes
-    assert rec.config["draft_parameter_bytes"] == draft_bytes
-    assert rec.config["cuda_memory_after_load"] == {
-        "allocated_bytes": 123,
-        "reserved_bytes": 456,
-    }
+    assert "draft_model" not in rec.config
+    assert "draft_revision" not in rec.config
+    assert "draft_parameter_bytes" not in rec.config
+    assert "target_parameter_bytes" not in rec.config
+    assert "cuda_memory_after_load" not in rec.config
+    assert rec.model_cost is not None
+    assert rec.model_cost["weight_bytes"] == target_cost.weight_bytes
+    # Case 级完整保留结构化 speculative_config（显式 revision 原样落盘）
+    assert rec.cases[0].speculative_config is not None
+    assert rec.cases[0].speculative_config.num_speculative_tokens == 2
+    assert rec.cases[0].speculative_config.draft_model == small_draft_model_config.model
+    assert rec.cases[0].speculative_config.draft_revision == "rev-d"
 
-    # 空快照 dict 与未显式传 draft_model 时不写入对应字段（本地路径 revision 保持 None）
+    # 本地路径未显式指定 revision 时为 None；内置 HF draft model 自动展开 MODEL_REVISIONS
+    from dataclasses import replace
+
+    local_no_rev_res = replace(case_res, key=replace(case_res.key, draft_revision=None))
+    hf_case_res = replace(
+        case_res,
+        key=replace(case_res.key, draft_model="Qwen/Qwen3-0.6B", draft_revision=None),
+    )
     local_args = SimpleNamespace(
         tag="spec-io",
         model=diverse_model_config.model,
         revision=None,
-        draft_model="should-not-be-sniffed",
         profiling_mode=None,
     )
-    rec_cpu = build_benchmark_record(
+    rec_variants = build_benchmark_record(
         args=local_args,
         dtype=diverse_model_config.torch_dtype,
-        engine_config_label=str(spec_case.engine_config),
-        cases=[case_res],
+        engine_config_label=str(hf_case_res.key.engine_config),
+        cases=[local_no_rev_res, hf_case_res],
         correctness=correctness_mod.CorrectnessReport(
             checked=True, passed=True, match_ratio=1.0
         ),
@@ -386,12 +367,16 @@ def test_build_benchmark_record_writes_optional_speculative_config(
         warmup=0,
         repeats=1,
         engine="scheduler",
-        cuda_memory_after_load={},
     )
-    assert rec_cpu.config["revision"] is None
-    assert "draft_model" not in rec_cpu.config
-    assert "draft_revision" not in rec_cpu.config
-    assert "cuda_memory_after_load" not in rec_cpu.config
+    assert rec_variants.config["revision"] is None
+    assert rec_variants.cases[0].speculative_config is not None
+    assert rec_variants.cases[0].speculative_config.draft_revision is None
+    assert rec_variants.cases[1].speculative_config is not None
+    assert rec_variants.cases[1].speculative_config.draft_model == "Qwen/Qwen3-0.6B"
+    assert (
+        rec_variants.cases[1].speculative_config.draft_revision
+        == MODEL_REVISIONS["Qwen/Qwen3-0.6B"]
+    )
 
 
 def test_parse_common_and_scheduler_speculative_args():
@@ -541,7 +526,7 @@ def test_bench_scheduler_case_cli_validation_errors(
         sched_cmd.handle_case(args_bad_vocab)
 
 
-def test_bench_lockstep_and_sweep_do_not_expose_draft_args_in_stage3():
+def test_bench_lockstep_does_not_expose_draft_args():
     parser = build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(
@@ -559,14 +544,12 @@ def test_bench_lockstep_and_sweep_do_not_expose_draft_args_in_stage3():
         parser.parse_args(
             [
                 "bench",
-                "sweep",
-                "--engine",
-                "scheduler",
+                "lockstep",
+                "case",
                 "--tag",
                 "dev",
-                "--all",
-                "--draft-model",
-                "Qwen/Qwen3-0.6B",
+                "--draft-revision",
+                "rev-1",
             ]
         )
 
@@ -630,14 +613,10 @@ def test_handle_scheduler_case_speculative_different_and_same_dir_on_cpu(
     )
     assert sched_cmd.handle_case(args_diff) == 0
     rec_diff = load_benchmark_record(out_diff, require_single_case=True)
-    assert rec_diff.config["draft_model"] == small_draft_model_config.model
     assert rec_diff.config["dtype"] == "torch.float32"
-    assert rec_diff.config["target_parameter_bytes"] > 0
-    assert rec_diff.config["draft_parameter_bytes"] > 0
-    assert (
-        rec_diff.config["target_parameter_bytes"]
-        != rec_diff.config["draft_parameter_bytes"]
-    )
+    assert "draft_model" not in rec_diff.config
+    assert rec_diff.model_cost is not None
+    assert rec_diff.model_cost["weight_bytes"] > 0
     assert rec_diff.correctness["checked"] is True
     assert rec_diff.correctness["passed"] is True
     case_rec = rec_diff.cases[0]
@@ -645,6 +624,9 @@ def test_handle_scheduler_case_speculative_different_and_same_dir_on_cpu(
         f"speculative(draft-model,model={small_draft_model_config.model},k=3)"
         in case_rec.engine_config
     )
+    assert case_rec.speculative_config is not None
+    assert case_rec.speculative_config.num_speculative_tokens == 3
+    assert case_rec.speculative_config.draft_model == small_draft_model_config.model
     assert case_rec.speculative_metrics is not None
     assert case_rec.speculative_metrics.num_proposed_tokens.median > 0
 
@@ -705,10 +687,10 @@ def test_handle_scheduler_case_speculative_different_and_same_dir_on_cpu(
     assert sched_cmd.handle_case(args_same) == 0
     assert len(load_calls) == 1
     raw_same = json.loads(out_same.read_text(encoding="utf-8"))
-    assert (
-        raw_same["config"]["target_parameter_bytes"]
-        == raw_same["config"]["draft_parameter_bytes"]
-    )
+    assert raw_same["cases"][0]["speculative_config"] == {
+        "num_speculative_tokens": 2,
+        "draft_model": diverse_model_config.model,
+    }
     assert raw_same["cases"][0]["speculative_metrics"]["acceptance_rate"][
         "median"
     ] == pytest.approx(1.0)

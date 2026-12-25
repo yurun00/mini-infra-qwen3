@@ -28,6 +28,7 @@ from mini_infra.engine.metrics import (
     summarize_repeated_kv_cache_profiles,
 )
 from mini_infra.engine.results import ScheduleResult
+from mini_infra.model.config import MODEL_REVISIONS
 
 
 def _aggregate_request_metrics(
@@ -292,6 +293,20 @@ class SchedulerCaseResult:
             }
             if self.key.prefix_caching:
                 rec["paged_cache_config"]["prefix_caching"] = True
+        if self.key.num_speculative_tokens is not None:
+            spec_cfg: dict[str, Any] = {
+                "num_speculative_tokens": self.key.num_speculative_tokens,
+            }
+            if self.key.draft_model is not None:
+                spec_cfg["draft_model"] = self.key.draft_model
+                resolved_draft_revision = (
+                    self.key.draft_revision
+                    if self.key.draft_revision is not None
+                    else MODEL_REVISIONS.get(self.key.draft_model)
+                )
+                if resolved_draft_revision is not None:
+                    spec_cfg["draft_revision"] = resolved_draft_revision
+            rec["speculative_config"] = spec_cfg
         if self.cudagraph_capture_profile is not None:
             rec["cudagraph_capture_profile"] = self.cudagraph_capture_profile.to_dict()
         if self.speculative_metrics is not None:

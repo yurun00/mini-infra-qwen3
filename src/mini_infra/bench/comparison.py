@@ -46,6 +46,30 @@ class ComparisonMetric:
         }
 
 
+def _parse_int(
+    name: str,
+    raw: object,
+    *,
+    is_nullable: bool = False,
+    min_value: int | None = None,
+) -> int | None:
+    if raw is None and is_nullable:
+        return None
+    if type(raw) is not int or (min_value is not None and raw < min_value):
+        noun = "正整数" if min_value == 1 else "整数"
+        suffix = "或 null" if is_nullable else ""
+        raise ValueError(f"baseline.{name} 必须是{noun}{suffix}")
+    return raw
+
+
+def _parse_optional_nonempty_str(name: str, raw: object) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"baseline.{name} 必须是非空字符串或 null")
+    return raw
+
+
 @dataclass(frozen=True)
 class Comparison:
     """Suite 级泛型对比配置（已解析为强类型，纯 CPU，零 PyTorch 依赖）。"""
@@ -59,8 +83,7 @@ class Comparison:
             "metrics": [m.to_dict() for m in self.metrics],
             "group_by": [d.value for d in self.group_by],
             "baseline": {
-                d.value: v.value if hasattr(v, "value") else str(v)
-                for d, v in self.baseline.items()
+                d.value: None if v is None else str(v) for d, v in self.baseline.items()
             },
         }
 
@@ -69,42 +92,37 @@ class Comparison:
         """从 ComparisonSpec 声明模型装配强类型的运行时 Comparison 对比配置。"""
         baseline: dict[CaseDimension, CaseDimensionValue] = {}
         for dim, raw in spec.baseline.items():
-            if dim is CaseDimension.BATCHING_METHOD:
-                baseline[dim] = BatchingMethod.from_str(str(raw))
-            elif dim is CaseDimension.CACHING_METHOD:
-                baseline[dim] = parse_kv_cache_kind(str(raw))
-            elif dim is CaseDimension.WORKLOAD_ID:
-                baseline[dim] = str(raw)
-            elif dim is CaseDimension.MAX_RUNNING_REQUESTS:
-                if not isinstance(raw, int):
-                    raise ValueError("baseline.max_running_requests 必须是整数")
-                baseline[dim] = raw
-            elif dim is CaseDimension.BLOCK_SIZE:
-                if not isinstance(raw, int):
-                    raise ValueError("baseline.block_size 必须是整数")
-                baseline[dim] = raw
-            elif dim is CaseDimension.NUM_BLOCKS:
-                if not isinstance(raw, int) and raw is not None:
-                    raise ValueError("baseline.num_blocks 必须是整数或 null")
-                baseline[dim] = raw
-            elif dim is CaseDimension.PREFIX_CACHING:
-                if not isinstance(raw, bool):
-                    raise ValueError("baseline.prefix_caching 必须是布尔值")
-                baseline[dim] = raw
-            elif dim is CaseDimension.BATCHING_POLICY:
-                baseline[dim] = parse_batching_policy_kind(str(raw))
-            elif dim is CaseDimension.TOKEN_BUDGET:
-                if not isinstance(raw, int) and raw is not None:
-                    raise ValueError("baseline.token_budget 必须是整数或 null")
-                baseline[dim] = raw
-            elif dim is CaseDimension.ATTENTION_BACKEND:
-                baseline[dim] = parse_attention_backend_kind(str(raw))
-            elif dim is CaseDimension.CUDAGRAPH_MODE:
-                if not isinstance(raw, str):
-                    raise ValueError("baseline.cudagraph_mode 必须是合法模式字符串")
-                baseline[dim] = CudaGraphMode.from_str(raw)
-            else:
-                raise ValueError(f"baseline 不支持维度 {dim.value}")
+            val: CaseDimensionValue
+            match dim:
+                case CaseDimension.BATCHING_METHOD:
+                    val = BatchingMethod.from_str(str(raw))
+                case CaseDimension.CACHING_METHOD:
+                    val = parse_kv_cache_kind(str(raw))
+                case CaseDimension.WORKLOAD_ID:
+                    val = str(raw)
+                case CaseDimension.MAX_RUNNING_REQUESTS | CaseDimension.BLOCK_SIZE:
+                    val = _parse_int(dim.value, raw)
+                case CaseDimension.NUM_BLOCKS | CaseDimension.TOKEN_BUDGET:
+                    val = _parse_int(dim.value, raw, is_nullable=True)
+                case CaseDimension.NUM_SPECULATIVE_TOKENS:
+                    val = _parse_int(dim.value, raw, is_nullable=True, min_value=1)
+                case CaseDimension.PREFIX_CACHING:
+                    if not isinstance(raw, bool):
+                        raise ValueError("baseline.prefix_caching 必须是布尔值")
+                    val = raw
+                case CaseDimension.BATCHING_POLICY:
+                    val = parse_batching_policy_kind(str(raw))
+                case CaseDimension.ATTENTION_BACKEND:
+                    val = parse_attention_backend_kind(str(raw))
+                case CaseDimension.CUDAGRAPH_MODE:
+                    if not isinstance(raw, str):
+                        raise ValueError("baseline.cudagraph_mode 必须是合法模式字符串")
+                    val = CudaGraphMode.from_str(raw)
+                case CaseDimension.DRAFT_MODEL | CaseDimension.DRAFT_REVISION:
+                    val = _parse_optional_nonempty_str(dim.value, raw)
+                case _:
+                    raise ValueError(f"baseline 不支持维度 {dim.value}")
+            baseline[dim] = val
         return cls(
             metrics=tuple(ComparisonMetric(m.path, m.kind, m.name) for m in spec.metrics),
             group_by=tuple(spec.group_by),
@@ -174,6 +192,11 @@ class ComparisonResult:
             cand_info += f" (block={self.candidate_key.block_size})"
         if self.candidate_key.token_budget is not None:
             cand_info += f" (budget={self.candidate_key.token_budget})"
+        if self.candidate_key.draft_model is not None:
+            short_draft = self.candidate_key.draft_model.rstrip("/").rsplit("/", 1)[-1]
+            cand_info += f" (draft={short_draft})"
+        if self.candidate_key.num_speculative_tokens is not None:
+            cand_info += f" (spec_k={self.candidate_key.num_speculative_tokens})"
         return f"  [{wid_abbr}] {self.metric_name} ({cand_info} vs baseline): {self._formatted_value()}"
 
     def to_dict(self) -> dict[str, Any]:

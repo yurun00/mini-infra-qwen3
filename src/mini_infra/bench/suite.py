@@ -1,7 +1,7 @@
 """评测套件通用容器（BenchmarkSuite）与套件加载、发现及查询服务。"""
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,7 @@ from mini_infra.bench.spec.suite.loader import (
     get_suite_spec,
     load_suite_spec,
 )
+from mini_infra.core import SpeculativeConfig
 from mini_infra.engine import EngineConfig
 
 
@@ -59,6 +60,38 @@ class BenchmarkSuite:
         """按用例展开顺序返回去重后的 EngineConfig 列表。"""
         return list(dict.fromkeys(c.engine_config for c in self.cases))
 
+    def with_default_draft_model(
+        self,
+        draft_model: str,
+        draft_revision: str | None = None,
+    ) -> "BenchmarkSuite":
+        """将默认 Draft 模型绑定到套件中所有未显式声明 model 的 Speculative 用例。
+
+        已在 YAML 中显式指定 draft_model 的用例保持原值不变；非 Speculative 用例原样保留。
+        """
+        bound_cases: list[BenchmarkCase] = []
+        is_changed = False
+        for case in self.cases:
+            sc = case.speculative_config
+            if sc is not None and sc.model is None:
+                bound_cases.append(
+                    replace(
+                        case,
+                        speculative_config=SpeculativeConfig(
+                            sc.num_speculative_tokens,
+                            method=sc.method,
+                            model=draft_model,
+                            revision=draft_revision,
+                        ),
+                    )
+                )
+                is_changed = True
+            else:
+                bound_cases.append(case)
+        if not is_changed:
+            return self
+        return replace(self, cases=tuple(bound_cases))
+
     def to_dict(self) -> dict[str, Any]:
         """写入结果 JSON `suite` 块：合并后的完整 YAML 声明及其内容哈希（或执行画像字
         典）。"""
@@ -90,6 +123,11 @@ class BenchmarkSuite:
                     scheduler_config=cs.scheduler_spec.scheduler_config,
                     attention_backend=cs.attention_backend,
                     cudagraph_mode=cs.cudagraph_mode,
+                    speculative_config=(
+                        cs.speculative_spec.speculative_config
+                        if cs.speculative_spec is not None
+                        else None
+                    ),
                     suite_name=loaded.spec.name,
                     engine=engine,
                 )

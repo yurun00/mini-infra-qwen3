@@ -121,6 +121,16 @@ def _add_sweep_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="覆盖 scheduler suite 的交替维度（none 关闭；默认使用各 suite 的配置）；lockstep 忽略",
     )
     parser.add_argument(
+        "--draft-model",
+        default=None,
+        help="Speculative Decoding 默认草稿模型 ID 或本地目录（绑定到 YAML 中未指定 draft_model 的用例；仅 scheduler 引擎支持）",
+    )
+    parser.add_argument(
+        "--draft-revision",
+        default=None,
+        help="默认草稿模型版本（仅配合 --draft-model 使用；默认按 MODEL_REVISIONS 自动解析）",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="仅展开并打印各 suite 的计划，不加载模型也不要求 CUDA",
@@ -177,11 +187,22 @@ def _load_suites(
 def _handle_sweep(args: argparse.Namespace) -> int:
     if args.output is not None and args.output_dir is not None:
         sys.exit("不能同时指定 --output 与 --output-dir")
+    if args.engine == "lockstep" and (
+        args.draft_model is not None or args.draft_revision is not None
+    ):
+        sys.exit("lockstep 引擎不支持 --draft-model / --draft-revision")
+    if args.draft_revision is not None and args.draft_model is None:
+        sys.exit("指定 --draft-revision 时必须同时指定 --draft-model")
     overrides = parse_set_args(args.overrides)
     targets = _resolve_targets(args)
     suites = _load_suites(args.engine, targets, overrides)
     if args.output is not None and len(suites) > 1:
         sys.exit("--output 仅支持单个 suite，多个 suite 请使用 --output-dir")
+    if args.draft_model is not None:
+        suites = [
+            suite.with_default_draft_model(args.draft_model, args.draft_revision)
+            for suite in suites
+        ]
 
     if args.dry_run:
         for suite in suites:
@@ -190,6 +211,20 @@ def _handle_sweep(args: argparse.Namespace) -> int:
             else:
                 print_lockstep_dry_run(args, suite)
         return 0
+
+    unbound_suites = [
+        suite.name
+        for suite in suites
+        if any(
+            c.speculative_config is not None and c.speculative_config.model is None
+            for c in suite.cases
+        )
+    ]
+    if unbound_suites:
+        sys.exit(
+            f"以下 suite 包含未指定 draft_model 的 Speculative 用例: {unbound_suites}；"
+            "请通过 --draft-model 指定草稿模型或在 YAML 中声明 speculative_spec.draft_model"
+        )
 
     experimental_by_suite = {
         id(s): (not t.builtin or bool(overrides)) for s, t in zip(suites, targets)

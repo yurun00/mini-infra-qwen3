@@ -70,6 +70,8 @@ class ReleaseSpec(_Strict):
     def _check_engine(self) -> "ReleaseSpec":
         if self.execution.interleave:
             raise ValueError("release 负载不支持 execution.interleave")
+        if self.system.speculative_spec is not None:
+            raise ValueError("release 负载暂不支持 speculative_spec")
         if isinstance(self.system.engine_mode, LockstepEngineSpec):
             if isinstance(self.system.caching_spec, PagedCacheSpec):
                 raise ValueError("lockstep release 不支持 paged-kv-cache")

@@ -121,21 +121,7 @@ def gpu_info(device: torch.device | int = 0) -> dict[str, str | float | None]:
     return info
 
 
-def capture_cuda_memory_snapshot(device: torch.device) -> dict[str, int]:
-    """采集 CUDA 设备当前与峰值显存字节快照；非 CUDA 设备返回空字典。"""
-    if device.type != "cuda":
-        return {}
-    torch.cuda.synchronize(device)
-    return {
-        "allocated_bytes": int(torch.cuda.memory_allocated(device)),
-        "reserved_bytes": int(torch.cuda.memory_reserved(device)),
-        "max_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
-        "max_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
-    }
-
-
 __all__ = [
-    "capture_cuda_memory_snapshot",
     "git_info",
     "gpu_info",
     "require_cuda",

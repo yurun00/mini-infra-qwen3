@@ -54,6 +54,12 @@ def test_parse_interleave_dimension():
     assert CaseDimension.from_str("workload_id") == CaseDimension.WORKLOAD_ID
     assert CaseDimension.from_str("attention_backend") == CaseDimension.ATTENTION_BACKEND
     assert CaseDimension.from_str("cudagraph_mode") == CaseDimension.CUDAGRAPH_MODE
+    assert (
+        CaseDimension.from_str("num_speculative_tokens")
+        == CaseDimension.NUM_SPECULATIVE_TOKENS
+    )
+    assert CaseDimension.from_str("draft_model") == CaseDimension.DRAFT_MODEL
+    assert CaseDimension.from_str("draft_revision") == CaseDimension.DRAFT_REVISION
 
     with pytest.raises(ValueError, match="未知的 interleave 特征维度"):
         CaseDimension.from_str("batch_method")

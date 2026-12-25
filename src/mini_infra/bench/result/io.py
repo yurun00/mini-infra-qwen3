@@ -58,12 +58,6 @@ def build_benchmark_record(
     suite_info: dict[str, Any] | None = None,
     engine: Literal["lockstep", "scheduler"] | None = None,
     comparisons: Sequence[ComparisonResult] | None = None,
-    *,
-    draft_model: str | None = None,
-    draft_revision: str | None = None,
-    target_parameter_bytes: int | None = None,
-    draft_parameter_bytes: int | None = None,
-    cuda_memory_after_load: dict[str, int] | None = None,
 ) -> LockstepBenchmarkRecord | SchedulerBenchmarkRecord:
     """统一构建 Lockstep 或 Scheduler 标准评测结果信封（由 Pydantic 校验并返回模型）。"""
     if engine is None:
@@ -96,17 +90,6 @@ def build_benchmark_record(
         if getattr(args, "profiling_mode", None)
         else None,
     }
-    if draft_model is not None:
-        config_payload["draft_model"] = draft_model
-        resolved_draft_revision = _resolve_recorded_revision(draft_model, draft_revision)
-        if resolved_draft_revision is not None:
-            config_payload["draft_revision"] = resolved_draft_revision
-    if target_parameter_bytes is not None:
-        config_payload["target_parameter_bytes"] = target_parameter_bytes
-    if draft_parameter_bytes is not None:
-        config_payload["draft_parameter_bytes"] = draft_parameter_bytes
-    if cuda_memory_after_load is not None and cuda_memory_after_load:
-        config_payload["cuda_memory_after_load"] = dict(cuda_memory_after_load)
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,

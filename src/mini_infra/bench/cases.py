@@ -71,6 +71,9 @@ class CaseDimension(str, Enum):
     TOKEN_BUDGET = "token_budget"
     ATTENTION_BACKEND = "attention_backend"
     CUDAGRAPH_MODE = "cudagraph_mode"
+    NUM_SPECULATIVE_TOKENS = "num_speculative_tokens"
+    DRAFT_MODEL = "draft_model"
+    DRAFT_REVISION = "draft_revision"
     # TODO: 后续引入正交调度维度时在此平铺扩展（严禁塞入 BATCHING_POLICY）：
     # QUEUE_POLICY = "queue_policy"        # "fcfs" | "priority" | "srtf"
     # PREEMPTION_MODE = "preemption_mode"  # "recompute" | "swap"

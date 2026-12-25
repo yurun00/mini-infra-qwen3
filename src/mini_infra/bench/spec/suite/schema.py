@@ -35,6 +35,7 @@ from mini_infra.bench.spec.common.schema import (
     RequestGroupSpec,
     SchedulerEngineSpec,
     SchedulerSpec,
+    SpeculativeSpec,
     SuiteEngine,
     SystemSpec,
     _Strict,
@@ -70,6 +71,9 @@ class SystemSweepSpec(_Strict):
         Annotated[list[AttentionBackendKind], Field(min_length=1)] | None
     ) = None
     cudagraph_mode: Annotated[list[CudaGraphMode], Field(min_length=1)] | None = None
+    speculative_spec: (
+        Annotated[list[SpeculativeSpec | None], Field(min_length=1)] | None
+    ) = None
 
 
 class SweepSpec(_Strict):
@@ -102,7 +106,7 @@ class MetricSpec(_Strict):
 class ComparisonSpec(_Strict):
     metrics: Annotated[list[MetricSpec], Field(min_length=1)]
     group_by: Annotated[list[CaseDimension], Field(min_length=1)]
-    baseline: Annotated[dict[CaseDimension, bool | str | int], Field(min_length=1)]
+    baseline: Annotated[dict[CaseDimension, bool | str | int | None], Field(min_length=1)]
 
 
 # --------------------------------------------------------------------------- 顶层
@@ -170,6 +174,18 @@ class SuiteSpec(_Strict):
             return [self.system.cudagraph_mode]
         return list(self.sweep.system.cudagraph_mode)
 
+    @property
+    def effective_sweep_speculative_specs(self) -> list[SpeculativeSpec | None]:
+        """计算 sweep 展开实际生效的 SpeculativeSpec 列表：非空项未显式指定的字段从
+        system.speculative_spec 继承。"""
+        if self.sweep.system.speculative_spec is None:
+            return [self.system.speculative_spec]
+        base = self.system.speculative_spec
+        return [
+            None if s is None else s.inherit_from(base)
+            for s in self.sweep.system.speculative_spec
+        ]
+
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
@@ -225,6 +241,7 @@ class SuiteSpec(_Strict):
         effective_batching_methods = self.effective_sweep_batching_methods
         effective_scheduler_specs = self.effective_sweep_scheduler_specs
         effective_cudagraph_modes = self.effective_sweep_cudagraph_modes
+        effective_speculative_specs = self.effective_sweep_speculative_specs
 
         # 3. 根据引擎类别校验对应特性的支持边界
         if isinstance(self.system.engine_mode, SchedulerEngineSpec):
@@ -233,6 +250,7 @@ class SuiteSpec(_Strict):
                 effective_batching_methods,
                 effective_scheduler_specs,
                 effective_cudagraph_modes,
+                effective_speculative_specs,
             )
         else:
             self._check_lockstep(
@@ -240,6 +258,7 @@ class SuiteSpec(_Strict):
                 effective_batching_methods,
                 effective_scheduler_specs,
                 effective_cudagraph_modes,
+                effective_speculative_specs,
             )
         return self
 
@@ -249,6 +268,7 @@ class SuiteSpec(_Strict):
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
         effective_cudagraph_modes: list[CudaGraphMode],
+        effective_speculative_specs: list[SpeculativeSpec | None],
     ) -> None:
         if any(spec.max_running_requests is None for spec in effective_scheduler_specs):
             raise ValueError(
@@ -261,6 +281,39 @@ class SuiteSpec(_Strict):
             raise ValueError(
                 "cudagraph_mode 要求生效的 caching_spec 全部为 paged-kv-cache"
             )
+
+        active_speculative_specs = [
+            s for s in effective_speculative_specs if s is not None
+        ]
+        if active_speculative_specs:
+            if any(s.num_speculative_tokens is None for s in active_speculative_specs):
+                raise ValueError(
+                    "speculative_spec 必须提供 num_speculative_tokens"
+                    "（在 system.speculative_spec 或 sweep.system.speculative_spec 中指定）"
+                )
+            if any(
+                s.draft_revision is not None and s.draft_model is None
+                for s in active_speculative_specs
+            ):
+                raise ValueError("指定 draft_revision 时必须同时指定 draft_model")
+            if any(not isinstance(c, PagedCacheSpec) for c in effective_caching_specs):
+                raise ValueError(
+                    "speculative_spec 要求生效的 caching_spec 全部为 paged-kv-cache"
+                )
+            if any(
+                method is not BatchingMethod.CONTINUOUS
+                for method in effective_batching_methods
+            ):
+                raise ValueError(
+                    "speculative_spec 要求生效的 batching_method 全部为 continuous-batching"
+                )
+            if any(
+                not isinstance(spec.batching_policy, RaggedBatchSpec)
+                for spec in effective_scheduler_specs
+            ):
+                raise ValueError(
+                    "speculative_spec 要求生效的 batching_policy 全部为 ragged-batch"
+                )
 
         budgeted_specs = [
             spec
@@ -304,6 +357,7 @@ class SuiteSpec(_Strict):
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
         effective_cudagraph_modes: list[CudaGraphMode],
+        effective_speculative_specs: list[SpeculativeSpec | None],
     ) -> None:
         if any(s.max_running_requests is not None for s in effective_scheduler_specs):
             raise ValueError("lockstep suite 不支持 max_running_requests")
@@ -316,6 +370,8 @@ class SuiteSpec(_Strict):
             raise ValueError("lockstep suite 不支持 paged-kv-cache")
         if any(m != "none" for m in effective_cudagraph_modes):
             raise ValueError("lockstep suite 不支持 cudagraph_mode")
+        if any(s is not None for s in effective_speculative_specs):
+            raise ValueError("lockstep suite 不支持 speculative_spec")
         if BatchingMethod.CONTINUOUS in effective_batching_methods:
             raise ValueError("lockstep suite 不支持 continuous-batching")
         if self.execution.interleave:

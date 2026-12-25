@@ -8600,6 +8600,315 @@
           ]
         }
       ]
+    },
+    "target-only-vs-speculative-draft-lengths": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 1,
+      "interleave": [
+        "num_speculative_tokens",
+        "draft_model",
+        "draft_revision"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "schedule_metrics.decode_tpot_ms_p50",
+            "kind": "speedup",
+            "name": "decode-TPOT-p50"
+          },
+          {
+            "path": "schedule_metrics.ttft_ms_p50",
+            "kind": "speedup",
+            "name": "TTFT-p50"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          },
+          {
+            "path": "memory.peak_allocated_mb",
+            "kind": "reduction",
+            "name": "peak-mem"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "num_speculative_tokens": null
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "explain_speculative",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "explain_speculative",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "explain_speculative",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "explain_speculative",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "explain_speculative",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "code_is_prime",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请继续下面的代码，只输出函数体：\ndef is_prime(number):\n",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "code_is_prime",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请继续下面的代码，只输出函数体：\ndef is_prime(number):\n",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "code_is_prime",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请继续下面的代码，只输出函数体：\ndef is_prime(number):\n",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "code_is_prime",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请继续下面的代码，只输出函数体：\ndef is_prime(number):\n",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "code_is_prime",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "请继续下面的代码，只输出函数体：\ndef is_prime(number):\n",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "repetitive_pattern",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "下面是一段重复格式的数据：项目1=完成，项目2=完成，项目3=完成。请继续写到项目10。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "repetitive_pattern",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "下面是一段重复格式的数据：项目1=完成，项目2=完成，项目3=完成。请继续写到项目10。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "repetitive_pattern",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "下面是一段重复格式的数据：项目1=完成，项目2=完成，项目3=完成。请继续写到项目10。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "repetitive_pattern",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "下面是一段重复格式的数据：项目1=完成，项目2=完成，项目3=完成。请继续写到项目10。",
+              64,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "repetitive_pattern",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "下面是一段重复格式的数据：项目1=完成，项目2=完成，项目3=完成。请继续写到项目10。",
+              64,
+              0.0
+            ]
+          ]
+        }
+      ]
     }
   },
   "vocab_size": 1000

@@ -18,7 +18,6 @@ from mini_infra.bench.cases import (
 from mini_infra.bench.correctness import check_correctness
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import (
-    capture_cuda_memory_snapshot,
     git_info,
     gpu_info,
     require_cuda,
@@ -264,7 +263,6 @@ def handle_case(args: argparse.Namespace) -> int:
         revision=args.revision,
         dtype=args.dtype,
     )
-    draft_model_config: ModelConfig | None = None
     if speculative_config is not None:
         assert speculative_config.model is not None
         draft_model_config = ModelConfig.from_pretrained(
@@ -343,11 +341,6 @@ def handle_case(args: argparse.Namespace) -> int:
     with open_resource_pool() as resource_pool:
         model = resource_pool.acquire_model(model_config, device)
         cost = ModelCostProfile.from_model(model)
-        draft_parameter_bytes: int | None = None
-        if draft_model_config is not None:
-            draft_model = resource_pool.acquire_model(draft_model_config, device)
-            draft_parameter_bytes = ModelCostProfile.from_model(draft_model).weight_bytes
-        cuda_memory_after_load = capture_cuda_memory_snapshot(device)
         correctness = check_correctness(
             model_config,
             tokenizer,
@@ -399,15 +392,6 @@ def handle_case(args: argparse.Namespace) -> int:
             warmup=warmup,
             repeats=repeats,
             engine="scheduler",
-            draft_model=(
-                speculative_config.model if speculative_config is not None else None
-            ),
-            draft_revision=(
-                speculative_config.revision if speculative_config is not None else None
-            ),
-            target_parameter_bytes=cost.weight_bytes,
-            draft_parameter_bytes=draft_parameter_bytes,
-            cuda_memory_after_load=cuda_memory_after_load,
         )
     output = args.output or CASE_DIR / f"{git['commit']}_{args.tag}.json"
     save_benchmark_record(output, record, is_dirty=bool(git["dirty"]))

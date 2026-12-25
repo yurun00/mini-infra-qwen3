@@ -1,0 +1,55 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: target-only-vs-speculative-draft-lengths
+description: >-
+  Greedy Speculative Decoding 扫描草稿长度 γ（target-only vs γ=1/2/4/8）的主对照实验
+  （对齐 chapter_11/benchmark_speculative.py）：在相同 paged-kv-cache(block_size=16)、
+  continuous-batching、ragged-batch(token_budget=256)、max_running_requests=1 与 flash
+  attention backend 下，分别在解释问答（中等接受率）、代码补全（较高接受率）与重复结构续写
+  （极高接受率）三类真实自然语言 Prompt 上，交错对比 Target-only 基线与不同 Draft Length
+  的 Decode TPOT、TTFT、端到端耗时、吞吐量与峰值显存（运行时经 --draft-model 绑定草稿模型）。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [num_speculative_tokens, draft_model, draft_revision]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 1
+    batching_policy: {kind: ragged-batch, token_budget: 256}
+  attention_backend: flash
+sweep:
+  workload:
+    - scenario: explain_speculative
+      prompts: "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。"
+    - scenario: code_is_prime
+      prompts: "请继续下面的代码，只输出函数体：\ndef is_prime(number):\n"
+    - scenario: repetitive_pattern
+      prompts: "下面是一段重复格式的数据：项目1=完成，项目2=完成，项目3=完成。请继续写到项目10。"
+  system:
+    speculative_spec:
+      - null
+      - {num_speculative_tokens: 1}
+      - {num_speculative_tokens: 2}
+      - {num_speculative_tokens: 4}
+      - {num_speculative_tokens: 8}
+workload:
+  vars:
+    scenario: explain_speculative
+    prompts: "请解释推测解码为什么需要验证候选 token，并给出一个简短例子。"
+    output_len: 64
+  id: "${scenario}"
+  prompts: "${prompts}"
+  output_len: "${output_len}"
+comparison:
+  group_by: [workload_id]
+  baseline: {num_speculative_tokens: null}
+  metrics:
+    - {path: schedule_metrics.decode_tpot_ms_p50, kind: speedup, name: decode-TPOT-p50}
+    - {path: schedule_metrics.ttft_ms_p50, kind: speedup, name: TTFT-p50}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: memory.peak_allocated_mb, kind: reduction, name: peak-mem}
+checks:
+  - {min_output_len: 2}

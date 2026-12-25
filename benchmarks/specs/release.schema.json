@@ -23,7 +23,10 @@
         "batching_policy",
         "token_budget",
         "attention_backend",
-        "cudagraph_mode"
+        "cudagraph_mode",
+        "num_speculative_tokens",
+        "draft_model",
+        "draft_revision"
       ],
       "title": "CaseDimension",
       "type": "string"
@@ -324,6 +327,59 @@
       "title": "SchedulerSpec",
       "type": "object"
     },
+    "SpeculativeSpec": {
+      "additionalProperties": false,
+      "description": "Greedy Speculative Decoding 配置声明（与 core.SpeculativeConfig 对齐）。",
+      "properties": {
+        "method": {
+          "const": "draft-model",
+          "default": "draft-model",
+          "title": "Method",
+          "type": "string"
+        },
+        "num_speculative_tokens": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Num Speculative Tokens"
+        },
+        "draft_model": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Draft Model"
+        },
+        "draft_revision": {
+          "anyOf": [
+            {
+              "pattern": "\\S",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Draft Revision"
+        }
+      },
+      "title": "SpeculativeSpec",
+      "type": "object"
+    },
     "SystemSpec": {
       "additionalProperties": false,
       "properties": {
@@ -394,6 +450,17 @@
         "cudagraph_mode": {
           "$ref": "#/$defs/CudaGraphMode",
           "default": "none"
+        },
+        "speculative_spec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpeculativeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
