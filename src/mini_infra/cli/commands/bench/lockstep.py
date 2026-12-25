@@ -205,7 +205,7 @@ def _handle_case(args: argparse.Namespace) -> int:
         git = git_info()
         record = build_benchmark_record(
             args=args,
-            dtype=model_config.torch_dtype,
+            model_config=model_config,
             engine_config_label=str(case.engine_config),
             cases=[result],
             correctness=correctness,

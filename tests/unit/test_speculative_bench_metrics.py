@@ -313,7 +313,7 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     # Pydantic Schema 校验 + tidy + report 全链路
     single_record = build_benchmark_record(
         SimpleNamespace(tag="v_spec", release_feature="speculative decoding"),
-        "torch.float32",
+        diverse_model_config,
         str(spec_cfg),
         [spec_res],
         {},
@@ -327,6 +327,9 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     )
     validated = validate_benchmark_record(single_record.to_dict())
     assert isinstance(validated, SchedulerBenchmarkRecord)
+    assert validated.model is not None
+    assert validated.model.model == diverse_model_config.model
+    assert validated.model.vocab_size == diverse_model_config.vocab_size
     assert validated.cases[0].speculative_metrics is not None
     assert validated.cases[0].speculative_metrics.num_speculative_tokens == 2
     assert validated.cases[0].schedule.decode_tpot_ms_p50 is not None
@@ -335,6 +338,7 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     wide_df = records_to_wide_df([validated])
     assert "decode_tpot_ms_p50.median" in wide_df.columns
     assert "decode_tpot_ms_p95.median" in wide_df.columns
+    assert wide_df["model"].iloc[0] == diverse_model_config.model
 
     guidance = generate_optimization_guidance(validated)
     assert "Speculative Decoding（k=2）" in guidance

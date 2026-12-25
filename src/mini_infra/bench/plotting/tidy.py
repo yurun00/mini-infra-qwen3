@@ -340,6 +340,7 @@ def _build_case_row_dict(
     row["engine"] = rec.engine
     row["commit"] = rec.git.get("commit", "n/a")
     row["gpu"] = rec.env.get("gpu", "Unknown GPU")
+    row["model"] = rec.model.model
     row["prompt_len_str"] = format_lengths(case_obj.prompt_len)
     row["max_new_tokens_str"] = format_lengths(case_obj.max_new_tokens)
     row["workload_desc"] = (

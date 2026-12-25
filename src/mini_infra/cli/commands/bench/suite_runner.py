@@ -144,7 +144,7 @@ def execute_lockstep_suite(
 
     record = build_benchmark_record(
         args=args,
-        dtype=ctx.model_config.torch_dtype,
+        model_config=ctx.model_config,
         engine_config_label=engine_config_label,
         cases=results,
         correctness=correctness,
@@ -239,7 +239,7 @@ def execute_scheduler_suite(
 
     record = build_benchmark_record(
         args=args,
-        dtype=ctx.model_config.torch_dtype,
+        model_config=ctx.model_config,
         engine_config_label=engine_config_label,
         cases=results,
         correctness=correctness,

@@ -373,6 +373,22 @@ class ComparisonResultRecord(_RecordModel):
 # ============================================================================
 
 
+class ModelMetadataRecord(_RecordModel):
+    """Target 模型静态标识与架构元数据 Schema（对应 `model.ModelConfig`）。"""
+
+    model: str
+    revision: str | None = None
+    dtype: str
+    vocab_size: int
+    hidden_size: int
+    intermediate_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    tie_word_embeddings: bool = True
+
+
 class BenchmarkEnvelopeBase(_RecordModel):
     """统一顶层 Benchmark 信封基类（Lockstep 与 Scheduler 共享全部顶层元数据）。"""
 
@@ -384,6 +400,7 @@ class BenchmarkEnvelopeBase(_RecordModel):
     git: dict[str, Any]
     env: dict[str, Any]
     peak_specs: dict[str, float | None]
+    model: ModelMetadataRecord
     model_cost: dict[str, Any] | None = None
     config: dict[str, Any]
     correctness: dict[str, Any]
@@ -424,6 +441,7 @@ __all__ = [
     "LockstepCaseRecord",
     "LockstepMetricsRecord",
     "MemoryProfileRecord",
+    "ModelMetadataRecord",
     "PackingInfoRecord",
     "PagedCacheConfigRecord",
     "PagedCacheProfileRecord",

@@ -18,11 +18,9 @@ from mini_infra.bench.result.schema import (
     LockstepBenchmarkRecord,
     SchedulerBenchmarkRecord,
 )
-from mini_infra.model.config import MODEL_REVISIONS
+from mini_infra.model.config import MODEL_REVISIONS, ModelConfig
 
 if TYPE_CHECKING:
-    import torch
-
     from mini_infra.bench.comparison import ComparisonResult
     from mini_infra.bench.lockstep.results import LockstepCaseResult
     from mini_infra.bench.scheduler.results import SchedulerCaseResult
@@ -34,18 +32,38 @@ _BENCHMARK_RECORD_ADAPTER: TypeAdapter[
 ] = TypeAdapter(AnyBenchmarkRecord)
 
 
-def _resolve_recorded_revision(model: object, revision: str | None) -> str | None:
+def _resolve_recorded_revision(model: str, revision: str | None) -> str | None:
     """将显式 revision 或内置模型默认 revision 归一化为落盘字段值。"""
     if revision is not None:
         return revision
-    if isinstance(model, str):
-        return MODEL_REVISIONS.get(model)
-    return None
+    return MODEL_REVISIONS.get(model)
+
+
+def _build_model_metadata(
+    model_config: ModelConfig,
+    resolved_revision: str | None,
+    dtype_str: str,
+) -> dict[str, Any]:
+    """从静态 ModelConfig 组装顶层 Target 模型元数据字典。"""
+    arch = model_config.arch_config
+    return {
+        "model": model_config.model,
+        "revision": resolved_revision,
+        "dtype": dtype_str,
+        "vocab_size": arch.vocab_size,
+        "hidden_size": arch.hidden_size,
+        "intermediate_size": arch.intermediate_size,
+        "num_hidden_layers": arch.num_hidden_layers,
+        "num_attention_heads": arch.num_attention_heads,
+        "num_key_value_heads": arch.num_key_value_heads,
+        "head_dim": arch.head_dim,
+        "tie_word_embeddings": arch.tie_word_embeddings,
+    }
 
 
 def build_benchmark_record(
     args: Any,
-    dtype: torch.dtype | str,
+    model_config: ModelConfig,
     engine_config_label: str,
     cases: Sequence[LockstepCaseResult | SchedulerCaseResult],
     correctness: CorrectnessReport | dict[str, CorrectnessReport],
@@ -75,15 +93,15 @@ def build_benchmark_record(
     else:
         correctness_dict = correctness.to_dict()
 
-    dtype_str = str(dtype) if dtype else "unknown"
-
-    model_id = getattr(args, "model", None)
-    raw_revision = getattr(args, "revision", None)
+    dtype_str = str(model_config.torch_dtype)
+    resolved_revision = _resolve_recorded_revision(
+        model_config.model, model_config.revision
+    )
     config_payload: dict[str, Any] = {
         "warmup": warmup,
         "repeats": repeats,
-        "model": model_id,
-        "revision": _resolve_recorded_revision(model_id, raw_revision),
+        "model": model_config.model,
+        "revision": resolved_revision,
         "dtype": dtype_str,
         "tokenizer_included": False,
         "profiling_mode": str(args.profiling_mode)
@@ -101,6 +119,7 @@ def build_benchmark_record(
         "git": git,
         "env": env,
         "peak_specs": peaks_dict,
+        "model": _build_model_metadata(model_config, resolved_revision, dtype_str),
         "model_cost": cost_dict,
         "config": config_payload,
         "correctness": correctness_dict,
@@ -199,6 +218,7 @@ def save_benchmark_record(
             and existing.get("tag") == payload.get("tag")
             and existing.get("engine") == payload.get("engine")
             and existing.get("engine_config") == payload.get("engine_config")
+            and existing.get("model") == payload.get("model")
         ):
             new_scale = new_cases[0]["scale"]
             merged_cases = [

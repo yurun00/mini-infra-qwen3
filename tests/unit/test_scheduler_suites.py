@@ -753,7 +753,7 @@ comparison:
 
     record = build_benchmark_record(
         SimpleNamespace(tag="dev"),
-        torch.float32,
+        tiny_model_config,
         "|".join(str(m) for m in suite.engine_configs()),
         results,
         {},
@@ -913,7 +913,7 @@ comparison:
 
     record = build_benchmark_record(
         SimpleNamespace(tag="dev"),
-        torch.float32,
+        tiny_model_config,
         "|".join(str(m) for m in suite.engine_configs()),
         results,
         {},

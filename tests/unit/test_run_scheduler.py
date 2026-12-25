@@ -363,7 +363,7 @@ workload:
 
     record = build_benchmark_record(
         args=DummyArgs(),
-        dtype=torch.float32,
+        model_config=tiny_model_config,
         engine_config_label="suite(kv-cache+fixed-batching,kv-cache+continuous-batching)",
         cases=cases,
         correctness=CorrectnessReport(
@@ -742,7 +742,7 @@ comparison:
 
     record = build_benchmark_record(
         args=DummyArgs(),
-        dtype=torch.float32,
+        model_config=tiny_model_config,
         engine_config_label="suite(tiny-token-budget)",
         cases=cases,
         correctness=CorrectnessReport(

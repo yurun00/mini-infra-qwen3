@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
+import pydantic
 import pytest
 import torch
 
@@ -16,7 +18,12 @@ from mini_infra.bench.cases import (
 )
 from mini_infra.bench.context import BenchmarkExecutionContext
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
-from mini_infra.bench.result import build_benchmark_record, load_benchmark_record
+from mini_infra.bench.result import (
+    build_benchmark_record,
+    load_benchmark_record,
+    save_benchmark_record,
+    validate_benchmark_record,
+)
 from mini_infra.bench.scheduler import run_case
 from mini_infra.cli import build_parser
 from mini_infra.cli.commands.bench import scheduler as sched_cmd
@@ -303,13 +310,12 @@ def test_build_benchmark_record_writes_optional_speculative_config(
 
     args = SimpleNamespace(
         tag="spec-io",
-        model="Qwen/Qwen3-4B",
-        revision=None,
         profiling_mode=None,
     )
+    hf_model_config = replace(diverse_model_config, model="Qwen/Qwen3-4B", revision=None)
     rec = build_benchmark_record(
         args=args,
-        dtype=diverse_model_config.torch_dtype,
+        model_config=hf_model_config,
         engine_config_label=str(spec_case.engine_config),
         cases=[case_res],
         correctness=correctness_mod.CorrectnessReport(
@@ -323,7 +329,16 @@ def test_build_benchmark_record_writes_optional_speculative_config(
         repeats=1,
         engine="scheduler",
     )
-    # 顶层 config 只保留全文件共享元数据（不重复记录 per-case draft_model / 权重字节）
+    # 顶层 model 与 config 统一由 ModelConfig 派生，不依赖 args 反射
+    assert rec.model is not None
+    assert rec.model.model == "Qwen/Qwen3-4B"
+    assert rec.model.revision == MODEL_REVISIONS["Qwen/Qwen3-4B"]
+    assert rec.model.dtype == str(hf_model_config.torch_dtype)
+    assert rec.model.vocab_size == hf_model_config.arch_config.vocab_size
+    assert rec.model.num_hidden_layers == hf_model_config.arch_config.num_hidden_layers
+    assert rec.model.hidden_size == hf_model_config.arch_config.hidden_size
+    assert rec.model.head_dim == hf_model_config.arch_config.head_dim
+    assert rec.config["model"] == "Qwen/Qwen3-4B"
     assert rec.config["revision"] == MODEL_REVISIONS["Qwen/Qwen3-4B"]
     assert "draft_model" not in rec.config
     assert "draft_revision" not in rec.config
@@ -332,6 +347,11 @@ def test_build_benchmark_record_writes_optional_speculative_config(
     assert "cuda_memory_after_load" not in rec.config
     assert rec.model_cost is not None
     assert rec.model_cost["weight_bytes"] == target_cost.weight_bytes
+    # 顶层 model 为强必填字段，缺失时 Schema 严格拒绝
+    missing_model_payload = rec.model_dump(mode="json", exclude_none=True)
+    missing_model_payload.pop("model")
+    with pytest.raises(pydantic.ValidationError):
+        validate_benchmark_record(missing_model_payload)
     # Case 级完整保留结构化 speculative_config（显式 revision 原样落盘）
     assert rec.cases[0].speculative_config is not None
     assert rec.cases[0].speculative_config.num_speculative_tokens == 2
@@ -339,8 +359,6 @@ def test_build_benchmark_record_writes_optional_speculative_config(
     assert rec.cases[0].speculative_config.draft_revision == "rev-d"
 
     # 本地路径未显式指定 revision 时为 None；内置 HF draft model 自动展开 MODEL_REVISIONS
-    from dataclasses import replace
-
     local_no_rev_res = replace(case_res, key=replace(case_res.key, draft_revision=None))
     hf_case_res = replace(
         case_res,
@@ -348,13 +366,11 @@ def test_build_benchmark_record_writes_optional_speculative_config(
     )
     local_args = SimpleNamespace(
         tag="spec-io",
-        model=diverse_model_config.model,
-        revision=None,
         profiling_mode=None,
     )
     rec_variants = build_benchmark_record(
         args=local_args,
-        dtype=diverse_model_config.torch_dtype,
+        model_config=diverse_model_config,
         engine_config_label=str(hf_case_res.key.engine_config),
         cases=[local_no_rev_res, hf_case_res],
         correctness=correctness_mod.CorrectnessReport(
@@ -368,6 +384,9 @@ def test_build_benchmark_record_writes_optional_speculative_config(
         repeats=1,
         engine="scheduler",
     )
+    assert rec_variants.model is not None
+    assert rec_variants.model.model == diverse_model_config.model
+    assert rec_variants.model.revision is None
     assert rec_variants.config["revision"] is None
     assert rec_variants.cases[0].speculative_config is not None
     assert rec_variants.cases[0].speculative_config.draft_revision is None
@@ -377,6 +396,80 @@ def test_build_benchmark_record_writes_optional_speculative_config(
         rec_variants.cases[1].speculative_config.draft_revision
         == MODEL_REVISIONS["Qwen/Qwen3-0.6B"]
     )
+
+
+def test_save_benchmark_record_does_not_merge_different_models_or_dtypes(
+    tmp_path, diverse_model_config
+):
+    profile = WorkloadProfile(
+        workload_id="custom",
+        prompt_source=SyntheticPrompts(prompt_lens=(4,)),
+        output_budgets=(4,),
+        arrival_ms=(0.0,),
+    )
+    case = BenchmarkCase(
+        workload_profile=profile,
+        batching_method=BatchingMethod.CONTINUOUS,
+        kv_cache_config=PagedCacheConfig(block_size=4),
+        scheduler_config=SchedulerConfig(
+            max_running_requests=1,
+            batching_policy=RaggedBatchConfig(32),
+        ),
+        suite_name="custom",
+        engine="scheduler",
+    )
+    with open_resource_pool():
+        base_res = run_case(
+            model_config=diverse_model_config,
+            device=torch.device("cpu"),
+            case=case,
+            warmup=0,
+            repeats=1,
+        )
+
+    def _make_record(model_cfg: ModelConfig, scale: str):
+        return build_benchmark_record(
+            args=SimpleNamespace(tag="v-merge"),
+            model_config=model_cfg,
+            engine_config_label=str(case.engine_config),
+            cases=[replace(base_res, scale=scale)],
+            correctness=correctness_mod.CorrectnessReport(
+                checked=True, passed=True, match_ratio=1.0
+            ),
+            env={"gpu": "CPU"},
+            peaks=HardwarePeakSpecs(bandwidth_gbs=None, tflops=None),
+            cost=None,
+            git={"commit": "abc1234", "dirty": False},
+            warmup=0,
+            repeats=1,
+            engine="scheduler",
+        )
+
+    out_path = tmp_path / "merged.json"
+    cfg_a = replace(diverse_model_config, model="Qwen/Qwen3-0.6B", revision=None)
+    cfg_b = replace(diverse_model_config, model="Qwen/Qwen3-4B", revision=None)
+    cfg_a_fp16 = replace(cfg_a, dtype="float16")
+
+    # 同模型同 dtype 下按 scale 归并
+    save_benchmark_record(out_path, _make_record(cfg_a, "small"))
+    save_benchmark_record(out_path, _make_record(cfg_a, "medium"))
+    merged = load_benchmark_record(out_path)
+    assert [c.scale for c in merged.cases] == ["small", "medium"]
+
+    # 切换不同 Target Model 时不跨模型混并，覆写为新模型记录
+    save_benchmark_record(out_path, _make_record(cfg_b, "large"))
+    overwritten_model = load_benchmark_record(out_path)
+    assert [c.scale for c in overwritten_model.cases] == ["large"]
+    assert overwritten_model.model is not None
+    assert overwritten_model.model.model == "Qwen/Qwen3-4B"
+
+    # 同模型切换不同 dtype 时也不混并
+    save_benchmark_record(out_path, _make_record(cfg_a, "small"))
+    save_benchmark_record(out_path, _make_record(cfg_a_fp16, "medium"))
+    overwritten_dtype = load_benchmark_record(out_path)
+    assert [c.scale for c in overwritten_dtype.cases] == ["medium"]
+    assert overwritten_dtype.model is not None
+    assert overwritten_dtype.model.dtype == "torch.float16"
 
 
 def test_parse_common_and_scheduler_speculative_args():
