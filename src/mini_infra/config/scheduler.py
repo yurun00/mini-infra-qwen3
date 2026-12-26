@@ -199,6 +199,16 @@ class SchedulerConfig:
                 "batching_policy 必须为合法 BatchingPolicy，"
                 f"实际为 {type(self.batching_policy).__name__}"
             )
+        if (
+            self.max_running_requests is not None
+            and isinstance(self.batching_policy, BudgetedBatchingPolicy)
+            and self.batching_policy.token_budget < self.max_running_requests
+        ):
+            raise ValueError(
+                f"token_budget={self.batching_policy.token_budget} 不能小于 "
+                f"max_running_requests={self.max_running_requests}，"
+                "否则一次完整 Decode 即超预算"
+            )
 
     def __str__(self) -> str:
         if self.max_running_requests is None:

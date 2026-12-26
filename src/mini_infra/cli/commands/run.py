@@ -19,7 +19,6 @@ from mini_infra.config import (
     CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
-    NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SpeculativeConfig,
@@ -208,15 +207,15 @@ def register_parser(
 
 def build_engine_config(args: argparse.Namespace) -> EngineConfig:
     """由扁平的 CLI 参数合成嵌套的 EngineConfig（CLI 参数到配置结构的唯一映射点）。"""
-    speculative_config = (
-        SpeculativeConfig(
+    speculative_config: SpeculativeConfig | None = None
+    if args.num_speculative_tokens is not None:
+        if args.draft_model is None:
+            raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
+        speculative_config = SpeculativeConfig(
             args.num_speculative_tokens,
             model=args.draft_model,
             revision=args.draft_revision,
         )
-        if args.num_speculative_tokens is not None
-        else None
-    )
     return EngineConfig(
         kv_cache_config_from_str(
             args.caching_method,
@@ -328,10 +327,6 @@ def run_config(
     """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用
     generate。"""
     if via_scheduler:
-        if isinstance(config.kv_cache_config, NoCacheConfig):
-            raise ValueError(
-                "调度路径依赖 KV Cache，请将 --caching-method 设为 dense-kv-cache 或 paged-kv-cache"
-            )
         if options.logits_capture == "all-steps":
             raise ValueError('调度路径暂不支持 logits_capture="all-steps"')
         requests = make_requests(sequences, budgets)
@@ -592,8 +587,6 @@ def _build_profiler_config(
 
 def _handle_run(args: argparse.Namespace) -> int:
     """执行 run 命令（单配置与 --compare-feature 统一经 WorkerResourcePool 复用资源）。"""
-    if args.max_running_requests is not None and args.max_running_requests < 1:
-        raise ValueError("--max-running-requests 必须大于 0")
     if args.warmup < 0:
         raise ValueError("--warmup 不能小于 0")
     # 先合成并校验配置再加载模型：非法参数组合在加载权重前即报错
@@ -605,8 +598,6 @@ def _handle_run(args: argparse.Namespace) -> int:
     speculative_configs = [
         cfg.speculative_config for cfg in configs if cfg.speculative_config is not None
     ]
-    if any(spec.model is None for spec in speculative_configs):
-        raise ValueError("启用 --num-speculative-tokens 时必须同时指定 --draft-model")
     if not speculative_configs and (
         args.draft_model is not None or args.draft_revision is not None
     ):

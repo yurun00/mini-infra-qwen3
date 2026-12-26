@@ -16,21 +16,16 @@ from pydantic import Field, TypeAdapter, field_validator, model_validator
 from mini_infra.bench.spec.common.schema import (
     BudgetedBatchingPolicySpec,
     CheckSpec,
-    ChunkedPrefillSpec,
     ExecutionSpec,
     LockstepEngineSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
-    RaggedBatchSpec,
     RequestGroupSpec,
     SuiteEngine,
     SystemSpec,
     _Strict,
 )
-from mini_infra.config import (
-    BatchingMethod,
-    EngineConfig,
-)
+from mini_infra.config import EngineConfig
 
 ReleaseScale = Literal["small", "medium", "large"]
 RELEASE_SCALES: tuple[ReleaseScale, ...] = ("small", "medium", "large")
@@ -91,49 +86,12 @@ class ReleaseSpec(_Strict):
                 ):
                     raise ValueError(f"lockstep release 不支持检查 {check!r}")
         else:
-            mrr = self.system.scheduler_spec.max_running_requests
-            if mrr is None:
+            if self.system.scheduler_spec.max_running_requests is None:
                 raise ValueError(
                     "scheduler release 必须在 system.scheduler_spec 中提供 max_running_requests"
                 )
-            if self.system.cudagraph_mode != "none" and not isinstance(
-                self.system.caching_spec, PagedCacheSpec
-            ):
-                raise ValueError("cudagraph_mode 要求 caching_spec 为 paged-kv-cache")
-            policy = self.system.scheduler_spec.batching_policy
-            spec = self.system.speculative_spec
-            if spec is not None:
-                if spec.num_speculative_tokens is None:
-                    raise ValueError("speculative_spec 必须提供 num_speculative_tokens")
-                if spec.draft_revision is not None and spec.draft_model is None:
-                    raise ValueError("指定 draft_revision 时必须同时指定 draft_model")
-                if not isinstance(self.system.caching_spec, PagedCacheSpec):
-                    raise ValueError(
-                        "speculative_spec 要求 caching_spec 为 paged-kv-cache"
-                    )
-                if self.system.batching_method is not BatchingMethod.CONTINUOUS:
-                    raise ValueError(
-                        "speculative_spec 要求 batching_method 为 continuous-batching"
-                    )
-                if not isinstance(policy, RaggedBatchSpec):
-                    raise ValueError(
-                        "speculative_spec 要求 batching_policy 为 ragged-batch"
-                    )
-            if isinstance(policy, BudgetedBatchingPolicySpec):
-                if self.system.batching_method is not BatchingMethod.CONTINUOUS:
-                    raise ValueError(
-                        f"{policy.kind} 调度策略要求 batching_method 为 continuous-batching"
-                    )
-                if policy.token_budget < mrr:
-                    raise ValueError(
-                        f"token_budget={policy.token_budget} 不能小于 max_running_requests={mrr}"
-                    )
-                if isinstance(
-                    policy, (ChunkedPrefillSpec, RaggedBatchSpec)
-                ) and not isinstance(self.system.caching_spec, PagedCacheSpec):
-                    raise ValueError(
-                        f"{policy.kind} 调度策略要求 caching_spec 为 paged-kv-cache"
-                    )
+        # 静态跨字段与子配置约束统一委托给 EngineConfig.__post_init__
+        _ = self.system.default_engine_config
         return self
 
 

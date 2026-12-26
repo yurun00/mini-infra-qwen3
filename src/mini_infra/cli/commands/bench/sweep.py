@@ -15,11 +15,13 @@ from pathlib import Path
 from mini_infra.bench.context import BenchmarkExecutionContext
 from mini_infra.bench.paths import REPO_ROOT, SUITES_DIR
 from mini_infra.bench.spec import (
+    LoadedSuiteSpec,
     SuiteEngine,
     discover_suite_specs,
+    load_suite_spec,
     parse_set_args,
 )
-from mini_infra.bench.suite import BenchmarkSuite, load_benchmark_suite
+from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.bench.sweep import (
     SuiteRunSummary,
     format_sweep_summary,
@@ -166,22 +168,26 @@ def _resolve_targets(args: argparse.Namespace) -> list[_Target]:
     return [_Target(path, False) for path in args.spec]
 
 
-def _load_suites(
+def _load_suite_specs(
     engine: SuiteEngine,
     targets: Sequence[_Target],
     overrides: dict[str, object],
-) -> list[BenchmarkSuite]:
+) -> list[LoadedSuiteSpec]:
     """加载全部目标（任何一个非法都在运行前暴露）；suite 名称必须唯一，否则结果文件会互相
     覆盖。"""
-    suites = [
-        load_benchmark_suite(target.path, overrides, expected_engine=engine)
-        for target in targets
-    ]
-    names = [suite.name for suite in suites]
+    loaded_specs: list[LoadedSuiteSpec] = []
+    for target in targets:
+        loaded = load_suite_spec(target.path, overrides)
+        if loaded.spec.engine != engine:
+            raise ValueError(
+                f"{target.path}: engine 必须是 {engine}，实际为 {loaded.spec.engine}"
+            )
+        loaded_specs.append(loaded)
+    names = [loaded.spec.name for loaded in loaded_specs]
     duplicated = sorted({n for n in names if names.count(n) > 1})
     if duplicated:
         sys.exit(f"sweep 中的 suite 名称必须唯一，重复: {duplicated}")
-    return suites
+    return loaded_specs
 
 
 def _handle_sweep(args: argparse.Namespace) -> int:
@@ -195,17 +201,23 @@ def _handle_sweep(args: argparse.Namespace) -> int:
         sys.exit("指定 --draft-revision 时必须同时指定 --draft-model")
     overrides = parse_set_args(args.overrides)
     targets = _resolve_targets(args)
-    suites = _load_suites(args.engine, targets, overrides)
-    if args.output is not None and len(suites) > 1:
+    loaded_specs = _load_suite_specs(args.engine, targets, overrides)
+    if args.output is not None and len(loaded_specs) > 1:
         sys.exit("--output 仅支持单个 suite，多个 suite 请使用 --output-dir")
     if args.draft_model is not None:
-        suites = [
-            suite.with_default_draft_model(args.draft_model, args.draft_revision)
-            for suite in suites
+        loaded_specs = [
+            loaded.with_default_draft_model(args.draft_model, args.draft_revision)
+            for loaded in loaded_specs
         ]
 
     if args.dry_run:
-        for suite in suites:
+        for loaded in loaded_specs:
+            suite = BenchmarkSuite.from_spec(
+                loaded,
+                default_draft_model=(
+                    "<unbound>" if loaded.has_unbound_draft_model else None
+                ),
+            )
             if suite.engine == "scheduler":
                 print_scheduler_dry_run(args, suite)
             else:
@@ -213,18 +225,15 @@ def _handle_sweep(args: argparse.Namespace) -> int:
         return 0
 
     unbound_suites = [
-        suite.name
-        for suite in suites
-        if any(
-            c.speculative_config is not None and c.speculative_config.model is None
-            for c in suite.cases
-        )
+        loaded.spec.name for loaded in loaded_specs if loaded.has_unbound_draft_model
     ]
     if unbound_suites:
         sys.exit(
             f"以下 suite 包含未指定 draft_model 的 Speculative 用例: {unbound_suites}；"
             "请通过 --draft-model 指定草稿模型或在 YAML 中声明 speculative_spec.draft_model"
         )
+
+    suites = [BenchmarkSuite.from_spec(loaded) for loaded in loaded_specs]
 
     experimental_by_suite = {
         id(s): (not t.builtin or bool(overrides)) for s, t in zip(suites, targets)

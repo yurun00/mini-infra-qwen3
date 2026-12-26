@@ -168,7 +168,9 @@ def _run_stage2_speculative_loop(
             max_running_requests=max_running_requests,
             batching_policy=RaggedBatchConfig(token_budget),
         ),
-        speculative_config=SpeculativeConfig(num_speculative_tokens),
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens, model=draft_model_config.model
+        ),
     )
     scheduler = IterationScheduler(
         engine_config,
@@ -550,7 +552,9 @@ def test_draft_proposer_validation_and_empty_step0_sync(
             kv_cache_config=PagedCacheConfig(block_size=4),
             batching_method=BatchingMethod.CONTINUOUS,
             scheduler_config=SchedulerConfig(batching_policy=RaggedBatchConfig(8)),
-            speculative_config=SpeculativeConfig(num_speculative_tokens=3),
+            speculative_config=SpeculativeConfig(
+                num_speculative_tokens=3, model=diverse_model_config.model
+            ),
         ),
         diverse_model_config,
         "cpu",
@@ -611,9 +615,14 @@ def test_engine_config_speculative_validation_and_pairing(
     assert "speculative" not in str(base)
 
     spec_cfg = replace(
-        base, speculative_config=SpeculativeConfig(num_speculative_tokens=4)
+        base,
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=4, model=diverse_model_config.model
+        ),
     )
-    assert "speculative(draft-model,k=4)" in str(spec_cfg)
+    assert f"speculative(draft-model,model={diverse_model_config.model},k=4)" in str(
+        spec_cfg
+    )
 
     # 非 paged / 非 continuous / 非 ragged-batch 必须在构造期即拒绝
     for overrides, match in (
@@ -649,17 +658,6 @@ def test_engine_config_speculative_validation_and_pairing(
     ):
         with pytest.raises(ValueError, match=match):
             replace(spec_cfg, **overrides)
-
-    # 启用 speculative_config 时必须指定 speculative_config.model
-    with pytest.raises(ValueError, match="speculative_config.model"):
-        generate(spec_cfg, diverse_model_config, "cpu", [[1, 2, 3]], max_new_tokens=4)
-    with pytest.raises(ValueError, match="speculative_config.model"):
-        run_scheduler(
-            spec_cfg,
-            diverse_model_config,
-            "cpu",
-            [Request(0, (1, 2, 3), max_new_tokens=4)],
-        )
 
     # vocab_size 不一致必须在 EngineCore 初始化阶段报错
     bad_draft = _build_heterogeneous_draft_model(
@@ -893,15 +891,6 @@ def test_worker_owns_drafter_lifecycle_and_validation(
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(batching_policy=RaggedBatchConfig(8)),
     )
-
-    with pytest.raises(ValueError, match="speculative_config.model"):
-        Worker(
-            replace(
-                base_cfg, speculative_config=SpeculativeConfig(num_speculative_tokens=2)
-            ),
-            diverse_model_config,
-            "cpu",
-        )
 
     bad_draft = _build_heterogeneous_draft_model(
         vocab_size=diverse_model_config.vocab_size + 3

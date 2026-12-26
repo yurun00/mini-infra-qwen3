@@ -49,7 +49,6 @@ def _validate_speculative_suite_vocabs(
         sc = case.speculative_config
         if sc is None:
             continue
-        assert sc.model is not None
         spec = (sc.model, sc.revision)
         if spec in seen_specs:
             continue

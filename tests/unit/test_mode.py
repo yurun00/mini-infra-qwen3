@@ -288,6 +288,18 @@ def test_engine_config_scheduler_rules():
                 scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(8)),
             )
     with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        SchedulerConfig(max_running_requests=8, batching_policy=TokenBudgetConfig(7))
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        SchedulerConfig(max_running_requests=8, batching_policy=ChunkedPrefillConfig(7))
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        SchedulerConfig(max_running_requests=8, batching_policy=RaggedBatchConfig(7))
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        SchedulerConfig(max_running_requests=8, batching_policy=TokenBudgetConfig(7))
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        SchedulerConfig(max_running_requests=8, batching_policy=ChunkedPrefillConfig(7))
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
+        SchedulerConfig(max_running_requests=8, batching_policy=RaggedBatchConfig(7))
+    with pytest.raises(ValueError, match="不能小于 max_running_requests"):
         EngineConfig(
             DenseCacheConfig(),
             batching_method=BatchingMethod.CONTINUOUS,

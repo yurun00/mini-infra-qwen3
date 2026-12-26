@@ -88,10 +88,6 @@ class Worker:
         speculative_config = engine_config.speculative_config
         draft_model_config: ModelConfig | None = None
         if speculative_config is not None:
-            if speculative_config.model is None:
-                raise ValueError(
-                    "启用 speculative_config 时必须指定 speculative_config.model"
-                )
             draft_model_config = ModelConfig.from_pretrained(
                 speculative_config.model,
                 revision=speculative_config.revision,

@@ -19,11 +19,7 @@ from mini_infra.config import (
     SpeculativeConfig,
 )
 from mini_infra.core import make_requests
-from mini_infra.engine import (
-    EngineCore,
-    EngineLayout,
-    create_engine_core,
-)
+from mini_infra.engine import create_engine_core
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.profiling import ProfilerConfig
 from mini_infra.worker import ModelRunner, Worker, open_resource_pool
@@ -140,18 +136,7 @@ def test_worker_config_driven_loading_and_guards(tmp_path: Path):
         ),
     )
 
-    # 1. 启用 speculative_config 但未指定 model 时在加载权重前即报错
-    with pytest.raises(ValueError, match="speculative_config.model"):
-        Worker(
-            dataclasses.replace(
-                base_worker_cfg,
-                speculative_config=SpeculativeConfig(num_speculative_tokens=3),
-            ),
-            target_cfg,
-            "cpu",
-        )
-
-    # 2. 异构 Target + Draft 在 __init__ 即加载完成，各自独立权重；close() 后释放自有
+    # 1. 异构 Target + Draft 在 __init__ 即加载完成，各自独立权重；close() 后释放自有
     #    资源池并拒绝访问已释放属性
     worker = Worker(
         dataclasses.replace(
@@ -306,19 +291,3 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
     ]
     assert spec_res.speculative_metrics is not None
     assert spec_res.speculative_metrics.num_proposed_tokens > 0
-
-    # 3. 纯配置 EngineCore 启用 speculative_config 但未指定 model 时必须报错
-    missing_model_spec = SpeculativeConfig(num_speculative_tokens=3)
-    with pytest.raises(ValueError, match="speculative_config.model"):
-        EngineCore(
-            engine_config=dataclasses.replace(
-                base_cfg, speculative_config=missing_model_spec
-            ),
-            model_config=model_cfg,
-            device="cpu",
-            layout=EngineLayout(
-                num_blocks=16,
-                max_blocks_per_req=4,
-                max_running_requests=2,
-            ),
-        )

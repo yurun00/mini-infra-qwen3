@@ -658,7 +658,7 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
     assert draft_cfg1.speculative_config == SpeculativeConfig(4, model="Qwen/Qwen3-0.6B")
     assert draft_cfg2.speculative_config == SpeculativeConfig(4, model="Qwen/Qwen3-1.7B")
 
-    # --compare-feature num-speculative-tokens none 4 自动生效
+    # --compare-feature num-speculative-tokens none 4 配合 --draft-model 自动生效
     cmp_args = parse_run_args(
         "--caching-method",
         "paged-kv-cache",
@@ -670,6 +670,8 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
         "ragged-batch",
         "--token-budget",
         "16",
+        "--draft-model",
+        diverse_model_config.model,
         "--compare-feature",
         "num-speculative-tokens",
         "none",
@@ -678,10 +680,18 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
     (base_cfg, spec_cfg), label = resolve_compare_feature(cmp_args)
     assert label == "num-speculative-tokens: none vs 4"
     assert base_cfg.speculative_config is None
-    assert spec_cfg.speculative_config == SpeculativeConfig(4)
+    assert spec_cfg.speculative_config == SpeculativeConfig(
+        4, model=diverse_model_config.model
+    )
 
+    with pytest.raises(ValueError, match="必须同时指定 --draft-model"):
+        build_engine_config(parse_run_args("--num-speculative-tokens", "4"))
     with pytest.raises(ValueError, match="num_speculative_tokens"):
-        build_engine_config(parse_run_args("--num-speculative-tokens", "0"))
+        build_engine_config(
+            parse_run_args(
+                "--num-speculative-tokens", "0", "--draft-model", "Qwen/Qwen3-0.6B"
+            )
+        )
 
     base_res = run_config(
         base_cfg,
@@ -693,12 +703,8 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
         make_opts(),
         True,
     )
-    spec_run_cfg = replace(
-        spec_cfg,
-        speculative_config=SpeculativeConfig(4, model=diverse_model_config.model),
-    )
     spec_res = run_config(
-        spec_run_cfg,
+        spec_cfg,
         diverse_model_config,
         "cpu",
         SEQS,

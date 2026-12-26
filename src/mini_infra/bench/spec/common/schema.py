@@ -606,14 +606,34 @@ class SpeculativeSpec(_Strict):
             draft_revision=draft_revision,
         )
 
+    def bind_default_draft_model(
+        self,
+        draft_model: str,
+        draft_revision: str | None = None,
+    ) -> "SpeculativeSpec":
+        """若本规格尚未声明 draft_model，则绑定默认草稿模型与可选版本；已声明则原样返
+        回。"""
+        if self.draft_model is not None:
+            return self
+        return SpeculativeSpec(
+            method=self.method,
+            num_speculative_tokens=self.num_speculative_tokens,
+            draft_model=draft_model,
+            draft_revision=draft_revision,
+        )
+
     @property
     def speculative_config(self) -> SpeculativeConfig:
         if self.num_speculative_tokens is None:
             raise ValueError("speculative_spec 必须提供 num_speculative_tokens")
+        if self.draft_revision is not None and self.draft_model is None:
+            raise ValueError("指定 draft_revision 时必须同时指定 draft_model")
+        if self.draft_model is None:
+            raise ValueError("speculative_spec 必须提供 draft_model")
         return SpeculativeConfig(
             self.num_speculative_tokens,
-            method=self.method,
             model=self.draft_model,
+            method=self.method,
             revision=self.draft_revision,
         )
 

@@ -16,6 +16,7 @@ YAML 是外部输入边界：这里一次性完成全部校验，下游（expand
 完整 EBNF 形式化语法与字段语义规范见 `docs/benchmarks/spec-schema.md`。
 """
 
+import itertools
 import re
 from typing import Annotated, Any
 
@@ -27,11 +28,9 @@ from mini_infra.bench.spec.common.schema import (
     BudgetedBatchingPolicySpec,
     CachingSpec,
     CheckSpec,
-    ChunkedPrefillSpec,
     ExecutionSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
-    RaggedBatchSpec,
     RequestGroupSpec,
     SchedulerEngineSpec,
     SchedulerSpec,
@@ -44,9 +43,11 @@ from mini_infra.config import (
     AttentionBackendKind,
     BatchingMethod,
     CudaGraphMode,
+    EngineConfig,
 )
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_UNBOUND_DRAFT_MODEL = "<unbound>"
 
 
 # --------------------------------------------------------------------------- 负载模板
@@ -242,6 +243,7 @@ class SuiteSpec(_Strict):
         effective_caching_specs = self.effective_sweep_caching_specs
         effective_batching_methods = self.effective_sweep_batching_methods
         effective_scheduler_specs = self.effective_sweep_scheduler_specs
+        effective_attention_backends = self.effective_sweep_attention_backends
         effective_cudagraph_modes = self.effective_sweep_cudagraph_modes
         effective_speculative_specs = self.effective_sweep_speculative_specs
 
@@ -251,6 +253,7 @@ class SuiteSpec(_Strict):
                 effective_caching_specs,
                 effective_batching_methods,
                 effective_scheduler_specs,
+                effective_attention_backends,
                 effective_cudagraph_modes,
                 effective_speculative_specs,
             )
@@ -269,6 +272,7 @@ class SuiteSpec(_Strict):
         effective_caching_specs: list[CachingSpec],
         effective_batching_methods: list[BatchingMethod],
         effective_scheduler_specs: list[SchedulerSpec],
+        effective_attention_backends: list[AttentionBackendKind],
         effective_cudagraph_modes: list[CudaGraphMode],
         effective_speculative_specs: list[SpeculativeSpec | None],
     ) -> None:
@@ -277,81 +281,41 @@ class SuiteSpec(_Strict):
                 "scheduler suite 必须提供 max_running_requests"
                 "（在 system.scheduler_spec 或 sweep.system.scheduler_spec 中指定）"
             )
-        if any(m != "none" for m in effective_cudagraph_modes) and any(
-            not isinstance(c, PagedCacheSpec) for c in effective_caching_specs
-        ):
-            raise ValueError(
-                "cudagraph_mode 要求生效的 caching_spec 全部为 paged-kv-cache"
-            )
-
-        active_speculative_specs = [
-            s for s in effective_speculative_specs if s is not None
-        ]
-        if active_speculative_specs:
-            if any(s.num_speculative_tokens is None for s in active_speculative_specs):
+        for spec in effective_speculative_specs:
+            if spec is None:
+                continue
+            if spec.num_speculative_tokens is None:
                 raise ValueError(
                     "speculative_spec 必须提供 num_speculative_tokens"
                     "（在 system.speculative_spec 或 sweep.system.speculative_spec 中指定）"
                 )
-            if any(
-                s.draft_revision is not None and s.draft_model is None
-                for s in active_speculative_specs
-            ):
+            if spec.draft_revision is not None and spec.draft_model is None:
                 raise ValueError("指定 draft_revision 时必须同时指定 draft_model")
-            if any(not isinstance(c, PagedCacheSpec) for c in effective_caching_specs):
-                raise ValueError(
-                    "speculative_spec 要求生效的 caching_spec 全部为 paged-kv-cache"
-                )
-            if any(
-                method is not BatchingMethod.CONTINUOUS
-                for method in effective_batching_methods
-            ):
-                raise ValueError(
-                    "speculative_spec 要求生效的 batching_method 全部为 continuous-batching"
-                )
-            if any(
-                not isinstance(spec.batching_policy, RaggedBatchSpec)
-                for spec in effective_scheduler_specs
-            ):
-                raise ValueError(
-                    "speculative_spec 要求生效的 batching_policy 全部为 ragged-batch"
-                )
 
-        budgeted_specs = [
-            spec
-            for spec in effective_scheduler_specs
-            if isinstance(spec.batching_policy, BudgetedBatchingPolicySpec)
-        ]
-        if not budgeted_specs:
-            return
-        if any(
-            method is not BatchingMethod.CONTINUOUS
-            for method in effective_batching_methods
+        # 静态跨字段与子配置组合约束统一委托给 EngineConfig.__post_init__（含
+        # SchedulerConfig.__post_init__），避免在 YAML schema 层维护第二套校验规则。
+        for batch, caching, sched, attn, cg, spec in itertools.product(
+            effective_batching_methods,
+            effective_caching_specs,
+            effective_scheduler_specs,
+            effective_attention_backends,
+            effective_cudagraph_modes,
+            effective_speculative_specs,
         ):
-            kinds = sorted({spec.batching_policy.kind for spec in budgeted_specs})
-            raise ValueError(
-                f"{'/'.join(kinds)} 调度策略要求生效的 batching_method 全部为 continuous-batching"
+            EngineConfig(
+                kv_cache_config=caching.kv_cache_config,
+                batching_method=batch,
+                scheduler_config=sched.scheduler_config,
+                attention_backend=attn,
+                cudagraph_mode=cg,
+                speculative_config=(
+                    spec.bind_default_draft_model(
+                        _UNBOUND_DRAFT_MODEL
+                    ).speculative_config
+                    if spec is not None
+                    else None
+                ),
             )
-        paged_only_specs = [
-            spec
-            for spec in budgeted_specs
-            if isinstance(spec.batching_policy, (ChunkedPrefillSpec, RaggedBatchSpec))
-        ]
-        if paged_only_specs and any(
-            not isinstance(c, PagedCacheSpec) for c in effective_caching_specs
-        ):
-            kinds = sorted({spec.batching_policy.kind for spec in paged_only_specs})
-            raise ValueError(
-                f"{'/'.join(kinds)} 调度策略要求生效的 caching_spec 全部为 paged-kv-cache"
-            )
-        for spec in budgeted_specs:
-            assert spec.max_running_requests is not None
-            assert isinstance(spec.batching_policy, BudgetedBatchingPolicySpec)
-            if spec.batching_policy.token_budget < spec.max_running_requests:
-                raise ValueError(
-                    f"token_budget={spec.batching_policy.token_budget} "
-                    f"不能小于生效的 max_running_requests={spec.max_running_requests}"
-                )
 
     def _check_lockstep(
         self,

@@ -72,6 +72,12 @@ def test_suites_list_and_show(capsys):
     assert "block_size:" in out and "共 5 个" in out
     assert "paged-kv-cache(block_size=64)+continuous-batching+mrr=8" in out
 
+    assert (
+        main(["bench", "suites", "show", "target-only-vs-speculative-draft-lengths"]) == 0
+    )
+    spec_out = capsys.readouterr().out
+    assert "共 15 个" in spec_out and "model=<unbound>" in spec_out
+
 
 def test_suites_show_accepts_path_and_rejects_unknown(tmp_path, capsys):
     path = tmp_path / "demo-spec.yaml"

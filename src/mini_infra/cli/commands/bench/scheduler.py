@@ -249,15 +249,14 @@ def handle_case(args: argparse.Namespace) -> int:
         raise ValueError(
             "指定 --draft-model / --draft-revision 时必须同时指定 --num-speculative-tokens"
         )
-    speculative_config = (
-        SpeculativeConfig(
+    speculative_config: SpeculativeConfig | None = None
+    if num_spec_tokens is not None:
+        assert draft_model_id is not None
+        speculative_config = SpeculativeConfig(
             num_spec_tokens,
             model=draft_model_id,
             revision=draft_revision,
         )
-        if num_spec_tokens is not None
-        else None
-    )
     prompt_modes_specified = sum(
         x is not None for x in (args.prompts, args.prompts_file, args.prompt_lens)
     )
@@ -284,7 +283,6 @@ def handle_case(args: argparse.Namespace) -> int:
         dtype=args.dtype,
     )
     if speculative_config is not None:
-        assert speculative_config.model is not None
         draft_model_config = ModelConfig.from_pretrained(
             speculative_config.model,
             revision=speculative_config.revision,

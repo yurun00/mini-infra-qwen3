@@ -128,18 +128,14 @@ class EngineConfig:
                     f"speculative decoding 仅支持 ragged-batch 组批策略，实际为 {policy_kind}"
                 )
         policy = self.scheduler_config.batching_policy
-        if isinstance(policy, BudgetedBatchingPolicy):
-            if self.batching_method is not BatchingMethod.CONTINUOUS:
-                raise ValueError(
-                    f"{policy.kind} 组批策略仅支持 continuous-batching，"
-                    f"实际为 {self.batching_method.value}"
-                )
-            mrr = self.scheduler_config.max_running_requests
-            if mrr is not None and policy.token_budget < mrr:
-                raise ValueError(
-                    f"token_budget={policy.token_budget} 不能小于 "
-                    f"max_running_requests={mrr}，否则一次完整 Decode 即超预算"
-                )
+        if (
+            isinstance(policy, BudgetedBatchingPolicy)
+            and self.batching_method is not BatchingMethod.CONTINUOUS
+        ):
+            raise ValueError(
+                f"{policy.kind} 组批策略仅支持 continuous-batching，"
+                f"实际为 {self.batching_method.value}"
+            )
 
     @property
     def has_kv_cache(self) -> bool:

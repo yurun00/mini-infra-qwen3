@@ -1,7 +1,7 @@
 """Suite YAML 加载：安全解析、extends 深合并、校验、发现与内容哈希。"""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,38 @@ class LoadedSuiteSpec:
     sha256: str
     cases: tuple[CaseSpec, ...]
     overrides: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def has_unbound_draft_model(self) -> bool:
+        """是否存在启用了 speculative_spec 但尚未绑定 draft_model 的用例规格。"""
+        return any(
+            cs.speculative_spec is not None and cs.speculative_spec.draft_model is None
+            for cs in self.cases
+        )
+
+    def with_default_draft_model(
+        self,
+        draft_model: str,
+        draft_revision: str | None = None,
+    ) -> "LoadedSuiteSpec":
+        """将默认 Draft 模型绑定到全部未显式声明 draft_model 的 SpeculativeSpec 用例。
+
+        已在 YAML 中显式指定 draft_model 的用例保持原值不变；非 Speculative 用例原样保留。
+        """
+        if not self.has_unbound_draft_model:
+            return self
+        bound_cases = tuple(
+            replace(
+                cs,
+                speculative_spec=cs.speculative_spec.bind_default_draft_model(
+                    draft_model, draft_revision
+                ),
+            )
+            if cs.speculative_spec is not None and cs.speculative_spec.draft_model is None
+            else cs
+            for cs in self.cases
+        )
+        return replace(self, cases=bound_cases)
 
     def info(self) -> dict[str, Any]:
         """写入结果 JSON `suite` 块的可复现描述：合并后的完整声明与其内容哈希。"""

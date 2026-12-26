@@ -41,7 +41,10 @@ def _digest(token_ids: tuple[int, ...]) -> str:
 
 def _scheduler_entry(name: str) -> dict[str, Any]:
     loaded = get_suite_spec("scheduler", name)
-    suite = BenchmarkSuite.from_spec(loaded)
+    suite = BenchmarkSuite.from_spec(
+        loaded,
+        default_draft_model="<unbound>" if loaded.has_unbound_draft_model else None,
+    )
     cases = []
     for c in suite.cases:
         prof = c.workload_profile
@@ -927,9 +930,7 @@ def test_suite_and_release_cuda_graph_validation():
     from mini_infra.bench.spec.suite.schema import ComparisonSpec
 
     # 1. scheduler + dense-kv-cache + cudagraph_mode="full-decode" 被拒绝
-    with pytest.raises(
-        ValueError, match="cudagraph_mode 要求生效的 caching_spec 全部为 paged-kv-cache"
-    ):
+    with pytest.raises(ValueError, match="cuda-graph 仅支持 paged-kv-cache"):
         SuiteSpec.model_validate(
             {
                 "name": "bad-dense-cg",
@@ -946,9 +947,7 @@ def test_suite_and_release_cuda_graph_validation():
 
     # 2. scheduler + sweep.system.cudagraph_mode=["none", "piecewise"] 混配
     #    dense-kv-cache 被拒绝
-    with pytest.raises(
-        ValueError, match="cudagraph_mode 要求生效的 caching_spec 全部为 paged-kv-cache"
-    ):
+    with pytest.raises(ValueError, match="cuda-graph 仅支持 paged-kv-cache"):
         SuiteSpec.model_validate(
             {
                 "name": "bad-sweep-cg",
@@ -994,9 +993,7 @@ def test_suite_and_release_cuda_graph_validation():
                 "scales": scales,
             }
         )
-    with pytest.raises(
-        ValueError, match="cudagraph_mode 要求 caching_spec 为 paged-kv-cache"
-    ):
+    with pytest.raises(ValueError, match="cuda-graph 仅支持 paged-kv-cache"):
         ReleaseSpec.model_validate(
             {
                 "default_seed": 42,

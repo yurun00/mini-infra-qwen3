@@ -380,7 +380,9 @@ def test_existing_suites_plan_golden_invariance():
 
     fixed_suites = [
         s
-        for s in get_all_benchmark_suites("scheduler")
+        for s in get_all_benchmark_suites(
+            "scheduler", default_draft_model="Qwen/Qwen3-0.6B"
+        )
         if s.name.startswith("fixed-vs-continuous")
     ]
     assert len(fixed_suites) == 4

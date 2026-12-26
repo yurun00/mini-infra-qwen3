@@ -70,14 +70,21 @@ def test_scheduler_suites_registry():
             "target-only-vs-speculative-draft-lengths",
         ]
     )
-    suites = get_all_benchmark_suites("scheduler")
+    suites = get_all_benchmark_suites(
+        "scheduler", default_draft_model="Qwen/Qwen3-0.6B"
+    )
     assert len(suites) == 19
     for suite in suites:
         assert isinstance(suite, BenchmarkSuite)
         assert isinstance(suite.cases, tuple)
         assert len(suite) == len(suite.cases)
         assert list(suite) == list(suite.cases)
-        assert get_benchmark_suite("scheduler", suite.name).name == suite.name
+        assert (
+            get_benchmark_suite(
+                "scheduler", suite.name, default_draft_model="Qwen/Qwen3-0.6B"
+            ).name
+            == suite.name
+        )
 
     with pytest.raises(ValueError, match="未知 scheduler suite"):
         get_benchmark_suite("scheduler", "non-existent")

@@ -27,9 +27,18 @@ from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.result import load_benchmark_record
 from mini_infra.bench.scheduler.plan import build_scheduler_run_plan
 from mini_infra.bench.scheduler.run_suite import run_suite
-from mini_infra.bench.spec import SpeculativeSpec, SuiteSpec, load_suite_spec
+from mini_infra.bench.spec import (
+    SpeculativeSpec,
+    SuiteSpec,
+    get_suite_spec,
+    load_suite_spec,
+)
 from mini_infra.bench.spec.suite.schema import ComparisonSpec
-from mini_infra.bench.suite import get_benchmark_suite, load_benchmark_suite
+from mini_infra.bench.suite import (
+    BenchmarkSuite,
+    get_benchmark_suite,
+    load_benchmark_suite,
+)
 from mini_infra.cli import build_parser, main
 from mini_infra.cli.commands.bench import sweep as sweep_cmd
 from mini_infra.cli.commands.bench.suite_runner import execute_scheduler_suite
@@ -103,9 +112,13 @@ def test_speculative_spec_validation_and_inheritance():
         SpeculativeSpec.model_validate({"num_speculative_tokens": 0})
     with pytest.raises(pydantic.ValidationError):
         SpeculativeSpec.model_validate({"num_speculative_tokens": 2, "draft_model": "  "})
-    with pytest.raises(ValueError, match="必须同时提供 model"):
+    with pytest.raises(ValueError, match="同时指定 draft_model"):
         _ = SpeculativeSpec.model_validate(
             {"num_speculative_tokens": 2, "draft_revision": "rev-only"}
+        ).speculative_config
+    with pytest.raises(ValueError, match="必须提供 draft_model"):
+        _ = SpeculativeSpec.model_validate(
+            {"num_speculative_tokens": 2}
         ).speculative_config
     missing_k = SpeculativeSpec.model_validate({"draft_model": "Qwen/Qwen3-0.6B"})
     with pytest.raises(ValueError, match="必须提供 num_speculative_tokens"):
@@ -247,13 +260,17 @@ def test_release_spec_speculative_validation():
                     "max_running_requests": 4,
                     "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
                 },
-                "speculative_spec": {"num_speculative_tokens": 2},
+                "speculative_spec": {
+                    "num_speculative_tokens": 2,
+                    "draft_model": "Qwen/Qwen3-0.6B",
+                },
             },
             "scales": scales,
         }
     )
-    assert valid.default_engine_config.speculative_config is not None
-    assert valid.default_engine_config.speculative_config.num_speculative_tokens == 2
+    assert valid.default_engine_config.speculative_config == SpeculativeConfig(
+        2, model="Qwen/Qwen3-0.6B"
+    )
 
     with pytest.raises(ValueError, match="lockstep release 不支持 speculative_spec"):
         ReleaseSpec.model_validate(
@@ -263,15 +280,16 @@ def test_release_spec_speculative_validation():
                     "engine_mode": "lockstep",
                     "batching_method": "fixed-batching",
                     "caching_spec": "dense-kv-cache",
-                    "speculative_spec": {"num_speculative_tokens": 2},
+                    "speculative_spec": {
+                        "num_speculative_tokens": 2,
+                        "draft_model": "Qwen/Qwen3-0.6B",
+                    },
                 },
                 "scales": scales,
             }
         )
 
-    with pytest.raises(
-        ValueError, match="speculative_spec 要求 batching_policy 为 ragged-batch"
-    ):
+    with pytest.raises(ValueError, match="ragged-batch"):
         ReleaseSpec.model_validate(
             {
                 "default_seed": 42,
@@ -280,7 +298,10 @@ def test_release_spec_speculative_validation():
                     "batching_method": "continuous-batching",
                     "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
                     "scheduler_spec": {"max_running_requests": 4},
-                    "speculative_spec": {"num_speculative_tokens": 2},
+                    "speculative_spec": {
+                        "num_speculative_tokens": 2,
+                        "draft_model": "Qwen/Qwen3-0.6B",
+                    },
                 },
                 "scales": scales,
             }
@@ -309,6 +330,19 @@ def test_release_spec_speculative_validation():
                     "max_running_requests": 4,
                     "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
                 },
+                "speculative_spec": {"num_speculative_tokens": 2},
+            },
+            "必须提供 draft_model",
+        ),
+        (
+            {
+                "engine_mode": "scheduler",
+                "batching_method": "continuous-batching",
+                "caching_spec": {"kind": "paged-kv-cache", "block_size": 16},
+                "scheduler_spec": {
+                    "max_running_requests": 4,
+                    "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
+                },
                 "speculative_spec": {
                     "num_speculative_tokens": 2,
                     "draft_revision": "rev-only",
@@ -325,7 +359,10 @@ def test_release_spec_speculative_validation():
                     "max_running_requests": 4,
                     "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
                 },
-                "speculative_spec": {"num_speculative_tokens": 2},
+                "speculative_spec": {
+                    "num_speculative_tokens": 2,
+                    "draft_model": "Qwen/Qwen3-0.6B",
+                },
             },
             "paged-kv-cache",
         ),
@@ -338,7 +375,10 @@ def test_release_spec_speculative_validation():
                     "max_running_requests": 4,
                     "batching_policy": {"kind": "ragged-batch", "token_budget": 64},
                 },
-                "speculative_spec": {"num_speculative_tokens": 2},
+                "speculative_spec": {
+                    "num_speculative_tokens": 2,
+                    "draft_model": "Qwen/Qwen3-0.6B",
+                },
             },
             "continuous-batching",
         ),
@@ -491,14 +531,26 @@ workload:
 """,
         encoding="utf-8",
     )
-    suite = load_benchmark_suite(spec_path, expected_engine="scheduler")
-    assert [c.speculative_config for c in suite.cases] == [
+    loaded = load_suite_spec(spec_path)
+    assert loaded.has_unbound_draft_model
+    assert [cs.speculative_spec for cs in loaded.cases] == [
         None,
-        SpeculativeConfig(2),
-        SpeculativeConfig(2, model="org/draft-explicit", revision="rev-explicit"),
+        SpeculativeSpec(num_speculative_tokens=2),
+        SpeculativeSpec(
+            num_speculative_tokens=2,
+            draft_model="org/draft-explicit",
+            draft_revision="rev-explicit",
+        ),
     ]
+    with pytest.raises(ValueError, match="必须提供 draft_model"):
+        BenchmarkSuite.from_spec(loaded)
 
-    bound = suite.with_default_draft_model("org/draft-cli", "rev-cli")
+    bound_spec = loaded.with_default_draft_model("org/draft-cli", "rev-cli")
+    assert not bound_spec.has_unbound_draft_model
+    # 再次绑定已无未绑定用例，直接返回原实例
+    assert bound_spec.with_default_draft_model("org/other") is bound_spec
+
+    bound = BenchmarkSuite.from_spec(bound_spec)
     assert [c.speculative_config for c in bound.cases] == [
         None,
         SpeculativeConfig(2, model="org/draft-cli", revision="rev-cli"),
@@ -512,9 +564,6 @@ workload:
         (2, "org/draft-cli", "rev-cli"),
         (2, "org/draft-explicit", "rev-explicit"),
     ]
-
-    # 再次绑定已无未绑定用例，直接返回原实例
-    assert bound.with_default_draft_model("org/other") is bound
 
 
 def test_comparison_spec_supports_speculative_dims_and_null_baseline():
@@ -605,22 +654,32 @@ def test_comparison_spec_supports_speculative_dims_and_null_baseline():
 
 
 def test_builtin_speculative_draft_lengths_suite_and_interleave_groups():
-    suite = get_benchmark_suite("scheduler", "target-only-vs-speculative-draft-lengths")
-    assert (suite.warmup, suite.repeats) == (1, 3)
-    assert suite.interleave == (
+    loaded = get_suite_spec("scheduler", "target-only-vs-speculative-draft-lengths")
+    assert loaded.has_unbound_draft_model
+    with pytest.raises(ValueError, match="必须提供 draft_model"):
+        BenchmarkSuite.from_spec(loaded)
+
+    bound = get_benchmark_suite(
+        "scheduler",
+        "target-only-vs-speculative-draft-lengths",
+        default_draft_model="Qwen/Qwen3-0.6B",
+        default_draft_revision="rev-test",
+    )
+    assert (bound.warmup, bound.repeats) == (1, 3)
+    assert bound.interleave == (
         CaseDimension.NUM_SPECULATIVE_TOKENS,
         CaseDimension.DRAFT_MODEL,
         CaseDimension.DRAFT_REVISION,
     )
-    assert len(suite.cases) == 15
-    assert [(c.workload_id, c.key.num_speculative_tokens) for c in suite.cases] == [
+    assert len(bound.cases) == 15
+    assert [(c.workload_id, c.key.num_speculative_tokens) for c in bound.cases] == [
         (wid, k)
         for wid in ("explain_speculative", "code_is_prime", "repetitive_pattern")
         for k in (None, 1, 2, 4, 8)
     ]
 
     prompts_by_wid = {
-        c.workload_id: c.workload_profile.prompt_source for c in suite.cases
+        c.workload_id: c.workload_profile.prompt_source for c in bound.cases
     }
     assert prompts_by_wid == {
         "explain_speculative": TextPrompts(
@@ -635,12 +694,12 @@ def test_builtin_speculative_draft_lengths_suite_and_interleave_groups():
             )
         ),
     }
-    assert all(c.workload_profile.output_budgets == (64,) for c in suite.cases)
+    assert all(c.workload_profile.output_budgets == (64,) for c in bound.cases)
 
-    assert suite.comparison is not None
-    assert suite.comparison.group_by == (CaseDimension.WORKLOAD_ID,)
-    assert suite.comparison.baseline == {CaseDimension.NUM_SPECULATIVE_TOKENS: None}
-    assert [m.name for m in suite.comparison.metrics] == [
+    assert bound.comparison is not None
+    assert bound.comparison.group_by == (CaseDimension.WORKLOAD_ID,)
+    assert bound.comparison.baseline == {CaseDimension.NUM_SPECULATIVE_TOKENS: None}
+    assert [m.name for m in bound.comparison.metrics] == [
         "decode-TPOT-p50",
         "TTFT-p50",
         "makespan",
@@ -649,7 +708,6 @@ def test_builtin_speculative_draft_lengths_suite_and_interleave_groups():
     ]
 
     # 绑定默认 Draft 后，同 workload 的 target-only 与 k=1/2/4/8 仍落在同一交替分组内
-    bound = suite.with_default_draft_model("Qwen/Qwen3-0.6B", "rev-test")
     plan = build_scheduler_run_plan(
         bound.cases,
         warmup=bound.warmup,
@@ -812,8 +870,10 @@ comparison:
 """,
         encoding="utf-8",
     )
-    raw_suite = load_benchmark_suite(single_yaml, expected_engine="scheduler")
-    suite = raw_suite.with_default_draft_model(small_draft_model_config.model)
+    raw_spec = load_suite_spec(single_yaml)
+    suite = BenchmarkSuite.from_spec(
+        raw_spec, default_draft_model=small_draft_model_config.model
+    )
 
     parser = build_parser()
     out_path = tmp_path / "single_draft_out.json"
@@ -871,7 +931,9 @@ comparison:
         bad_vocab_dir = save_model_dir(
             Qwen3ForCausalLM(bad_vocab_cfg).eval(), tmp_path / "bad_vocab_draft"
         )
-        bad_vocab_suite = raw_suite.with_default_draft_model(bad_vocab_dir.model)
+        bad_vocab_suite = BenchmarkSuite.from_spec(
+            raw_spec, default_draft_model=bad_vocab_dir.model
+        )
         with pytest.raises(ValueError, match="vocab_size"):
             execute_scheduler_suite(
                 ctx, exec_args, bad_vocab_suite, tmp_path / "bad.json"

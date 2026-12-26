@@ -117,11 +117,14 @@ def test_case_key_and_benchmark_case_for_speculative():
         token_budget=256,
         attention_backend="flash",
         num_speculative_tokens=4,
+        draft_model="Qwen/Qwen3-0.6B",
     )
-    assert spec_key.canonical_id.endswith("/spec_k=4")
+    assert spec_key.canonical_id.endswith("/draft=Qwen_Qwen3-0.6B/spec_k=4")
     assert spec_key.abbreviated_engine_config.endswith("+s")
     assert "| spec_k=4" in spec_key.abbreviated_display_name
-    assert spec_key.engine_config.speculative_config == SpeculativeConfig(4)
+    assert spec_key.engine_config.speculative_config == SpeculativeConfig(
+        4, model="Qwen/Qwen3-0.6B"
+    )
     assert CaseKey.from_dict(spec_key.to_dict()) == spec_key
 
     case = BenchmarkCase(
@@ -135,7 +138,7 @@ def test_case_key_and_benchmark_case_for_speculative():
             batching_policy=RaggedBatchConfig(256),
         ),
         attention_backend="flash",
-        speculative_config=SpeculativeConfig(4),
+        speculative_config=SpeculativeConfig(4, model="Qwen/Qwen3-0.6B"),
     )
     assert case.key == spec_key
     assert case.engine_config == spec_key.engine_config
@@ -187,6 +190,8 @@ def test_case_key_and_benchmark_case_for_speculative():
         CaseKey(workload_id="w", draft_model="Qwen/Qwen3-0.6B")
     with pytest.raises(ValueError, match="必须同时提供 draft_model"):
         CaseKey(workload_id="w", num_speculative_tokens=4, draft_revision="rev")
+    with pytest.raises(ValueError, match="必须同时提供 draft_model"):
+        CaseKey(workload_id="w", num_speculative_tokens=4)
 
 
 def test_speculative_metrics_end_to_end_results_schema_and_report(
@@ -258,7 +263,7 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
         batching_method=BatchingMethod.CONTINUOUS,
         kv_cache_config=PagedCacheConfig(block_size=4),
         scheduler_config=base_cfg.scheduler_config,
-        speculative_config=SpeculativeConfig(2),
+        speculative_config=SpeculativeConfig(2, model=small_draft_model_config.model),
     )
 
     base_res = SchedulerCaseResult.from_runs(base_case.key, workload, base_runs)

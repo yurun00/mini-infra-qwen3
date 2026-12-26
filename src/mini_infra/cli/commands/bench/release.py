@@ -585,15 +585,15 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             if raw_cg is not None
             else loaded.default_engine_config.cudagraph_mode
         )
-        speculative_config = (
-            SpeculativeConfig(
+        if num_spec_tokens is not None:
+            assert draft_model_name is not None
+            speculative_config: SpeculativeConfig | None = SpeculativeConfig(
                 num_spec_tokens,
                 model=draft_model_name,
                 revision=draft_revision,
             )
-            if num_spec_tokens is not None
-            else loaded.default_engine_config.speculative_config
-        )
+        else:
+            speculative_config = loaded.default_engine_config.speculative_config
         target_config = EngineConfig(
             kv_cache_config,
             batching_method=bm,
