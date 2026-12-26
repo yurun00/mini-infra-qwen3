@@ -46,11 +46,6 @@ def _make_ragged_scheduler(
     is_prefix_caching_enabled: bool = False,
     num_speculative_tokens: int = 0,
 ) -> tuple[KVCacheManager, IterationScheduler]:
-    manager = KVCacheManager(
-        block_size=block_size,
-        num_blocks=num_blocks,
-        is_prefix_caching_enabled=is_prefix_caching_enabled,
-    )
     scheduler = IterationScheduler(
         EngineConfig(
             kv_cache_config=PagedCacheConfig(
@@ -70,9 +65,9 @@ def _make_ragged_scheduler(
             ),
         ),
         max_running_requests,
-        manager,
+        num_blocks,
     )
-    return manager, scheduler
+    return scheduler.kv_cache_manager, scheduler
 
 
 def test_speculative_config_validation_and_str() -> None:

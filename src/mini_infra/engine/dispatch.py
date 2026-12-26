@@ -5,8 +5,7 @@
 run_dense_scheduler。
 """
 
-from collections.abc import Callable, Sequence
-from functools import partial
+from collections.abc import Sequence
 
 import torch
 
@@ -20,7 +19,6 @@ from mini_infra.config import (
 )
 from mini_infra.core import (
     BaseIterationScheduler,
-    KVCacheManager,
     Request,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
@@ -61,9 +59,9 @@ def _resolve_engine_layout(
     requests: Sequence[Request],
 ) -> tuple[
     EngineLayout,
-    Callable[[KVCacheManager], BaseIterationScheduler] | None,
+    type[BaseIterationScheduler] | None,
 ]:
-    """校验主干 EngineCore 配置并按工作负载推导容量布局与可选 legacy 调度器工厂。"""
+    """校验主干 EngineCore 配置并按工作负载推导容量布局与可选 legacy 调度器类。"""
     if not requests:
         raise ValueError("requests 不能为空")
     kv_cache_config = config.kv_cache_config
@@ -92,16 +90,12 @@ def _resolve_engine_layout(
         max_blocks_per_req=largest_request_blocks,
         max_running_requests=max_running_requests,
     )
-    scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler] | None = (
+    scheduler_cls: type[BaseIterationScheduler] | None = (
         None
         if isinstance(config.scheduler_config.batching_policy, RaggedBatchConfig)
-        else partial(
-            PhaseExclusiveIterationScheduler,
-            config,
-            layout.max_running_requests,
-        )
+        else PhaseExclusiveIterationScheduler
     )
-    return layout, scheduler_factory
+    return layout, scheduler_cls
 
 
 def create_engine_core(
@@ -115,14 +109,14 @@ def create_engine_core(
 ) -> EngineCore:
     """按纯配置与工作负载构造可常驻复用的 EngineCore（由 Worker 负责加载 Target/Draft
     权重，处于活跃 WorkerResourcePool 作用域内时自动共享显存大头）。"""
-    layout, scheduler_factory = _resolve_engine_layout(config, requests)
+    layout, scheduler_cls = _resolve_engine_layout(config, requests)
     return EngineCore(
         engine_config=config,
         model_config=model_config,
         device=device,
         layout=layout,
         pad_token_id=pad_token_id,
-        scheduler_factory=scheduler_factory,
+        scheduler_cls=scheduler_cls,
         profiler_config=profiler_config,
     )
 

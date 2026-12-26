@@ -9,11 +9,13 @@ from collections.abc import Sequence
 
 from mini_infra.config import (
     ChunkedPrefillConfig,
+    DenseCacheConfig,
     EngineConfig,
     PrefillFirstConfig,
     TokenBudgetConfig,
 )
 from mini_infra.core.block_manager import BaseKVCacheManager
+from mini_infra.core.legacy.null_block_manager import NULL_KV_CACHE_MANAGER
 from mini_infra.core.request import RequestState
 from mini_infra.core.scheduler import (
     BaseIterationScheduler,
@@ -31,10 +33,9 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         self,
         engine_config: EngineConfig,
         max_running_requests: int,
-        kv_cache_manager: BaseKVCacheManager,
+        num_blocks: int | None = None,
     ) -> None:
-        super().__init__(engine_config, max_running_requests, kv_cache_manager)
-        policy = self.scheduler_config.batching_policy
+        policy = engine_config.scheduler_config.batching_policy
         if not isinstance(
             policy, (PrefillFirstConfig, TokenBudgetConfig, ChunkedPrefillConfig)
         ):
@@ -42,7 +43,19 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
                 "PhaseExclusiveIterationScheduler 不支持 "
                 f"batching_policy: {type(policy).__name__}"
             )
+        super().__init__(engine_config, max_running_requests, num_blocks)
         self._last_phase: SchedulePhase | None = None
+
+    def _create_kv_cache_manager(self, num_blocks: int | None) -> BaseKVCacheManager:
+        """Dense 路径复用 NULL_KV_CACHE_MANAGER，Paged 路径委托基类创建
+        KVCacheManager。"""
+        if isinstance(self.engine_config.kv_cache_config, DenseCacheConfig):
+            if num_blocks is not None:
+                raise ValueError(
+                    f"Dense KV Cache 调度器不接受 num_blocks，实际为 {num_blocks}"
+                )
+            return NULL_KV_CACHE_MANAGER
+        return super()._create_kv_cache_manager(num_blocks)
 
     def reset(self) -> None:
         super().reset()

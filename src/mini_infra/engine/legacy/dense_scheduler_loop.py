@@ -19,7 +19,7 @@ from mini_infra.core import (
     SchedulePhase,
     prepare_schedule,
 )
-from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER, PhaseExclusiveIterationScheduler
+from mini_infra.core.legacy import PhaseExclusiveIterationScheduler
 from mini_infra.device import (
     allocated_memory_mb,
     peak_memory_mb,
@@ -72,7 +72,6 @@ def run_dense_scheduler(
         scheduler = PhaseExclusiveIterationScheduler(
             engine_config,
             max_running_requests,
-            NULL_KV_CACHE_MANAGER,
         )
         events: list[ScheduleEvent] = []
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (

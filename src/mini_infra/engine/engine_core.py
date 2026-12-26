@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from types import TracebackType
@@ -129,32 +129,30 @@ class EngineCore:
         layout: EngineLayout,
         *,
         pad_token_id: int = 0,
-        scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler]
-        | None = None,
+        scheduler_cls: type[BaseIterationScheduler] | None = None,
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
         """纯配置驱动构造 EngineCore：将 Target/Draft 模型加载与生命周期完全下沉至
         Worker（Worker 构造即经 WorkerResourcePool 加载权重）。
 
-        engine_config:     静态引擎运行配置（构造即合法，kv_cache_config 须为
-                           PagedCacheConfig）；
-        model_config:      目标模型描述（ID/路径、revision、dtype）；
-        device:            运行设备；
-        layout:            运行期推导的物理与并发容量布局（num_blocks /
-                           max_blocks_per_req / max_running_requests）；
-        scheduler_factory: 可选调度器工厂（接收本引擎创建的 KVCacheManager 返回
-                           BaseIterationScheduler；None 时默认构造主干
-                           IterationScheduler，供薄路由按配置注入 legacy 或自定义调度器
-                           而不耦合子类构造签名）；
-        profiler_config:   可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开
-                           销；录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps /
-                           max_steps 窗口采样）。
+        engine_config:   静态引擎运行配置（构造即合法，kv_cache_config 须为
+                         PagedCacheConfig）；
+        model_config:    目标模型描述（ID/路径、revision、dtype）；
+        device:          运行设备；
+        layout:          运行期推导的物理与并发容量布局（num_blocks /
+                         max_blocks_per_req / max_running_requests）；
+        scheduler_cls:   可选调度器实现类（None 时默认构造主干 IterationScheduler，
+                         供薄路由按配置注入 legacy 或自定义调度器，保持主干对 legacy
+                         零反向依赖）；
+        profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开
+                         销；录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps /
+                         max_steps 窗口采样）。
         """
         assert isinstance(engine_config.kv_cache_config, PagedCacheConfig)
-        if engine_config.speculative_config is not None and scheduler_factory is not None:
+        if engine_config.speculative_config is not None and scheduler_cls is not None:
             raise ValueError(
                 "speculative decoding 仅支持主干 IterationScheduler，"
-                "不可注入自定义 scheduler_factory"
+                "不可注入自定义 scheduler_cls"
             )
         worker = Worker(
             engine_config,
@@ -167,7 +165,7 @@ class EngineCore:
             worker=worker,
             engine_config=engine_config,
             layout=layout,
-            scheduler_factory=scheduler_factory,
+            scheduler_cls=scheduler_cls,
         )
 
     def _init_runtime(
@@ -176,7 +174,7 @@ class EngineCore:
         worker: Worker,
         engine_config: EngineConfig,
         layout: EngineLayout,
-        scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler] | None,
+        scheduler_cls: type[BaseIterationScheduler] | None,
     ) -> None:
         kv_cache_config = engine_config.kv_cache_config
         assert isinstance(kv_cache_config, PagedCacheConfig)
@@ -194,19 +192,13 @@ class EngineCore:
         self.snapshot_tracker = MemorySnapshotTracker(device=self.device)
         self.snapshot_tracker.start()
 
-        self.kv_cache_manager = KVCacheManager(
-            kv_cache_config.block_size,
-            layout.num_blocks,
-            is_prefix_caching_enabled=kv_cache_config.is_prefix_caching_enabled,
+        resolved_scheduler_cls = (
+            scheduler_cls if scheduler_cls is not None else IterationScheduler
         )
-        self.scheduler: BaseIterationScheduler = (
-            scheduler_factory(self.kv_cache_manager)
-            if scheduler_factory is not None
-            else IterationScheduler(
-                engine_config,
-                layout.max_running_requests,
-                self.kv_cache_manager,
-            )
+        self.scheduler: BaseIterationScheduler = resolved_scheduler_cls(
+            engine_config,
+            layout.max_running_requests,
+            layout.num_blocks,
         )
         max_step_tokens = self.scheduler.max_step_tokens(
             layout.num_blocks, kv_cache_config.block_size
@@ -322,22 +314,28 @@ class EngineCore:
             cache_ms=step_out.prepare_ms,
             host_submit_ms=step_out.host_submit_ms,
             physical_batch_size=len(seq_inputs),
-            live_kv_cache_bytes=self.kv_cache_manager.num_used_blocks
+            live_kv_cache_bytes=self._kv_cache_manager().num_used_blocks
             * self.pool_specs.total_bytes_per_block,
             kv_cache_pool_bytes=self.pool_specs.total_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
             first_token_logits=first_token_logits,
         )
 
+    def _kv_cache_manager(self) -> KVCacheManager:
+        """返回调度器独占持有的 Paged KVCacheManager（仅供指标采集与空闲守恒断言）。"""
+        assert isinstance(self.scheduler.kv_cache_manager, KVCacheManager)
+        return self.scheduler.kv_cache_manager
+
     def _assert_idle_blocks_released(self) -> None:
         """RunningQueue 排空时的块引用守恒断言（无活跃请求时不得残留未释放块）。"""
-        assert self.kv_cache_manager.num_used_blocks == 0, (
+        num_used_blocks = self._kv_cache_manager().num_used_blocks
+        assert num_used_blocks == 0, (
             "RunningQueue 已排空，但仍有未释放引用的 physical block: "
-            f"num_used_blocks={self.kv_cache_manager.num_used_blocks}"
+            f"num_used_blocks={num_used_blocks}"
         )
 
     def _collect_paged_cache_profile(self) -> PagedCacheProfile:
-        stats = self.kv_cache_manager.stats
+        stats = self._kv_cache_manager().stats
         return PagedCacheProfile(
             block_size=self.pool_specs.target.block_size,
             bytes_per_block=self.pool_specs.target.bytes_per_block,
@@ -374,7 +372,7 @@ class EngineCore:
             raise ValueError("requests 不能为空")
         if (
             self.scheduler.has_unfinished_requests
-            or self.kv_cache_manager.num_used_blocks != 0
+            or self._kv_cache_manager().num_used_blocks != 0
         ):
             raise RuntimeError(
                 "EngineCore 仍存在未完成请求或未释放物理块，无法开启新一轮 run()"
@@ -394,9 +392,8 @@ class EngineCore:
             requests, self.layout.max_running_requests
         )
         self.scheduler.reset()
-        self.kv_cache_manager.reset_stats()
         if should_reset_prefix_cache:
-            self.kv_cache_manager.reset_prefix_cache()
+            self.scheduler.reset_prefix_cache()
         self.worker.clear_batch()
         synchronize(self.device)
         reset_peak_memory(self.device)

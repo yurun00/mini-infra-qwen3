@@ -514,10 +514,10 @@ def test_engine_core_rejects_unreleased_blocks_when_idle(model):
             max_running_requests=1,
         ),
     )
-    assert engine.scheduler.kv_cache_manager is engine.kv_cache_manager
-    assert engine.kv_cache_manager.allocate_slots(0, 5) == (1, 2)
+    assert not hasattr(engine, "kv_cache_manager")
+    assert engine.scheduler.kv_cache_manager.allocate_slots(0, 5) == (1, 2)
     # RunningQueue 排空时若仍有未释放块则触发守恒断言
     with pytest.raises(AssertionError, match="num_used_blocks="):
         engine._assert_idle_blocks_released()
-    engine.kv_cache_manager.free(0)
+    engine.scheduler.kv_cache_manager.free(0)
     engine._assert_idle_blocks_released()

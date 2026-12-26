@@ -20,7 +20,6 @@ from mini_infra.config import (
 )
 from mini_infra.core import (
     BaseIterationScheduler,
-    BaseKVCacheManager,
     KVCacheManager,
     Request,
     RequestState,
@@ -86,12 +85,25 @@ def make_phase_exclusive_scheduler(
     policy: BatchingPolicy,
     capacity: int = 2,
     batching_method: BatchingMethod = CONTINUOUS,
-    manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
+    block_size: int = 16,
+    num_blocks: int | None = None,
+    is_prefix_caching_enabled: bool = False,
 ) -> PhaseExclusiveIterationScheduler:
+    is_paged = (
+        isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
+        or num_blocks is not None
+        or is_prefix_caching_enabled
+    )
     kv_cache_config = (
-        PagedCacheConfig()
-        if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
+        PagedCacheConfig(
+            block_size=block_size,
+            is_prefix_caching_enabled=is_prefix_caching_enabled,
+        )
+        if is_paged
         else DenseCacheConfig()
+    )
+    resolved_num_blocks = (
+        (num_blocks if num_blocks is not None else 1024) if is_paged else None
     )
     return PhaseExclusiveIterationScheduler(
         EngineConfig(
@@ -102,13 +114,35 @@ def make_phase_exclusive_scheduler(
             ),
         ),
         capacity,
-        manager,
+        resolved_num_blocks,
     )
 
 
 def test_phase_exclusive_scheduler_rejects_ragged_batch_config():
     with pytest.raises(TypeError, match="RaggedBatchConfig"):
         make_phase_exclusive_scheduler(policy=RaggedBatchConfig(8), capacity=2)
+
+
+def test_phase_exclusive_scheduler_kv_cache_manager_ownership():
+    dense_cfg = EngineConfig(
+        DenseCacheConfig(),
+        batching_method=CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+    )
+    dense_sched = PhaseExclusiveIterationScheduler(dense_cfg, 2)
+    assert dense_sched.kv_cache_manager is NULL_KV_CACHE_MANAGER
+    with pytest.raises(ValueError, match="不接受 num_blocks"):
+        PhaseExclusiveIterationScheduler(dense_cfg, 2, num_blocks=8)
+
+    paged_cfg = EngineConfig(
+        PagedCacheConfig(block_size=4),
+        batching_method=CONTINUOUS,
+        scheduler_config=SchedulerConfig(max_running_requests=2),
+    )
+    paged_sched = PhaseExclusiveIterationScheduler(paged_cfg, 2, num_blocks=8)
+    assert isinstance(paged_sched.kv_cache_manager, KVCacheManager)
+    with pytest.raises(ValueError, match="必须提供 num_blocks"):
+        PhaseExclusiveIterationScheduler(paged_cfg, 2)
 
 
 def test_phase_exclusive_scheduler_max_step_tokens():
@@ -191,41 +225,41 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
     # 1. block_size=4，num_blocks=4：1 个 null block + 3 个可分配块
     # Prompt 6/6/2 各需 2/2/1 块：只够队头 1 个；FCFS 不跳过队头去放 2-token 请求，且
     # schedule 内完成块分配
-    manager_1 = KVCacheManager(block_size=4, num_blocks=4)
     scheduler_1 = make_phase_exclusive_scheduler(
-        policy=PrefillFirstConfig(), capacity=8, manager=manager_1
+        policy=PrefillFirstConfig(), capacity=8, block_size=4, num_blocks=4
     )
+    assert isinstance(scheduler_1.kv_cache_manager, KVCacheManager)
     scheduler_1.add_requests(make_states_with_prompt_lens([6, 6, 2]))
     out = scheduler_1.schedule(clock_ms=0.0)
     assert out is not None and item_indices(out) == [0]
-    assert manager_1.num_used_blocks == 2
+    assert scheduler_1.kv_cache_manager.num_used_blocks == 2
     assert len(scheduler_1.waiting_queue) == 2 and len(scheduler_1.running_queue) == 1
 
     # 2. Prompt 6/2/6 各需 2/1/2 块：前 2 个共 3 块恰好放下
-    manager_2 = KVCacheManager(block_size=4, num_blocks=4)
     scheduler_2 = make_phase_exclusive_scheduler(
-        policy=PrefillFirstConfig(), capacity=8, manager=manager_2
+        policy=PrefillFirstConfig(), capacity=8, block_size=4, num_blocks=4
     )
+    assert isinstance(scheduler_2.kv_cache_manager, KVCacheManager)
     scheduler_2.add_requests(make_states_with_prompt_lens([6, 2, 6]))
     out = scheduler_2.schedule(clock_ms=0.0)
     assert out is not None and item_indices(out) == [0, 1]
-    assert manager_2.num_used_blocks == 3
+    assert scheduler_2.kv_cache_manager.num_used_blocks == 3
 
     # 3. 空闲块被占用后不可入场，运行队列为空时空闲返回 None
-    manager_3 = KVCacheManager(block_size=4, num_blocks=4)
-    assert manager_3.allocate_slots(99, 12) is not None
     scheduler_3 = make_phase_exclusive_scheduler(
-        policy=PrefillFirstConfig(), capacity=8, manager=manager_3
+        policy=PrefillFirstConfig(), capacity=8, block_size=4, num_blocks=4
     )
+    assert scheduler_3.kv_cache_manager.allocate_slots(99, 12) is not None
     scheduler_3.add_requests(make_states_with_prompt_lens([1]))
     assert scheduler_3.schedule(clock_ms=0.0) is None
 
 
 def test_scheduler_commit_step_advances_cache_length_and_frees_paged_blocks():
-    manager = KVCacheManager(block_size=4, num_blocks=6)
     scheduler = make_phase_exclusive_scheduler(
-        policy=PrefillFirstConfig(), capacity=2, manager=manager
+        policy=PrefillFirstConfig(), capacity=2, block_size=4, num_blocks=6
     )
+    manager = scheduler.kv_cache_manager
+    assert isinstance(manager, KVCacheManager)
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 2)),
         RequestState(Request(1, (5, 6), 1)),
@@ -356,9 +390,8 @@ def test_scheduler_token_budget_selects_fcfs_prefix(
 def test_scheduler_token_budget_with_paged_admission_takes_intersection():
     # 3 个可分配块：Prompt 4/4/4 各需 1 块 -> KV 显存允许 3 个；预算 8 只允许 2 个（3 × 4
     # = 12 > 8）
-    manager = KVCacheManager(block_size=4, num_blocks=4)
     scheduler = make_phase_exclusive_scheduler(
-        policy=TokenBudgetConfig(8), capacity=4, manager=manager
+        policy=TokenBudgetConfig(8), capacity=4, block_size=4, num_blocks=4
     )
     scheduler.add_requests(make_states_with_prompt_lens([4, 4, 4]))
     out = scheduler.schedule(clock_ms=0.0)
@@ -397,10 +430,15 @@ def test_scheduler_token_budget_decode_protection_lifecycle():
 def chunked_scheduler(
     token_budget: int,
     capacity: int,
-    manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
+    *,
+    block_size: int = 16,
+    num_blocks: int = 1024,
 ) -> PhaseExclusiveIterationScheduler:
     return make_phase_exclusive_scheduler(
-        policy=ChunkedPrefillConfig(token_budget), capacity=capacity, manager=manager
+        policy=ChunkedPrefillConfig(token_budget),
+        capacity=capacity,
+        block_size=block_size,
+        num_blocks=num_blocks,
     )
 
 
@@ -537,8 +575,9 @@ def test_chunked_prefill_partial_chunk_produces_no_token_and_keeps_request_prefi
 
 
 def test_chunked_prefill_allocates_blocks_per_chunk():
-    manager = KVCacheManager(block_size=4, num_blocks=8)
-    scheduler = chunked_scheduler(token_budget=6, capacity=2, manager=manager)
+    scheduler = chunked_scheduler(token_budget=6, capacity=2, block_size=4, num_blocks=8)
+    manager = scheduler.kv_cache_manager
+    assert isinstance(manager, KVCacheManager)
     scheduler.add_requests(make_states_with_prompt_lens([10]))
 
     step(scheduler, 0.0)  # [0, 6)：2 块
@@ -551,8 +590,11 @@ def test_chunked_prefill_allocates_blocks_per_chunk():
 def test_chunked_prefill_admission_reserves_blocks_of_in_flight_prompts():
     """在途请求尚未写入的 Prompt 块先行预留：新请求不能抢占，否则两个半截 Prefill 互相等块
     而卡死。"""
-    manager = KVCacheManager(block_size=4, num_blocks=6)  # 5 个可分配块
-    scheduler = chunked_scheduler(token_budget=4, capacity=4, manager=manager)
+    scheduler = chunked_scheduler(
+        token_budget=4, capacity=4, block_size=4, num_blocks=6
+    )  # 5 个可分配块
+    manager = scheduler.kv_cache_manager
+    assert isinstance(manager, KVCacheManager)
     scheduler.add_requests(make_states_with_prompt_lens([12, 12]))  # 各需 3 块
 
     # 步 1：请求 0 入场（3 <= 5），请求 1 在扣除请求 0 之外仅剩 2 块 -> 不入场；chunk 上限
@@ -576,8 +618,11 @@ def test_chunked_prefill_admission_reserves_blocks_of_in_flight_prompts():
 def test_chunked_prefill_preempts_in_flight_victim_when_blocks_run_out():
     """Decode 增长吞掉在途 chunked prefill 预留块时：驱逐尾部 Victim（recompute）并让领先
     请求完成，再恢复重算。"""
-    manager = KVCacheManager(block_size=4, num_blocks=4)  # 3 个可分配块
-    scheduler = chunked_scheduler(token_budget=4, capacity=2, manager=manager)
+    scheduler = chunked_scheduler(
+        token_budget=4, capacity=2, block_size=4, num_blocks=4
+    )  # 3 个可分配块
+    manager = scheduler.kv_cache_manager
+    assert isinstance(manager, KVCacheManager)
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 4)),  # 峰值 7 Token = 2 块
         RequestState(Request(1, tuple(range(10, 18)), 3)),  # 峰值 10 Token = 3 块
@@ -608,10 +653,11 @@ def test_preemption_evicts_tail_decode_victim_prepends_waiting_and_blocks_same_s
     释放块后优先恢复重算。"""
     # block_size=4, num_blocks=4 -> 3 个可分配块；2 条并发请求均需峰值 2 块（总需求 4 >
     # 3）
-    manager = KVCacheManager(block_size=4, num_blocks=4)
     scheduler = make_phase_exclusive_scheduler(
-        policy=PrefillFirstConfig(), capacity=2, manager=manager
+        policy=PrefillFirstConfig(), capacity=2, block_size=4, num_blocks=4
     )
+    manager = scheduler.kv_cache_manager
+    assert isinstance(manager, KVCacheManager)
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 3)),  # 峰值 6 Token = 2 块
         RequestState(Request(1, (5, 6, 7, 8), 3)),  # 峰值 6 Token = 2 块

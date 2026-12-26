@@ -157,11 +157,6 @@ def _run_stage2_speculative_loop(
     """用 Stage 1 Scheduler + Stage 2 ModelRunner & DraftModelProposer 驱动端到端闭环。"""
     from mini_infra.core import RequestState
 
-    manager = KVCacheManager(
-        block_size=block_size,
-        num_blocks=num_blocks,
-        is_prefix_caching_enabled=is_prefix_caching_enabled,
-    )
     engine_config = EngineConfig(
         kv_cache_config=PagedCacheConfig(
             block_size=block_size,
@@ -178,8 +173,9 @@ def _run_stage2_speculative_loop(
     scheduler = IterationScheduler(
         engine_config,
         max_running_requests,
-        manager,
+        num_blocks,
     )
+    manager = scheduler.kv_cache_manager
     max_kv = max(req.prompt_len + req.max_new_tokens - 1 for req in requests)
     max_blocks_per_req = max(1, (max_kv + block_size - 1) // block_size)
 

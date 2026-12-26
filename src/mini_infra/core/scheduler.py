@@ -42,10 +42,12 @@ from enum import Enum
 from mini_infra.config import (
     BatchingMethod,
     EngineConfig,
+    PagedCacheConfig,
     RaggedBatchConfig,
 )
 from mini_infra.core.block_manager import (
     BaseKVCacheManager,
+    KVCacheManager,
     clamped_lookahead_tokens,
 )
 from mini_infra.core.request import (
@@ -373,7 +375,7 @@ class BaseIterationScheduler(abc.ABC):
         self,
         engine_config: EngineConfig,
         max_running_requests: int,
-        kv_cache_manager: BaseKVCacheManager,
+        num_blocks: int | None = None,
     ) -> None:
         if max_running_requests < 1:
             raise ValueError(
@@ -384,11 +386,27 @@ class BaseIterationScheduler(abc.ABC):
         self.batching_method = engine_config.batching_method
         self.waiting_queue = WaitingQueue()
         self.running_queue = RunningQueue(max_running_requests)
-        # 逻辑块管理器（Paged 注入 KVCacheManager，Dense 基线注入 NullKVCacheManager）
-        self.kv_cache_manager = kv_cache_manager
+        # 逻辑块管理器由调度器内部创建并独占持有（Paged 为 KVCacheManager，Dense 由
+        # legacy 子类覆写为 NULL_KV_CACHE_MANAGER）
+        self.kv_cache_manager: BaseKVCacheManager = self._create_kv_cache_manager(
+            num_blocks
+        )
         self._num_speculative_tokens: int = 0
         self._pending_retired_batch_slots: list[int] = []
         self._pending_truncated_blocks: dict[int, int] = {}
+
+    def _create_kv_cache_manager(self, num_blocks: int | None) -> BaseKVCacheManager:
+        """按静态配置与运行期物理块数构造逻辑块管理器（主干默认构造 Paged
+        KVCacheManager）。"""
+        kv_cache_config = self.engine_config.kv_cache_config
+        assert isinstance(kv_cache_config, PagedCacheConfig)
+        if num_blocks is None:
+            raise ValueError("Paged KV Cache 调度器必须提供 num_blocks")
+        return KVCacheManager(
+            kv_cache_config.block_size,
+            num_blocks,
+            is_prefix_caching_enabled=kv_cache_config.is_prefix_caching_enabled,
+        )
 
     def _num_lookahead_tokens(
         self, state: RequestState, num_scheduled_tokens: int
@@ -455,11 +473,20 @@ class BaseIterationScheduler(abc.ABC):
         return truncated
 
     def reset(self) -> None:
-        """空闲态下复位步级暂存状态，供常驻 EngineCore 开启新一轮隔离 run()。"""
+        """空闲态下复位步级暂存状态与 KV 缓存统计，供常驻 EngineCore 开启新一轮隔离
+        run()。"""
         if self.has_unfinished_requests:
             raise RuntimeError("调度器仍存在未完成请求，不可复位")
         self._pending_retired_batch_slots.clear()
         self._pending_truncated_blocks.clear()
+        if isinstance(self.kv_cache_manager, KVCacheManager):
+            self.kv_cache_manager.reset_stats()
+
+    def reset_prefix_cache(self) -> None:
+        """清空调度器持有的 prefix cache 索引（仅 Paged 路径生效，对齐 vLLM V1
+        Scheduler.reset_prefix_cache）。"""
+        if isinstance(self.kv_cache_manager, KVCacheManager):
+            self.kv_cache_manager.reset_prefix_cache()
 
     @abc.abstractmethod
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
@@ -777,15 +804,17 @@ class IterationScheduler(BaseIterationScheduler):
         self,
         engine_config: EngineConfig,
         max_running_requests: int,
-        kv_cache_manager: BaseKVCacheManager,
+        num_blocks: int,
     ) -> None:
-        super().__init__(engine_config, max_running_requests, kv_cache_manager)
-        policy = self.scheduler_config.batching_policy
+        policy = engine_config.scheduler_config.batching_policy
         if not isinstance(policy, RaggedBatchConfig):
             raise TypeError(
                 "IterationScheduler 仅支持 RaggedBatchConfig，"
                 f"实际为 {type(policy).__name__}"
             )
+        super().__init__(engine_config, max_running_requests, num_blocks)
+        assert isinstance(self.kv_cache_manager, KVCacheManager)
+        self.kv_cache_manager: KVCacheManager = self.kv_cache_manager
         self._token_budget = policy.token_budget
         self._num_speculative_tokens = (
             engine_config.speculative_config.num_speculative_tokens

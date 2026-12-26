@@ -19,7 +19,6 @@ from mini_infra.config import (
 from mini_infra.core import (
     ArrivalQueue,
     BaseIterationScheduler,
-    BaseKVCacheManager,
     IterationScheduler,
     KVCacheManager,
     Request,
@@ -34,7 +33,6 @@ from mini_infra.core import (
     prepare_schedule,
     validate_requests,
 )
-from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER
 
 
 def make_states(arrivals: list[float]) -> list[RequestState]:
@@ -323,12 +321,15 @@ def test_scheduler_requires_positive_max_running_requests():
         ),
     )
     # 静态配置 max_running_requests=None 时，运行期并发容量经独立参数传入，不污染原配置
-    scheduler = IterationScheduler(cfg, 2, NULL_KV_CACHE_MANAGER)
+    scheduler = IterationScheduler(cfg, 2, num_blocks=16)
     assert scheduler.running_queue.capacity == 2
+    assert isinstance(scheduler.kv_cache_manager, KVCacheManager)
     assert cfg.scheduler_config.max_running_requests is None
 
     with pytest.raises(ValueError, match="max_running_requests"):
-        IterationScheduler(cfg, 0, NULL_KV_CACHE_MANAGER)
+        IterationScheduler(cfg, 0, num_blocks=16)
+    with pytest.raises(ValueError, match="num_blocks"):
+        IterationScheduler(cfg, 2, num_blocks=1)
 
 
 @pytest.mark.parametrize(
@@ -347,7 +348,7 @@ def test_iteration_scheduler_rejects_phase_exclusive_policies(policy):
                 ),
             ),
             2,
-            NULL_KV_CACHE_MANAGER,
+            num_blocks=16,
         )
 
 
@@ -364,11 +365,17 @@ def test_iteration_scheduler_max_step_tokens_equals_token_budget():
 def ragged_scheduler(
     token_budget: int,
     capacity: int,
-    manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
+    *,
+    block_size: int = 16,
+    num_blocks: int = 1024,
+    is_prefix_caching_enabled: bool = False,
 ) -> IterationScheduler:
     return IterationScheduler(
         EngineConfig(
-            PagedCacheConfig(),
+            PagedCacheConfig(
+                block_size=block_size,
+                is_prefix_caching_enabled=is_prefix_caching_enabled,
+            ),
             batching_method=CONTINUOUS,
             scheduler_config=SchedulerConfig(
                 max_running_requests=capacity,
@@ -376,7 +383,7 @@ def ragged_scheduler(
             ),
         ),
         capacity,
-        manager,
+        num_blocks,
     )
 
 
@@ -494,8 +501,8 @@ def test_ragged_batch_reserves_decode_boundary_blocks_before_admitting_waiting()
     # 请求 0（prompt=4, max_new=3）在首步后 cache_length=4（占 1 块，剩 3 块）；
     # 第 2 步请求 0 Decode 将从 4->5 跨越块边界（需要 1 新块），剩余仅 2 块，故需要 3 块的
     # 请求 1（prompt=12）不可入场。
-    manager = KVCacheManager(block_size=4, num_blocks=5)
-    scheduler = ragged_scheduler(token_budget=8, capacity=2, manager=manager)
+    scheduler = ragged_scheduler(token_budget=8, capacity=2, block_size=4, num_blocks=5)
+    manager = scheduler.kv_cache_manager
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 3)),
         RequestState(Request(1, tuple(range(10, 22)), 2)),
@@ -516,8 +523,14 @@ def test_ragged_batch_reserves_decode_boundary_blocks_before_admitting_waiting()
 def test_ragged_batch_prefix_caching_skips_hit_tokens_and_touches_before_allocating():
     """ragged-batch 与 prefix caching 正交组合：命中块不扣 token budget，且在
     Decode+Prefill 分配新块前先引用防淘汰。"""
-    manager = KVCacheManager(block_size=4, num_blocks=6, is_prefix_caching_enabled=True)
-    scheduler = ragged_scheduler(token_budget=6, capacity=2, manager=manager)
+    scheduler = ragged_scheduler(
+        token_budget=6,
+        capacity=2,
+        block_size=4,
+        num_blocks=6,
+        is_prefix_caching_enabled=True,
+    )
+    manager = scheduler.kv_cache_manager
     shared = (1, 2, 3, 4, 5, 6, 7, 8)  # 2 个满块 = 8 Token
 
     req0 = RequestState(Request(0, (*shared, 9), 1))
@@ -551,8 +564,10 @@ def test_ragged_batch_prefix_caching_skips_hit_tokens_and_touches_before_allocat
 def test_preemption_ragged_batch_evicts_in_flight_prefill_before_decode_and_skips_step_c():
     """ragged-batch 下 Decode 缺块时优先驱逐在途 Prefill 尾部，且同一步跳过 Step C 禁止新
     入场。"""
-    manager = KVCacheManager(block_size=4, num_blocks=4)  # 3 个可分配块
-    scheduler = ragged_scheduler(token_budget=6, capacity=3, manager=manager)
+    scheduler = ragged_scheduler(
+        token_budget=6, capacity=3, block_size=4, num_blocks=4
+    )  # 3 个可分配块
+    manager = scheduler.kv_cache_manager
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 4)),  # 占 1 块 -> Decode 跨 2 块
         RequestState(Request(1, (10, 11, 12, 13, 14, 15, 16, 17), 2)),  # 8 Token = 2 块
@@ -582,8 +597,9 @@ def test_preemption_ragged_batch_evicts_in_flight_prefill_before_decode_and_skip
 
 def test_preemption_single_request_exceeding_pool_raises_loudly():
     """单请求所需物理块超出整个池上限时直接抛错，避免自我抢占死循环。"""
-    manager = KVCacheManager(block_size=4, num_blocks=2)  # 仅 1 个可分配块（4 Token）
-    scheduler = ragged_scheduler(token_budget=4, capacity=2, manager=manager)
+    scheduler = ragged_scheduler(
+        token_budget=4, capacity=2, block_size=4, num_blocks=2
+    )  # 仅 1 个可分配块（4 Token）
     scheduler.add_requests([RequestState(Request(0, (1, 2, 3, 4), 4))])
 
     step(scheduler, 0.0)  # Prompt 4 Token 占满唯一的块
@@ -594,10 +610,14 @@ def test_preemption_single_request_exceeding_pool_raises_loudly():
 def test_preemption_recompute_reuses_prefix_cache_without_double_counting_prompt_stats():
     """抢占释放的满块若未被淘汰，恢复重算时命中 prefix caching 跳过对应 Token，且不重复计
     入初始 Prompt 统计。"""
-    manager = KVCacheManager(
-        block_size=4, num_blocks=4, is_prefix_caching_enabled=True
+    scheduler = ragged_scheduler(
+        token_budget=8,
+        capacity=2,
+        block_size=4,
+        num_blocks=4,
+        is_prefix_caching_enabled=True,
     )  # 3 个可分配块
-    scheduler = ragged_scheduler(token_budget=8, capacity=2, manager=manager)
+    manager = scheduler.kv_cache_manager
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 2)),  # 峰值 5 Token = 2 块
         RequestState(Request(1, (10, 11, 12, 13), 3)),  # 峰值 6 Token = 2 块

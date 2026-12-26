@@ -13,7 +13,6 @@ from mini_infra.config import (
 )
 from mini_infra.core import (
     IterationScheduler,
-    KVCacheManager,
     Request,
     prepare_schedule,
 )
@@ -331,7 +330,6 @@ def test_input_batch_large_arena_segmented_copy_and_validation_guards():
 def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     """验证 IterationScheduler 仅按增量下发 new_blocks_by_batch_slot 与
     retired_batch_slots（含 prefix caching 命中块）。"""
-    manager = KVCacheManager(block_size=4, num_blocks=16, is_prefix_caching_enabled=True)
     scheduler = IterationScheduler(
         EngineConfig(
             kv_cache_config=PagedCacheConfig(
@@ -344,7 +342,7 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
             ),
         ),
         2,
-        manager,
+        num_blocks=16,
     )
     requests = [
         Request(0, (1, 2, 3, 4, 5), max_new_tokens=3, arrival_ms=0.0),  # 5 Token -> 2 块

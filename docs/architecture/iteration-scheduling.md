@@ -25,7 +25,7 @@
 `core.BaseIterationScheduler` 内部直接持有 `WaitingQueue`、`RunningQueue` 与 `KVCacheManager`（Paged 路径），并在 `commit_step()` 与内部原语中闭环完成队列状态流转、prefix caching 引用/登记、逻辑块分配/释放与 recompute 抢占。两类子类严格互斥：
 
 - **`core.IterationScheduler`（现代主干）**：仅实现 `ragged-batch`（`RaggedBatchConfig` + `continuous-batching`），作为 `EngineCore` 默认调度器；
-- **`core.legacy.PhaseExclusiveIterationScheduler`（历史对照）**：隔离承载三套 P/D 相位互斥策略（`prefill-first` / `token-budget` / `chunked-prefill`），由薄路由 `engine/dispatch.py` 经 `EngineCore(..., scheduler_factory=...)` 按配置注入，或由 `engine/legacy/dense_scheduler_loop.py` 直接使用，保证现代主干对 `legacy` 零反向依赖。
+- **`core.legacy.PhaseExclusiveIterationScheduler`（历史对照）**：隔离承载三套 P/D 相位互斥策略（`prefill-first` / `token-budget` / `chunked-prefill`），由薄路由 `engine/dispatch.py` 经 `EngineCore(..., scheduler_cls=...)` 按配置注入，或由 `engine/legacy/dense_scheduler_loop.py` 直接使用，保证现代主干对 `legacy` 零反向依赖。
 
 现代主干调度循环由 `EngineCore`（`engine/engine_core.py`）编排，每一步按以下顺序执行：
 
@@ -47,10 +47,10 @@ sequenceDiagram
     end
 ```
 
-- **`IterationScheduler(scheduler_config, batching_method, kv_cache_manager)`**（纯 CPU control plane）在 `schedule(clock_ms)` 内一次完成全部入场决策与逻辑资源分配，依次在 `waiting_queue` 的 FCFS 前缀上取交集：
+- **`IterationScheduler(engine_config, max_running_requests, num_blocks)`**（纯 CPU control plane，构造时内部直接创建并独占持有 `KVCacheManager`）在 `schedule(clock_ms)` 内一次完成全部入场决策与逻辑资源分配，依次在 `waiting_queue` 的 FCFS 前缀上取交集：
   1. batching 约束：continuous-batching 有 free batch slot 即可入场；fixed-batching / none 须等 `running_queue` 排空（wave barrier）；
   2. batch slot 约束：至多 `running_queue.num_free_batch_slots` 个；
-  3. KV 显存约束：`kv_cache_manager.num_admissible` 在预留 chunked prefill 在途请求尚未写入的 Prompt 块之后可容纳的前缀（Dense 路径注入 `NullKVCacheManager`，不施加块约束）；
+  3. KV 显存约束：`kv_cache_manager.num_admissible` 在预留 chunked prefill 在途请求尚未写入的 Prompt 块之后可容纳的前缀（Dense 路径由 `PhaseExclusiveIterationScheduler` 内部选用 `NullKVCacheManager`，不施加块约束）；
   4. 策略约束：token budget 截断与 decode protection（见下文）。
 - 所有约束都是 **FCFS 前缀截断**，可交换、可组合；**不跳过队头**：队头放不下就停，不往后找更短的请求。
 - **状态与逻辑块生命周期闭环**：`schedule(clock_ms)` 原子执行 `waiting_queue.pop_batch`、`running_queue.admit` 及 `kv_cache_manager.allocate_slots`；前向完成后，`commit_step(...)` 统一推进 `cache_length`（PREFILL 按完成的 chunk 推进至 `chunk.end`，DECODE 递增 1）、为产出 Token 的请求追加 Token（chunked prefill 的中间 chunk 不产出 Token）、对完成请求执行 `kv_cache_manager.free` 与 `running_queue.retire`；`PagedRunner` 只认物理索引与裸张量，对 `RunningQueue` 与业务请求对象完全无感知。

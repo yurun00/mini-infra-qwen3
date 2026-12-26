@@ -217,7 +217,6 @@ def test_null_kv_cache_manager_contract():
                 scheduler_config=SchedulerConfig(max_running_requests=2),
             ),
             2,
-            null_mgr,
         ).kv_cache_manager
         is null_mgr
     )
