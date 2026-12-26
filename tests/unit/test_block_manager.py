@@ -208,6 +208,7 @@ def test_null_kv_cache_manager_contract():
     assert (
         null_mgr.cache_blocks(RequestState(states[0].request, cache_length=100)) is None
     )
+    assert null_mgr.record_block_utilization() is None
     assert null_mgr.free(0) is None
     assert (
         PhaseExclusiveIterationScheduler(
@@ -222,3 +223,41 @@ def test_null_kv_cache_manager_contract():
     )
     with pytest.raises(AttributeError):
         null_mgr.extra = 1  # type: ignore[attr-defined]
+
+
+def test_record_block_utilization_handles_partial_shared_and_lookahead_blocks():
+    """验证 physical block 内部槽位利用率在普通半满块、prefix caching 共享块与
+    lookahead 预留块下均精确且恒落在 [0.0, 1.0]。"""
+    # 1. 普通半满块：req0 占 5 Token (2 块=8 槽)，req1 占 3 Token (1 块=4 槽) => 8/12
+    mgr = KVCacheManager(block_size=4, num_blocks=16, is_prefix_caching_enabled=True)
+    assert mgr.stats.mean_block_utilization == 0.0
+    mgr.record_block_utilization()  # 空闲态不采样
+    assert mgr.stats.mean_block_utilization == 0.0
+
+    s0 = RequestState(Request(request_idx=0, token_ids=(1, 2, 3, 4, 5), max_new_tokens=4))
+    mgr.allocate_computed_blocks(s0)
+    assert mgr.allocate_slots(0, 5) == (1, 2)
+    s0.cache_length = 5
+    mgr.cache_blocks(s0)  # block 1 (tokens 1,2,3,4) 登记为 cached block
+
+    # req1 命中 block 1（共享 4 Token），私有尾块放 1 Token => 总物理块 3 (12 槽)，
+    # 空槽 = (8 - 5) + (8 - 5) = 6，有效物理槽 = 12 - 6 = 6 => 0.5（绝不因共享 > 1.0）
+    s1 = RequestState(Request(request_idx=1, token_ids=(1, 2, 3, 4, 9), max_new_tokens=4))
+    computed = mgr.allocate_computed_blocks(s1)
+    assert computed.num_tokens == 4
+    assert mgr.allocate_slots(1, 1) == (3,)
+    assert mgr.num_used_blocks == 3
+    mgr.record_block_utilization()
+    assert mgr.stats.mean_block_utilization == pytest.approx(6 / 12)
+
+    # 2. 追加 lookahead 预留空块：req1 多预留 4 槽 => 总物理块 4 (16 槽)，有效仍 6 => 6/16
+    assert mgr.allocate_slots(1, 0, num_lookahead_tokens=4) == (4,)
+    assert mgr.num_used_blocks == 4
+    mgr.record_block_utilization()
+    assert mgr.stats.mean_block_utilization == pytest.approx((6 / 12 + 6 / 16) / 2)
+
+    # 3. 释放后 reset_stats 清零内部利用率累计
+    mgr.free(0)
+    mgr.free(1)
+    mgr.reset_stats()
+    assert mgr.stats.mean_block_utilization == 0.0

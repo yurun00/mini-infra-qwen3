@@ -293,3 +293,141 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
         bf16_cfg, fake_tokenizer, flash_cfg, torch.device("cpu")
     )
     assert rep_bad.passed is False
+
+
+def test_efficiency_compute_for_schedule_prefix_cache_mixed_and_speculative():
+    """验证 EfficiencyMetrics.compute_for_schedule：
+    1. Prefill MFU 扣除 prefix cache 命中 FLOPs 并按比例归因 MIXED 步 Target 耗时；
+    2. Decode MBU / MFU 剥离 Speculative Draft 耗时（仅计纯 DECODE 步 Target 模型耗时）；
+    3. 多轮 repeats 取中位数；未知硬件峰值安全返回 None。
+    """
+    from mini_infra.config import BatchingMethod
+    from mini_infra.core import (
+        Request,
+        RequestState,
+        RequestStatus,
+        SchedulePhase,
+    )
+    from mini_infra.engine.metrics import ScheduleEvent, summarize_schedule
+
+    cost = ModelCostProfile(
+        n_params=1_000_000_000,
+        weight_bytes=2_000_000_000,
+        kv_bytes_per_token=100_000,
+        attn_flop_coeff=100_000,
+    )
+    peaks = HardwarePeakSpecs(bandwidth_gbs=1000.0, tflops=100.0)
+
+    def _make_run(target_decode_ms: float, draft_decode_ms: float):
+        # req0: prompt=100, hit=0; req1: prompt=100, hit=40 (computed=60)
+        s0 = RequestState(
+            request=Request(request_idx=0, token_ids=tuple(range(100)), max_new_tokens=3),
+            status=RequestStatus.FINISHED,
+            admitted_ms=0.0,
+            first_token_ms=10.0,
+            completion_ms=20.0,
+            token_times_ms=[10.0, 15.0, 20.0],
+            finish_reason="max_tokens",
+        )
+        s0.all_token_ids.extend([1, 2, 3])
+        s1 = RequestState(
+            request=Request(request_idx=1, token_ids=tuple(range(100)), max_new_tokens=2),
+            status=RequestStatus.FINISHED,
+            admitted_ms=10.0,
+            first_token_ms=16.0,
+            completion_ms=20.0,
+            token_times_ms=[16.0, 20.0],
+            prefix_cache_hit_tokens=40,
+            finish_reason="max_tokens",
+        )
+        s1.all_token_ids.extend([4, 5])
+
+        events = [
+            ScheduleEvent(
+                phase=SchedulePhase.PREFILL,
+                admitted_request_ids=(0,),
+                finished_request_ids=(),
+                physical_batch_size=1,
+                num_scheduled_requests=1,
+                num_active_requests=1,
+                num_generated_tokens=1,
+                num_scheduled_tokens=100,
+                step_ms=10.0,
+                model_ms=10.0,
+                cache_management_ms=0.0,
+                scheduler_ms=0.0,
+                live_kv_cache_bytes=0,
+                num_prefill_tokens=100,
+            ),
+            # MIXED 步：60 prefill tokens + 4 decode tokens = 64 total, target_ms=8.0
+            # => prefill 归因耗时 = 8.0 * (60 / 64) = 7.5 ms
+            ScheduleEvent(
+                phase=SchedulePhase.MIXED,
+                admitted_request_ids=(1,),
+                finished_request_ids=(),
+                physical_batch_size=2,
+                num_scheduled_requests=2,
+                num_active_requests=2,
+                num_generated_tokens=2,
+                num_scheduled_tokens=64,
+                step_ms=10.0,
+                model_ms=10.0,
+                cache_management_ms=0.0,
+                scheduler_ms=0.0,
+                live_kv_cache_bytes=0,
+                num_prefill_tokens=60,
+                draft_model_ms=2.0,
+            ),
+            # 纯 DECODE / Verify 步：2 reqs，共 6 scheduled tokens，accessed_kv=200
+            ScheduleEvent(
+                phase=SchedulePhase.DECODE,
+                admitted_request_ids=(),
+                finished_request_ids=(0, 1),
+                physical_batch_size=2,
+                num_scheduled_requests=2,
+                num_active_requests=2,
+                num_generated_tokens=4,
+                num_scheduled_tokens=6,
+                step_ms=target_decode_ms + draft_decode_ms,
+                model_ms=target_decode_ms + draft_decode_ms,
+                cache_management_ms=0.0,
+                scheduler_ms=0.0,
+                live_kv_cache_bytes=0,
+                accessed_kv_cache_tokens=200,
+                draft_model_ms=draft_decode_ms,
+            ),
+        ]
+        return summarize_schedule(
+            BatchingMethod.CONTINUOUS, [s0, s1], events, 2, 0.0, 0.0
+        )
+
+    # 3 轮 Target Decode 耗时分别为 4 / 5 / 10 ms，即使 Draft 耗时变化也不污染 Target MBU
+    runs = [_make_run(4.0, 3.0), _make_run(5.0, 12.0), _make_run(10.0, 1.0)]
+    eff = EfficiencyMetrics.compute_for_schedule(cost, peaks, runs)
+
+    expected_prefill_flops = (
+        2 * cost.n_params * 100
+        + 2 * cost.attn_flop_coeff * (100**2)
+        + 2 * cost.n_params * 60
+        + 2 * cost.attn_flop_coeff * (100**2 - 40**2)
+    )
+    expected_prefill_ms = 10.0 + 8.0 * (60 / 64)
+    expected_prefill_mfu = (
+        expected_prefill_flops / (expected_prefill_ms / 1000.0) / (peaks.tflops * 1e12)
+    )
+    assert eff.prefill_mfu == pytest.approx(expected_prefill_mfu)
+
+    # 中位数对应 target_decode_ms = 5.0 ms（忽略 12.0 ms 的 Draft 耗时）
+    expected_moved = cost.weight_bytes + 200 * cost.kv_bytes_per_token
+    expected_decode_mbu = expected_moved / (5.0 / 1000.0) / (peaks.bandwidth_gbs * 1e9)
+    assert eff.decode_mbu == pytest.approx(expected_decode_mbu)
+
+    expected_decode_flops = 2 * cost.n_params * 6 + 4 * cost.attn_flop_coeff * 200 * 3.0
+    expected_decode_mfu = expected_decode_flops / (5.0 / 1000.0) / (peaks.tflops * 1e12)
+    assert eff.decode_mfu == pytest.approx(expected_decode_mfu)
+
+    # 未知 GPU 峰值安全返回全 None
+    unknown_eff = EfficiencyMetrics.compute_for_schedule(
+        cost, HardwarePeakSpecs(None, None), runs
+    )
+    assert unknown_eff == EfficiencyMetrics(None, None, None)

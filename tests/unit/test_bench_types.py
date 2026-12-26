@@ -86,6 +86,7 @@ def test_lockstep_case_result_structure_and_dot_access():
         throughput_req_s=dummy_stat,
         effective_prompt_tok_s=dummy_stat,
         padded_prompt_tok_s=dummy_stat,
+        total_throughput_tok_s=dummy_stat,
         gpu_time_ratio=dummy_stat,
     )
     lockstep_metrics: LockstepMetrics[DistributionStats] = LockstepMetrics(

@@ -389,6 +389,15 @@ def handle_case(args: argparse.Namespace) -> int:
         if correctness.passed is False and not args.allow_mismatch:
             sys.exit("正确性检查失败，拒绝记录性能结果（--allow-mismatch 可忽略）")
 
+        env = gpu_info(device)
+        peaks = HardwarePeakSpecs.lookup(
+            env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
+        )
+        if peaks.bandwidth_gbs is None or peaks.tflops is None:
+            print(
+                f"[warn] 未识别 GPU 峰值规格 {env['gpu']}，对应 MBU/MFU 将为空（可用 --peak-* 指定）"
+            )
+
         print(
             f"[bench-scheduler-case] case={case_name} mode={target_config}{block_info} "
             f"requests={workload_profile.num_total_requests} "
@@ -402,6 +411,8 @@ def handle_case(args: argparse.Namespace) -> int:
             warmup=warmup,
             repeats=repeats,
             on_step_progress=on_case_step,
+            cost=cost,
+            peaks=peaks,
             tokenizer=tokenizer,
         )
         if args.scale is not None or args.seed is not None:
@@ -412,10 +423,6 @@ def handle_case(args: argparse.Namespace) -> int:
             )
         print(result.format_summary())
 
-        env = gpu_info(device)
-        peaks = HardwarePeakSpecs.lookup(
-            env["gpu"], args.peak_bandwidth_gbs, args.peak_tflops
-        )
         git = git_info()
         record = build_benchmark_record(
             args=args,

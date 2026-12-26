@@ -11,7 +11,11 @@ from mini_infra.bench.cases import (
     TextPrompts,
     WorkloadProfile,
 )
-from mini_infra.bench.efficiency import EfficiencyMetrics
+from mini_infra.bench.efficiency import (
+    EfficiencyMetrics,
+    HardwarePeakSpecs,
+    ModelCostProfile,
+)
 from mini_infra.bench.stats import DistributionStats
 from mini_infra.core import collapse_uniform
 from mini_infra.engine.metrics import (
@@ -40,19 +44,27 @@ def _aggregate_request_metrics(
         request_count=samples[0].request_count,
         queue_ms_p50=DistributionStats.from_samples([s.queue_ms_p50 for s in samples]),
         queue_ms_p95=DistributionStats.from_samples([s.queue_ms_p95 for s in samples]),
+        queue_ms_p99=DistributionStats.from_samples([s.queue_ms_p99 for s in samples]),
         prefill_ms_p50=DistributionStats.from_samples(
             [s.prefill_ms_p50 for s in samples]
         ),
         prefill_ms_p95=DistributionStats.from_samples(
             [s.prefill_ms_p95 for s in samples]
         ),
+        prefill_ms_p99=DistributionStats.from_samples(
+            [s.prefill_ms_p99 for s in samples]
+        ),
         ttft_ms_p50=DistributionStats.from_samples([s.ttft_ms_p50 for s in samples]),
         ttft_ms_p95=DistributionStats.from_samples([s.ttft_ms_p95 for s in samples]),
+        ttft_ms_p99=DistributionStats.from_samples([s.ttft_ms_p99 for s in samples]),
         end_to_end_ms_p50=DistributionStats.from_samples(
             [s.end_to_end_ms_p50 for s in samples]
         ),
         end_to_end_ms_p95=DistributionStats.from_samples(
             [s.end_to_end_ms_p95 for s in samples]
+        ),
+        end_to_end_ms_p99=DistributionStats.from_samples(
+            [s.end_to_end_ms_p99 for s in samples]
         ),
         decode_tpot_ms_p50=DistributionStats.from_samples(
             [s.decode_tpot_ms_p50 for s in samples]
@@ -60,8 +72,12 @@ def _aggregate_request_metrics(
         decode_tpot_ms_p95=DistributionStats.from_samples(
             [s.decode_tpot_ms_p95 for s in samples]
         ),
+        decode_tpot_ms_p99=DistributionStats.from_samples(
+            [s.decode_tpot_ms_p99 for s in samples]
+        ),
         itl_ms_p50=DistributionStats.from_samples([s.itl_ms_p50 for s in samples]),
         itl_ms_p95=DistributionStats.from_samples([s.itl_ms_p95 for s in samples]),
+        itl_ms_p99=DistributionStats.from_samples([s.itl_ms_p99 for s in samples]),
         itl_ms_max=DistributionStats.from_samples([s.itl_ms_max for s in samples]),
         num_computed_prompt_tokens=DistributionStats.from_samples(
             [s.num_computed_prompt_tokens for s in samples]
@@ -277,11 +293,17 @@ class SchedulerCaseResult:
             ),
             "effective_prompt_tok_s": self.metrics.effective_prompt_tok_s.to_dict(),
             "padded_prompt_tok_s": self.metrics.padded_prompt_tok_s.to_dict(),
+            "total_throughput_tok_s": self.metrics.total_throughput_tok_s.to_dict(),
             "memory": self.memory.to_dict(),
             "schedule": self.schedule_metrics.to_dict(),
             "repeat_samples": self.repeat_samples,
             "sample_event_trace": [
-                {**asdict(e), "phase": str(e.phase)} for e in self.sample_events
+                {
+                    **asdict(e),
+                    "phase": str(e.phase),
+                    "cudagraph_mode": e.cudagraph_mode.value,
+                }
+                for e in self.sample_events
             ],
         }
         if isinstance(self.workload_profile.prompt_source, TextPrompts):
@@ -333,6 +355,8 @@ class SchedulerCaseResult:
         runs: Sequence[ScheduleResult],
         *,
         warmup: int = 0,
+        cost: ModelCostProfile | None = None,
+        peaks: HardwarePeakSpecs | None = None,
         scale: str | None = None,
         seed: int | None = None,
     ) -> "SchedulerCaseResult":
@@ -386,9 +410,12 @@ class SchedulerCaseResult:
             for r in runs
         ]
 
+        mib = 1024**2
         worst_mem = max(runs, key=lambda r: r.memory.peak_allocated_mb).memory
+        weights_mb = cost.weight_bytes / mib if cost is not None else worst_mem.weights_mb
         case_memory = replace(
             worst_mem,
+            weights_mb=weights_mb,
             peak_allocated_mb=max(r.memory.peak_allocated_mb for r in runs),
             peak_reserved_mb=max(r.memory.peak_reserved_mb for r in runs),
             kv_cache=summarize_repeated_kv_cache_profiles(
@@ -465,6 +492,15 @@ class SchedulerCaseResult:
             num_recomputed_tokens=DistributionStats.from_samples(
                 [r.schedule_metrics.num_recomputed_tokens for r in runs]
             ),
+            num_full_cudagraph_steps=DistributionStats.from_samples(
+                [r.schedule_metrics.num_full_cudagraph_steps for r in runs]
+            ),
+            num_piecewise_cudagraph_steps=DistributionStats.from_samples(
+                [r.schedule_metrics.num_piecewise_cudagraph_steps for r in runs]
+            ),
+            num_eager_steps=DistributionStats.from_samples(
+                [r.schedule_metrics.num_eager_steps for r in runs]
+            ),
         )
 
         batch_infos = [r.batch_info for r in runs if r.batch_info is not None]
@@ -519,6 +555,12 @@ class SchedulerCaseResult:
             _aggregate_speculative_metrics(spec_samples) if spec_samples else None
         )
 
+        eff = (
+            EfficiencyMetrics.compute_for_schedule(cost, peaks, runs)
+            if cost is not None and peaks is not None
+            else None
+        )
+
         return cls(
             key=case_key,
             workload_profile=workload_profile,
@@ -529,6 +571,7 @@ class SchedulerCaseResult:
             repeats=len(runs),
             warmup=warmup,
             packing=packing,
+            efficiency=eff,
             repeat_samples=repeat_samples,
             sample_events=list(runs[0].events),
             group_metrics=group_metrics,

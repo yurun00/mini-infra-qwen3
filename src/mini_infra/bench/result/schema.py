@@ -85,6 +85,8 @@ class PagedCacheProfileRecord(_RecordModel):
     prefix_cache_block_eviction_count: int = 0
     prefix_cache_prompt_tokens: int = 0
     prefix_cache_hit_tokens: int = 0
+    # 步级已分配 physical block 平均内部槽位利用率：早于阶段二的历史记录缺省为 None
+    mean_block_utilization: float | None = None
 
 
 class KVCacheProfileRecord(_RecordModel):
@@ -147,20 +149,26 @@ class RequestAggregatedMetricsRecord(_RecordModel):
     request_count: int
     queue_ms_p50: DistributionStatsRecord
     queue_ms_p95: DistributionStatsRecord
+    queue_ms_p99: DistributionStatsRecord | None = None
     # 剥离排队的请求级 Prefill 阶段延迟（first_token_ms - admitted_ms）：早于
     # prefix-caching 的历史记录无此字段，缺省为 None
     prefill_ms_p50: DistributionStatsRecord | None = None
     prefill_ms_p95: DistributionStatsRecord | None = None
+    prefill_ms_p99: DistributionStatsRecord | None = None
     ttft_ms_p50: DistributionStatsRecord
     ttft_ms_p95: DistributionStatsRecord
+    ttft_ms_p99: DistributionStatsRecord | None = None
     end_to_end_ms_p50: DistributionStatsRecord
     end_to_end_ms_p95: DistributionStatsRecord
+    end_to_end_ms_p99: DistributionStatsRecord | None = None
     # 请求级 Decode TPOT（(completion_ms - first_token_ms) / (output_tokens - 1)）：
     # 早于 speculative-decoding 的历史记录无此字段，缺省为 None
     decode_tpot_ms_p50: DistributionStatsRecord | None = None
     decode_tpot_ms_p95: DistributionStatsRecord | None = None
+    decode_tpot_ms_p99: DistributionStatsRecord | None = None
     itl_ms_p50: DistributionStatsRecord
     itl_ms_p95: DistributionStatsRecord
+    itl_ms_p99: DistributionStatsRecord | None = None
     itl_ms_max: DistributionStatsRecord
     # 扣除 prefix_cache_hit_tokens 后实际送入前向的 Prompt Token 数：早于 prefix-caching
     # 评测套件的历史记录缺省为 None
@@ -201,6 +209,10 @@ class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
     # None（不回填）
     num_preemptions: DistributionStatsRecord | None = None
     num_recomputed_tokens: DistributionStatsRecord | None = None
+    # Target 步级 CUDA Graph 实际执行路径计数：早于阶段二的历史记录缺省为 None
+    num_full_cudagraph_steps: DistributionStatsRecord | None = None
+    num_piecewise_cudagraph_steps: DistributionStatsRecord | None = None
+    num_eager_steps: DistributionStatsRecord | None = None
 
 
 # ============================================================================
@@ -233,6 +245,7 @@ class BaseCaseRecord(_RecordModel):
     gpu_time_ratio: DistributionStatsRecord | None = None
     effective_prompt_tok_s: DistributionStatsRecord | None = None
     padded_prompt_tok_s: DistributionStatsRecord | None = None
+    total_throughput_tok_s: DistributionStatsRecord | None = None
     memory: MemoryProfileRecord
     packing: PackingInfoRecord | None = None
     efficiency: EfficiencyMetricsRecord | None = None

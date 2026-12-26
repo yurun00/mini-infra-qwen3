@@ -111,6 +111,7 @@ def _make_single_case_scheduler_dict(
                 "e2e_wall_ms": stat(makespan),
                 "e2e_model_ms": stat(makespan * 0.98),
                 "throughput_tok_s": stat(160000.0 / makespan),
+                "total_throughput_tok_s": stat(1184000.0 / makespan),
                 "throughput_req_s": stat(8000.0 / makespan),
                 "gpu_time_ratio": stat(0.98),
                 "memory": {
@@ -990,3 +991,183 @@ def test_real_history_records_render_profiling_cleanly(tmp_path: Path):
     out_lock_png = tmp_path / f"lock_{lockstep_records[-1].tag}.png"
     plot_profiling_and_optimization(lockstep_records[-1], out_lock_png)
     assert out_lock_png.exists()
+
+
+def test_phase2_metrics_schema_plotting_and_legacy_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """验证阶段二新增指标（P99、Total Throughput、Block Fill、CUDA Graph 路径步数、
+    Step 级 Draft 耗时）端到端通过 Schema / 绘图 / 报表，且兼容缺失字段的历史记录。"""
+    import warnings
+
+    import matplotlib.pyplot as plt
+
+    def stat(v: float) -> dict[str, float]:
+        return {"median": v, "mean": v, "std": 0.5, "min": v, "max": v}
+
+    p2_dict = _make_single_case_scheduler_dict(
+        "v0.16.0",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching"
+        "+ragged-batch(256)+cuda-graph(full-and-piecewise)+speculative(3)",
+        1400.0,
+        22.0,
+    )
+    case_d = p2_dict["cases"][0]
+    case_d["paged_cache_config"] = {
+        "block_size": 16,
+        "num_blocks": 64,
+        "prefix_caching": True,
+    }
+    case_d["memory"]["kv_cache"]["peak_kv_cache_pool_mb"] = 128.0
+    case_d["memory"]["kv_cache"]["paged_cache"] = {
+        "block_size": 16,
+        "bytes_per_block": 2097152,
+        "num_blocks": 64,
+        "peak_used_blocks": 40,
+        "block_cold_allocation_count": 30,
+        "block_reuse_count": 70,
+        "block_release_count": 100,
+        "prefix_cache_block_eviction_count": 2,
+        "prefix_cache_prompt_tokens": 1000,
+        "prefix_cache_hit_tokens": 500,
+        "mean_block_utilization": 0.875,
+    }
+    sched = case_d["schedule"]
+    sched["queue_ms_p99"] = stat(480.0)
+    sched["prefill_ms_p50"] = stat(20.0)
+    sched["prefill_ms_p95"] = stat(45.0)
+    sched["prefill_ms_p99"] = stat(55.0)
+    sched["ttft_ms_p99"] = stat(105.0)
+    sched["end_to_end_ms_p99"] = stat(1480.0)
+    sched["decode_tpot_ms_p99"] = stat(58.0)
+    sched["itl_ms_p99"] = stat(48.0)
+    sched["mean_decode_step_ms"] = stat(32.0)
+    sched["mean_decode_host_submit_ms"] = stat(0.35)
+    sched["mean_mixed_step_ms"] = stat(45.0)
+    sched["mean_mixed_host_submit_ms"] = stat(0.80)
+    sched["num_full_cudagraph_steps"] = stat(24.0)
+    sched["num_piecewise_cudagraph_steps"] = stat(6.0)
+    sched["num_eager_steps"] = stat(2.0)
+    case_d["cudagraph_capture_profile"] = {
+        "cudagraph_mode": "full-and-piecewise",
+        "captured_batch_sizes": [1, 2, 4],
+        "capture_ms": 950.0,
+        "capture_allocated_bytes": 0,
+        "capture_reserved_bytes": 0,
+        "static_buffer_bytes": 16384,
+        "piecewise": {
+            "captured_token_sizes": [1, 2, 4, 8],
+            "num_segments": 29,
+            "workspace_bytes": 8388608,
+        },
+    }
+    case_d["speculative_metrics"] = {
+        "num_speculative_tokens": 3,
+        "num_request_verify_events": stat(20.0),
+        "num_proposed_tokens": stat(60.0),
+        "num_accepted_tokens": stat(39.0),
+        "acceptance_rate": stat(0.65),
+        "mean_accepted_tokens_per_round": stat(1.95),
+        "mean_acceptance_length": stat(2.95),
+        "num_accepted_tokens_per_pos": [stat(16.0), stat(13.0), stat(10.0)],
+        "num_proposed_tokens_per_pos": [stat(20.0), stat(20.0), stat(20.0)],
+        "acceptance_rate_per_pos": [stat(0.80), stat(0.65), stat(0.50)],
+        "num_draft_forward_steps": stat(60.0),
+        "num_target_verify_steps": stat(20.0),
+        "draft_model_ms": stat(260.0),
+        "draft_prepare_ms": stat(8.0),
+        "draft_kv_cache_pool_bytes": 67108864,
+    }
+    case_d["sample_event_trace"] = [
+        {
+            "phase": "prefill",
+            "step_ms": 48.0,
+            "model_ms": 46.0,
+            "draft_model_ms": 6.0,
+            "cudagraph_mode": "none",
+            "num_active_requests": 2,
+            "num_generated_tokens": 2,
+        },
+        {
+            "phase": "mixed",
+            "step_ms": 44.0,
+            "model_ms": 42.0,
+            "draft_model_ms": 10.0,
+            "cudagraph_mode": "piecewise",
+            "num_active_requests": 4,
+            "num_generated_tokens": 8,
+        },
+        {
+            "phase": "decode",
+            "step_ms": 34.0,
+            "model_ms": 33.0,
+            "draft_model_ms": 11.0,
+            "cudagraph_mode": "full-decode",
+            "num_active_requests": 4,
+            "num_generated_tokens": 11,
+        },
+    ]
+
+    validated = validate_benchmark_record(p2_dict, require_single_case=True)
+    assert isinstance(validated, SchedulerBenchmarkRecord)
+    v_case = validated.cases[0]
+    assert v_case.total_throughput_tok_s is not None
+    assert v_case.schedule.ttft_ms_p99 is not None
+    assert v_case.schedule.num_full_cudagraph_steps is not None
+    assert v_case.memory.kv_cache.paged_cache is not None
+    assert v_case.memory.kv_cache.paged_cache.mean_block_utilization == pytest.approx(
+        0.875
+    )
+
+    wide_df = records_to_wide_df([validated])
+    assert "total_throughput_tok_s.median" in wide_df.columns
+    assert "ttft_ms_p99.median" in wide_df.columns
+    assert "num_full_cudagraph_steps.median" in wide_df.columns
+
+    # Markdown 表格与诊断文本同步包含总吞吐、P99、MFU/MBU、CUDA Graph 分派与 Block Fill
+    md_tbl = markdown_table([validated], validated)
+    assert "总吞吐 (tok/s)" in md_tbl
+    guidance = generate_optimization_guidance(validated)
+    assert "硬件屋顶线利用率" in guidance
+    assert "Decode MBU `65.0%`（Target 纯模型口径）" in guidance
+    assert "P50 / P95 / P99" in guidance
+    assert "P99 = `105.0 ms`" in guidance
+    assert "步级分派：Full `24` (75%) / Piecewise `6` (19%) / Eager `2` (6%)" in guidance
+    assert "Block Fill）为 **87.5%**" in guidance
+
+    # 绘图零 Matplotlib UserWarning，且正确渲染 P50/P95/P99、Step Dispatch 与 Draft 堆叠
+    captured_figs: list = []
+    orig_close = plt.close
+    monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            plot_profiling_and_optimization(validated, tmp_path / "prof_p2.png")
+        titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
+        assert "4a. Request Latency (P50 / P95 / P99)" in titles
+        assert "4b. Token Latency (P50 / P95 / P99)" in titles
+        assert any("Step Dispatch Share" in t for t in titles)
+
+        # 缺失全部阶段二字段的旧版记录保持 100% 兼容（退回 P50 vs P95，省略总吞吐列）
+        legacy_dict = _make_single_case_scheduler_dict(
+            "v0.4.0-legacy", "kv-cache+continuous-batching", 2200.0, 45.0
+        )
+        del legacy_dict["cases"][0]["total_throughput_tok_s"]
+        legacy_validated = validate_benchmark_record(
+            legacy_dict, require_single_case=True
+        )
+        assert "总吞吐 (tok/s)" not in markdown_table(
+            [legacy_validated], legacy_validated
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            plot_profiling_and_optimization(
+                legacy_validated, tmp_path / "prof_legacy.png"
+            )
+        legacy_titles = [
+            ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()
+        ]
+        assert "4a. Request Latency (P50 vs P95)" in legacy_titles
+    finally:
+        for fig in captured_figs:
+            orig_close(fig)

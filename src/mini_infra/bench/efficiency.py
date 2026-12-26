@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import re
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+
+from mini_infra.core.scheduler import SchedulePhase
+
+if TYPE_CHECKING:
+    from mini_infra.engine.results import ScheduleResult
 
 GPU_PEAK_SPECS = {
     "L4": (300.0, 121.0),
@@ -170,6 +177,92 @@ class EfficiencyMetrics:
             prefill_mfu=prefill_mfu,
             decode_mfu=decode_mfu,
             decode_mbu=decode_mbu,
+        )
+
+    @classmethod
+    def compute_for_schedule(
+        cls,
+        cost: ModelCostProfile,
+        peaks: HardwarePeakSpecs,
+        runs: Sequence[ScheduleResult],
+    ) -> EfficiencyMetrics:
+        """基于多轮 ScheduleResult 估算 Scheduler 侧 Target 模型的 Prefill MFU 与 Decode
+        MFU/MBU（多轮取中位数）。
+
+        - Prefill MFU：按扣除 prefix cache 命中后的有效 Prompt FLOPs 与 Prefill / MIXED
+          归因 Target 模型时间计算；
+        - Decode MBU / MFU：按纯 SchedulePhase.DECODE 步的 Target 纯模型耗时
+          （model_ms - draft_model_ms）与权重 + KV 访存量计算，避免 Speculative Draft
+          耗时混淆 Target 侧效率口径。
+        """
+        prefill_mfus: list[float] = []
+        decode_mfus: list[float] = []
+        decode_mbus: list[float] = []
+
+        peak_flops = (
+            peaks.tflops * 1e12
+            if peaks.tflops is not None and peaks.tflops > 0.0
+            else None
+        )
+        peak_bandwidth = (
+            peaks.bandwidth_gbs * 1e9
+            if peaks.bandwidth_gbs is not None and peaks.bandwidth_gbs > 0.0
+            else None
+        )
+
+        for run in runs:
+            if peak_flops is not None:
+                sum_prefill_flops = sum(
+                    2 * cost.n_params * (seq.prompt_len - seq.prefix_cache_hit_tokens)
+                    + 2
+                    * cost.attn_flop_coeff
+                    * (seq.prompt_len**2 - seq.prefix_cache_hit_tokens**2)
+                    for seq in run.sequences
+                )
+                prefill_target_ms = 0.0
+                for event in run.events:
+                    target_ms = event.model_ms - event.draft_model_ms
+                    if event.phase is SchedulePhase.PREFILL:
+                        prefill_target_ms += target_ms
+                    elif event.phase is SchedulePhase.MIXED:
+                        prefill_target_ms += target_ms * (
+                            event.num_prefill_tokens / event.num_scheduled_tokens
+                        )
+                if prefill_target_ms > 0.0:
+                    prefill_mfus.append(
+                        sum_prefill_flops / (prefill_target_ms / 1000.0) / peak_flops
+                    )
+
+            decode_events = [
+                event for event in run.events if event.phase is SchedulePhase.DECODE
+            ]
+            decode_target_ms = sum(
+                event.model_ms - event.draft_model_ms for event in decode_events
+            )
+            if decode_target_ms > 0.0:
+                decode_target_s = decode_target_ms / 1000.0
+                if peak_bandwidth is not None:
+                    moved_bytes = (
+                        len(decode_events) * cost.weight_bytes
+                        + sum(event.accessed_kv_cache_tokens for event in decode_events)
+                        * cost.kv_bytes_per_token
+                    )
+                    decode_mbus.append(moved_bytes / decode_target_s / peak_bandwidth)
+                if peak_flops is not None:
+                    decode_flops = sum(
+                        2 * cost.n_params * event.num_scheduled_tokens
+                        + 4
+                        * cost.attn_flop_coeff
+                        * event.accessed_kv_cache_tokens
+                        * (event.num_scheduled_tokens / event.num_scheduled_requests)
+                        for event in decode_events
+                    )
+                    decode_mfus.append(decode_flops / decode_target_s / peak_flops)
+
+        return cls(
+            prefill_mfu=statistics.median(prefill_mfus) if prefill_mfus else None,
+            decode_mfu=statistics.median(decode_mfus) if decode_mfus else None,
+            decode_mbu=statistics.median(decode_mbus) if decode_mbus else None,
         )
 
 

@@ -573,6 +573,8 @@ class BaseIterationScheduler(abc.ABC):
             )
             self.kv_cache_manager.cache_blocks(state)
 
+        self.kv_cache_manager.record_block_utilization()
+
         if finished:
             for state in finished:
                 assert state.batch_slot_idx is not None

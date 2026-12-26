@@ -32,6 +32,9 @@ def build_execution_metrics(
         padded_prompt_tok_s=DistributionStats.from_samples(
             [m.padded_prompt_tok_s for m in samples]
         ),
+        total_throughput_tok_s=DistributionStats.from_samples(
+            [m.total_throughput_tok_s for m in samples]
+        ),
         gpu_time_ratio=gpu_ratio_stat,
     )
 

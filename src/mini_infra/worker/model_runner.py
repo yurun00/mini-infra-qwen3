@@ -64,17 +64,19 @@ from mini_infra.worker.sampler import greedy_sample
 class ModelRunnerOutput(NamedTuple):
     """单步 Paged 执行的产出（Prefill / Chunked Prefill / Decode / Verify 混批共用）。
 
-    next_tokens:       按 logits_indices 次序采样的下一个 Token ID 列表（启用块验证时
-                       为各序列新采样有效 Token 的展平列表）
-    model_ms:          模型前向 + 就地写池 + 采样（及可选设备端验证）设备耗时（ms）
-    prepare_ms:        InputBatch 增量更新 + 异步 H2D 耗时（ms）
-    host_submit_ms:    模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾
-                       synchronize 等待时间）
-    captured_logits:   [num_sampled, vocab_size], float32, cpu, contiguous（未启用采
-                       集时为 None）
-    sampled_token_ids: 启用 Speculative Verify 时按待采样序列给出的新采样 Token 元组
-                       （不含上轮末位，每项长度恒为 num_accepted + 1，含已接受草稿 +
-                       Correction / Bonus）；未启用时为 None
+    next_tokens:             按 logits_indices 次序采样的下一个 Token ID 列表（启用块
+                             验证时为各序列新采样有效 Token 的展平列表）
+    model_ms:                模型前向 + 就地写池 + 采样（及可选设备端验证）设备耗时（ms）
+    prepare_ms:              InputBatch 增量更新 + 异步 H2D 耗时（ms）
+    host_submit_ms:          模型前向 + 采样的 CPU 侧提交耗时（ms，CUDA 下不含末尾
+                             synchronize 等待时间）
+    captured_logits:         [num_sampled, vocab_size], float32, cpu, contiguous（未启用
+                             采集时为 None）
+    sampled_token_ids:       启用 Speculative Verify 时按待采样序列给出的新采样 Token 元组
+                             （不含上轮末位，每项长度恒为 num_accepted + 1，含已接受草稿
+                             + Correction / Bonus）；未启用时为 None
+    executed_cudagraph_mode: 本步实际命中的 CUDA Graph 执行路径（NONE / FULL_DECODE /
+                             PIECEWISE，由 CudaGraphDispatcher 在 CPU 侧 O(1) 决定）
     """
 
     next_tokens: list[int]
@@ -83,6 +85,7 @@ class ModelRunnerOutput(NamedTuple):
     host_submit_ms: float = 0.0
     captured_logits: torch.Tensor | None = None
     sampled_token_ids: tuple[tuple[int, ...], ...] | None = None
+    executed_cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
 
 
 class ModelRunner:
@@ -491,6 +494,7 @@ class ModelRunner:
             host_submit_ms=timings.host_submit_ms,
             captured_logits=captured_logits,
             sampled_token_ids=sampled_token_ids,
+            executed_cudagraph_mode=step_inputs.cudagraph_mode,
         )
 
 

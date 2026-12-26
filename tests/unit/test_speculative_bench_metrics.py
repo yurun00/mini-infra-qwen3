@@ -14,7 +14,7 @@ from mini_infra.bench.cases import (
     SyntheticPrompts,
     WorkloadProfile,
 )
-from mini_infra.bench.efficiency import HardwarePeakSpecs
+from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.plotting.report import generate_optimization_guidance
 from mini_infra.bench.plotting.tidy import records_to_wide_df
 from mini_infra.bench.result import (
@@ -276,8 +276,37 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
         speculative_config=SpeculativeConfig(2, model=small_draft_model_config.model),
     )
 
-    base_res = SchedulerCaseResult.from_runs(base_case.key, workload, base_runs)
-    spec_res = SchedulerCaseResult.from_runs(spec_case.key, workload, spec_runs)
+    fake_cost = ModelCostProfile(
+        n_params=1_000_000,
+        weight_bytes=2_000_000,
+        kv_bytes_per_token=1024,
+        attn_flop_coeff=512,
+    )
+    fake_peaks = HardwarePeakSpecs(bandwidth_gbs=300.0, tflops=121.0)
+    base_res = SchedulerCaseResult.from_runs(
+        base_case.key, workload, base_runs, cost=fake_cost, peaks=fake_peaks
+    )
+    spec_res = SchedulerCaseResult.from_runs(
+        spec_case.key, workload, spec_runs, cost=fake_cost, peaks=fake_peaks
+    )
+
+    assert base_res.efficiency is not None
+    assert base_res.efficiency.prefill_mfu is not None
+    assert base_res.efficiency.prefill_mfu > 0.0
+    assert base_res.efficiency.decode_mbu is not None
+    assert base_res.efficiency.decode_mbu > 0.0
+    assert spec_res.efficiency is not None
+    assert spec_res.efficiency.prefill_mfu is not None
+    assert spec_res.memory.kv_cache.paged_cache is not None
+    assert 0.0 < spec_res.memory.kv_cache.paged_cache.mean_block_utilization <= 1.0
+    assert spec_res.metrics.total_throughput_tok_s.median > (
+        spec_res.metrics.throughput_tok_s.median
+    )
+    assert spec_res.schedule_metrics.ttft_ms_p99.median >= (
+        spec_res.schedule_metrics.ttft_ms_p95.median
+    )
+    assert spec_res.schedule_metrics.num_eager_steps.median == len(spec_res.sample_events)
+    assert any(ev.draft_model_ms > 0.0 for ev in spec_res.sample_events)
 
     assert base_res.speculative_metrics is None
     assert spec_res.packing is not None
@@ -369,6 +398,21 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     assert validated.cases[0].speculative_metrics.num_speculative_tokens == 2
     assert validated.cases[0].schedule.decode_tpot_ms_p50 is not None
     assert validated.cases[0].schedule.decode_tpot_ms_p95 is not None
+    assert validated.cases[0].schedule.decode_tpot_ms_p99 is not None
+    assert validated.cases[0].schedule.num_eager_steps is not None
+    assert validated.cases[0].total_throughput_tok_s is not None
+    assert validated.cases[0].efficiency is not None
+    assert validated.cases[0].memory.kv_cache.paged_cache is not None
+    assert (
+        validated.cases[0].memory.kv_cache.paged_cache.mean_block_utilization is not None
+    )
+    assert all(
+        ev.get("cudagraph_mode") == "none" for ev in validated.cases[0].sample_event_trace
+    )
+    assert any(
+        float(ev.get("draft_model_ms", 0.0)) > 0.0
+        for ev in validated.cases[0].sample_event_trace
+    )
 
     wide_df = records_to_wide_df([validated])
     assert "decode_tpot_ms_p50.median" in wide_df.columns

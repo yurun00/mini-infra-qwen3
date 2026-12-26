@@ -96,6 +96,7 @@ def test_no_subscript_or_dynamic_attr_proxy():
         throughput_req_s=50.0,
         effective_prompt_tok_s=200.0,
         padded_prompt_tok_s=200.0,
+        total_throughput_tok_s=200.0,
         gpu_time_ratio=1.0,
     )
     lockstep_metrics = LockstepMetrics(
@@ -208,6 +209,7 @@ def test_summarize_repeated_cache_profiles():
         block_cold_allocation_count=20,
         block_reuse_count=5,
         block_release_count=10,
+        mean_block_utilization=0.75,
     )
     p2 = PagedCacheProfile(
         block_size=16,
@@ -217,6 +219,7 @@ def test_summarize_repeated_cache_profiles():
         block_cold_allocation_count=22,
         block_reuse_count=8,
         block_release_count=12,
+        mean_block_utilization=0.85,
     )
 
     merged_paged = summarize_repeated_paged_cache_profiles([p1, p2])
@@ -228,6 +231,8 @@ def test_summarize_repeated_cache_profiles():
     assert merged_paged.block_cold_allocation_count == 42
     assert merged_paged.block_reuse_count == 13
     assert merged_paged.block_release_count == 22
+    assert merged_paged.mean_block_utilization == pytest.approx(0.80)
+    assert merged_paged.to_dict()["mean_block_utilization"] == pytest.approx(0.80)
 
     # 异构配置断言失败
     p_diff_block_size = PagedCacheProfile(
@@ -288,6 +293,7 @@ def test_compute_lockstep_and_execution_metrics():
     assert exec_metrics.e2e_wall_ms == 35.0
     assert exec_metrics.e2e_model_ms == 30.0
     assert exec_metrics.throughput_tok_s == pytest.approx(8 / (30.0 / 1000))
+    assert exec_metrics.total_throughput_tok_s == pytest.approx((16 + 8) / (30.0 / 1000))
     assert exec_metrics.throughput_req_s == pytest.approx(2 * 1000 / 30.0)
     assert exec_metrics.gpu_time_ratio == pytest.approx(30.0 / 35.0)
 
@@ -311,6 +317,7 @@ def test_merge_serial_generation_results():
             throughput_req_s=50.0,
             effective_prompt_tok_s=300.0,
             padded_prompt_tok_s=300.0,
+            total_throughput_tok_s=250.0,
             gpu_time_ratio=0.9,
         ),
         lockstep_metrics=LockstepMetrics(
@@ -350,6 +357,7 @@ def test_merge_serial_generation_results():
             throughput_req_s=33.3,
             effective_prompt_tok_s=400.0,
             padded_prompt_tok_s=400.0,
+            total_throughput_tok_s=250.0,
             gpu_time_ratio=0.93,
         ),
         lockstep_metrics=LockstepMetrics(
@@ -431,6 +439,7 @@ def test_merge_serial_generation_results_with_options():
             throughput_req_s=50.0,
             effective_prompt_tok_s=300.0,
             padded_prompt_tok_s=300.0,
+            total_throughput_tok_s=250.0,
             gpu_time_ratio=0.9,
         ),
         lockstep_metrics=LockstepMetrics(
@@ -468,6 +477,7 @@ def test_merge_serial_generation_results_with_options():
             throughput_req_s=25.0,
             effective_prompt_tok_s=100.0,
             padded_prompt_tok_s=100.0,
+            total_throughput_tok_s=100.0,
             gpu_time_ratio=0.8,
         ),
         lockstep_metrics=LockstepMetrics(
@@ -567,7 +577,7 @@ def test_padded_output_tokens_method():
     ]
     res = GenerationResult(
         sequences=seqs,
-        metrics=ExecutionMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        metrics=ExecutionMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         memory=MemoryProfile(0, 0, 0, 0, 0),
         trace=GenerationTrace([], []),
         batch_size=3,
@@ -616,7 +626,7 @@ def test_padded_output_tokens_method():
     # 4. 空 sequences
     empty_res = GenerationResult(
         sequences=[],
-        metrics=ExecutionMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        metrics=ExecutionMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         memory=MemoryProfile(0, 0, 0, 0, 0),
         trace=GenerationTrace([], []),
         batch_size=0,
@@ -641,6 +651,8 @@ def test_generation_result_prompt_throughput_properties():
     assert metrics.effective_prompt_tok_s == 2000.0
     # 200 tokens / (50ms / 1000) = 4000 tokens/s
     assert metrics.padded_prompt_tok_s == 4000.0
+    # (100 + 6) tokens / (60ms / 1000)
+    assert metrics.total_throughput_tok_s == pytest.approx(106 * 1000.0 / 60.0)
 
     # prefill_ms 为 0 时安全返回 0.0
     zero_ttft_metrics = compute_execution_metrics(
@@ -654,6 +666,7 @@ def test_generation_result_prompt_throughput_properties():
     )
     assert zero_ttft_metrics.effective_prompt_tok_s == 0.0
     assert zero_ttft_metrics.padded_prompt_tok_s == 0.0
+    assert zero_ttft_metrics.total_throughput_tok_s == 0.0
 
     # 验证 GenerationResult 顶层无伪穿透属性，保持正交领域纯粹性
     batch_info = BatchScheduleInfo(
@@ -813,7 +826,7 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
     with pytest.raises(ValueError, match="CPU"):
         GenerationResult(
             sequences=[],
-            metrics=ExecutionMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            metrics=ExecutionMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
             memory=MemoryProfile(0, 0, 0, 0, 0),
             trace=GenerationTrace([], []),
             batch_size=1,

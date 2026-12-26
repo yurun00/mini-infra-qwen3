@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from mini_infra.bench.cases import CaseDimension, CaseKey
+from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.scheduler.plan import (
     PlannedRun,
     RunPhase,
@@ -61,6 +62,8 @@ def run_suite(
     interleave: Sequence[CaseDimension] | None = None,
     on_step_progress: Callable[[int, int, PlannedRun], None] | None = None,
     *,
+    cost: ModelCostProfile | None = None,
+    peaks: HardwarePeakSpecs | None = None,
     tokenizer: Qwen3Tokenizer | None = None,
 ) -> list[SchedulerCaseResult]:
     """运行一个 Scheduler 评测套件：根据计划驱动执行，返回有序的
@@ -145,6 +148,8 @@ def run_suite(
             case.workload_profile,
             runs_by_case_key[case.key],
             warmup=warmup_val,
+            cost=cost,
+            peaks=peaks,
         )
         results.append(res)
     return results

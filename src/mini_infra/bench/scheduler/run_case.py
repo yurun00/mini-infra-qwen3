@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from mini_infra.bench.cases import BenchmarkCase
+from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
@@ -63,6 +64,8 @@ def run_case(
     on_step_progress: Callable[[str, int, int], None] | None = None,
     requests: Sequence[Request] | None = None,
     *,
+    cost: ModelCostProfile | None = None,
+    peaks: HardwarePeakSpecs | None = None,
     tokenizer: Qwen3Tokenizer | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
@@ -131,7 +134,12 @@ def run_case(
                 )
             )
     return SchedulerCaseResult.from_runs(
-        case.key, case.workload_profile, runs, warmup=warmup
+        case.key,
+        case.workload_profile,
+        runs,
+        warmup=warmup,
+        cost=cost,
+        peaks=peaks,
     )
 
 

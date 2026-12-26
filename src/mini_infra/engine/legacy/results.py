@@ -111,6 +111,7 @@ class SerialMergeOptions:
     throughput_req_s: MergeFunc | None = None
     effective_prompt_tok_s: MergeFunc | None = None
     padded_prompt_tok_s: MergeFunc | None = None
+    total_throughput_tok_s: MergeFunc | None = None
 
     ttft_ms: MergeFunc | None = None
     mean_tpot_ms: MergeFunc | None = None
@@ -195,6 +196,9 @@ def merge_serial_generation_results(
         ),
         padded_prompt_tok_s=options._get_merge_fn("metrics", "padded_prompt_tok_s")(
             [r.metrics.padded_prompt_tok_s for r in results]
+        ),
+        total_throughput_tok_s=options._get_merge_fn("metrics", "total_throughput_tok_s")(
+            [r.metrics.total_throughput_tok_s for r in results]
         ),
         gpu_time_ratio=gpu_time_ratio,
     )

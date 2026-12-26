@@ -226,6 +226,8 @@ def execute_scheduler_suite(
         repeats=repeats,
         interleave=interleave_dims,
         on_step_progress=on_suite_step,
+        cost=ctx.cost,
+        peaks=ctx.peaks,
         tokenizer=ctx.tokenizer,
     )
 

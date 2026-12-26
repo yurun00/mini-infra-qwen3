@@ -24,14 +24,21 @@ _LATENCY_KEYS = frozenset(
         "tpot_ms",
         "decode_tpot_ms_p50",
         "decode_tpot_ms_p95",
+        "decode_tpot_ms_p99",
         "e2e_wall_ms",
         "makespan_ms",
         "queue_ms_p95",
+        "queue_ms_p99",
         "prefill_ms_p50",
         "prefill_ms_p95",
+        "prefill_ms_p99",
         "ttft_ms_p95",
+        "ttft_ms_p99",
+        "end_to_end_ms_p95",
+        "end_to_end_ms_p99",
         "itl_ms_p50",
         "itl_ms_p95",
+        "itl_ms_p99",
         "itl_ms_max",
     }
 )
@@ -39,6 +46,7 @@ _LATENCY_KEYS = frozenset(
 _THROUGHPUT_KEYS = frozenset(
     {
         "throughput_tok_s",
+        "total_throughput_tok_s",
         "throughput_req_s",
         "slot_utilization",
         "running_capacity_utilization",

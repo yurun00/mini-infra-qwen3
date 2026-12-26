@@ -23,6 +23,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+from typing_extensions import override
+
 from mini_infra.config import PagedCacheConfig
 from mini_infra.core.request import Request, RequestState
 
@@ -139,9 +141,18 @@ class KVCacheStats:
     prefix_cache_block_eviction_count: int = 0
     prefix_cache_prompt_tokens: int = 0
     prefix_cache_hit_tokens: int = 0
+    block_utilization_sum: float = 0.0
+    block_utilization_samples: int = 0
     _ever_allocated_block_ids: set[int] = field(
         default_factory=set, repr=False, compare=False
     )
+
+    @property
+    def mean_block_utilization(self) -> float:
+        """已分配 physical block 的平均内部槽位利用率（无采样时为 0.0）。"""
+        if self.block_utilization_samples == 0:
+            return 0.0
+        return self.block_utilization_sum / self.block_utilization_samples
 
     def reset(self) -> None:
         """原地清零全部运行期统计计数（保持多方共享的 KVCacheStats 引用不变）。"""
@@ -152,6 +163,8 @@ class KVCacheStats:
         self.prefix_cache_block_eviction_count = 0
         self.prefix_cache_prompt_tokens = 0
         self.prefix_cache_hit_tokens = 0
+        self.block_utilization_sum = 0.0
+        self.block_utilization_samples = 0
         self._ever_allocated_block_ids.clear()
 
 
@@ -375,6 +388,11 @@ class BaseKVCacheManager(abc.ABC):
     @abc.abstractmethod
     def cache_blocks(self, state: RequestState) -> None:
         """本步 K/V 落盘后登记请求新写满的 cached block。"""
+        ...
+
+    @abc.abstractmethod
+    def record_block_utilization(self) -> None:
+        """在每步回收已完成请求前，采样一次当前已分配 physical block 的内部槽位利用率。"""
         ...
 
     @abc.abstractmethod
@@ -651,6 +669,27 @@ class KVCacheManager(BaseKVCacheManager):
         for block_idx in range(num_cached_blocks, num_full_blocks):
             self.block_pool.cache(block_table[block_idx], block_hashes[block_idx])
         self._num_cached_blocks_by_request_idx[request_idx] = num_full_blocks
+
+    @override
+    def record_block_utilization(self) -> None:
+        """采样当前已分配 physical block 的内部槽位利用率（恒落在 [0.0, 1.0]）。
+
+        prefix caching 共享的 cached block 必为满块（0 空槽），所有未满尾块与未写入
+        lookahead 块均由单一请求独占（ref_cnt == 1），故各请求未用槽位之和即全部活跃
+        physical block 的精确内部碎片槽位数。
+        """
+        num_used_blocks = self.num_used_blocks
+        if num_used_blocks <= 0:
+            return
+        total_slots = num_used_blocks * self.block_size
+        wasted_slots = sum(
+            len(block_table) * self.block_size
+            - self._num_tokens_by_request_idx[request_idx]
+            for request_idx, block_table in self._block_tables.items()
+        )
+        occupied_slots = total_slots - wasted_slots
+        self.stats.block_utilization_sum += occupied_slots / total_slots
+        self.stats.block_utilization_samples += 1
 
     def free(self, request_idx: int) -> None:
         """释放请求对其全部物理块的引用（cached block 保留 block hash 留待后续命中）。

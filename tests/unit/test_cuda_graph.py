@@ -458,6 +458,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
             host_submit_ms=0.4,
+            cudagraph_mode=CudaGraphMode.FULL_DECODE,
         ),
         ScheduleEvent(
             phase=SchedulePhase.DECODE,
@@ -474,6 +475,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
             host_submit_ms=0.6,
+            cudagraph_mode=CudaGraphMode.FULL_DECODE,
         ),
     ]
     state = RequestState(
@@ -498,6 +500,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
         == pytest.approx(0.5)
     )
     assert summary_with_decode.schedule_metrics.mean_mixed_host_submit_ms == 0.0
+    assert summary_with_decode.schedule_metrics.num_full_cudagraph_steps == 2
+    assert summary_with_decode.schedule_metrics.num_piecewise_cudagraph_steps == 0
+    assert summary_with_decode.schedule_metrics.num_eager_steps == 1
 
     mixed_events = [
         events[0],
@@ -516,6 +521,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
             host_submit_ms=2.0,
+            cudagraph_mode=CudaGraphMode.PIECEWISE,
         ),
         ScheduleEvent(
             phase=SchedulePhase.MIXED,
@@ -532,6 +538,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             scheduler_ms=0.1,
             live_kv_cache_bytes=0,
             host_submit_ms=1.0,
+            cudagraph_mode=CudaGraphMode.PIECEWISE,
         ),
         events[2],
     ]
@@ -549,6 +556,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     assert summary_with_mixed.schedule_metrics.mean_mixed_host_submit_ms == pytest.approx(
         1.5
     )
+    assert summary_with_mixed.schedule_metrics.num_full_cudagraph_steps == 1
+    assert summary_with_mixed.schedule_metrics.num_piecewise_cudagraph_steps == 2
+    assert summary_with_mixed.schedule_metrics.num_eager_steps == 1
 
     summary_prefill_only = summarize_schedule(
         BatchingMethod.CONTINUOUS, [state], events[:1], 1, 0.0, 0.0

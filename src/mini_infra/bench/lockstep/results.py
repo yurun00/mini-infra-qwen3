@@ -76,6 +76,7 @@ class LockstepCaseResult:
             ),
             "effective_prompt_tok_s": self.metrics.effective_prompt_tok_s.to_dict(),
             "padded_prompt_tok_s": self.metrics.padded_prompt_tok_s.to_dict(),
+            "total_throughput_tok_s": self.metrics.total_throughput_tok_s.to_dict(),
             "memory": self.memory.to_dict(),
             "lockstep": self.lockstep_metrics.to_dict(),
         }

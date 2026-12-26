@@ -12,6 +12,7 @@ from mini_infra.bench.plotting.tidy import (
     resolve_record_label,
 )
 from mini_infra.bench.result import (
+    DistributionStatsRecord,
     LockstepBenchmarkRecord,
     LockstepCaseRecord,
     SchedulerBenchmarkRecord,
@@ -133,7 +134,14 @@ def markdown_table(records: Sequence[RecordInput], base: RecordInput) -> str:
     has_scheduler_tpot = "decode_tpot_ms_p50.median" in wide_df.columns and bool(
         wide_df["decode_tpot_ms_p50.median"].notna().any()
     )
-    columns = _resolve_table_columns(engines, has_scheduler_tpot=has_scheduler_tpot)
+    has_total_throughput = "total_throughput_tok_s.median" in wide_df.columns and bool(
+        wide_df["total_throughput_tok_s.median"].notna().any()
+    )
+    columns = _resolve_table_columns(
+        engines,
+        has_scheduler_tpot=has_scheduler_tpot,
+        has_total_throughput=has_total_throughput,
+    )
 
     lines = [
         f"基准版本：`{default_base_row['label']}` (`{default_base_row['commit']}`)，"
@@ -200,6 +208,15 @@ def _render_throughput_cell(row: pd.Series, base_row: pd.Series) -> str:
     return f"{thr:.1f}{suffix}"
 
 
+def _render_total_throughput_cell(row: pd.Series, base_row: pd.Series) -> str:
+    thr = _col_float(row, "total_throughput_tok_s.median")
+    if thr <= 0:
+        return "—"
+    base_thr = _col_float(base_row, "total_throughput_tok_s.median")
+    suffix = f" ({thr / base_thr:.2f}x)" if base_thr > 0 else ""
+    return f"{thr:.1f}{suffix}"
+
+
 def _render_pool_mb_cell(row: pd.Series, _base_row: pd.Series) -> str:
     pool_mb = _col_float(row, "memory.kv_cache.peak_kv_cache_pool_mb")
     return f"{pool_mb:.1f}" if pool_mb > 0 else "—"
@@ -216,6 +233,7 @@ def _resolve_table_columns(
     engines: set[str],
     *,
     has_scheduler_tpot: bool = True,
+    has_total_throughput: bool = False,
 ) -> list[_TableColumnSpec]:
     is_pure_lockstep = engines == {"lockstep"}
     is_pure_scheduler = engines == {"scheduler"}
@@ -295,17 +313,25 @@ def _resolve_table_columns(
 
     tail_cols: list[_TableColumnSpec] = [
         _TableColumnSpec("吞吐 (tok/s)", ":-:", _render_throughput_cell),
-        _TableColumnSpec(
-            "峰值显存 (MiB)",
-            ":-:",
-            lambda r, _b: f"{_col_float(r, 'peak_allocated_mb.median'):.0f}",
-        ),
-        _TableColumnSpec(
-            "活跃 KV (MiB)",
-            ":-:",
-            lambda r, _b: f"{_col_float(r, 'peak_live_kv_cache_mb.median'):.1f}",
-        ),
     ]
+    if has_total_throughput:
+        tail_cols.append(
+            _TableColumnSpec("总吞吐 (tok/s)", ":-:", _render_total_throughput_cell)
+        )
+    tail_cols.extend(
+        [
+            _TableColumnSpec(
+                "峰值显存 (MiB)",
+                ":-:",
+                lambda r, _b: f"{_col_float(r, 'peak_allocated_mb.median'):.0f}",
+            ),
+            _TableColumnSpec(
+                "活跃 KV (MiB)",
+                ":-:",
+                lambda r, _b: f"{_col_float(r, 'peak_live_kv_cache_mb.median'):.1f}",
+            ),
+        ]
+    )
     if is_pure_scheduler:
         tail_cols.append(
             _TableColumnSpec("KV physical block pool (MiB)", ":-:", _render_pool_mb_cell)
@@ -366,36 +392,54 @@ def _format_scheduler_guidance(
             "- 🟡 **变长 Prompt 左填充浪费明显**：建议后续演进引入 "
             "**FlashAttention-Varlen / Ragged Prefill** 消除无效 Padding 计算。"
         )
+    eff = sched_case.efficiency
+    if eff is not None:
+        eff_parts: list[str] = []
+        if eff.prefill_mfu is not None:
+            eff_parts.append(f"Prefill MFU `{eff.prefill_mfu * 100:.1f}%`")
+        if eff.decode_mbu is not None:
+            mbu_scope = (
+                "（Target 纯模型口径）"
+                if sched_case.speculative_metrics is not None
+                else ""
+            )
+            eff_parts.append(f"Decode MBU `{eff.decode_mbu * 100:.1f}%`{mbu_scope}")
+        if eff.decode_mfu is not None:
+            eff_parts.append(f"Decode MFU `{eff.decode_mfu * 100:.2f}%`")
+        if eff_parts:
+            lines.append(f"- 🔹 **硬件屋顶线利用率**：{'，'.join(eff_parts)}。")
     lines.append("")
 
-    pf_p95 = sched.prefill_ms_p95.median if sched.prefill_ms_p95 is not None else 0.0
+    def _fmt_p99(stat: DistributionStatsRecord | None, fmt: str = ".1f") -> str:
+        return f"，P99 = `{stat.median:{fmt}} ms`" if stat is not None else ""
+
+    has_p99 = sched.ttft_ms_p99 is not None
     pf_text = (
         f"**Prefill 延迟**：P50 = `{sched.prefill_ms_p50.median:.1f} ms`，"
-        f"P95 = `{pf_p95:.1f} ms`；"
-        if sched.prefill_ms_p50 is not None
+        f"P95 = `{sched.prefill_ms_p95.median:.1f} ms`{_fmt_p99(sched.prefill_ms_p99)}；"
+        if sched.prefill_ms_p50 is not None and sched.prefill_ms_p95 is not None
         else ""
     )
     tpot_line: list[str] = []
-    if sched.decode_tpot_ms_p50 is not None:
-        tpot_p95 = (
-            sched.decode_tpot_ms_p95.median
-            if sched.decode_tpot_ms_p95 is not None
-            else 0.0
-        )
+    if sched.decode_tpot_ms_p50 is not None and sched.decode_tpot_ms_p95 is not None:
         tpot_line.append(
             f"- 🔹 **请求级每 Token 解码延迟（TPOT）**："
-            f"P50 = `{sched.decode_tpot_ms_p50.median:.2f} ms`，P95 = `{tpot_p95:.2f} ms`。"
+            f"P50 = `{sched.decode_tpot_ms_p50.median:.2f} ms`，"
+            f"P95 = `{sched.decode_tpot_ms_p95.median:.2f} ms`"
+            f"{_fmt_p99(sched.decode_tpot_ms_p99, '.2f')}。"
         )
+    pct_title = "P50 / P95 / P99" if has_p99 else "P50 vs P95"
     lines.extend(
         [
-            "### 2. 请求排队与尾延迟诊断（P50 vs P95）",
+            f"### 2. 请求排队与尾延迟诊断（{pct_title}）",
             f"- 🔹 **排队延迟**：P50 = `{sched.queue_ms_p50.median:.1f} ms`，"
-            f"P95 = `{sched.queue_ms_p95.median:.1f} ms`；"
+            f"P95 = `{sched.queue_ms_p95.median:.1f} ms`{_fmt_p99(sched.queue_ms_p99)}；"
             f"{pf_text}**TTFT**：P50 = `{sched.ttft_ms_p50.median:.1f} ms`，"
-            f"P95 = `{sched.ttft_ms_p95.median:.1f} ms`。",
+            f"P95 = `{sched.ttft_ms_p95.median:.1f} ms`{_fmt_p99(sched.ttft_ms_p99)}。",
             *tpot_line,
             f"- 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `{itl_p50:.2f} ms`，"
-            f"P95 = `{itl_p95:.2f} ms`，Max = `{itl_max:.2f} ms`。",
+            f"P95 = `{itl_p95:.2f} ms`{_fmt_p99(sched.itl_ms_p99, '.2f')}，"
+            f"Max = `{itl_max:.2f} ms`。",
         ]
     )
 
@@ -505,10 +549,26 @@ def _format_scheduler_guidance(
                 f"Mixed Host Submit `{sched.mean_mixed_host_submit_ms.median:.2f} ms`"
             )
         hs_suffix = f"，{' / '.join(hs_parts)}" if hs_parts else ""
+        disp_suffix = ""
+        if (
+            sched.num_full_cudagraph_steps is not None
+            and sched.num_piecewise_cudagraph_steps is not None
+            and sched.num_eager_steps is not None
+        ):
+            n_full = sched.num_full_cudagraph_steps.median
+            n_pw = sched.num_piecewise_cudagraph_steps.median
+            n_eager = sched.num_eager_steps.median
+            total_disp = n_full + n_pw + n_eager
+            if total_disp > 0.0:
+                disp_suffix = (
+                    f"，步级分派：Full `{n_full:.0f}` ({100.0 * n_full / total_disp:.0f}%) / "
+                    f"Piecewise `{n_pw:.0f}` ({100.0 * n_pw / total_disp:.0f}%) / "
+                    f"Eager `{n_eager:.0f}` ({100.0 * n_eager / total_disp:.0f}%)"
+                )
         lines.append(
             f"- 🔹 **CUDA Graph（`{cg.cudagraph_mode}`）**：录制耗时 `{cg.capture_ms:.1f} ms`，"
             f"{' + '.join(bucket_parts) or '未录制桶'}，"
-            f"静态缓冲与工作区 `{cg_mem_mb:.1f} MiB`{hs_suffix}。"
+            f"静态缓冲与工作区 `{cg_mem_mb:.1f} MiB`{hs_suffix}{disp_suffix}。"
         )
 
     if itl_p50 > 0 and itl_max > itl_p50 * 1.4:
@@ -518,13 +578,19 @@ def _format_scheduler_guidance(
         )
     lines.append("")
 
+    block_fill_note = (
+        f"，physical block 内部槽位利用率（Block Fill）为 "
+        f"**{paged.mean_block_utilization * 100:.1f}%**"
+        if paged is not None and paged.mean_block_utilization is not None
+        else ""
+    )
     lines.extend(
         [
             "### 3. 显存足迹与 KV Cache 管理诊断",
             f"- 🔹 **峰值活跃 KV Cache 为 {kv_mb:.1f} MiB**，"
             f"动态显存峰值增量为 **{mem.dynamic_peak_mb:.1f} MiB**，"
             f"Allocator 预留碎片为 **{mem.fragmentation_mb:.1f} MiB**，"
-            f"Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**。",
+            f"Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**{block_fill_note}。",
             f"- 👉 **下一步核心演进方向**：{_resolve_scheduler_roadmap(target_rec, sched_case)}",
             "",
         ]

@@ -192,12 +192,10 @@ def plot_profiling_and_optimization(
 
         if feat_grid is not None:
             if len(feature_renderers) == 1:
-                ax_feat = fig.add_subplot(feat_grid[0, 1])
-                feature_renderers[0](ax_feat, 5)
+                feature_renderers[0](fig, feat_grid[0, 1], 5)
             else:
                 for feat_idx, render_fn in enumerate(feature_renderers):
-                    ax_feat = fig.add_subplot(feat_grid[0, feat_idx])
-                    render_fn(ax_feat, 5 + feat_idx)
+                    render_fn(fig, feat_grid[0, feat_idx], 5 + feat_idx)
     else:
         lockstep_case = extract_primary_case(validated_target)
         fig = plt.figure(figsize=(15.0, 9.8), layout="constrained")
@@ -544,6 +542,8 @@ def _plot_scheduler_efficiency_and_time_panel(
                 "#2980b9",
             )
         )
+    if paged is not None and paged.mean_block_utilization is not None:
+        util_items.append(("Block Fill", 100.0 * paged.mean_block_utilization, "#3498db"))
     if eff is not None and eff.prefill_mfu is not None:
         util_items.append(("Prefill MFU", 100.0 * eff.prefill_mfu, "#e67e22"))
     if eff is not None and eff.decode_mbu is not None:
@@ -560,13 +560,17 @@ def _plot_scheduler_efficiency_and_time_panel(
                 ("Padding Eff", 100.0 * pack.padding_efficiency.median, "#d35400")
             )
 
-    names = [name for name, _, _ in util_items]
+    should_wrap_labels = len(util_items) >= 5
+    names = [
+        "\n".join(name.rsplit(" ", 1)) if should_wrap_labels else name
+        for name, _, _ in util_items
+    ]
     vals = [val for _, val, _ in util_items]
     colors = [color for _, _, color in util_items]
     bars = ax_util.bar(names, vals, color=colors, alpha=0.88, width=0.52)
-    annotate_vertical_bars(ax_util, bars, fmt="{:.1f}%", fontsize=8.0, y_offset=2.5)
+    annotate_vertical_bars(ax_util, bars, fmt="{:.1f}%", fontsize=7.8, y_offset=2.5)
     ax_util.set_ylim(0, max(114.0, max(vals, default=0.0) * 1.18))
-    ax_util.tick_params(axis="x", labelsize=8.5)
+    ax_util.tick_params(axis="x", labelsize=8.0 if should_wrap_labels else 8.5)
     style_axis(
         ax_util,
         title="1. Resource Utilization & Wall-Time Attribution",
@@ -840,6 +844,8 @@ def _plot_scheduler_step_trace_panel(
 
     step_numbers = list(range(1, len(events) + 1))
     step_latencies_ms = [float(e.get("step_ms", 0.0)) for e in events]
+    draft_latencies_ms = [float(e.get("draft_model_ms", 0.0)) for e in events]
+    has_step_draft_split = any(d > 0.0 for d in draft_latencies_ms)
     active_reqs = [int(e.get("num_active_requests", 0)) for e in events]
     gen_tokens = [int(e.get("num_generated_tokens", 0)) for e in events]
     step_colors = [PHASE_COLORS.get(str(e.get("phase")), "#2980b9") for e in events]
@@ -849,19 +855,44 @@ def _plot_scheduler_step_trace_panel(
         gen > act for gen, act in zip(gen_tokens, active_reqs)
     )
 
-    ax.bar(
-        step_numbers,
-        step_latencies_ms,
-        color=step_colors,
-        alpha=0.82,
-        width=0.8,
-        label="Step Latency (ms)",
-    )
-    xlabel = (
-        "Iteration Step (Orange=Prefill, Purple=Mixed, Blue=Decode)"
-        if has_mixed_phase
-        else "Iteration Step (Orange=Prefill, Blue=Decode)"
-    )
+    if has_step_draft_split:
+        target_and_prep_ms = [
+            total - draft for total, draft in zip(step_latencies_ms, draft_latencies_ms)
+        ]
+        ax.bar(
+            step_numbers,
+            target_and_prep_ms,
+            color=step_colors,
+            alpha=0.84,
+            width=0.8,
+        )
+        ax.bar(
+            step_numbers,
+            draft_latencies_ms,
+            bottom=target_and_prep_ms,
+            color="#16a085",
+            alpha=0.88,
+            width=0.8,
+            label="Draft Model (stacked)",
+        )
+        ax.margins(y=0.18)
+        ax.legend(loc="upper left", fontsize=7.3, framealpha=0.85)
+    else:
+        ax.bar(
+            step_numbers,
+            step_latencies_ms,
+            color=step_colors,
+            alpha=0.82,
+            width=0.8,
+            label="Step Latency (ms)",
+        )
+    phase_parts = ["Orange=Prefill"]
+    if has_mixed_phase:
+        phase_parts.append("Purple=Mixed")
+    phase_parts.append("Blue=Decode")
+    if has_step_draft_split:
+        phase_parts.append("Teal=Draft")
+    xlabel = f"Iteration Step ({', '.join(phase_parts)})"
     style_axis(
         ax,
         title=(
@@ -915,42 +946,84 @@ def _plot_scheduler_step_trace_panel(
 
 def _plot_percentile_bar_group(
     ax: "Axes",
-    entries: Sequence[tuple[str, float, float]],
+    entries: Sequence[tuple[str, float, float, float | None]],
     *,
-    title: str,
+    title_prefix: str,
     ylabel: str,
     xlabel: str = "",
 ) -> None:
-    categories = [label for label, _, _ in entries]
-    p50_vals = [p50 for _, p50, _ in entries]
-    p95_vals = [p95 for _, _, p95 in entries]
+    categories = [label for label, _, _, _ in entries]
+    p50_vals = [p50 for _, p50, _, _ in entries]
+    p95_vals = [p95 for _, _, p95, _ in entries]
+    has_p99 = all(p99 is not None for _, _, _, p99 in entries)
     x_ticks = list(range(len(categories)))
-    bar_width = 0.36
 
-    bars_50 = ax.bar(
-        [x - bar_width / 2 for x in x_ticks],
-        p50_vals,
-        width=bar_width,
-        label="P50",
-        color="#3498db",
-        alpha=0.9,
-    )
-    bars_95 = ax.bar(
-        [x + bar_width / 2 for x in x_ticks],
-        p95_vals,
-        width=bar_width,
-        label="P95",
-        color="#e74c3c",
-        alpha=0.9,
-    )
-    max_val = max((*p50_vals, *p95_vals), default=0.0)
-    num_fmt = "{:.0f}" if max_val >= 1000.0 else "{:.1f}"
-    annotate_vertical_bars(ax, (*bars_50, *bars_95), fmt=num_fmt, fontsize=7.5)
+    if has_p99:
+        p99_vals = [p99 for _, _, _, p99 in entries if p99 is not None]
+        bar_width = 0.26
+        bars_50 = ax.bar(
+            [x - bar_width for x in x_ticks],
+            p50_vals,
+            width=bar_width,
+            label="P50",
+            color="#3498db",
+            alpha=0.9,
+        )
+        bars_95 = ax.bar(
+            x_ticks,
+            p95_vals,
+            width=bar_width,
+            label="P95",
+            color="#f39c12",
+            alpha=0.9,
+        )
+        bars_99 = ax.bar(
+            [x + bar_width for x in x_ticks],
+            p99_vals,
+            width=bar_width,
+            label="P99",
+            color="#e74c3c",
+            alpha=0.9,
+        )
+        max_val = max((*p50_vals, *p95_vals, *p99_vals), default=0.0)
+        num_fmt = "{:.0f}" if max_val >= 100.0 else "{:.1f}"
+        annotate_vertical_bars(
+            ax, (*bars_50, *bars_95, *bars_99), fmt=num_fmt, fontsize=6.6
+        )
+    else:
+        bar_width = 0.36
+        bars_50 = ax.bar(
+            [x - bar_width / 2 for x in x_ticks],
+            p50_vals,
+            width=bar_width,
+            label="P50",
+            color="#3498db",
+            alpha=0.9,
+        )
+        bars_95 = ax.bar(
+            [x + bar_width / 2 for x in x_ticks],
+            p95_vals,
+            width=bar_width,
+            label="P95",
+            color="#e74c3c",
+            alpha=0.9,
+        )
+        max_val = max((*p50_vals, *p95_vals), default=0.0)
+        num_fmt = "{:.0f}" if max_val >= 1000.0 else "{:.1f}"
+        annotate_vertical_bars(ax, (*bars_50, *bars_95), fmt=num_fmt, fontsize=7.5)
+
     ax.set_xticks(x_ticks)
     ax.set_xticklabels(categories, fontsize=8.5)
-    ax.margins(y=0.20)
-    ax.legend(fontsize=7.8, loc="upper left")
-    style_axis(ax, title=title, ylabel=ylabel, xlabel=xlabel, title_size=10.0)
+    ax.margins(y=0.22 if has_p99 else 0.20)
+    ax.legend(fontsize=7.6, loc="upper left", ncol=3 if has_p99 else 1)
+    title_suffix = "(P50 / P95 / P99)" if has_p99 else "(P50 vs P95)"
+    style_axis(
+        ax,
+        title=f"{title_prefix} {title_suffix}",
+        ylabel=ylabel,
+        xlabel=xlabel,
+        title_size=10.0,
+    )
 
 
 def _plot_scheduler_latency_percentiles_panel(
@@ -960,35 +1033,72 @@ def _plot_scheduler_latency_percentiles_panel(
 ) -> None:
     """Scheduler Panel 4：拆分请求级长延迟与 Token 级短延迟双独立纵轴，消除量纲挤压。"""
     sched = sched_case.schedule
-    req_entries: list[tuple[str, float, float]] = [
-        ("Queue", sched.queue_ms_p50.median, sched.queue_ms_p95.median),
+    req_entries: list[tuple[str, float, float, float | None]] = [
+        (
+            "Queue",
+            sched.queue_ms_p50.median,
+            sched.queue_ms_p95.median,
+            sched.queue_ms_p99.median if sched.queue_ms_p99 is not None else None,
+        ),
     ]
-    if sched.prefill_ms_p50 is not None:
-        pf_p95 = sched.prefill_ms_p95.median if sched.prefill_ms_p95 is not None else 0.0
-        req_entries.append(("Prefill", sched.prefill_ms_p50.median, pf_p95))
-    req_entries.append(("TTFT", sched.ttft_ms_p50.median, sched.ttft_ms_p95.median))
+    if sched.prefill_ms_p50 is not None and sched.prefill_ms_p95 is not None:
+        pf_p99 = sched.prefill_ms_p99.median if sched.prefill_ms_p99 is not None else None
+        req_entries.append(
+            ("Prefill", sched.prefill_ms_p50.median, sched.prefill_ms_p95.median, pf_p99)
+        )
     req_entries.append(
-        ("E2E", sched.end_to_end_ms_p50.median, sched.end_to_end_ms_p95.median)
+        (
+            "TTFT",
+            sched.ttft_ms_p50.median,
+            sched.ttft_ms_p95.median,
+            sched.ttft_ms_p99.median if sched.ttft_ms_p99 is not None else None,
+        )
+    )
+    req_entries.append(
+        (
+            "E2E",
+            sched.end_to_end_ms_p50.median,
+            sched.end_to_end_ms_p95.median,
+            (
+                sched.end_to_end_ms_p99.median
+                if sched.end_to_end_ms_p99 is not None
+                else None
+            ),
+        )
     )
 
-    tok_entries: list[tuple[str, float, float]] = []
-    if sched.decode_tpot_ms_p50 is not None:
-        tpot_p95 = (
-            sched.decode_tpot_ms_p95.median
-            if sched.decode_tpot_ms_p95 is not None
-            else 0.0
+    tok_entries: list[tuple[str, float, float, float | None]] = []
+    if sched.decode_tpot_ms_p50 is not None and sched.decode_tpot_ms_p95 is not None:
+        tpot_p99 = (
+            sched.decode_tpot_ms_p99.median
+            if sched.decode_tpot_ms_p99 is not None
+            else None
         )
-        tok_entries.append(("TPOT", sched.decode_tpot_ms_p50.median, tpot_p95))
-    tok_entries.append(("ITL", sched.itl_ms_p50.median, sched.itl_ms_p95.median))
+        tok_entries.append(
+            (
+                "TPOT",
+                sched.decode_tpot_ms_p50.median,
+                sched.decode_tpot_ms_p95.median,
+                tpot_p99,
+            )
+        )
+    tok_entries.append(
+        (
+            "ITL",
+            sched.itl_ms_p50.median,
+            sched.itl_ms_p95.median,
+            sched.itl_ms_p99.median if sched.itl_ms_p99 is not None else None,
+        )
+    )
 
-    sub = slot.subgridspec(1, 2, width_ratios=[1.45, 1.0], wspace=0.14)
+    sub = slot.subgridspec(1, 2, width_ratios=[1.52, 1.0], wspace=0.14)
     ax_req = fig.add_subplot(sub[0])
     ax_tok = fig.add_subplot(sub[1])
 
     _plot_percentile_bar_group(
         ax_req,
         req_entries,
-        title="4a. Request Latency (P50 vs P95)",
+        title_prefix="4a. Request Latency",
         ylabel="Latency (ms)",
     )
     tok_note = (
@@ -999,7 +1109,7 @@ def _plot_scheduler_latency_percentiles_panel(
     _plot_percentile_bar_group(
         ax_tok,
         tok_entries,
-        title="4b. Token Latency (P50 vs P95)",
+        title_prefix="4b. Token Latency",
         ylabel="Latency (ms/tok)",
         xlabel=tok_note,
     )
@@ -1012,7 +1122,7 @@ def _plot_scheduler_latency_percentiles_panel(
 # 单点剖析图：条件渲染 Active Feature Diagnostics（Row 3）
 # ============================================================================
 
-_FeaturePanelRenderer = Callable[["Axes", int], None]
+_FeaturePanelRenderer = Callable[["Figure", "SubplotSpec", int], None]
 
 
 def _collect_scheduler_feature_panels(
@@ -1030,22 +1140,22 @@ def _collect_scheduler_feature_panels(
     )
     if is_prefix_caching_active:
         renderers.append(
-            lambda ax, panel_number: _plot_prefix_caching_feature_panel(
-                ax, sched_case, panel_number
+            lambda fig, slot, panel_number: _plot_prefix_caching_feature_panel(
+                fig.add_subplot(slot), sched_case, panel_number
             )
         )
 
     if sched_case.speculative_metrics is not None:
         renderers.append(
-            lambda ax, panel_number: _plot_speculative_feature_panel(
-                ax, sched_case, panel_number
+            lambda fig, slot, panel_number: _plot_speculative_feature_panel(
+                fig.add_subplot(slot), sched_case, panel_number
             )
         )
 
     if sched_case.cudagraph_capture_profile is not None:
         renderers.append(
-            lambda ax, panel_number: _plot_cudagraph_feature_panel(
-                ax, sched_case, panel_number
+            lambda fig, slot, panel_number: _plot_cudagraph_feature_panel(
+                fig, slot, sched_case, panel_number
             )
         )
 
@@ -1054,8 +1164,8 @@ def _collect_scheduler_feature_panels(
         and sched_case.schedule.num_preemptions.median > 0
     ):
         renderers.append(
-            lambda ax, panel_number: _plot_preemption_feature_panel(
-                ax, sched_case, panel_number
+            lambda fig, slot, panel_number: _plot_preemption_feature_panel(
+                fig.add_subplot(slot), sched_case, panel_number
             )
         )
 
@@ -1184,13 +1294,36 @@ def _plot_speculative_feature_panel(
 
 
 def _plot_cudagraph_feature_panel(
-    ax: "Axes",
+    fig: "Figure",
+    slot: "SubplotSpec",
     sched_case: SchedulerCaseRecord,
     panel_number: int,
 ) -> None:
     cg = sched_case.cudagraph_capture_profile
     assert cg is not None
     sched = sched_case.schedule
+
+    dispatch_counts: tuple[float, float, float] | None = None
+    if (
+        sched.num_full_cudagraph_steps is not None
+        and sched.num_piecewise_cudagraph_steps is not None
+        and sched.num_eager_steps is not None
+    ):
+        counts = (
+            sched.num_full_cudagraph_steps.median,
+            sched.num_piecewise_cudagraph_steps.median,
+            sched.num_eager_steps.median,
+        )
+        if sum(counts) > 0.0:
+            dispatch_counts = counts
+
+    if dispatch_counts is not None:
+        sub = slot.subgridspec(2, 1, height_ratios=[2.15, 0.85], hspace=0.14)
+        ax = fig.add_subplot(sub[0])
+        ax_disp: Axes | None = fig.add_subplot(sub[1])
+    else:
+        ax = fig.add_subplot(slot)
+        ax_disp = None
 
     step_groups: list[tuple[str, float, float]] = []
     if sched.mean_decode_step_ms is not None and sched.mean_decode_step_ms.median > 0:
@@ -1232,8 +1365,9 @@ def _plot_cudagraph_feature_panel(
         )
         ax.set_xticks(xs)
         ax.set_xticklabels([label for label, _, _ in step_groups], fontsize=8.5)
-        ax.margins(y=0.22)
-        ax.legend(fontsize=7.6, loc="upper left")
+        max_bar_val = max(max(step_ms, hs_ms) for _, step_ms, hs_ms in step_groups)
+        ax.set_ylim(0, max_bar_val * 1.42)
+        ax.legend(fontsize=7.4, loc="upper center", ncol=2, frameon=True, framealpha=0.88)
         ylabel = "Latency (ms/step)"
     else:
         cg_mem_items = [
@@ -1272,11 +1406,73 @@ def _plot_cudagraph_feature_panel(
         ax,
         title=f"{panel_number}. Feature: CUDA Graph",
         ylabel=ylabel,
-        xlabel=note,
+        xlabel="" if ax_disp is not None else note,
         title_size=10.0,
     )
-    ax.xaxis.label.set_fontsize(7.5)
-    ax.xaxis.label.set_color("#55606e")
+    if ax_disp is not None:
+        assert dispatch_counts is not None
+        n_full, n_pw, n_eager = dispatch_counts
+        total_dispatch_steps = n_full + n_pw + n_eager
+        disp_segments = [
+            (label, count, color)
+            for label, count, color in (
+                ("Full", n_full, "#27ae60"),
+                ("Piecewise", n_pw, "#9b59b6"),
+                ("Eager", n_eager, "#95a5a6"),
+            )
+            if count > 0.0
+        ]
+        left = 0.0
+        for seg_label, seg_count, seg_color in disp_segments:
+            seg_pct = 100.0 * seg_count / total_dispatch_steps
+            ax_disp.barh(
+                [0],
+                [seg_pct],
+                left=left,
+                height=0.52,
+                color=seg_color,
+                alpha=0.88,
+                label=f"{seg_label} ({seg_count:.0f}, {seg_pct:.0f}%)",
+            )
+            if seg_pct >= 12.0:
+                ax_disp.text(
+                    left + seg_pct / 2.0,
+                    0.0,
+                    f"{seg_pct:.0f}%",
+                    ha="center",
+                    va="center",
+                    color="white",
+                    fontsize=7.6,
+                    fontweight="bold",
+                )
+            left += seg_pct
+        ax_disp.set_xlim(0, 100)
+        ax_disp.set_ylim(-0.55, 0.55)
+        ax_disp.set_yticks([])
+        ax_disp.set_xticks([])
+        for spine in ("top", "right", "left", "bottom"):
+            ax_disp.spines[spine].set_visible(False)
+        ax_disp.set_title(
+            f"Step Dispatch Share ({total_dispatch_steps:.0f} steps)",
+            fontsize=8.3,
+            color="#2c3e50",
+            pad=2,
+        )
+        ax_disp.legend(
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.06),
+            ncol=min(len(disp_segments), 3),
+            fontsize=7.1,
+            frameon=False,
+            handlelength=1.0,
+            columnspacing=0.8,
+        )
+        ax_disp.set_xlabel(note, labelpad=24)
+        ax_disp.xaxis.label.set_fontsize(7.3)
+        ax_disp.xaxis.label.set_color("#55606e")
+    else:
+        ax.xaxis.label.set_fontsize(7.5)
+        ax.xaxis.label.set_color("#55606e")
 
 
 def _plot_preemption_feature_panel(

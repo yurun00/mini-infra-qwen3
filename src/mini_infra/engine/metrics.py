@@ -8,6 +8,7 @@ import torch
 
 from mini_infra.config import (
     BatchingMethod,
+    CudaGraphMode,
     DenseCacheConfig,
     KVCacheConfig,
 )
@@ -69,6 +70,7 @@ class PagedCacheProfile:
     prefix_cache_block_eviction_count: int = 0
     prefix_cache_prompt_tokens: int = 0
     prefix_cache_hit_tokens: int = 0
+    mean_block_utilization: float = 0.0
 
     @property
     def prefix_cache_hit_rate(self) -> float:
@@ -91,6 +93,7 @@ class PagedCacheProfile:
             "prefix_cache_block_eviction_count": self.prefix_cache_block_eviction_count,
             "prefix_cache_prompt_tokens": self.prefix_cache_prompt_tokens,
             "prefix_cache_hit_tokens": self.prefix_cache_hit_tokens,
+            "mean_block_utilization": self.mean_block_utilization,
         }
 
 
@@ -199,6 +202,7 @@ def summarize_repeated_paged_cache_profiles(
         ),
         prefix_cache_prompt_tokens=sum(p.prefix_cache_prompt_tokens for p in paged),
         prefix_cache_hit_tokens=sum(p.prefix_cache_hit_tokens for p in paged),
+        mean_block_utilization=sum(p.mean_block_utilization for p in paged) / len(paged),
     )
 
 
@@ -303,6 +307,7 @@ class ExecutionMetrics(Generic[_MetricT]):
     throughput_req_s: _MetricT
     effective_prompt_tok_s: _MetricT
     padded_prompt_tok_s: _MetricT
+    total_throughput_tok_s: _MetricT
     gpu_time_ratio: _MetricT | None = None
 
 
@@ -325,6 +330,11 @@ def compute_execution_metrics(
     """
     denom_ms = e2e_model_ms if busy_ms is None else busy_ms
     throughput_tok_s = num_output_tokens * 1000.0 / denom_ms if denom_ms > 0 else 0.0
+    total_throughput_tok_s = (
+        (num_prompt_tokens + num_output_tokens) * 1000.0 / denom_ms
+        if denom_ms > 0
+        else 0.0
+    )
     throughput_req_s = num_requests * 1000.0 / denom_ms if denom_ms > 0 else 0.0
     effective_prompt_tok_s = (
         num_prompt_tokens * 1000.0 / prefill_ms if prefill_ms > 0 else 0.0
@@ -344,6 +354,7 @@ def compute_execution_metrics(
         throughput_req_s=throughput_req_s,
         effective_prompt_tok_s=effective_prompt_tok_s,
         padded_prompt_tok_s=padded_prompt_tok_s,
+        total_throughput_tok_s=total_throughput_tok_s,
         gpu_time_ratio=gpu_time_ratio,
     )
 
@@ -530,6 +541,10 @@ class ScheduleEvent:
     num_recomputed_tokens: int = (
         0  # 本步因抢占恢复而重算的真实 Token 数（不含 prefix cache 命中跳过部分）
     )
+    cudagraph_mode: CudaGraphMode = (
+        CudaGraphMode.NONE
+    )  # 本步 Target 实际命中的 CUDA Graph 路径（NONE / FULL_DECODE / PIECEWISE）
+    draft_model_ms: float = 0.0  # 本步 Draft 模型前向耗时（ms，包含在 model_ms 内；Target 耗时为 model_ms - draft_model_ms）
 
 
 @dataclass(frozen=True)
@@ -540,16 +555,22 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
     request_count: int
     queue_ms_p50: _MetricT
     queue_ms_p95: _MetricT
+    queue_ms_p99: _MetricT
     prefill_ms_p50: _MetricT
     prefill_ms_p95: _MetricT
+    prefill_ms_p99: _MetricT
     ttft_ms_p50: _MetricT
     ttft_ms_p95: _MetricT
+    ttft_ms_p99: _MetricT
     end_to_end_ms_p50: _MetricT
     end_to_end_ms_p95: _MetricT
+    end_to_end_ms_p99: _MetricT
     decode_tpot_ms_p50: _MetricT
     decode_tpot_ms_p95: _MetricT
+    decode_tpot_ms_p99: _MetricT
     itl_ms_p50: _MetricT
     itl_ms_p95: _MetricT
+    itl_ms_p99: _MetricT
     itl_ms_max: _MetricT
     num_computed_prompt_tokens: (
         _MetricT  # 实际送入前向的 Prompt Token 数（扣除 prefix_cache_hit_tokens）
@@ -560,16 +581,22 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
             "request_count": self.request_count,
             "queue_ms_p50": _serialize_metric(self.queue_ms_p50),
             "queue_ms_p95": _serialize_metric(self.queue_ms_p95),
+            "queue_ms_p99": _serialize_metric(self.queue_ms_p99),
             "prefill_ms_p50": _serialize_metric(self.prefill_ms_p50),
             "prefill_ms_p95": _serialize_metric(self.prefill_ms_p95),
+            "prefill_ms_p99": _serialize_metric(self.prefill_ms_p99),
             "ttft_ms_p50": _serialize_metric(self.ttft_ms_p50),
             "ttft_ms_p95": _serialize_metric(self.ttft_ms_p95),
+            "ttft_ms_p99": _serialize_metric(self.ttft_ms_p99),
             "end_to_end_ms_p50": _serialize_metric(self.end_to_end_ms_p50),
             "end_to_end_ms_p95": _serialize_metric(self.end_to_end_ms_p95),
+            "end_to_end_ms_p99": _serialize_metric(self.end_to_end_ms_p99),
             "decode_tpot_ms_p50": _serialize_metric(self.decode_tpot_ms_p50),
             "decode_tpot_ms_p95": _serialize_metric(self.decode_tpot_ms_p95),
+            "decode_tpot_ms_p99": _serialize_metric(self.decode_tpot_ms_p99),
             "itl_ms_p50": _serialize_metric(self.itl_ms_p50),
             "itl_ms_p95": _serialize_metric(self.itl_ms_p95),
+            "itl_ms_p99": _serialize_metric(self.itl_ms_p99),
             "itl_ms_max": _serialize_metric(self.itl_ms_max),
             "num_computed_prompt_tokens": _serialize_metric(
                 self.num_computed_prompt_tokens
@@ -589,20 +616,30 @@ def compute_request_aggregated_metrics(
     num_computed_prompt_tokens = sum(
         s.prompt_len - s.prefix_cache_hit_tokens for s in sequences
     )
+    queue_vals = [r.queue_ms for r in requests]
+    prefill_vals = [r.prefill_ms for r in requests]
+    ttft_vals = [r.ttft_ms for r in requests]
+    e2e_vals = [r.end_to_end_ms for r in requests]
     return RequestAggregatedMetrics(
         request_count=len(requests),
-        queue_ms_p50=percentile([r.queue_ms for r in requests], 50),
-        queue_ms_p95=percentile([r.queue_ms for r in requests], 95),
-        prefill_ms_p50=percentile([r.prefill_ms for r in requests], 50),
-        prefill_ms_p95=percentile([r.prefill_ms for r in requests], 95),
-        ttft_ms_p50=percentile([r.ttft_ms for r in requests], 50),
-        ttft_ms_p95=percentile([r.ttft_ms for r in requests], 95),
-        end_to_end_ms_p50=percentile([r.end_to_end_ms for r in requests], 50),
-        end_to_end_ms_p95=percentile([r.end_to_end_ms for r in requests], 95),
+        queue_ms_p50=percentile(queue_vals, 50),
+        queue_ms_p95=percentile(queue_vals, 95),
+        queue_ms_p99=percentile(queue_vals, 99),
+        prefill_ms_p50=percentile(prefill_vals, 50),
+        prefill_ms_p95=percentile(prefill_vals, 95),
+        prefill_ms_p99=percentile(prefill_vals, 99),
+        ttft_ms_p50=percentile(ttft_vals, 50),
+        ttft_ms_p95=percentile(ttft_vals, 95),
+        ttft_ms_p99=percentile(ttft_vals, 99),
+        end_to_end_ms_p50=percentile(e2e_vals, 50),
+        end_to_end_ms_p95=percentile(e2e_vals, 95),
+        end_to_end_ms_p99=percentile(e2e_vals, 99),
         decode_tpot_ms_p50=percentile(decode_tpots, 50),
         decode_tpot_ms_p95=percentile(decode_tpots, 95),
+        decode_tpot_ms_p99=percentile(decode_tpots, 99),
         itl_ms_p50=percentile(itls, 50),
         itl_ms_p95=percentile(itls, 95),
+        itl_ms_p99=percentile(itls, 99),
         itl_ms_max=max(itls, default=0.0),
         num_computed_prompt_tokens=num_computed_prompt_tokens,
     )
@@ -645,6 +682,9 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     num_recomputed_tokens: (
         _MetricT  # 全过程因抢占恢复而重算的真实 Token 总数（不含 prefix cache 命中）
     )
+    num_full_cudagraph_steps: _MetricT  # Target 走 Full Decode CUDA Graph 的步数
+    num_piecewise_cudagraph_steps: _MetricT  # Target 走 Piecewise CUDA Graph 的步数
+    num_eager_steps: _MetricT  # Target 走 Eager 路径的步数
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -680,6 +720,11 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             ),
             "num_preemptions": _serialize_metric(self.num_preemptions),
             "num_recomputed_tokens": _serialize_metric(self.num_recomputed_tokens),
+            "num_full_cudagraph_steps": _serialize_metric(self.num_full_cudagraph_steps),
+            "num_piecewise_cudagraph_steps": _serialize_metric(
+                self.num_piecewise_cudagraph_steps
+            ),
+            "num_eager_steps": _serialize_metric(self.num_eager_steps),
         }
 
 
@@ -888,6 +933,13 @@ def summarize_schedule(
         ),
         num_preemptions=sum(len(e.preempted_request_ids) for e in events),
         num_recomputed_tokens=sum(e.num_recomputed_tokens for e in events),
+        num_full_cudagraph_steps=sum(
+            1 for e in events if e.cudagraph_mode is CudaGraphMode.FULL_DECODE
+        ),
+        num_piecewise_cudagraph_steps=sum(
+            1 for e in events if e.cudagraph_mode is CudaGraphMode.PIECEWISE
+        ),
+        num_eager_steps=sum(1 for e in events if e.cudagraph_mode is CudaGraphMode.NONE),
     )
     trace = GenerationTrace(
         step_latencies_ms=[event.step_ms for event in events],

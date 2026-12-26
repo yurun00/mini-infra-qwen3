@@ -53,6 +53,9 @@ class NullKVCacheManager(BaseKVCacheManager):
     def cache_blocks(self, state: RequestState) -> None:
         return None
 
+    def record_block_utilization(self) -> None:
+        return None
+
     def free(self, request_idx: int) -> None:
         return None
 

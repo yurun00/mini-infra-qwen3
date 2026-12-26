@@ -43,16 +43,22 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "scheduler_ms",
     "queue_ms_p50",
     "queue_ms_p95",
+    "queue_ms_p99",
     "prefill_ms_p50",
     "prefill_ms_p95",
+    "prefill_ms_p99",
     "ttft_ms_p50",
     "ttft_ms_p95",
+    "ttft_ms_p99",
     "end_to_end_ms_p50",
     "end_to_end_ms_p95",
+    "end_to_end_ms_p99",
     "decode_tpot_ms_p50",
     "decode_tpot_ms_p95",
+    "decode_tpot_ms_p99",
     "itl_ms_p50",
     "itl_ms_p95",
+    "itl_ms_p99",
     "itl_ms_max",
     # 迭代调度步数与分块指标：旧记录缺失时列为 NaN，由 wide_to_tidy_df 自动过滤
     "num_prefill_steps",
@@ -71,6 +77,9 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "num_computed_prompt_tokens",
     "num_preemptions",
     "num_recomputed_tokens",
+    "num_full_cudagraph_steps",
+    "num_piecewise_cudagraph_steps",
+    "num_eager_steps",
 )
 
 _PACKING_PROMOTED_KEYS: tuple[str, ...] = (
@@ -99,6 +108,11 @@ SHARED_PLOT_SPECS: tuple[MetricPlotSpec, ...] = (
         "throughput_tok_s",
         "Output Throughput (tokens/s)",
         "Throughput (tokens/s)",
+    ),
+    MetricPlotSpec(
+        "total_throughput_tok_s",
+        "Total Throughput (in+out tok/s)",
+        "Total Throughput (tok/s)",
     ),
     MetricPlotSpec(
         "throughput_req_s", "Request Throughput (req/s)", "Throughput (req/s)"

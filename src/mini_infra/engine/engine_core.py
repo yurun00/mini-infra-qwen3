@@ -115,6 +115,7 @@ class _StepExecution(NamedTuple):
     live_kv_cache_bytes: int
     kv_cache_pool_bytes: int
     accessed_kv_cache_tokens: int
+    executed_cudagraph_mode: CudaGraphMode
     first_token_logits: list[tuple[int, torch.Tensor]] | None = None
 
 
@@ -319,6 +320,7 @@ class EngineCore:
             kv_cache_pool_bytes=self.pool_specs.total_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
             first_token_logits=first_token_logits,
+            executed_cudagraph_mode=step_out.executed_cudagraph_mode,
         )
 
     def _kv_cache_manager(self) -> KVCacheManager:
@@ -347,6 +349,7 @@ class EngineCore:
             prefix_cache_block_eviction_count=stats.prefix_cache_block_eviction_count,
             prefix_cache_prompt_tokens=stats.prefix_cache_prompt_tokens,
             prefix_cache_hit_tokens=stats.prefix_cache_hit_tokens,
+            mean_block_utilization=stats.mean_block_utilization,
         )
 
     @torch.inference_mode()
@@ -570,6 +573,8 @@ class EngineCore:
                         host_submit_ms=step_exec.host_submit_ms,
                         preempted_request_ids=output.preempted_request_ids,
                         num_recomputed_tokens=output.num_recomputed_tokens,
+                        cudagraph_mode=step_exec.executed_cudagraph_mode,
+                        draft_model_ms=draft_model_ms,
                     )
                 )
 
