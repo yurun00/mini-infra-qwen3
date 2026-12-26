@@ -150,42 +150,17 @@ class EngineCore:
                            销；录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps /
                            max_steps 窗口采样）。
         """
-        kv_cache_config = engine_config.kv_cache_config
-        assert isinstance(kv_cache_config, PagedCacheConfig)
-        speculative_config = engine_config.speculative_config
-        if speculative_config is not None and scheduler_factory is not None:
+        assert isinstance(engine_config.kv_cache_config, PagedCacheConfig)
+        if engine_config.speculative_config is not None and scheduler_factory is not None:
             raise ValueError(
                 "speculative decoding 仅支持主干 IterationScheduler，"
                 "不可注入自定义 scheduler_factory"
             )
-        draft_model_config: ModelConfig | None = None
-        if speculative_config is not None:
-            if speculative_config.model is None:
-                raise ValueError(
-                    "纯配置 EngineCore 启用 speculative_config 时必须指定 "
-                    "speculative_config.model"
-                )
-            draft_model_config = ModelConfig.from_pretrained(
-                speculative_config.model,
-                revision=speculative_config.revision,
-                dtype=model_config.dtype,
-            )
         worker = Worker(
+            engine_config,
             model_config,
             device,
-            kv_cache_config.block_size,
-            pad_token_id,
-            engine_config.attention_backend,
-            cudagraph_mode=engine_config.cudagraph_mode,
-            speculative_method=(
-                speculative_config.method if speculative_config is not None else None
-            ),
-            num_speculative_tokens=(
-                speculative_config.num_speculative_tokens
-                if speculative_config is not None
-                else None
-            ),
-            draft_model_config=draft_model_config,
+            pad_token_id=pad_token_id,
             profiler_config=profiler_config,
         )
         self._init_runtime(

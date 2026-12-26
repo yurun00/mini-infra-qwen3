@@ -162,24 +162,21 @@ def _run_stage2_speculative_loop(
         num_blocks=num_blocks,
         is_prefix_caching_enabled=is_prefix_caching_enabled,
     )
-    scheduler = IterationScheduler(
-        EngineConfig(
-            kv_cache_config=PagedCacheConfig(
-                block_size=block_size,
-                num_blocks=num_blocks,
-                is_prefix_caching_enabled=is_prefix_caching_enabled,
-            ),
-            batching_method=BatchingMethod.CONTINUOUS,
-            scheduler_config=SchedulerConfig(
-                max_running_requests=max_running_requests,
-                batching_policy=RaggedBatchConfig(token_budget),
-            ),
-            speculative_config=(
-                SpeculativeConfig(num_speculative_tokens)
-                if num_speculative_tokens > 0
-                else None
-            ),
+    engine_config = EngineConfig(
+        kv_cache_config=PagedCacheConfig(
+            block_size=block_size,
+            num_blocks=num_blocks,
+            is_prefix_caching_enabled=is_prefix_caching_enabled,
         ),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=max_running_requests,
+            batching_policy=RaggedBatchConfig(token_budget),
+        ),
+        speculative_config=SpeculativeConfig(num_speculative_tokens),
+    )
+    scheduler = IterationScheduler(
+        engine_config,
         max_running_requests,
         manager,
     )
@@ -195,10 +192,9 @@ def _run_stage2_speculative_loop(
     target_runner.initialize_kv_cache(num_blocks)
 
     proposer = DraftModelProposer(
+        engine_config,
         draft_model_config,
         "cpu",
-        block_size=block_size,
-        num_speculative_tokens=num_speculative_tokens,
     )
     proposer.initialize_input_batch(
         max_blocks_per_req,
@@ -553,13 +549,15 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
 def test_draft_proposer_validation_and_empty_step0_sync(
     diverse_model_config: ModelConfig,
 ) -> None:
-    with pytest.raises(ValueError, match="num_speculative_tokens"):
-        DraftModelProposer(
-            diverse_model_config, "cpu", block_size=4, num_speculative_tokens=0
-        )
-
     proposer = DraftModelProposer(
-        diverse_model_config, "cpu", block_size=4, num_speculative_tokens=3
+        EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(batching_policy=RaggedBatchConfig(8)),
+            speculative_config=SpeculativeConfig(num_speculative_tokens=3),
+        ),
+        diverse_model_config,
+        "cpu",
     )
     proposer.initialize_input_batch(
         max_blocks_per_req=4, max_num_reqs=2, max_num_tokens=8
@@ -890,31 +888,23 @@ def test_worker_owns_drafter_lifecycle_and_validation(
     small_draft_model_config: ModelConfig,
     tmp_path: Path,
 ) -> None:
-    """Worker 统一托管 drafter：校验成对参数、词表一致性、双池规格与草稿提议代理。"""
+    """Worker 统一托管 drafter：校验缺失 draft model、词表一致性、双池规格与草稿提议
+    代理。"""
     from mini_infra.worker import KVCachePoolSpecs, Worker
 
-    with pytest.raises(ValueError, match="不支持的 speculative method"):
+    base_cfg = EngineConfig(
+        kv_cache_config=PagedCacheConfig(block_size=4),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(batching_policy=RaggedBatchConfig(8)),
+    )
+
+    with pytest.raises(ValueError, match="speculative_config.model"):
         Worker(
+            replace(
+                base_cfg, speculative_config=SpeculativeConfig(num_speculative_tokens=2)
+            ),
             diverse_model_config,
             "cpu",
-            block_size=4,
-            draft_model_config=small_draft_model_config,
-        )
-    with pytest.raises(ValueError, match="必须同时提供"):
-        Worker(
-            diverse_model_config,
-            "cpu",
-            block_size=4,
-            speculative_method="draft-model",
-            num_speculative_tokens=2,
-        )
-    with pytest.raises(ValueError, match="必须同时提供"):
-        Worker(
-            diverse_model_config,
-            "cpu",
-            block_size=4,
-            speculative_method="draft-model",
-            draft_model_config=small_draft_model_config,
         )
 
     bad_draft = _build_heterogeneous_draft_model(
@@ -926,15 +916,17 @@ def test_worker_owns_drafter_lifecycle_and_validation(
     bad_draft_cfg = save_model_dir(bad_draft, tmp_path / "bad_draft_worker")
     with pytest.raises(ValueError, match="vocab_size"):
         Worker(
+            replace(
+                base_cfg,
+                speculative_config=SpeculativeConfig(
+                    num_speculative_tokens=2, model=bad_draft_cfg.model
+                ),
+            ),
             diverse_model_config,
             "cpu",
-            block_size=4,
-            speculative_method="draft-model",
-            draft_model_config=bad_draft_cfg,
-            num_speculative_tokens=2,
         )
 
-    plain_worker = Worker(diverse_model_config, "cpu", block_size=4)
+    plain_worker = Worker(base_cfg, diverse_model_config, "cpu")
     assert not plain_worker.has_drafter
     plain_worker.initialize_input_batch(
         max_blocks_per_req=4, max_num_reqs=1, max_num_tokens=8
@@ -951,12 +943,14 @@ def test_worker_owns_drafter_lifecycle_and_validation(
     plain_worker.close()
 
     worker = Worker(
+        replace(
+            base_cfg,
+            speculative_config=SpeculativeConfig(
+                num_speculative_tokens=3, model=small_draft_model_config.model
+            ),
+        ),
         diverse_model_config,
         "cpu",
-        block_size=4,
-        speculative_method="draft-model",
-        draft_model_config=small_draft_model_config,
-        num_speculative_tokens=3,
     )
     assert worker.has_drafter
     assert worker.drafter is not None

@@ -20,8 +20,8 @@ from typing import NamedTuple
 import torch
 
 from mini_infra.config import (
-    AttentionBackendKind,
-    CudaGraphMode,
+    EngineConfig,
+    PagedCacheConfig,
 )
 from mini_infra.device import resolve_device
 from mini_infra.model.config import ModelConfig
@@ -79,18 +79,18 @@ class DraftModelProposer:
 
     def __init__(
         self,
-        model_config: ModelConfig,
+        engine_config: EngineConfig,
+        draft_model_config: ModelConfig,
         device: torch.device | str,
-        block_size: int,
-        num_speculative_tokens: int,
-        pad_token_id: int = 0,
-        attention_backend: AttentionBackendKind = "eager",
         *,
-        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+        pad_token_id: int = 0,
         target_model: torch.nn.Module | None = None,
     ) -> None:
-        if num_speculative_tokens < 1:
-            raise ValueError("num_speculative_tokens 必须大于 0")
+        kv_cache_config = engine_config.kv_cache_config
+        assert isinstance(kv_cache_config, PagedCacheConfig)
+        speculative_config = engine_config.speculative_config
+        assert speculative_config is not None
+
         resolved_device = resolve_device(device)
         if target_model is not None:
             target_device = next(target_model.parameters()).device
@@ -99,14 +99,15 @@ class DraftModelProposer:
                     f"draft_model 设备 {resolved_device} 必须与 target model "
                     f"设备 {target_device} 一致"
                 )
-        self.num_speculative_tokens = num_speculative_tokens
+        self.engine_config = engine_config
+        self.num_speculative_tokens = speculative_config.num_speculative_tokens
         self.runner = ModelRunner(
-            model_config,
+            draft_model_config,
             resolved_device,
-            block_size,
+            kv_cache_config.block_size,
             pad_token_id,
-            attention_backend,
-            cudagraph_mode=cudagraph_mode,
+            engine_config.attention_backend,
+            cudagraph_mode=engine_config.cudagraph_mode,
         )
         if target_model is not None:
             target_vocab_size = target_model.config.vocab_size  # type: ignore[attr-defined]

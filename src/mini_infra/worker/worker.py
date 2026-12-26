@@ -15,13 +15,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Literal
 
 import torch
 
 from mini_infra.config import (
-    AttentionBackendKind,
     CudaGraphMode,
+    EngineConfig,
+    PagedCacheConfig,
 )
 from mini_infra.device import resolve_device
 from mini_infra.model.config import ModelConfig
@@ -76,23 +76,29 @@ class Worker:
 
     def __init__(
         self,
+        engine_config: EngineConfig,
         model_config: ModelConfig,
         device: torch.device | str,
-        block_size: int,
-        pad_token_id: int = 0,
-        attention_backend: AttentionBackendKind = "eager",
         *,
-        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
-        speculative_method: Literal["draft-model"] | None = None,
-        num_speculative_tokens: int | None = None,
-        draft_model_config: ModelConfig | None = None,
+        pad_token_id: int = 0,
         profiler_config: ProfilerConfig | None = None,
     ) -> None:
-        is_speculative = self._validate_speculative_args(
-            speculative_method=speculative_method,
-            num_speculative_tokens=num_speculative_tokens,
-            draft_model_config=draft_model_config,
-        )
+        kv_cache_config = engine_config.kv_cache_config
+        assert isinstance(kv_cache_config, PagedCacheConfig)
+        speculative_config = engine_config.speculative_config
+        draft_model_config: ModelConfig | None = None
+        if speculative_config is not None:
+            if speculative_config.model is None:
+                raise ValueError(
+                    "启用 speculative_config 时必须指定 speculative_config.model"
+                )
+            draft_model_config = ModelConfig.from_pretrained(
+                speculative_config.model,
+                revision=speculative_config.revision,
+                dtype=model_config.dtype,
+            )
+
+        self.engine_config = engine_config
         self.device = resolve_device(device)
         active_pool = get_active_resource_pool()
         self._is_resource_pool_owned = active_pool is None
@@ -108,27 +114,22 @@ class Worker:
                 model_runner = ModelRunner(
                     model_config,
                     self.device,
-                    block_size,
+                    kv_cache_config.block_size,
                     pad_token_id,
-                    attention_backend,
-                    cudagraph_mode=cudagraph_mode,
+                    engine_config.attention_backend,
+                    cudagraph_mode=engine_config.cudagraph_mode,
                 )
                 profiler = create_profiler(
                     profiler_config,
                     device=self.device,
                     model=model_runner.model,
                 )
-                if is_speculative:
-                    assert num_speculative_tokens is not None
-                    assert draft_model_config is not None
+                if draft_model_config is not None:
                     drafter = DraftModelProposer(
+                        engine_config,
                         draft_model_config,
                         self.device,
-                        block_size,
-                        num_speculative_tokens,
-                        pad_token_id,
-                        attention_backend,
-                        cudagraph_mode=cudagraph_mode,
+                        pad_token_id=pad_token_id,
                         target_model=model_runner.model,
                     )
         except Exception:
@@ -145,29 +146,6 @@ class Worker:
         self.model_runner: ModelRunner = model_runner
         self.drafter: DraftModelProposer | None = drafter
         self.profiler: BaseProfiler = profiler
-
-    @staticmethod
-    def _validate_speculative_args(
-        *,
-        speculative_method: Literal["draft-model"] | None,
-        num_speculative_tokens: int | None,
-        draft_model_config: ModelConfig | None,
-    ) -> bool:
-        """在读盘加载权重前校验 speculative 参数组合，返回是否启用 drafter。"""
-        if (
-            speculative_method is None
-            and num_speculative_tokens is None
-            and draft_model_config is None
-        ):
-            return False
-        if speculative_method != "draft-model":
-            raise ValueError(f"不支持的 speculative method: {speculative_method!r}")
-        if num_speculative_tokens is None or draft_model_config is None:
-            raise ValueError(
-                "speculative_method='draft-model' 必须同时提供 "
-                "num_speculative_tokens 与 draft_model_config"
-            )
-        return True
 
     @property
     def cudagraph_mode(self) -> CudaGraphMode:

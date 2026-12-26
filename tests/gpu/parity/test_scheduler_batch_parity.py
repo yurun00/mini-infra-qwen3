@@ -15,6 +15,7 @@ import torch
 from mini_infra.config import (
     BatchingMethod,
     ChunkedPrefillConfig,
+    CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
     PagedCacheConfig,
@@ -463,9 +464,9 @@ def test_recompute_preemption_gpu_parity() -> None:
         expected_tokens = [s.token_ids for s in roomy_ref.sequences]
 
         for is_prefix_caching_enabled, cudagraph_mode in (
-            (False, "none"),
-            (True, "none"),
-            (True, "full-decode"),
+            (False, CudaGraphMode.NONE),
+            (True, CudaGraphMode.NONE),
+            (True, CudaGraphMode.FULL_DECODE),
         ):
             tight = run_scheduler(
                 EngineConfig(
