@@ -15,6 +15,7 @@ from mini_infra.bench.plotting.history import (
     plot_profiling_and_optimization,
 )
 from mini_infra.bench.plotting.report import (
+    format_environment_header,
     generate_optimization_guidance,
     markdown_table,
 )
@@ -372,7 +373,7 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     evo_png = tmp_path / "evolution.png"
     prof_png = tmp_path / "profiling.png"
     plot_evolution_and_scaling(records, records[0], evo_png)
-    plot_profiling_and_optimization(records, records[-1], prof_png)
+    plot_profiling_and_optimization(records[-1], prof_png)
     assert evo_png.exists()
     assert prof_png.exists()
 
@@ -380,7 +381,7 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     #    baseline_allocated_mb）
     sched_records = load_results(Path("benchmarks/results/history/scheduler"))
     sched_prof_png = tmp_path / "scheduler_profiling.png"
-    plot_profiling_and_optimization(sched_records, sched_records[-1], sched_prof_png)
+    plot_profiling_and_optimization(sched_records[-1], sched_prof_png)
     assert sched_prof_png.exists()
 
 
@@ -388,22 +389,22 @@ def test_history_figure_suptitles_use_model_name_without_category_or_baseline(
     tmp_path: Path, monkeypatch
 ):
     """验证演进图与剖析图总标题使用模型名，不含 mini-infra-qwen3 / Category /
-    Baseline。"""
+    Baseline，且副标题经独立 subtitle 传递。"""
     import mini_infra.bench.plotting.history as history_mod
 
     captured_titles: list[str] = []
+    captured_subtitles: list[str | None] = []
     orig_save_figure = history_mod.save_figure
 
     def _capture_save(fig, out_path, suptitle, **kwargs):
         captured_titles.append(suptitle)
+        captured_subtitles.append(kwargs.get("subtitle"))
         return orig_save_figure(fig, out_path, suptitle, **kwargs)
 
     monkeypatch.setattr(history_mod, "save_figure", _capture_save)
     sched_records = load_results(Path("benchmarks/results/history/scheduler"))
     plot_evolution_and_scaling(sched_records, sched_records[0], tmp_path / "evo.png")
-    plot_profiling_and_optimization(
-        sched_records, sched_records[-1], tmp_path / "prof.png"
-    )
+    plot_profiling_and_optimization(sched_records[-1], tmp_path / "prof.png")
 
     assert len(captured_titles) == 2
     model_name = sched_records[-1].model.model
@@ -413,6 +414,10 @@ def test_history_figure_suptitles_use_model_name_without_category_or_baseline(
         assert "Category" not in title
         assert "Baseline" not in title
         assert "baseline" not in title.lower()
+    for subtitle in captured_subtitles:
+        assert subtitle is not None
+        assert model_name in subtitle
+        assert "median ± std" in subtitle
 
 
 def test_scheduler_benchmark_record_with_comparisons_and_workload_id(
@@ -830,3 +835,158 @@ def test_legacy_scheduler_records_without_tpot_omit_empty_panel_and_column(
     finally:
         for fig in captured_figs:
             orig_close(fig)
+
+
+def test_profiling_conditional_feature_panels_and_dual_latency_axes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """验证单版本剖析图的双量纲延迟子轴（4a/4b）以及按启用状态条件渲染的第 3 行
+    Active Feature Diagnostics（0 / 1 / 4 特性组合）。"""
+    import matplotlib.pyplot as plt
+
+    captured_figs = []
+    orig_close = plt.close
+    monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
+
+    try:
+        # 1. 无激活 Feature（基础 Dense）：仅 2x2 通用健康面板（含 4a / 4b 双延迟轴，
+        #    无 Feature 面板）
+        plain_dict = _make_single_case_scheduler_dict(
+            "v0.4.0", "dense-kv-cache+continuous-batching", 2000.0, 42.0
+        )
+        plot_profiling_and_optimization(plain_dict, tmp_path / "prof_plain.png")
+        plain_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
+        assert any("1. Resource Utilization" in t for t in plain_titles)
+        assert any("2. Current Release Memory Breakdown" in t for t in plain_titles)
+        assert any("4a. Request Latency" in t for t in plain_titles)
+        assert any("4b. Token Latency" in t for t in plain_titles)
+        assert not any("Feature:" in t for t in plain_titles)
+
+        # 2. 仅启用 Prefix Caching（含非零命中）：追加 Panel 5 Prefix Caching
+        pc_dict = _make_single_case_scheduler_dict(
+            "v0.8.0",
+            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching",
+            1600.0,
+            24.0,
+        )
+        pc_case = pc_dict["cases"][0]
+        pc_case["paged_cache_config"] = {
+            "block_size": 16,
+            "num_blocks": 64,
+            "prefix_caching": True,
+        }
+        pc_case["memory"]["kv_cache"]["peak_kv_cache_pool_mb"] = 128.0
+        pc_case["memory"]["kv_cache"]["paged_cache"] = {
+            "block_size": 16,
+            "bytes_per_block": 2097152,
+            "num_blocks": 64,
+            "peak_used_blocks": 40,
+            "block_cold_allocation_count": 30,
+            "block_reuse_count": 70,
+            "block_release_count": 100,
+            "prefix_cache_block_eviction_count": 5,
+            "prefix_cache_prompt_tokens": 1000,
+            "prefix_cache_hit_tokens": 600,
+        }
+        plot_profiling_and_optimization(pc_dict, tmp_path / "prof_pc.png")
+        pc_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
+        assert "5. Feature: Prefix Caching" in pc_titles
+        assert sum("Feature:" in t for t in pc_titles) == 1
+
+        # 3. 全部 4 类 Feature 同时激活（Prefix Caching + Speculative + CUDA Graph +
+        #    Preemption）
+        full_dict = json.loads(json.dumps(pc_dict))
+        full_case = full_dict["cases"][0]
+        full_case["schedule"]["num_preemptions"] = {"median": 3.0, "mean": 3.0}
+        full_case["schedule"]["num_recomputed_tokens"] = {"median": 128.0, "mean": 128.0}
+        full_case["schedule"]["num_computed_prompt_tokens"] = {
+            "median": 400.0,
+            "mean": 400.0,
+        }
+        full_case["schedule"]["mean_decode_step_ms"] = {"median": 40.0, "mean": 40.0}
+        full_case["schedule"]["mean_decode_host_submit_ms"] = {
+            "median": 0.4,
+            "mean": 0.4,
+        }
+        full_case["schedule"]["itl_ms_p50"] = {"median": 0.0, "mean": 0.0}
+        full_case["cudagraph_capture_profile"] = {
+            "cudagraph_mode": "full-and-piecewise",
+            "captured_batch_sizes": [1, 2, 4],
+            "capture_ms": 1200.0,
+            "capture_allocated_bytes": 0,
+            "capture_reserved_bytes": 0,
+            "static_buffer_bytes": 16384,
+            "piecewise": {
+                "captured_token_sizes": [1, 2, 4, 8],
+                "num_segments": 29,
+                "workspace_bytes": 8388608,
+            },
+        }
+        full_case["speculative_metrics"] = {
+            "num_speculative_tokens": 3,
+            "num_request_verify_events": {"median": 20.0},
+            "num_proposed_tokens": {"median": 60.0},
+            "num_accepted_tokens": {"median": 36.0},
+            "acceptance_rate": {"median": 0.6},
+            "mean_accepted_tokens_per_round": {"median": 1.8},
+            "mean_acceptance_length": {"median": 2.8},
+            "num_accepted_tokens_per_pos": [
+                {"median": 16.0},
+                {"median": 12.0},
+                {"median": 8.0},
+            ],
+            "num_proposed_tokens_per_pos": [
+                {"median": 20.0},
+                {"median": 20.0},
+                {"median": 20.0},
+            ],
+            "acceptance_rate_per_pos": [
+                {"median": 0.8, "std": 0.02},
+                {"median": 0.6, "std": 0.03},
+                {"median": 0.4, "std": 0.04},
+            ],
+            "num_draft_forward_steps": {"median": 60.0},
+            "num_target_verify_steps": {"median": 20.0},
+            "draft_model_ms": {"median": 300.0},
+            "draft_prepare_ms": {"median": 10.0},
+            "draft_kv_cache_pool_bytes": 67108864,
+        }
+        plot_profiling_and_optimization(full_dict, tmp_path / "prof_full.png")
+        full_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
+        assert "5. Feature: Prefix Caching" in full_titles
+        assert "6. Feature: Speculative Decoding (k=3)" in full_titles
+        assert "7. Feature: CUDA Graph" in full_titles
+        assert "8. Feature: Preemption (Recompute)" in full_titles
+
+        # 验证文本诊断同步覆盖 Prefix Caching 与 CUDA Graph，且环境元信息头完整渲染
+        guidance = generate_optimization_guidance(full_dict)
+        assert "**Prefix Caching**" in guidance
+        assert "Token 命中率 `60.0%`" in guidance
+        assert "**CUDA Graph（`full-and-piecewise`）**" in guidance
+        assert "Decode Host Submit `0.40 ms`" in guidance
+
+        env_md = format_environment_header(full_dict, plain_dict)
+        assert "Experiment Environment & Methodology" in env_md
+        assert "Qwen/Qwen3-0.6B" in env_md
+        assert "NVIDIA L4" in env_md
+        assert "PyTorch `2.14.1`" in env_md
+        assert "✅ Passed" in env_md
+        assert "Baseline:" in env_md
+    finally:
+        for fig in captured_figs:
+            orig_close(fig)
+
+
+def test_real_history_records_render_profiling_cleanly(tmp_path: Path):
+    """验证仓库内全部历史 Scheduler / Lockstep 归档记录均可无报错生成新剖析图。"""
+    sched_records = load_results(Path("benchmarks/results/history/scheduler"))
+    for rec in sched_records:
+        out_png = tmp_path / f"sched_{rec.tag}.png"
+        plot_profiling_and_optimization(rec, out_png)
+        assert out_png.exists()
+
+    lockstep_records = load_results(Path("benchmarks/results/history/lockstep"))
+    out_lock_png = tmp_path / f"lock_{lockstep_records[-1].tag}.png"
+    plot_profiling_and_optimization(lockstep_records[-1], out_lock_png)
+    assert out_lock_png.exists()

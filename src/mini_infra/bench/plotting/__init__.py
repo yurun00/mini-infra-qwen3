@@ -10,6 +10,7 @@ from mini_infra.bench.plotting.history import (
     plot_profiling_and_optimization,
 )
 from mini_infra.bench.plotting.report import (
+    format_environment_header,
     generate_optimization_guidance,
     markdown_table,
 )
@@ -37,6 +38,7 @@ __all__ = [
     "SHARED_PLOT_SPECS",
     "extract_primary_case",
     "extract_version_and_tag",
+    "format_environment_header",
     "generate_comparison_table",
     "generate_optimization_guidance",
     "load_results",

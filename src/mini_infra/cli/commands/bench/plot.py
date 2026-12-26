@@ -26,6 +26,7 @@ from mini_infra.bench.plotting.history import (
     plot_profiling_and_optimization,
 )
 from mini_infra.bench.plotting.report import (
+    format_environment_header,
     generate_optimization_guidance,
     markdown_table,
 )
@@ -151,11 +152,14 @@ def _render_single_history_report(
         else records[-1]
     )
 
+    env_header = format_environment_header(target, base)
     table = markdown_table(records, base)
     guidance = generate_optimization_guidance(target)
 
     content = [
         f"# {domain_title}",
+        "",
+        env_header,
         "",
         table,
         "",
@@ -174,13 +178,13 @@ def _render_single_history_report(
 
     try:
         plot_evolution_and_scaling(records, base, evolution_figure)
-        plot_profiling_and_optimization(records, target, profiling_figure)
+        plot_profiling_and_optimization(target, profiling_figure)
     except ImportError:
         print("未安装 matplotlib，跳过绘图（pip install -e '.[bench]'）")
 
 
 def _handle_history(args: argparse.Namespace) -> int:
-    engine = getattr(args, "engine", "all")
+    engine = args.engine
     targets: list[tuple[str, str, Path, Path]] = []
     if engine in ("all", "lockstep"):
         targets.append(

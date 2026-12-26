@@ -29,6 +29,99 @@ class _TableColumnSpec:
     render: Callable[[pd.Series, pd.Series], str]
 
 
+def format_environment_header(
+    target_rec: RecordInput,
+    base_rec: RecordInput | None = None,
+) -> str:
+    """渲染正式实验环境与评测方法学元信息块（供 SUMMARY.md 顶部展示）。"""
+    target = validate_benchmark_record(target_rec, require_single_case=True)
+    primary_case = extract_primary_case(target)
+
+    dtype_name = target.model.dtype.removeprefix("torch.")
+    model_parts = [f"`{target.model.model}`", f"`{dtype_name}`"]
+    if target.model.revision:
+        model_parts.append(f"rev `{target.model.revision[:12]}`")
+    arch_desc = (
+        f"{target.model.num_hidden_layers}L / "
+        f"{target.model.num_attention_heads}Q / "
+        f"{target.model.num_key_value_heads}KV / d={target.model.head_dim}"
+    )
+    if target.model_cost and isinstance(target.model_cost.get("n_params"), int | float):
+        params_b = float(target.model_cost["n_params"]) / 1e9
+        model_parts.append(f"{params_b:.2f}B ({arch_desc})")
+    else:
+        model_parts.append(arch_desc)
+
+    env = target.env
+    hw_parts: list[str] = [str(env.get("gpu", "Unknown GPU"))]
+    total_vram_mb = env.get("total_memory_mb")
+    if isinstance(total_vram_mb, int | float) and total_vram_mb > 0:
+        hw_parts.append(f"VRAM `{total_vram_mb / 1024.0:.1f} GiB`")
+    bw = target.peak_specs.get("bandwidth_gbs")
+    tflops = target.peak_specs.get("tflops")
+    if bw is not None and tflops is not None:
+        hw_parts.append(f"Peak `{bw:.0f} GB/s` / `{tflops:.0f} TFLOPS`")
+    if env.get("sm_clock_mhz"):
+        hw_parts.append(f"SM `{env['sm_clock_mhz']} MHz`")
+    if env.get("driver"):
+        hw_parts.append(f"Driver `{env['driver']}`")
+
+    sw_parts: list[str] = []
+    for key, label in (
+        ("torch", "PyTorch"),
+        ("cuda", "CUDA"),
+        ("triton", "Triton"),
+        ("python", "Python"),
+    ):
+        val = env.get(key)
+        if val:
+            sw_parts.append(f"{label} `{val}`")
+
+    warmup = target.config.get("warmup", primary_case.warmup)
+    repeats = target.config.get("repeats", primary_case.repeats)
+    protocol_text = f"`warmup={warmup}`, `repeats={repeats}`, 聚合口径：`median ± std`"
+
+    corr = target.correctness
+    corr_passed = corr.get("passed")
+    corr_ratio = corr.get("match_ratio")
+    if corr_passed is True:
+        ratio_suffix = (
+            f" (match `{float(corr_ratio) * 100:.1f}%`)"
+            if isinstance(corr_ratio, int | float)
+            else ""
+        )
+        corr_text = f"✅ Passed{ratio_suffix}（golden 逐 token / 首 token logits 门禁）"
+    elif corr_passed is False:
+        corr_text = "❌ Failed"
+    else:
+        corr_text = "—（未启用）"
+
+    commit = str(target.git.get("commit", "n/a"))
+    is_dirty = bool(target.git.get("dirty", False))
+    git_text = f"`{commit}` ({'dirty working tree' if is_dirty else 'clean'})"
+    if base_rec is not None:
+        base = validate_benchmark_record(base_rec, require_single_case=True)
+        base_commit = str(base.git.get("commit", "n/a"))
+        git_text += f" · Baseline: `{resolve_record_label(base)}` (`{base_commit}`)"
+
+    rows = [
+        ("Target Model", " · ".join(model_parts)),
+        ("Hardware", " · ".join(hw_parts)),
+        ("Software Stack", " · ".join(sw_parts) if sw_parts else "—"),
+        ("Protocol", protocol_text),
+        ("Correctness Gate", corr_text),
+        ("Revision", git_text),
+    ]
+    lines = [
+        "## 实验环境与评测口径 (Experiment Environment & Methodology)",
+        "",
+        "| 维度 | 配置与实测环境 |",
+        "| :--- | :--- |",
+        *[f"| **{key}** | {value} |" for key, value in rows],
+    ]
+    return "\n".join(lines)
+
+
 def markdown_table(records: Sequence[RecordInput], base: RecordInput) -> str:
     """基于对齐宽表与声明式列规格生成跨版本多规模演进 Markdown 汇总表。"""
     wide_df = records_to_wide_df(records)
@@ -361,6 +454,63 @@ def _format_scheduler_guidance(
             f"Target 验证 `{sm.num_target_verify_steps.median:.0f}` 步）。"
         )
 
+    paged = mem.kv_cache.paged_cache
+    if (
+        sched_case.paged_cache_config is not None
+        and sched_case.paged_cache_config.prefix_caching
+        and paged is not None
+        and paged.prefix_cache_prompt_tokens > 0
+    ):
+        hit_rate_pct = (
+            100.0 * paged.prefix_cache_hit_tokens / paged.prefix_cache_prompt_tokens
+        )
+        total_allocs = paged.block_cold_allocation_count + paged.block_reuse_count
+        reuse_pct = (
+            100.0 * paged.block_reuse_count / total_allocs if total_allocs > 0 else 0.0
+        )
+        zero_note = (
+            "（独立 Prompt 负载无共享前缀）" if paged.prefix_cache_hit_tokens == 0 else ""
+        )
+        lines.append(
+            f"- 🔹 **Prefix Caching**：Token 命中率 `{hit_rate_pct:.1f}%`"
+            f"（`{paged.prefix_cache_hit_tokens}/{paged.prefix_cache_prompt_tokens}`）"
+            f"{zero_note}，physical block 复用率 `{reuse_pct:.1f}%`，"
+            f"惰性淘汰 `{paged.prefix_cache_block_eviction_count}` 个 cached block。"
+        )
+
+    cg = sched_case.cudagraph_capture_profile
+    if cg is not None:
+        mib = float(1024**2)
+        ws_bytes = cg.piecewise.workspace_bytes if cg.piecewise is not None else 0
+        cg_mem_mb = (cg.static_buffer_bytes + cg.capture_allocated_bytes + ws_bytes) / mib
+        bucket_parts: list[str] = []
+        if cg.captured_batch_sizes:
+            bucket_parts.append(f"Full Decode `{len(cg.captured_batch_sizes)}` 桶")
+        if cg.piecewise is not None:
+            bucket_parts.append(
+                f"Piecewise `{len(cg.piecewise.captured_token_sizes)}` 桶 × "
+                f"`{cg.piecewise.num_segments}` 段"
+            )
+        hs_parts: list[str] = []
+        if sched.mean_decode_host_submit_ms is not None:
+            hs_parts.append(
+                f"Decode Host Submit `{sched.mean_decode_host_submit_ms.median:.2f} ms`"
+            )
+        if (
+            sched.mean_mixed_host_submit_ms is not None
+            and sched.mean_mixed_step_ms is not None
+            and sched.mean_mixed_step_ms.median > 0
+        ):
+            hs_parts.append(
+                f"Mixed Host Submit `{sched.mean_mixed_host_submit_ms.median:.2f} ms`"
+            )
+        hs_suffix = f"，{' / '.join(hs_parts)}" if hs_parts else ""
+        lines.append(
+            f"- 🔹 **CUDA Graph（`{cg.cudagraph_mode}`）**：录制耗时 `{cg.capture_ms:.1f} ms`，"
+            f"{' + '.join(bucket_parts) or '未录制桶'}，"
+            f"静态缓冲与工作区 `{cg_mem_mb:.1f} MiB`{hs_suffix}。"
+        )
+
     if itl_p50 > 0 and itl_max > itl_p50 * 1.4:
         lines.append(
             "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："
@@ -612,6 +762,7 @@ def _format_lockstep_guidance(
 
 
 __all__ = [
+    "format_environment_header",
     "generate_optimization_guidance",
     "markdown_table",
 ]

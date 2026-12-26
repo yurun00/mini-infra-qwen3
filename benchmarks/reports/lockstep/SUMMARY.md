@@ -1,5 +1,16 @@
 # Lockstep 齐步推理基准演进与性能剖析报告
 
+## 实验环境与评测口径 (Experiment Environment & Methodology)
+
+| 维度 | 配置与实测环境 |
+| :--- | :--- |
+| **Target Model** | `Qwen/Qwen3-0.6B` · `bfloat16` · rev `c1899de289a0` · 0.60B (28L / 16Q / 8KV / d=128) |
+| **Hardware** | NVIDIA L4 · VRAM `22.0 GiB` · Peak `300 GB/s` / `121 TFLOPS` · SM `2040 MHz` · Driver `580.178.04` |
+| **Software Stack** | PyTorch `2.14.1+cu130` · CUDA `13.0` · Python `3.10.12` |
+| **Protocol** | `warmup=2`, `repeats=5`, 聚合口径：`median ± std` |
+| **Correctness Gate** | ✅ Passed (match `100.0%`)（golden 逐 token / 首 token logits 门禁） |
+| **Revision** | `1c21386` (clean) · Baseline: `baseline (no cache)` (`a497386`) |
+
 基准版本：`baseline (no cache)` (`a497386`)，GPU：NVIDIA L4，数值为 median，括号内为相对同 Scale 基准的变化比（>1 表示更快/更高）。
 
 | 版本 | Scale | commit | total_requests | prompt | max_new_tokens | TTFT (ms) | TPOT (ms) | 吞吐 (tok/s) | 峰值显存 (MiB) | 活跃 KV (MiB) | batch slot 利用率 | 正确性 |

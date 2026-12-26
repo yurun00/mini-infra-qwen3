@@ -62,12 +62,36 @@ def save_figure(
     out_path: Path,
     suptitle: str,
     *,
+    subtitle: str | None = None,
     suptitle_size: float = 14.0,
 ) -> None:
-    """统一设置总标题、紧凑排版、落盘保存并关闭画布。"""
+    """统一设置总标题、可选副标题、紧凑排版、落盘保存并关闭画布。"""
     plt = import_pyplot()
-    fig.suptitle(suptitle, fontsize=suptitle_size, y=0.995)
-    fig.tight_layout()
+    fig_height = float(fig.get_figheight())
+    has_constrained = fig.get_layout_engine() is not None
+    if subtitle:
+        top_margin_in = 0.78
+        top_rect = max(0.84, 1.0 - top_margin_in / fig_height)
+        suptitle_y = 1.0 - 0.14 / fig_height
+        subtitle_y = 1.0 - 0.48 / fig_height
+        fig.suptitle(suptitle, fontsize=suptitle_size, fontweight="bold", y=suptitle_y)
+        fig.text(
+            0.5,
+            subtitle_y,
+            subtitle,
+            ha="center",
+            va="top",
+            fontsize=9.2,
+            color="#55606e",
+        )
+        if has_constrained:
+            fig.get_layout_engine().set(rect=(0.0, 0.0, 1.0, top_rect))  # type: ignore[union-attr]
+        else:
+            fig.tight_layout(rect=(0.0, 0.0, 1.0, top_rect))
+    else:
+        fig.suptitle(suptitle, fontsize=suptitle_size, y=0.995)
+        if not has_constrained:
+            fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
