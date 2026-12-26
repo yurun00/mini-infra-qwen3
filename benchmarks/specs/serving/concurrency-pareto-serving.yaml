@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=../suite.schema.json
+name: concurrency-pareto-serving
+description: >-
+  现代全栈推理引擎的并发扩展与 Throughput–Latency Pareto 前沿基准：固定完整现代主干配置
+  （paged-kv-cache(block_size=16) + continuous-batching + ragged-batch(token_budget=256) +
+  flash attention + full-and-piecewise CUDA Graph），复用受控自然语言语料（scheduler_medium.jsonl，
+  32 条请求、对数均匀输出 32–96 tokens、t=0 同时就绪以在各并发档位充分打满 batch slot），扫描并发上限
+  max_running_requests=[1, 2, 4, 8, 16, 32]，结合统一请求级 SLO（TTFT <= 1000 ms, TPOT <= 50 ms）
+  以串行 mrr=1 为基线量化吞吐扩展、TPOT/TTFT 权衡前沿、SLO Attainment 与 Goodput 演进曲线。
+execution:
+  warmup: 1
+  repeats: 3
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 1
+    batching_policy: {kind: ragged-batch, token_budget: 256}
+  attention_backend: flash
+  cudagraph_mode: full-and-piecewise
+sweep:
+  system:
+    scheduler_spec:
+      - {max_running_requests: 1}
+      - {max_running_requests: 2}
+      - {max_running_requests: 4}
+      - {max_running_requests: 8}
+      - {max_running_requests: 16}
+      - {max_running_requests: 32}
+workload:
+  id: pareto_medium_saturated
+  seed: 42
+  seed_salt: 901
+  prompts_file: ../release/corpora/scheduler_medium.jsonl
+  count: 32
+  sampling: random_without_replacement
+  output_len: {log_uniform: {min: 32, max: 96}}
+  arrival_ms: 0
+slo:
+  ttft_ms: 1000
+  tpot_ms: 50
+comparison:
+  group_by: [workload_id]
+  baseline: {max_running_requests: 1}
+  metrics:
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: schedule_metrics.ttft_ms_p95, kind: speedup, name: TTFT-p95}
+    - {path: schedule_metrics.decode_tpot_ms_p95, kind: speedup, name: TPOT-p95}
+    - {path: schedule_metrics.itl_ms_p95, kind: speedup, name: ITL-p95}
+    - {path: slo_metrics.attainment_rate, kind: gain, name: SLO-attainment}
+    - {path: slo_metrics.goodput_tok_s, kind: gain, name: goodput}
+checks:
+  - {min_output_len: 2}

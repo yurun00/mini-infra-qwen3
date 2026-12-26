@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: serial-vs-fixed-batch-throughput
 description: >-
   对每个 batch size，分别用 serial（逐请求串行）与 fixed-batching 两种路径，

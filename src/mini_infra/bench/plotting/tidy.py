@@ -88,6 +88,12 @@ _PACKING_PROMOTED_KEYS: tuple[str, ...] = (
     "running_capacity_utilization",
 )
 
+_SLO_PROMOTED_KEYS: tuple[str, ...] = (
+    "attainment_rate",
+    "goodput_req_s",
+    "goodput_tok_s",
+)
+
 
 @dataclass(frozen=True)
 class MetricPlotSpec:
@@ -404,10 +410,11 @@ def _promote_metric_columns(wide_df: pd.DataFrame) -> dict[str, Any]:
             elif has_sched:
                 extra_cols[target_col] = wide_df[sched_col]
 
-    # 2. 将嵌套的 schedule.* 与 packing.* 提升至顶层供 MetricPlotSpec 统一索引
+    # 2. 将嵌套的 schedule.* / packing.* / slo_metrics.* 提升至顶层供 MetricPlotSpec 索引
     for section, keys in (
         ("schedule", _SCHEDULER_PROMOTED_KEYS),
         ("packing", _PACKING_PROMOTED_KEYS),
+        ("slo_metrics", _SLO_PROMOTED_KEYS),
     ):
         for key in keys:
             for stat in _STAT_SUFFIXES:

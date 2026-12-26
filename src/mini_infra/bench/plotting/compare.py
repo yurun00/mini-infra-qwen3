@@ -50,6 +50,9 @@ _THROUGHPUT_KEYS = frozenset(
         "throughput_req_s",
         "slot_utilization",
         "running_capacity_utilization",
+        "attainment_rate",
+        "goodput_req_s",
+        "goodput_tok_s",
     }
 )
 # 显存容量类指标（以 MiB 绝对增量展示变化）

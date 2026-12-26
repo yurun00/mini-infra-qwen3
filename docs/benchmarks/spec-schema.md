@@ -23,6 +23,7 @@ suite_spec        = "name:" suite_name
                     "system:" system_spec
                     "workload:" workload_template
                     [ "sweep:" sweep_spec ]
+                    [ "slo:" slo_spec ]
                     [ "comparison:" comparison_spec ]
                     [ "checks:" "[" check_spec { "," check_spec } "]" ] ;
 
@@ -152,8 +153,12 @@ system_sweep      = "{" [ "batching_method:" "[" batching_method { "," batching_
                         [ "cuda_graph:" "[" bool { "," bool } "]" ] "}" ;
 
 (* ========================================================================== *)
-(* 6. 对比规约与语义守卫 (Comparison & Checks)                                 *)
+(* 6. SLO 阈值、对比规约与语义守卫 (SLO, Comparison & Checks)                   *)
 (* ========================================================================== *)
+
+slo_spec          = "{" [ "ttft_ms:" pos_float ]
+                        [ "," "tpot_ms:" pos_float ]
+                        [ "," "end_to_end_ms:" pos_float ] "}" ; (* 至少声明一项 *)
 
 comparison_spec   = "{" "metrics:" "[" metric_spec { "," metric_spec } "]" ","
                         "group_by:" "[" case_dim { "," case_dim } "]" ","
@@ -195,11 +200,12 @@ pos_float         = (* float > 0.0，拒绝 bool *) ;
 | `system` | 定义基线运行环境：`engine_mode`（`lockstep` 或 `scheduler`）、`batching_method`、`caching_spec`（默认 `dense-kv-cache`）、`scheduler_spec`（默认 `{batching_policy: prefill-first}`）。当引擎为 `scheduler` 时，必须在 `system.scheduler_spec.max_running_requests` 或 `sweep.system.scheduler_spec` 各元素中提供并发上限（`sweep.system.scheduler_spec` 中各元素未显式指定的任意字段均自动继承 `system.scheduler_spec`）。`token-budget` 与 `chunked-prefill` 均要求生效的 `batching_method` 全部为 `continuous-batching` 且 `token_budget` 不小于当前生效的 `max_running_requests`；`chunked-prefill` 额外要求生效的 `caching_spec` 全部为 `paged-kv-cache`；`cuda_graph: true` 同样要求 `scheduler` 引擎且生效的 `caching_spec` 全部为 `paged-kv-cache`。 |
 | `workload` | 定义负载模板：`id`（支持 `${var}` 插值生成各场景的 `workload_id`）、`vars`（默认变量表）、可选 `global_shared_prefix_len`（全体合成请求跨组共享的公共前缀 Token 数，`prompt_len` 含该前缀，用于 prefix caching 评测）、以及多组 `groups` 或单组平铺字段（可选 `name` / `count` / `prompt_len` / `output_len` / `arrival_ms`，二者不可同时出现；`scheduler` 下具名 `name` 产出子集延迟统计 `group_metrics.<name>.*`）。 |
 | `sweep` | `sweep.workload` 引用的变量名必须预先在 `workload.vars` 中声明；`sweep.system` 仅显式列出的轴参与笛卡尔积展开（未列出的轴沿用 `system` 基线值）。`sweep.system.caching_spec` 的元素支持标量简写或带专属子字段（如 `block_size`、`num_blocks`、`prefix_caching`）的 `caching_spec` 变体映射；`sweep.system.scheduler_spec` 的元素为 `SchedulerSpec` 映射（如 `[{batching_policy: prefill-first}, {batching_policy: {kind: token-budget, token_budget: 256}}]` 或 `[{max_running_requests: 4}, {max_running_requests: 8}]`，未显式指定的字段继承 `system.scheduler_spec`），用例身份键展平为 `max_running_requests` + `batching_policy` + `token_budget`（默认 `prefill-first` 不进入 `canonical_id` 与 `engine_config` 字符串）。 |
+| `slo` | 仅 `scheduler` 支持：声明请求级服务延迟 SLO 阈值（`ttft_ms` / `tpot_ms` / `end_to_end_ms`，均为严格正浮点数且至少设置一项），执行期自动计算每用例的 SLO Attainment（达标率）与 Goodput（达标请求/Token 有效吞吐），可通过 `slo_metrics.attainment_rate` / `slo_metrics.goodput_tok_s` 参与 `comparison`。 |
 | `comparison` | 仅 `scheduler` 支持：按 `group_by` 维度将用例分组，在组内匹配 `baseline` 约束的唯一基线用例，沿 `metrics[].path` 提取均值计算 `speedup`（`baseline / candidate`）、`gain`（`(candidate - baseline) / baseline`）或 `reduction`（`(baseline - candidate) / baseline`）。 |
 | `checks` | 展开期语义守卫：`free_batch_slot_at_t0`（要求 $t=0$ 到达请求数 $<$ `max_running_requests`）、`{min_max_running_requests: N}`、`{min_output_len: N}`（Lockstep Decode 测量至少要求 `min_output_len: 2`）。 |
 
 > [!IMPORTANT]
-> **Lockstep 引擎边界约束**：`lockstep` 套件禁止声明 `max_running_requests`、`paged-kv-cache`、`continuous-batching`、`token-budget`、`chunked-prefill`、`cuda_graph: true`、`execution.interleave`、`comparison` 以及 scheduler 专属守卫（`free_batch_slot_at_t0`、`min_max_running_requests`）。
+> **Lockstep 引擎边界约束**：`lockstep` 套件禁止声明 `max_running_requests`、`paged-kv-cache`、`continuous-batching`、`token-budget`、`chunked-prefill`、`cuda_graph: true`、`execution.interleave`、`slo`、`comparison` 以及 scheduler 专属守卫（`free_batch_slot_at_t0`、`min_max_running_requests`）。
 
 ---
 

@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: token-budget-vs-chunked-prefill-short-control
 extends: _bases/token_budget_vs_chunked_prefill.yaml
 description: >-

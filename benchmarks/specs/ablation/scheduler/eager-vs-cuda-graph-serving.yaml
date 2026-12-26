@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: eager-vs-cuda-graph-serving
 description: >-
   动态连续批处理与 Ragged Batch 混批服务化场景下的四模式 CUDA Graph 受控对比实验：相同 paged-kv-cache(block_size=16)、

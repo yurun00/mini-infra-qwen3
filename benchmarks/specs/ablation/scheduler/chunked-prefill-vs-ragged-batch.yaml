@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: chunked-prefill-vs-ragged-batch
 description: >-
   相同 Paged KV Cache（block_size=16）、FlashAttention 后端、连续批处理与硬预算（token_budget=256）下，

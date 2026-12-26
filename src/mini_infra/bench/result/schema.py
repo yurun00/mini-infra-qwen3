@@ -325,6 +325,24 @@ class SpeculativeMetricsRecord(_RecordModel):
     draft_kv_cache_pool_bytes: int = 0
 
 
+class SloTargetRecord(_RecordModel):
+    """请求级服务延迟 SLO 目标阈值 Schema（对应 `bench.slo.SloTarget.to_dict()`）。"""
+
+    ttft_ms: float | None = None
+    tpot_ms: float | None = None
+    end_to_end_ms: float | None = None
+
+
+class SloMetricsRecord(_RecordModel):
+    """SLO Attainment 与 Goodput 统计聚合 Schema（对应
+    `bench.slo.SloMetrics.to_dict()`）。"""
+
+    target: SloTargetRecord
+    attainment_rate: DistributionStatsRecord
+    goodput_req_s: DistributionStatsRecord
+    goodput_tok_s: DistributionStatsRecord
+
+
 class CaseKeyRecord(_RecordModel):
     """用例身份键记录（对应 `bench.cases.CaseKey.to_dict()`）。"""
 
@@ -360,6 +378,7 @@ class SchedulerCaseRecord(BaseCaseRecord):
     speculative_config: SpeculativeConfigRecord | None = None
     cudagraph_capture_profile: CudaGraphCaptureRecord | None = None
     speculative_metrics: SpeculativeMetricsRecord | None = None
+    slo_metrics: SloMetricsRecord | None = None
     group_metrics: dict[str, RequestAggregatedMetricsRecord] | None = None
 
 
@@ -464,6 +483,8 @@ __all__ = [
     "ScheduleMetricsRecord",
     "SchedulerBenchmarkRecord",
     "SchedulerCaseRecord",
+    "SloMetricsRecord",
+    "SloTargetRecord",
     "SpeculativeConfigRecord",
     "SpeculativeMetricsRecord",
 ]

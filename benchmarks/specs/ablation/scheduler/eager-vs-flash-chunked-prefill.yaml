@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: eager-vs-flash-chunked-prefill
 description: >-
   真实 Qwen3-0.6B Chunked Prefill 与 Decode 端到端对照实验（对应 chapter_09 benchmark_engine.py）：

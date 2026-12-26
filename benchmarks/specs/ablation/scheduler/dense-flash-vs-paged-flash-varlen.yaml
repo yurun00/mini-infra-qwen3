@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: dense-flash-vs-paged-flash-varlen
 extends: _bases/varlen_attention.yaml
 description: >-

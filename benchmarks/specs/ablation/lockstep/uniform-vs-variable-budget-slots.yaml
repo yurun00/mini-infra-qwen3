@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: uniform-vs-variable-budget-slots
 description: >-
   固定 batch=4 与 Prompt 长度，对比等长输出预算（64×4，batch slot 利用率 100%）

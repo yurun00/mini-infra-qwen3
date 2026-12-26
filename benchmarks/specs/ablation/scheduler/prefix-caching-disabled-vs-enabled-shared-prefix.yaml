@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: prefix-caching-disabled-vs-enabled-shared-prefix
 description: >-
   8 个请求共享 2048-token 公共前缀 + 64-token 私有后缀（t=0 同时到达，max_running_requests=1 按 FCFS 顺序执行，

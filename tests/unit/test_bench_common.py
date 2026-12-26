@@ -156,6 +156,7 @@ def test_shared_modules_strictly_decoupled_from_engines():
     import mini_infra.bench.env as bench_env
     import mini_infra.bench.paths as bench_paths
     import mini_infra.bench.result.schema as bench_result_schema
+    import mini_infra.bench.slo as bench_slo
     import mini_infra.bench.stats as bench_stats
     from mini_infra.bench.lockstep import (
         LockstepCaseResult,
@@ -173,6 +174,7 @@ def test_shared_modules_strictly_decoupled_from_engines():
     for mod in (
         bench_paths,
         bench_stats,
+        bench_slo,
         bench_efficiency,
         bench_env,
         bench_correctness,
@@ -184,9 +186,10 @@ def test_shared_modules_strictly_decoupled_from_engines():
         assert not hasattr(mod, "build_benchmark_record")
         assert not hasattr(mod, "add_common_args")
 
-    # 2. paths、stats 与 result.schema 完全不依赖 torch
+    # 2. paths、stats、slo 与 result.schema 完全不依赖 torch
     assert "torch" not in bench_paths.__dict__
     assert "torch" not in bench_stats.__dict__
+    assert "torch" not in bench_slo.__dict__
     assert "torch" not in bench_result_schema.__dict__
 
     # 3. 批处理展示与记录构建/保存在各自权威模块完整导出且可用

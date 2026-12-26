@@ -46,12 +46,14 @@ def test_json_schema_shape():
         "system",
         "workload",
         "sweep",
+        "slo",
         "comparison",
         "checks",
     } <= set(schema["properties"])
     assert (
         "WorkloadTemplate" not in schema["$defs"]
         and "RequestGroupSpec" in schema["$defs"]
+        and "SloSpec" in schema["$defs"]
     )
 
 
@@ -61,6 +63,7 @@ def test_suites_list_and_show(capsys):
     assert (
         "dense-vs-paged-block-size" in out and "serial-vs-fixed-batch-throughput" in out
     )
+    assert "category" in out and "ablation" in out and "serving" in out
     assert "_bases" not in out and "dense_vs_paged" not in out
 
     assert main(["bench", "suites", "list", "--engine", "lockstep"]) == 0
@@ -232,3 +235,33 @@ def test_suites_schema_kind_release(capsys):
 
     assert main(["bench", "suites", "schema", "--kind", "release"]) == 0
     assert json.loads(capsys.readouterr().out) == release_json_schema()
+
+
+@pytest.mark.parametrize(
+    ("suite_name", "expected_steps"),
+    [
+        ("concurrency-pareto-serving", "共 24 步"),
+        ("chunked-prefill-vs-ragged-batch-pareto", "共 48 步"),
+        ("arrival-rate-slo-sweep", "共 20 步"),
+    ],
+)
+def test_pareto_and_qps_suites_dry_run(capsys, suite_name: str, expected_steps: str):
+    assert (
+        main(
+            [
+                "bench",
+                "sweep",
+                "--engine",
+                "scheduler",
+                "--tag",
+                "dev",
+                "--suite",
+                suite_name,
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert f"=== [Dry Run] Suite: {suite_name} ===" in out
+    assert expected_steps in out

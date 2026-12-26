@@ -30,6 +30,8 @@ from mini_infra.bench.result.schema import (
     ScheduleMetricsRecord,
     SchedulerBenchmarkRecord,
     SchedulerCaseRecord,
+    SloMetricsRecord,
+    SloTargetRecord,
     SpeculativeConfigRecord,
     SpeculativeMetricsRecord,
 )
@@ -58,6 +60,8 @@ __all__ = [
     "ScheduleMetricsRecord",
     "SchedulerBenchmarkRecord",
     "SchedulerCaseRecord",
+    "SloMetricsRecord",
+    "SloTargetRecord",
     "SpeculativeConfigRecord",
     "SpeculativeMetricsRecord",
     "build_benchmark_record",

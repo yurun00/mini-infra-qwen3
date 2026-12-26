@@ -4,26 +4,44 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 import torch
 
-from mini_infra.bench.speculative_step_cost import (
-    format_speculative_step_cost_table,
-    run_speculative_step_cost_benchmark,
-)
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import open_resource_pool
 
 
+def _load_step_cost_script() -> ModuleType:
+    module_name = "spec_step_cost_script"
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "benchmark"
+        / "speculative_step_cost.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_speculative_step_cost_microbenchmark_cpu(
     diverse_model_config, small_draft_model_config
 ):
+    mod = _load_step_cost_script()
     prompt_ids = [1, 3, 5, 7, 9, 11]
     with open_resource_pool():
-        result = run_speculative_step_cost_benchmark(
+        result = mod.run_speculative_step_cost_benchmark(
             diverse_model_config,
             small_draft_model_config,
             "cpu",
@@ -66,7 +84,7 @@ def test_speculative_step_cost_microbenchmark_cpu(
     payload = result.to_dict()
     json.dumps(payload)
     assert payload["config"]["prompt"] == "demo prompt"
-    table = format_speculative_step_cost_table(result)
+    table = mod.format_speculative_step_cost_table(result)
     assert "Target q=1" in table
     assert "Draft  q=1" in table
     assert "be_acc_rate" in table
@@ -75,6 +93,7 @@ def test_speculative_step_cost_microbenchmark_cpu(
 def test_speculative_step_cost_validation(
     diverse_model, diverse_model_config, small_draft_model_config, tmp_path
 ):
+    mod = _load_step_cost_script()
     torch.manual_seed(99)
     wrong_vocab_cfg = Qwen3Config(
         vocab_size=diverse_model.config.vocab_size + 5,
@@ -94,11 +113,11 @@ def test_speculative_step_cost_validation(
     )
 
     with pytest.raises(ValueError, match="prompt_ids 不能为空"):
-        run_speculative_step_cost_benchmark(
+        mod.run_speculative_step_cost_benchmark(
             diverse_model_config, small_draft_model_config, "cpu", []
         )
     with pytest.raises(ValueError, match="draft_lengths"):
-        run_speculative_step_cost_benchmark(
+        mod.run_speculative_step_cost_benchmark(
             diverse_model_config,
             small_draft_model_config,
             "cpu",
@@ -106,19 +125,19 @@ def test_speculative_step_cost_validation(
             draft_lengths=(0,),
         )
     with pytest.raises(ValueError, match="warmup"):
-        run_speculative_step_cost_benchmark(
+        mod.run_speculative_step_cost_benchmark(
             diverse_model_config, small_draft_model_config, "cpu", [1, 2], warmup=-1
         )
     with pytest.raises(ValueError, match="repeats"):
-        run_speculative_step_cost_benchmark(
+        mod.run_speculative_step_cost_benchmark(
             diverse_model_config, small_draft_model_config, "cpu", [1, 2], repeats=0
         )
     with pytest.raises(ValueError, match="词表大小不一致"):
-        run_speculative_step_cost_benchmark(
+        mod.run_speculative_step_cost_benchmark(
             diverse_model_config, wrong_vocab_draft_config, "cpu", [1, 2]
         )
     with pytest.raises(ValueError, match="仅支持 CUDA"):
-        run_speculative_step_cost_benchmark(
+        mod.run_speculative_step_cost_benchmark(
             diverse_model_config,
             small_draft_model_config,
             "cpu",
@@ -127,7 +146,7 @@ def test_speculative_step_cost_validation(
         )
 
     # 默认不传 resource_pool 时内部自管生命周期也能正常执行
-    standalone = run_speculative_step_cost_benchmark(
+    standalone = mod.run_speculative_step_cost_benchmark(
         diverse_model_config,
         small_draft_model_config,
         "cpu",
@@ -141,16 +160,7 @@ def test_speculative_step_cost_validation(
 
 
 def test_speculative_step_cost_script_parse_args():
-    script_path = (
-        Path(__file__).resolve().parents[2]
-        / "scripts"
-        / "benchmark"
-        / "speculative_step_cost.py"
-    )
-    spec = importlib.util.spec_from_file_location("spec_step_cost_script", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_step_cost_script()
 
     defaults = mod.parse_args([])
     assert defaults.draft_lengths == [1, 2, 4, 8]

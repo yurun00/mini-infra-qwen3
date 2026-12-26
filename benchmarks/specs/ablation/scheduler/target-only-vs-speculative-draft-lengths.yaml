@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: target-only-vs-speculative-draft-lengths
 description: >-
   Greedy Speculative Decoding 扫描草稿长度 γ（target-only vs γ=1/2/4/8）的主对照实验

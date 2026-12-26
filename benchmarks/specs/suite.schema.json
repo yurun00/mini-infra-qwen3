@@ -393,6 +393,53 @@
       "title": "SchedulerSpec",
       "type": "object"
     },
+    "SloSpec": {
+      "additionalProperties": false,
+      "description": "请求级服务延迟 SLO 阈值声明（仅 scheduler 套件支持，至少设置一项阈值）。",
+      "properties": {
+        "ttft_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ttft Ms"
+        },
+        "tpot_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tpot Ms"
+        },
+        "end_to_end_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End To End Ms"
+        }
+      },
+      "title": "SloSpec",
+      "type": "object"
+    },
     "SpeculativeSpec": {
       "additionalProperties": false,
       "description": "Greedy Speculative Decoding 配置声明（与 core.SpeculativeConfig 对齐）。",
@@ -1362,6 +1409,17 @@
           "speculative_spec": null
         }
       }
+    },
+    "slo": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SloSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "comparison": {
       "anyOf": [

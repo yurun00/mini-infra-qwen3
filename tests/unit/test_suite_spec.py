@@ -138,7 +138,9 @@ def test_lockstep_yaml_matches_legacy_golden(name):
 def test_bases_are_not_discoverable_or_loadable_as_suites():
     assert "fixed_vs_continuous" not in discover_suite_specs("scheduler")
     with pytest.raises(ValueError, match="Field required"):
-        load_suite_spec(SPECS_DIR / "scheduler" / "_bases" / "fixed_vs_continuous.yaml")
+        load_suite_spec(
+            SPECS_DIR / "ablation" / "scheduler" / "_bases" / "fixed_vs_continuous.yaml"
+        )
 
 
 def test_get_suite_spec_unknown_name():
@@ -1015,3 +1017,154 @@ def test_suite_and_release_cuda_graph_validation():
     )
     with pytest.raises(ValueError, match="baseline.cudagraph_mode 必须是合法模式字符串"):
         Comparison.from_spec(bad_comp)
+
+
+def test_slo_spec_validation_lockstep_rejection_and_builtin_pareto_suites(tmp_path):
+    """验证 SloSpec 校验、lockstep 拒绝 slo 及两套标准 Pareto/QPS 扫描套件。"""
+    from mini_infra.bench.slo import SloTarget
+
+    # 1. 合法 slo 声明 + BenchmarkSuite.from_spec 降级
+    ok_yaml = _SCHEDULER_BASE + "slo:\n  ttft_ms: 1000\n  tpot_ms: 50.5\n"
+    loaded = load_suite_spec(_write(tmp_path, ok_yaml))
+    assert loaded.spec.slo is not None
+    assert loaded.spec.slo.ttft_ms == 1000.0
+    assert loaded.spec.slo.tpot_ms == 50.5
+    suite = BenchmarkSuite.from_spec(loaded)
+    assert suite.slo == SloTarget(ttft_ms=1000.0, tpot_ms=50.5)
+    # 无 spec_info 时 to_dict 一并导出 slo
+    no_info = BenchmarkSuite(
+        name="demo",
+        engine="scheduler",
+        cases=suite.cases,
+        warmup=0,
+        repeats=1,
+        slo=suite.slo,
+    )
+    assert no_info.to_dict()["slo"] == {"ttft_ms": 1000.0, "tpot_ms": 50.5}
+
+    # 2. 非法 slo 声明被加载边界拒绝
+    for bad_slo, msg in (
+        ("slo: {}\n", "至少需要声明"),
+        ("slo:\n  ttft_ms: 0\n", "greater than 0"),
+        ("slo:\n  tpot_ms: -10\n", "greater than 0"),
+        ("slo:\n  ttft_ms: true\n", "valid number"),
+        ("slo:\n  ttft_ms: '500'\n", "valid number"),
+        ("slo:\n  ttft_ms: 500\n  extra_field: 1\n", "Extra inputs"),
+    ):
+        with pytest.raises((ValueError, pydantic.ValidationError), match=msg):
+            load_suite_spec(_write(tmp_path, _SCHEDULER_BASE + bad_slo))
+
+    # 3. lockstep 显式拒绝 slo
+    lockstep_slo = (
+        "name: demo\n"
+        "system: {engine_mode: lockstep, batching_method: fixed-batching, "
+        "caching_spec: dense-kv-cache}\n"
+        "workload: {id: w, count: 1, prompt_len: 8, output_len: 4}\n"
+        "slo: {ttft_ms: 500}\n"
+    )
+    with pytest.raises(ValueError, match="lockstep suite 不支持 slo"):
+        load_suite_spec(_write(tmp_path, lockstep_slo))
+
+    # 4. 内置两套 Pareto / QPS 扫描套件正确展开且挂载 SLO 与 Comparison
+    pareto_suite = get_benchmark_suite("scheduler", "concurrency-pareto-serving")
+    assert len(pareto_suite.cases) == 6
+    assert pareto_suite.slo == SloTarget(ttft_ms=1000.0, tpot_ms=50.0)
+    assert sorted({c.key.max_running_requests for c in pareto_suite.cases}) == [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+    ]
+    assert all(
+        c.key.cudagraph_mode.value == "full-and-piecewise"
+        and c.key.batching_policy == "ragged-batch"
+        for c in pareto_suite.cases
+    )
+    assert pareto_suite.comparison is not None
+    assert any(
+        m.path == "slo_metrics.goodput_tok_s" for m in pareto_suite.comparison.metrics
+    )
+
+    cp_vs_rb_pareto = get_benchmark_suite(
+        "scheduler", "chunked-prefill-vs-ragged-batch-pareto"
+    )
+    assert len(cp_vs_rb_pareto.cases) == 12
+    assert cp_vs_rb_pareto.slo == SloTarget(ttft_ms=1000.0, tpot_ms=50.0)
+    assert sorted({c.key.max_running_requests for c in cp_vs_rb_pareto.cases}) == [
+        1,
+        2,
+        4,
+        8,
+        16,
+        32,
+    ]
+    assert {c.key.batching_policy for c in cp_vs_rb_pareto.cases} == {
+        "chunked-prefill",
+        "ragged-batch",
+    }
+    assert cp_vs_rb_pareto.comparison is not None
+    assert any(
+        m.path == "slo_metrics.goodput_tok_s" for m in cp_vs_rb_pareto.comparison.metrics
+    )
+
+    qps_suite = get_benchmark_suite("scheduler", "arrival-rate-slo-sweep")
+    assert len(qps_suite.cases) == 5
+    assert qps_suite.slo == SloTarget(ttft_ms=1000.0, tpot_ms=50.0)
+    assert [c.workload_id for c in qps_suite.cases] == [
+        "poisson_interval_400ms",
+        "poisson_interval_200ms",
+        "poisson_interval_100ms",
+        "poisson_interval_50ms",
+        "poisson_interval_20ms",
+    ]
+    assert qps_suite.comparison is not None
+    assert any(
+        m.path == "slo_metrics.attainment_rate" for m in qps_suite.comparison.metrics
+    )
+
+
+def test_discover_suite_specs_by_category(tmp_path):
+    """验证 discover_suite_specs 按 category（ablation/serving）发现并跳过 `_bases/` 与
+    `release/`。"""
+    sched_ablation = discover_suite_specs("scheduler", category="ablation")
+    sched_serving = discover_suite_specs("scheduler", category="serving")
+    sched_all = discover_suite_specs("scheduler")
+    assert set(sched_serving) == {
+        "arrival-rate-slo-sweep",
+        "concurrency-pareto-serving",
+    }
+    assert "chunked-prefill-vs-ragged-batch" in sched_ablation
+    assert "chunked-prefill-vs-ragged-batch-pareto" in sched_ablation
+    assert set(sched_all) == set(sched_ablation) | set(sched_serving)
+    assert "serial-vs-fixed-batch-throughput" in discover_suite_specs(
+        "lockstep", category="ablation"
+    )
+    assert discover_suite_specs("lockstep", category="serving") == {}
+
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release" / "scheduler.yaml").write_text("x: 1\n", encoding="utf-8")
+    (tmp_path / "ablation" / "lockstep").mkdir(parents=True)
+    (tmp_path / "ablation" / "scheduler" / "_bases").mkdir(parents=True)
+    (tmp_path / "serving").mkdir()
+    (tmp_path / "ablation" / "scheduler" / "_bases" / "ignored.yaml").write_text(
+        "x: 1\n", encoding="utf-8"
+    )
+    (tmp_path / "ablation" / "lockstep" / "l-suite.yaml").write_text(
+        "name: l-suite\n", encoding="utf-8"
+    )
+    (tmp_path / "ablation" / "scheduler" / "a-suite.yaml").write_text(
+        "name: a-suite\n", encoding="utf-8"
+    )
+    (tmp_path / "serving" / "s-suite.yaml").write_text(
+        "name: s-suite\n", encoding="utf-8"
+    )
+    assert set(discover_suite_specs("lockstep", tmp_path)) == {"l-suite"}
+    assert set(discover_suite_specs("scheduler", tmp_path, category="ablation")) == {
+        "a-suite"
+    }
+    assert set(discover_suite_specs("scheduler", tmp_path, category="serving")) == {
+        "s-suite"
+    }
+    assert set(discover_suite_specs("scheduler", tmp_path)) == {"a-suite", "s-suite"}

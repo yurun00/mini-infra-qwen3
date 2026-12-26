@@ -34,8 +34,10 @@ from mini_infra.config import (
 
 SuiteEngine = Literal["scheduler", "lockstep"]
 
-# 严格正整数：拒绝 YAML 中的 true/false 与 8.0 之类的隐式转换。
+
+# 严格正整数 / 严格正浮点数：拒绝 YAML 中的布尔值与字符串隐式转换。
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
+PositiveFloat = Annotated[float, Field(strict=True, gt=0.0)]
 NonNegativeFloat = Annotated[float, Field(ge=0.0)]
 NonEmptyStr = Annotated[str, Field(strict=True, min_length=1)]
 NonBlankStr = Annotated[str, Field(strict=True, pattern=r"\S")]
@@ -406,6 +408,20 @@ class ExecutionSpec(_Strict):
     interleave: list[CaseDimension] = Field(default_factory=list)
 
 
+class SloSpec(_Strict):
+    """请求级服务延迟 SLO 阈值声明（仅 scheduler 套件支持，至少设置一项阈值）。"""
+
+    ttft_ms: PositiveFloat | None = None
+    tpot_ms: PositiveFloat | None = None
+    end_to_end_ms: PositiveFloat | None = None
+
+    @model_validator(mode="after")
+    def _check_at_least_one(self) -> "SloSpec":
+        if self.ttft_ms is None and self.tpot_ms is None and self.end_to_end_ms is None:
+            raise ValueError("slo 至少需要声明 ttft_ms、tpot_ms 或 end_to_end_ms 之一")
+        return self
+
+
 # --------------------------------------------------------------------------- 被测系统
 
 
@@ -689,6 +705,7 @@ __all__ = [
     "NonNegativeFloat",
     "PagedCacheSpec",
     "PoissonArrival",
+    "PositiveFloat",
     "PositiveInt",
     "PrefillFirstSpec",
     "PromptSamplingMode",
@@ -699,6 +716,7 @@ __all__ = [
     "RequestGroupSpec",
     "SchedulerEngineSpec",
     "SchedulerSpec",
+    "SloSpec",
     "SpeculativeSpec",
     "SuiteEngine",
     "SyntheticRequestGroupSpec",

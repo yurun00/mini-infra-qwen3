@@ -51,6 +51,8 @@ description: "全仓架构概念唯一英文规范名、代码锚点与反混用
 | engine layout | `EngineLayout`（`engine/engine_core.py`） | 运行期按工作负载推导的物理与并发容量布局（`num_blocks` / `max_blocks_per_req` / `max_running_requests`，不可变 dataclass），独立于静态 `EngineConfig` 传递，避免将单次负载推导结果回写污染静态配置 |
 | worker resource pool | `WorkerResourcePool`（`worker/resource_pool.py`） | 驻留 data plane（`worker/`）的不可变/无状态资源共享池：为同设备多个并存常驻 `EngineCore` 零拷贝复用只读模型权重（`acquire_model`）与单一 CUDA `graph_pool_handle`（`get_graph_pool`），各实例仍独占私有 `PagedBlockCache` 保证 prefix cache 与显存测量严格隔离 |
 | speculative metrics | `SpeculativeMetrics` / `RequestVerifyEvent`（`engine/metrics.py`）、`ScheduleResult.speculative_metrics` | Speculative Decoding 聚合统计（`num_request_verify_events`、`num_proposed_tokens`、`num_accepted_tokens`、`acceptance_rate`、`mean_accepted_tokens_per_round`、`mean_acceptance_length`、`num_accepted_tokens_per_pos`、Draft 前向步数/耗时/KV 池占用及请求级验证事件明细 `request_verify_events`），未启用时为 `None` |
+| slo attainment | `SloSpec`（`bench/spec/common/schema.py`）、`SloTarget` / `SloMetrics`（`bench/slo.py`）、`SloMetricsRecord`（`bench/result/schema.py`）、`SchedulerCaseResult.slo_metrics` | 满足全部已声明请求级延迟阈值（`ttft_ms` / `tpot_ms` / `end_to_end_ms`）的请求占比（`attainment_rate = num_met_requests / num_total_requests`），仅作用于 `scheduler` 评测套件 |
+| goodput | `SloMetrics.goodput_req_s` / `SloMetrics.goodput_tok_s`（`bench/slo.py`）、`SloMetricsRecord`（`bench/result/schema.py`） | 仅计入满足 SLO 阈值请求的端到端有效吞吐：`goodput_req_s = num_met_requests × 1000 / busy_ms`、`goodput_tok_s = met_output_tokens × 1000 / busy_ms` |
 | control plane / data plane / compute plane | `AGENTS.md` §二 分层图 ③④⑤ | 模块 `import torch` 且持有张量即 data plane；纯 CPU 决策即 control plane；纯张量算子计算即 compute plane |
 
 ---

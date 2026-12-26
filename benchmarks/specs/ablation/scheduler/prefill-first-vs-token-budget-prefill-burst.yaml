@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: prefill-first-vs-token-budget-prefill-burst
 description: >-
   4 个 128-token 请求持续 Decode；200 ms 时突发到达 12 个长短混合 Prompt。扫描 token budget，

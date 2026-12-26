@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: uniform-vs-variable-prompt-padding
 description: >-
   固定 batch=4 与输出长度，对比等长 Prompt（128×4，Padding 有效率 100%）

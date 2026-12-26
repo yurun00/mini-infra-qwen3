@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: eager-vs-cuda-graph-decode-scaling
 description: >-
   整步 Decode CUDA Graph 跨并发容量与上下文长度受控扫描主实验：相同 paged-kv-cache(block_size=16)、

@@ -486,6 +486,7 @@ def test_run_scheduler_suite_multi_workload_on_cpu(tiny_model_config):
             CaseDimension.CACHING_METHOD,
             CaseDimension.BLOCK_SIZE,
         )
+        slo: Any = None
         comparison: Any = None
 
         def engine_configs(self):

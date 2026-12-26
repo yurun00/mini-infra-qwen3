@@ -10,6 +10,7 @@ from mini_infra.bench.cases import (
     CaseDimension,
 )
 from mini_infra.bench.comparison import Comparison
+from mini_infra.bench.slo import SloTarget
 from mini_infra.bench.spec.common.schema import SuiteEngine
 from mini_infra.bench.spec.suite.loader import (
     LoadedSuiteSpec,
@@ -31,6 +32,7 @@ class BenchmarkSuite:
     warmup: int
     repeats: int
     interleave: tuple[CaseDimension, ...] = ()
+    slo: SloTarget | None = None
     comparison: Comparison | None = None
     spec_info: dict[str, Any] | None = None
 
@@ -103,6 +105,8 @@ class BenchmarkSuite:
         }
         if self.interleave:
             info["interleave"] = [d.value for d in self.interleave]
+        if self.slo is not None:
+            info["slo"] = self.slo.to_dict()
         if self.comparison is not None:
             info["comparison"] = self.comparison.to_dict()
         return info
@@ -130,6 +134,7 @@ class BenchmarkSuite:
                     engine=engine,
                 )
             )
+        slo_spec = loaded.spec.slo
         comp = loaded.spec.comparison
         return cls(
             name=loaded.spec.name,
@@ -138,6 +143,7 @@ class BenchmarkSuite:
             warmup=loaded.spec.execution.warmup,
             repeats=loaded.spec.execution.repeats,
             interleave=tuple(loaded.spec.execution.interleave),
+            slo=None if slo_spec is None else SloTarget.from_spec(slo_spec),
             comparison=None if comp is None else Comparison.from_spec(comp),
             spec_info=loaded.info(),
         )

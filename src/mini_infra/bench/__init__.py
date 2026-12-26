@@ -55,6 +55,8 @@ from mini_infra.bench.result import (
     LockstepMetricsRecord,
     PagedCacheConfigRecord,
     SchedulerBenchmarkRecord,
+    SloMetricsRecord,
+    SloTargetRecord,
     SpeculativeConfigRecord,
     build_benchmark_record,
     load_benchmark_record,
@@ -63,6 +65,10 @@ from mini_infra.bench.result import (
 )
 from mini_infra.bench.scheduler import (
     SchedulerCaseResult,
+)
+from mini_infra.bench.slo import (
+    SloMetrics,
+    SloTarget,
 )
 from mini_infra.bench.spec.common.lengths import make_arrival_times
 from mini_infra.bench.spec.release import (
@@ -115,6 +121,10 @@ __all__ = [
     "SCHEMA_VERSION",
     "SchedulerBenchmarkRecord",
     "SchedulerCaseResult",
+    "SloMetrics",
+    "SloMetricsRecord",
+    "SloTarget",
+    "SloTargetRecord",
     "SpeculativeConfigRecord",
     "SyntheticPrompts",
     "TextPrompts",

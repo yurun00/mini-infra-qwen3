@@ -13,6 +13,7 @@ from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
+from mini_infra.bench.slo import SloTarget
 from mini_infra.config import PagedCacheConfig
 from mini_infra.core.request import Request
 from mini_infra.engine import (
@@ -66,6 +67,7 @@ def run_case(
     *,
     cost: ModelCostProfile | None = None,
     peaks: HardwarePeakSpecs | None = None,
+    slo: SloTarget | None = None,
     tokenizer: Qwen3Tokenizer | None = None,
 ) -> SchedulerCaseResult:
     """连续执行单个 Case（warmup + repeats），汇总并返回 SchedulerCaseResult。
@@ -140,6 +142,7 @@ def run_case(
         warmup=warmup,
         cost=cost,
         peaks=peaks,
+        slo=slo,
     )
 
 

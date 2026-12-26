@@ -34,6 +34,7 @@ from mini_infra.bench.spec.common.schema import (
     RequestGroupSpec,
     SchedulerEngineSpec,
     SchedulerSpec,
+    SloSpec,
     SpeculativeSpec,
     SuiteEngine,
     SystemSpec,
@@ -123,6 +124,7 @@ class SuiteSpec(_Strict):
     system: SystemSpec
     workload: WorkloadTemplate
     sweep: SweepSpec = SweepSpec()
+    slo: SloSpec | None = None
     comparison: ComparisonSpec | None = None
     checks: list[CheckSpec] = Field(default_factory=list)
 
@@ -333,6 +335,8 @@ class SuiteSpec(_Strict):
             raise ValueError("lockstep suite 不支持 continuous-batching")
         if self.execution.interleave:
             raise ValueError("lockstep suite 不支持 execution.interleave")
+        if self.slo is not None:
+            raise ValueError("lockstep suite 不支持 slo")
         if self.comparison is not None:
             raise ValueError("lockstep suite 不支持 comparison")
         for check in self.checks:

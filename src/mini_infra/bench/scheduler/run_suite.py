@@ -150,6 +150,7 @@ def run_suite(
             warmup=warmup_val,
             cost=cost,
             peaks=peaks,
+            slo=suite.slo,
         )
         results.append(res)
     return results

@@ -342,10 +342,10 @@ mini-infra bench check-regression --update-reference
 > **完整形式化语法（EBNF）与字段手册**：关于 `SuiteSpec` / `ReleaseSpec` 的 **Extended Backus-Naur Form (EBNF) 语法定义**、长度与到达分布规约、确定性随机种子抽样协议以及跨字段语义约束，请查阅 **[声明式评测规范：Suite & Release YAML Schema (spec-schema.md)](./spec-schema.md)**。
 
 ```yaml
-# benchmarks/specs/scheduler/fixed-vs-continuous-staggered-arrivals.yaml
-# yaml-language-server: $schema=../suite.schema.json
+# benchmarks/specs/ablation/scheduler/fixed-vs-continuous-staggered-arrivals.yaml
+# yaml-language-server: $schema=../../suite.schema.json
 name: fixed-vs-continuous-staggered-arrivals
-extends: _bases/fixed_vs_continuous.yaml     # 映射深合并，列表整体替换
+extends: _bases/fixed_vs_continuous.yaml  # 映射深合并，列表整体替换
 workload:
   id: staggered_arrivals                     # → CaseKey.workload_id
   count: 8
@@ -399,10 +399,9 @@ mini-infra bench sweep --engine scheduler --tag dev --all --set execution.repeat
 benchmarks/
 ├── golden/                        # 权威黄金数据（git 追踪：golden_output_tokens.json, reference.json）
 ├── specs/                         # 声明式评测规范 YAML 根目录
-│   ├── lockstep/                  # 齐步测试套件 YAML 声明
-│   ├── scheduler/                 # 调度器测试套件 YAML 声明
-│   ├── _bases/                    # 基础模板（供 extends 复用）
-│   └── release/                   # 发版标准负载声明（lockstep.yaml, scheduler.yaml）
+│   ├── ablation/                  # 受控消融对照套件（lockstep/、scheduler/ 与 scheduler/_bases/）
+│   ├── serving/                   # 服务化全栈能力套件（Pareto / SLO / QPS 扫描）
+│   └── release/                   # 发版标准负载声明（lockstep.yaml, scheduler.yaml, corpora/）
 ├── results/                       # 评测输出与历史沉淀根目录（消除 suites 与 specs 命名倒置）
 │   ├── suites/                    # 预设套件执行产物（按 {lockstep,scheduler}/<name>/ 分域）
 │   └── history/                   # 正式发版多规模基准历史（按 {lockstep,scheduler}/<commit>_<tag>.json 归档）

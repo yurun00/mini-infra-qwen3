@@ -132,14 +132,45 @@ _SPECULATIVE_COLUMNS: tuple[_ColumnSpec, ...] = (
 )
 
 
+_SLO_COLUMNS: tuple[_ColumnSpec, ...] = (
+    _ColumnSpec(
+        "slo_attainment",
+        lambda r, _s: (
+            f"{r.slo_metrics.attainment_rate.mean * 100:.1f}%"
+            if r.slo_metrics is not None
+            else "-"
+        ),
+    ),
+    _ColumnSpec(
+        "goodput_req_s",
+        lambda r, _s: (
+            f"{r.slo_metrics.goodput_req_s.mean:.2f}"
+            if r.slo_metrics is not None
+            else "-"
+        ),
+    ),
+    _ColumnSpec(
+        "goodput_tok_s",
+        lambda r, _s: (
+            f"{r.slo_metrics.goodput_tok_s.mean:.1f}"
+            if r.slo_metrics is not None
+            else "-"
+        ),
+    ),
+)
+
+
 def format_table(
     case_results: Sequence[SchedulerCaseResult], suite_name: str = "custom"
 ) -> str:
     """将 Scheduler 用例结果列表格式化为列对齐的终端展示表格。"""
     has_speculative = any(res.speculative_metrics is not None for res in case_results)
-    columns = (
-        (*_BASE_COLUMNS, *_SPECULATIVE_COLUMNS) if has_speculative else _BASE_COLUMNS
-    )
+    has_slo = any(res.slo_metrics is not None for res in case_results)
+    columns: list[_ColumnSpec] = list(_BASE_COLUMNS)
+    if has_speculative:
+        columns.extend(_SPECULATIVE_COLUMNS)
+    if has_slo:
+        columns.extend(_SLO_COLUMNS)
     header = [col.header for col in columns]
     rows = [[col.render(res, suite_name) for col in columns] for res in case_results]
     all_rows = [header, *rows]

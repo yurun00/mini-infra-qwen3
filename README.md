@@ -137,7 +137,6 @@ mini-infra-qwen3/
 │           ├── comparison.py          # Comparison / ComparisonResult 相对基准对比计算
 │           ├── suite.py               # BenchmarkSuite 评测套件统一不可变容器实体
 │           ├── sweep.py               # bench sweep 汇总层：顺序运行多个 suite 并汇总产物与对比
-│           ├── speculative_step_cost.py # Speculative Decoding 单步开销拆解与理论盈亏平衡接受率微基准
 │           ├── check_regression.py    # 性能回归质量门禁核心逻辑
 │           ├── synthetic.py           # 合成 Prompt 序列载荷生成工具
 │           ├── result/                # 评测结果域：统一 Pydantic v2 Schema（schema.py）与结果构建读写（io.py）
@@ -167,7 +166,7 @@ mini-infra-qwen3/
 │       └── parity/                    # GPU 精度与等价性对齐测试（pytest tests/gpu/parity/）
 ├── benchmarks/
 │   ├── golden/                        # golden_output_tokens.json、reference.json（需提交）
-│   ├── specs/                         # 声明式 suite（YAML）：{lockstep,scheduler}/<name>.yaml、_bases/、release/（标准负载）与 {suite,release}.schema.json
+│   ├── specs/                         # 声明式 suite（YAML）：ablation/{lockstep,scheduler}/*.yaml、serving/*.yaml、release/ 与 {suite,release}.schema.json
 │   ├── results/                       # 评测输出与历史沉淀（{suites,history}/）
 │   │   ├── suites/                    # 预设多用例基准测试套件结果（{lockstep,scheduler}/<name>/）
 │   │   └── history/                   # 按 {lockstep,scheduler}/ 分域存储每个版本一份 <commit>_<tag>.json

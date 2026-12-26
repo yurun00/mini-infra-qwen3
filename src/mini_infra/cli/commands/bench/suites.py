@@ -1,6 +1,7 @@
 """CLI 子命令：mini-infra bench suites (list / show / schema)
 
-浏览与检视声明式 suite（benchmarks/specs/<engine>/*.yaml），无需加载模型、无需 GPU。
+浏览与检视声明式 suite（benchmarks/specs/{ablation,serving}/.../*.yaml），无需加载模型、
+无需 GPU。
 """
 
 import argparse
@@ -11,6 +12,7 @@ from pathlib import Path
 import yaml
 
 from mini_infra.bench.spec import (
+    SUITE_CATEGORIES,
     LoadedSuiteSpec,
     SuiteEngine,
     discover_suite_specs,
@@ -87,23 +89,31 @@ def _resolve_target(target: str, engine: SuiteEngine | None) -> LoadedSuiteSpec:
 
 
 def _handle_list(args: argparse.Namespace) -> int:
-    rows: list[tuple[str, str, int, str]] = []
-    for engine in [args.engine] if args.engine else _ENGINES:
-        for name, path in discover_suite_specs(engine).items():
-            loaded = load_suite_spec(path)
-            summary = (
-                loaded.spec.description.strip().splitlines()[0]
-                if loaded.spec.description.strip()
-                else ""
-            )
-            rows.append((engine, name, len(loaded.cases), summary))
+    rows: list[tuple[str, str, str, str, str]] = []
+    for category in SUITE_CATEGORIES:
+        for engine in [args.engine] if args.engine else _ENGINES:
+            for name, path in discover_suite_specs(engine, category=category).items():
+                loaded = load_suite_spec(path)
+                summary = (loaded.spec.description.strip().splitlines() or [""])[0]
+                rows.append((category, engine, name, str(len(loaded.cases)), summary))
     if not rows:
-        print("未发现任何 suite（benchmarks/specs/<engine>/*.yaml）")
+        print("未发现任何 suite（benchmarks/specs/{ablation,serving}/.../*.yaml）")
         return 0
-    name_width = max(len(r[1]) for r in rows)
-    print(f"{'engine':<10} | {'suite':<{name_width}} | {'cases':>5} | description")
-    for engine, name, n_cases, summary in rows:
-        print(f"{engine:<10} | {name:<{name_width}} | {n_cases:>5} | {summary}")
+
+    rows.sort()
+    headers = ("category", "engine", "suite", "cases", "description")
+    alignments = ("<", "<", "<", ">", "")
+    widths = [max(len(cell) for cell in col) for col in zip(headers, *rows)]
+
+    def _format_row(row: tuple[str, ...]) -> str:
+        return " | ".join(
+            f"{val:{align}{w}}" if align else val
+            for val, align, w in zip(row, alignments, widths)
+        )
+
+    print(_format_row(headers))
+    for row in rows:
+        print(_format_row(row))
     return 0
 
 

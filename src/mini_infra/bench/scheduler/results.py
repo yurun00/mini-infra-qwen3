@@ -16,6 +16,7 @@ from mini_infra.bench.efficiency import (
     HardwarePeakSpecs,
     ModelCostProfile,
 )
+from mini_infra.bench.slo import SloMetrics, SloTarget
 from mini_infra.bench.stats import DistributionStats
 from mini_infra.core import collapse_uniform
 from mini_infra.engine.metrics import (
@@ -172,6 +173,7 @@ class SchedulerCaseResult:
     )
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
     speculative_metrics: SpeculativeMetrics[DistributionStats] | None = None
+    slo_metrics: SloMetrics | None = None
     scale: str | None = None
     seed: int | None = None
 
@@ -214,7 +216,18 @@ class SchedulerCaseResult:
             f"itl_p95 {self.schedule_metrics.itl_ms_p95.mean:.2f} ms"
             f"{cache_info}{pool_info}{self._format_token_budget_info()}"
             f"{self._format_prefix_caching_info()}{self._format_cudagraph_info()}"
-            f"{self._format_speculative_info()}{self._format_group_info()}"
+            f"{self._format_speculative_info()}{self._format_slo_info()}"
+            f"{self._format_group_info()}"
+        )
+
+    def _format_slo_info(self) -> str:
+        """配置 SLO 目标的用例追加达标率与 Goodput 摘要。"""
+        sm = self.slo_metrics
+        if sm is None:
+            return ""
+        return (
+            f" | slo_att {sm.attainment_rate.mean * 100:.1f}%"
+            f" | goodput {sm.goodput_tok_s.mean:.1f} tok/s"
         )
 
     def _format_speculative_info(self) -> str:
@@ -333,6 +346,8 @@ class SchedulerCaseResult:
             rec["cudagraph_capture_profile"] = self.cudagraph_capture_profile.to_dict()
         if self.speculative_metrics is not None:
             rec["speculative_metrics"] = self.speculative_metrics.to_dict()
+        if self.slo_metrics is not None:
+            rec["slo_metrics"] = self.slo_metrics.to_dict()
         if self.group_metrics:
             rec["group_metrics"] = {
                 name: gm.to_dict() for name, gm in self.group_metrics.items()
@@ -357,6 +372,7 @@ class SchedulerCaseResult:
         warmup: int = 0,
         cost: ModelCostProfile | None = None,
         peaks: HardwarePeakSpecs | None = None,
+        slo: SloTarget | None = None,
         scale: str | None = None,
         seed: int | None = None,
     ) -> "SchedulerCaseResult":
@@ -560,6 +576,7 @@ class SchedulerCaseResult:
             if cost is not None and peaks is not None
             else None
         )
+        slo_metrics = SloMetrics.from_runs(slo, runs) if slo is not None else None
 
         return cls(
             key=case_key,
@@ -577,6 +594,7 @@ class SchedulerCaseResult:
             group_metrics=group_metrics,
             cudagraph_capture_profile=cudagraph_capture_profile,
             speculative_metrics=speculative_metrics,
+            slo_metrics=slo_metrics,
             scale=scale,
             seed=seed,
         )

@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mini_infra.bench.paths import SPECS_DIR
 from mini_infra.bench.spec.common.overrides import apply_overrides
@@ -60,19 +60,37 @@ def load_suite_spec(
     )
 
 
+SuiteCategory = Literal["ablation", "serving"]
+SUITE_CATEGORIES: tuple[SuiteCategory, ...] = ("ablation", "serving")
+
+_SUITE_DIRS: dict[tuple[SuiteCategory, SuiteEngine], str] = {
+    ("ablation", "lockstep"): "ablation/lockstep",
+    ("ablation", "scheduler"): "ablation/scheduler",
+    ("serving", "scheduler"): "serving",
+}
+
+
 def discover_suite_specs(
-    engine: SuiteEngine, specs_dir: Path | None = None
+    engine: SuiteEngine,
+    specs_dir: Path = SPECS_DIR,
+    *,
+    category: SuiteCategory | None = None,
 ) -> dict[str, Path]:
-    """发现 `<specs_dir>/<engine>/*.yaml`（不递归，因此 `_bases/` 中的继承基底不会被当作可
-    运行 suite）。"""
-    root = (specs_dir if specs_dir is not None else SPECS_DIR) / engine
-    return {path.stem: path for path in sorted(root.glob("*.yaml"))}
+    """发现指定 `engine`（及可选 `category`）下的 suite YAML（不递归）。"""
+    categories = (category,) if category is not None else SUITE_CATEGORIES
+    paths = [
+        path
+        for cat in categories
+        if (subdir := _SUITE_DIRS.get((cat, engine))) is not None
+        for path in (specs_dir / subdir).glob("*.yaml")
+    ]
+    return {path.stem: path for path in sorted(paths, key=lambda p: p.stem)}
 
 
 def get_suite_spec(
     engine: SuiteEngine,
     name: str,
-    specs_dir: Path | None = None,
+    specs_dir: Path = SPECS_DIR,
     overrides: Mapping[str, Any] | None = None,
 ) -> LoadedSuiteSpec:
     """按名称加载内置 suite。"""
@@ -82,13 +100,15 @@ def get_suite_spec(
     loaded = load_suite_spec(available[name], overrides)
     if loaded.spec.engine != engine:
         raise ValueError(
-            f"{loaded.path}: engine 为 {loaded.spec.engine}，与所在目录 {engine} 不一致"
+            f"{loaded.path}: engine 为 {loaded.spec.engine}，与请求引擎 {engine} 不一致"
         )
     return loaded
 
 
 __all__ = [
+    "SUITE_CATEGORIES",
     "LoadedSuiteSpec",
+    "SuiteCategory",
     "discover_suite_specs",
     "get_suite_spec",
     "load_suite_spec",

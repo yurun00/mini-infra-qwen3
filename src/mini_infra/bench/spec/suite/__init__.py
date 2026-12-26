@@ -6,7 +6,9 @@ from mini_infra.bench.spec.suite.expand import (
     expand_workload,
 )
 from mini_infra.bench.spec.suite.loader import (
+    SUITE_CATEGORIES,
     LoadedSuiteSpec,
+    SuiteCategory,
     discover_suite_specs,
     get_suite_spec,
     load_suite_spec,
@@ -35,7 +37,9 @@ __all__ = [
     "MetricSpec",
     "MinMaxRunningRequestsCheck",
     "PagedCacheSpec",
+    "SUITE_CATEGORIES",
     "SchedulerEngineSpec",
+    "SuiteCategory",
     "SuiteEngine",
     "SuiteSpec",
     "SweepSpec",

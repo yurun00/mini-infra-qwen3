@@ -20,6 +20,7 @@ from mini_infra.bench.comparison import (
     MetricKind,
     compute_comparisons,
 )
+from mini_infra.bench.paths import SPECS_DIR
 from mini_infra.bench.spec import get_suite_spec
 from mini_infra.bench.suite import (
     BenchmarkSuite,
@@ -65,13 +66,16 @@ def test_scheduler_suites_registry():
             "paged-eager-vs-paged-flash-varlen",
             "dense-flash-vs-paged-flash-varlen",
             "chunked-prefill-vs-ragged-batch",
+            "chunked-prefill-vs-ragged-batch-pareto",
             "eager-vs-cuda-graph-decode-scaling",
             "eager-vs-cuda-graph-serving",
             "target-only-vs-speculative-draft-lengths",
+            "concurrency-pareto-serving",
+            "arrival-rate-slo-sweep",
         ]
     )
     suites = get_all_benchmark_suites("scheduler")
-    assert len(suites) == 19
+    assert len(suites) == 22
     for suite in suites:
         assert isinstance(suite, BenchmarkSuite)
         assert isinstance(suite.cases, tuple)
@@ -145,7 +149,7 @@ def test_prefill_interference_suite_specs_and_min_running_check(tmp_path):
     spec = get_suite_spec("scheduler", "fixed-vs-continuous-prefill-interference")
     text = spec.path.read_text(encoding="utf-8")
     assert "min_max_running_requests: 3" in text
-    base = spec.path.parent / "_bases" / "fixed_vs_continuous.yaml"
+    base = SPECS_DIR / "ablation" / "scheduler" / "_bases" / "fixed_vs_continuous.yaml"
     path = tmp_path / "demo.yaml"
     path.write_text(
         f"name: demo\nextends: {base}\nsystem: {{scheduler_spec: {{max_running_requests: 2}}}}\n"

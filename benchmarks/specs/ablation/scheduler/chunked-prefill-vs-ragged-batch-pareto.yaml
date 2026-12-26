@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=../../suite.schema.json
+name: chunked-prefill-vs-ragged-batch-pareto
+description: >-
+  Chunked Prefill 与 Ragged Batch 并发扩展与 Throughput–Latency Pareto 前沿对照基准：复用与
+  concurrency-pareto-serving 完全一致的饱和自然语言负载（scheduler_medium.jsonl，32 条请求、对数均匀输出
+  32–96 tokens、t=0 同时就绪以在各并发档位充分打满 batch slot）及现代全栈引擎配置（paged-kv-cache(block_size=16) +
+  continuous-batching + flash attention + full-and-piecewise CUDA Graph + token_budget=256 硬预算），
+  扫描并发上限 max_running_requests=[1, 2, 4, 8, 16, 32]，在每档并发下奇偶交错对比相位互斥的 chunked-prefill
+  与统一混批的 ragged-batch，并结合统一请求级 SLO（TTFT <= 1000 ms, TPOT <= 50 ms）量化吞吐、尾延迟、
+  SLO Attainment 与 Goodput 前沿差异。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [batching_policy]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec: {kind: paged-kv-cache, block_size: 16}
+  scheduler_spec:
+    max_running_requests: 8
+    batching_policy: {kind: chunked-prefill, token_budget: 256}
+  attention_backend: flash
+  cudagraph_mode: full-and-piecewise
+sweep:
+  system:
+    scheduler_spec:
+      - {max_running_requests: 1, batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {max_running_requests: 1, batching_policy: {kind: ragged-batch, token_budget: 256}}
+      - {max_running_requests: 2, batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {max_running_requests: 2, batching_policy: {kind: ragged-batch, token_budget: 256}}
+      - {max_running_requests: 4, batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {max_running_requests: 4, batching_policy: {kind: ragged-batch, token_budget: 256}}
+      - {max_running_requests: 8, batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {max_running_requests: 8, batching_policy: {kind: ragged-batch, token_budget: 256}}
+      - {max_running_requests: 16, batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {max_running_requests: 16, batching_policy: {kind: ragged-batch, token_budget: 256}}
+      - {max_running_requests: 32, batching_policy: {kind: chunked-prefill, token_budget: 256}}
+      - {max_running_requests: 32, batching_policy: {kind: ragged-batch, token_budget: 256}}
+workload:
+  id: pareto_medium_saturated
+  seed: 42
+  seed_salt: 901
+  prompts_file: ../../release/corpora/scheduler_medium.jsonl
+  count: 32
+  sampling: random_without_replacement
+  output_len: {log_uniform: {min: 32, max: 96}}
+  arrival_ms: 0
+slo:
+  ttft_ms: 1000
+  tpot_ms: 50
+comparison:
+  group_by: [workload_id, max_running_requests]
+  baseline: {batching_policy: chunked-prefill}
+  metrics:
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
+    - {path: schedule_metrics.ttft_ms_p95, kind: speedup, name: TTFT-p95}
+    - {path: schedule_metrics.decode_tpot_ms_p95, kind: speedup, name: TPOT-p95}
+    - {path: schedule_metrics.itl_ms_p95, kind: reduction, name: ITL-p95}
+    - {path: schedule_metrics.itl_ms_max, kind: reduction, name: ITL-max}
+    - {path: slo_metrics.attainment_rate, kind: gain, name: SLO-attainment}
+    - {path: slo_metrics.goodput_tok_s, kind: gain, name: goodput}
+checks:
+  - {min_output_len: 2}
