@@ -8,7 +8,11 @@ import pytest
 
 from mini_infra.config import (
     BatchingMethod,
+    BatchingPolicy,
     ChunkedPrefillConfig,
+    DenseCacheConfig,
+    EngineConfig,
+    PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
     SchedulerConfig,
@@ -77,38 +81,47 @@ def step(scheduler: BaseIterationScheduler, clock_ms: float) -> SchedulerOutput:
     return out
 
 
+def make_phase_exclusive_scheduler(
+    *,
+    policy: BatchingPolicy,
+    capacity: int = 2,
+    batching_method: BatchingMethod = CONTINUOUS,
+    manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
+) -> PhaseExclusiveIterationScheduler:
+    kv_cache_config = (
+        PagedCacheConfig()
+        if isinstance(policy, (ChunkedPrefillConfig, RaggedBatchConfig))
+        else DenseCacheConfig()
+    )
+    return PhaseExclusiveIterationScheduler(
+        EngineConfig(
+            kv_cache_config=kv_cache_config,
+            batching_method=batching_method,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=capacity, batching_policy=policy
+            ),
+        ),
+        capacity,
+        manager,
+    )
+
+
 def test_phase_exclusive_scheduler_rejects_ragged_batch_config():
     with pytest.raises(TypeError, match="RaggedBatchConfig"):
-        PhaseExclusiveIterationScheduler(
-            SchedulerConfig(max_running_requests=2, batching_policy=RaggedBatchConfig(8)),
-            CONTINUOUS,
-            NULL_KV_CACHE_MANAGER,
-        )
+        make_phase_exclusive_scheduler(policy=RaggedBatchConfig(8), capacity=2)
 
 
 def test_phase_exclusive_scheduler_max_step_tokens():
-    chunked = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=2, batching_policy=ChunkedPrefillConfig(32)),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    chunked = make_phase_exclusive_scheduler(policy=ChunkedPrefillConfig(32), capacity=2)
     assert chunked.max_step_tokens(num_blocks=64, block_size=16) == 32
 
     for policy in (PrefillFirstConfig(), TokenBudgetConfig(32)):
-        scheduler = PhaseExclusiveIterationScheduler(
-            SchedulerConfig(max_running_requests=2, batching_policy=policy),
-            CONTINUOUS,
-            NULL_KV_CACHE_MANAGER,
-        )
+        scheduler = make_phase_exclusive_scheduler(policy=policy, capacity=2)
         assert scheduler.max_step_tokens(num_blocks=64, block_size=16) == 63 * 16
 
 
 def test_scheduler_prefill_first_decisions():
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    scheduler = make_phase_exclusive_scheduler(policy=PrefillFirstConfig(), capacity=2)
     states = make_states([0.0, 0.0, 0.0])
     scheduler.add_requests(states)
     assert scheduler.has_unfinished_requests
@@ -153,10 +166,10 @@ def test_scheduler_prefill_first_decisions():
 def test_scheduler_wave_barrier_blocks_admission_until_running_queue_drains(
     batching_method,
 ):
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
-        batching_method,
-        NULL_KV_CACHE_MANAGER,
+    scheduler = make_phase_exclusive_scheduler(
+        policy=PrefillFirstConfig(),
+        capacity=2,
+        batching_method=batching_method,
     )
     states = make_states([0.0, 0.0, 0.0])
     scheduler.add_requests(states[:1])
@@ -179,10 +192,8 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
     # Prompt 6/6/2 各需 2/2/1 块：只够队头 1 个；FCFS 不跳过队头去放 2-token 请求，且
     # schedule 内完成块分配
     manager_1 = KVCacheManager(block_size=4, num_blocks=4)
-    scheduler_1 = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=8, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        manager_1,
+    scheduler_1 = make_phase_exclusive_scheduler(
+        policy=PrefillFirstConfig(), capacity=8, manager=manager_1
     )
     scheduler_1.add_requests(make_states_with_prompt_lens([6, 6, 2]))
     out = scheduler_1.schedule(clock_ms=0.0)
@@ -192,10 +203,8 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
 
     # 2. Prompt 6/2/6 各需 2/1/2 块：前 2 个共 3 块恰好放下
     manager_2 = KVCacheManager(block_size=4, num_blocks=4)
-    scheduler_2 = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=8, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        manager_2,
+    scheduler_2 = make_phase_exclusive_scheduler(
+        policy=PrefillFirstConfig(), capacity=8, manager=manager_2
     )
     scheduler_2.add_requests(make_states_with_prompt_lens([6, 2, 6]))
     out = scheduler_2.schedule(clock_ms=0.0)
@@ -205,10 +214,8 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
     # 3. 空闲块被占用后不可入场，运行队列为空时空闲返回 None
     manager_3 = KVCacheManager(block_size=4, num_blocks=4)
     assert manager_3.allocate_slots(99, 12) is not None
-    scheduler_3 = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=8, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        manager_3,
+    scheduler_3 = make_phase_exclusive_scheduler(
+        policy=PrefillFirstConfig(), capacity=8, manager=manager_3
     )
     scheduler_3.add_requests(make_states_with_prompt_lens([1]))
     assert scheduler_3.schedule(clock_ms=0.0) is None
@@ -216,10 +223,8 @@ def test_scheduler_paged_admission_limited_by_free_blocks():
 
 def test_scheduler_commit_step_advances_cache_length_and_frees_paged_blocks():
     manager = KVCacheManager(block_size=4, num_blocks=6)
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        manager,
+    scheduler = make_phase_exclusive_scheduler(
+        policy=PrefillFirstConfig(), capacity=2, manager=manager
     )
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 2)),
@@ -259,11 +264,7 @@ def test_scheduler_commit_step_advances_cache_length_and_frees_paged_blocks():
 
 
 def test_scheduler_prefill_first_has_no_decode_protection():
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=4, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    scheduler = make_phase_exclusive_scheduler(policy=PrefillFirstConfig(), capacity=4)
     states = make_states_with_prompt_lens([3, 5, 9])
     scheduler.add_requests(states[:1])
 
@@ -281,11 +282,7 @@ def test_scheduler_token_budget_decisions():
     """验证 token-budget 调度决策：padded token 预算、decode protection 与 oversize
     prefill。"""
     # prefill-first：free batch slot 内整批入场
-    pf_scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=4, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    pf_scheduler = make_phase_exclusive_scheduler(policy=PrefillFirstConfig(), capacity=4)
     pf_scheduler.running_queue.admit(
         [RequestState(Request(99, (11, 12), 4), cache_length=2)], clock_ms=0.0
     )
@@ -296,11 +293,7 @@ def test_scheduler_token_budget_decisions():
     assert not decision.is_oversize_prefill
 
     # token-budget=6：[3] 计 3 ≤ 6；[3, 5] 计 2 × 5 = 10 > 6，只取队头
-    budgeted = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=4, batching_policy=TokenBudgetConfig(6)),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    budgeted = make_phase_exclusive_scheduler(policy=TokenBudgetConfig(6), capacity=4)
     budgeted.running_queue.admit(
         [RequestState(Request(99, (11, 12), 4), cache_length=2)], clock_ms=0.0
     )
@@ -319,11 +312,7 @@ def test_scheduler_token_budget_decisions():
     assert not decision.is_oversize_prefill
 
     # 队头单独超预算：oversize prefill 独自执行，避免永久阻塞 FCFS 队列
-    oversize = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=4, batching_policy=TokenBudgetConfig(6)),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    oversize = make_phase_exclusive_scheduler(policy=TokenBudgetConfig(6), capacity=4)
     oversize.add_requests(make_states_with_prompt_lens([3, 5, 9])[2:])
     decision = oversize.schedule(clock_ms=0.0)
     assert decision is not None and decision.phase is SchedulePhase.PREFILL
@@ -350,13 +339,8 @@ def test_scheduler_token_budget_decisions():
 def test_scheduler_token_budget_selects_fcfs_prefix(
     prompt_lens, token_budget, capacity, expected, is_oversize
 ):
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(
-            max_running_requests=capacity,
-            batching_policy=TokenBudgetConfig(token_budget),
-        ),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
+    scheduler = make_phase_exclusive_scheduler(
+        policy=TokenBudgetConfig(token_budget), capacity=capacity
     )
     scheduler.add_requests(make_states_with_prompt_lens(prompt_lens))
     out = scheduler.schedule(clock_ms=0.0)
@@ -373,10 +357,8 @@ def test_scheduler_token_budget_with_paged_admission_takes_intersection():
     # 3 个可分配块：Prompt 4/4/4 各需 1 块 -> KV 显存允许 3 个；预算 8 只允许 2 个（3 × 4
     # = 12 > 8）
     manager = KVCacheManager(block_size=4, num_blocks=4)
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=4, batching_policy=TokenBudgetConfig(8)),
-        CONTINUOUS,
-        manager,
+    scheduler = make_phase_exclusive_scheduler(
+        policy=TokenBudgetConfig(8), capacity=4, manager=manager
     )
     scheduler.add_requests(make_states_with_prompt_lens([4, 4, 4]))
     out = scheduler.schedule(clock_ms=0.0)
@@ -385,11 +367,7 @@ def test_scheduler_token_budget_with_paged_admission_takes_intersection():
 
 def test_scheduler_token_budget_decode_protection_lifecycle():
     # 预算 2：每次 Prefill 只放 1 个 2-token 请求
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=2, batching_policy=TokenBudgetConfig(2)),
-        CONTINUOUS,
-        NULL_KV_CACHE_MANAGER,
-    )
+    scheduler = make_phase_exclusive_scheduler(policy=TokenBudgetConfig(2), capacity=2)
     scheduler.add_requests(make_states_with_prompt_lens([2, 2, 2]))
 
     # PREFILL -> (running 非空) DECODE -> PREFILL：decode protection 只阻止紧邻的第二个
@@ -421,13 +399,8 @@ def chunked_scheduler(
     capacity: int,
     manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
 ) -> PhaseExclusiveIterationScheduler:
-    return PhaseExclusiveIterationScheduler(
-        SchedulerConfig(
-            max_running_requests=capacity,
-            batching_policy=ChunkedPrefillConfig(token_budget),
-        ),
-        CONTINUOUS,
-        manager,
+    return make_phase_exclusive_scheduler(
+        policy=ChunkedPrefillConfig(token_budget), capacity=capacity, manager=manager
     )
 
 
@@ -636,10 +609,8 @@ def test_preemption_evicts_tail_decode_victim_prepends_waiting_and_blocks_same_s
     # block_size=4, num_blocks=4 -> 3 个可分配块；2 条并发请求均需峰值 2 块（总需求 4 >
     # 3）
     manager = KVCacheManager(block_size=4, num_blocks=4)
-    scheduler = PhaseExclusiveIterationScheduler(
-        SchedulerConfig(max_running_requests=2, batching_policy=PrefillFirstConfig()),
-        CONTINUOUS,
-        manager,
+    scheduler = make_phase_exclusive_scheduler(
+        policy=PrefillFirstConfig(), capacity=2, manager=manager
     )
     states = [
         RequestState(Request(0, (1, 2, 3, 4), 3)),  # 峰值 6 Token = 2 块

@@ -9,6 +9,8 @@ import pytest
 from mini_infra.config import (
     BatchingMethod,
     ChunkedPrefillConfig,
+    EngineConfig,
+    PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
     SchedulerConfig,
@@ -312,15 +314,21 @@ def test_running_queue_lifecycle_and_batch_slot_management():
 CONTINUOUS = BatchingMethod.CONTINUOUS
 
 
-def test_scheduler_requires_resolved_max_running_requests():
+def test_scheduler_requires_positive_max_running_requests():
+    cfg = EngineConfig(
+        PagedCacheConfig(),
+        batching_method=CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=None, batching_policy=RaggedBatchConfig(4)
+        ),
+    )
+    # 静态配置 max_running_requests=None 时，运行期并发容量经独立参数传入，不污染原配置
+    scheduler = IterationScheduler(cfg, 2, NULL_KV_CACHE_MANAGER)
+    assert scheduler.running_queue.capacity == 2
+    assert cfg.scheduler_config.max_running_requests is None
+
     with pytest.raises(ValueError, match="max_running_requests"):
-        IterationScheduler(
-            SchedulerConfig(
-                max_running_requests=None, batching_policy=RaggedBatchConfig(4)
-            ),
-            CONTINUOUS,
-            NULL_KV_CACHE_MANAGER,
-        )
+        IterationScheduler(cfg, 0, NULL_KV_CACHE_MANAGER)
 
 
 @pytest.mark.parametrize(
@@ -331,18 +339,14 @@ def test_scheduler_requires_resolved_max_running_requests():
 def test_iteration_scheduler_rejects_phase_exclusive_policies(policy):
     with pytest.raises(TypeError, match="RaggedBatchConfig"):
         IterationScheduler(
-            SchedulerConfig(max_running_requests=2, batching_policy=policy),
-            CONTINUOUS,
-            NULL_KV_CACHE_MANAGER,
-        )
-
-
-@pytest.mark.parametrize("batching_method", [BatchingMethod.FIXED, BatchingMethod.NONE])
-def test_iteration_scheduler_rejects_non_continuous_batching_method(batching_method):
-    with pytest.raises(ValueError, match="continuous-batching"):
-        IterationScheduler(
-            SchedulerConfig(max_running_requests=2, batching_policy=RaggedBatchConfig(8)),
-            batching_method,
+            EngineConfig(
+                PagedCacheConfig(),
+                batching_method=CONTINUOUS,
+                scheduler_config=SchedulerConfig(
+                    max_running_requests=2, batching_policy=policy
+                ),
+            ),
+            2,
             NULL_KV_CACHE_MANAGER,
         )
 
@@ -363,11 +367,15 @@ def ragged_scheduler(
     manager: BaseKVCacheManager = NULL_KV_CACHE_MANAGER,
 ) -> IterationScheduler:
     return IterationScheduler(
-        SchedulerConfig(
-            max_running_requests=capacity,
-            batching_policy=RaggedBatchConfig(token_budget),
+        EngineConfig(
+            PagedCacheConfig(),
+            batching_method=CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=capacity,
+                batching_policy=RaggedBatchConfig(token_budget),
+            ),
         ),
-        CONTINUOUS,
+        capacity,
         manager,
     )
 

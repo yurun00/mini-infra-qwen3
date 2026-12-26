@@ -6,7 +6,6 @@ run_dense_scheduler。
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 from functools import partial
 
 import torch
@@ -98,11 +97,8 @@ def _resolve_engine_layout(
         if isinstance(config.scheduler_config.batching_policy, RaggedBatchConfig)
         else partial(
             PhaseExclusiveIterationScheduler,
-            replace(
-                config.scheduler_config,
-                max_running_requests=max_running_requests,
-            ),
-            config.batching_method,
+            config,
+            layout.max_running_requests,
         )
     )
     return layout, scheduler_factory

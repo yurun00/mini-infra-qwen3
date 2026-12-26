@@ -6,6 +6,8 @@ import torch
 
 from mini_infra.config import (
     BatchingMethod,
+    EngineConfig,
+    PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
 )
@@ -331,11 +333,17 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     retired_batch_slots（含 prefix caching 命中块）。"""
     manager = KVCacheManager(block_size=4, num_blocks=16, is_prefix_caching_enabled=True)
     scheduler = IterationScheduler(
-        SchedulerConfig(
-            max_running_requests=2,
-            batching_policy=RaggedBatchConfig(token_budget=16),
+        EngineConfig(
+            kv_cache_config=PagedCacheConfig(
+                block_size=4, num_blocks=16, is_prefix_caching_enabled=True
+            ),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2,
+                batching_policy=RaggedBatchConfig(token_budget=16),
+            ),
         ),
-        BatchingMethod.CONTINUOUS,
+        2,
         manager,
     )
     requests = [

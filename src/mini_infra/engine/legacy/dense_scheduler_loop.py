@@ -6,7 +6,6 @@ Dense vs Paged、Fixed vs Continuous 等受控基线的完整可运行性与可�
 
 import time
 from collections.abc import Sequence
-from dataclasses import replace
 
 import torch
 
@@ -55,7 +54,6 @@ def run_dense_scheduler(
     """驱动基于 DenseSlotCache + SlotRunner 的历史对照调度主循环。"""
     assert isinstance(engine_config.kv_cache_config, DenseCacheConfig)
     batching_method = engine_config.batching_method
-    scheduler_config = engine_config.scheduler_config
     device = next(model.parameters()).device
     synchronize(device)
     baseline_mb = allocated_memory_mb(device)
@@ -72,8 +70,8 @@ def run_dense_scheduler(
 
         states, arrival_queue, clock_ms = prepare_schedule(requests, max_running_requests)
         scheduler = PhaseExclusiveIterationScheduler(
-            replace(scheduler_config, max_running_requests=max_running_requests),
-            batching_method,
+            engine_config,
+            max_running_requests,
             NULL_KV_CACHE_MANAGER,
         )
         events: list[ScheduleEvent] = []

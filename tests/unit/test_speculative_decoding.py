@@ -163,13 +163,25 @@ def _run_stage2_speculative_loop(
         is_prefix_caching_enabled=is_prefix_caching_enabled,
     )
     scheduler = IterationScheduler(
-        SchedulerConfig(
-            max_running_requests=max_running_requests,
-            batching_policy=RaggedBatchConfig(token_budget),
+        EngineConfig(
+            kv_cache_config=PagedCacheConfig(
+                block_size=block_size,
+                num_blocks=num_blocks,
+                is_prefix_caching_enabled=is_prefix_caching_enabled,
+            ),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=max_running_requests,
+                batching_policy=RaggedBatchConfig(token_budget),
+            ),
+            speculative_config=(
+                SpeculativeConfig(num_speculative_tokens)
+                if num_speculative_tokens > 0
+                else None
+            ),
         ),
-        BatchingMethod.CONTINUOUS,
+        max_running_requests,
         manager,
-        num_speculative_tokens=num_speculative_tokens,
     )
     max_kv = max(req.prompt_len + req.max_new_tokens - 1 for req in requests)
     max_blocks_per_req = max(1, (max_kv + block_size - 1) // block_size)

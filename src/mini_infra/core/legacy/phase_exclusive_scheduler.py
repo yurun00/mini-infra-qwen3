@@ -8,10 +8,9 @@ IterationScheduler（ragged-batch 统一 Token-Budget 混批）解耦，用于�
 from collections.abc import Sequence
 
 from mini_infra.config import (
-    BatchingMethod,
     ChunkedPrefillConfig,
+    EngineConfig,
     PrefillFirstConfig,
-    SchedulerConfig,
     TokenBudgetConfig,
 )
 from mini_infra.core.block_manager import BaseKVCacheManager
@@ -30,11 +29,11 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
 
     def __init__(
         self,
-        scheduler_config: SchedulerConfig,
-        batching_method: BatchingMethod,
+        engine_config: EngineConfig,
+        max_running_requests: int,
         kv_cache_manager: BaseKVCacheManager,
     ) -> None:
-        super().__init__(scheduler_config, batching_method, kv_cache_manager)
+        super().__init__(engine_config, max_running_requests, kv_cache_manager)
         policy = self.scheduler_config.batching_policy
         if not isinstance(
             policy, (PrefillFirstConfig, TokenBudgetConfig, ChunkedPrefillConfig)

@@ -7,6 +7,8 @@ import pytest
 
 from mini_infra.config import (
     BatchingMethod,
+    DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     SchedulerConfig,
 )
@@ -209,8 +211,12 @@ def test_null_kv_cache_manager_contract():
     assert null_mgr.free(0) is None
     assert (
         PhaseExclusiveIterationScheduler(
-            SchedulerConfig(max_running_requests=2),
-            BatchingMethod.CONTINUOUS,
+            EngineConfig(
+                DenseCacheConfig(),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=SchedulerConfig(max_running_requests=2),
+            ),
+            2,
             null_mgr,
         ).kv_cache_manager
         is null_mgr

@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import TracebackType
 from typing import NamedTuple
 
@@ -74,6 +74,10 @@ class EngineLayout:
                           （1 <= max_blocks_per_req <= num_blocks - 1），决定
                           InputBatch block table 列宽及 padded decode CUDA Graph 宽度。
     max_running_requests: 运行期实际生效的最大并发请求数（>= 1）。
+
+    TODO: 当前为离线批量评测按 requests 推导容量的过渡结构；后续演进至 Online Serving
+    （max_running_requests 静态必选、引入 max_model_len 推导 max_blocks_per_req、
+    num_blocks 改为 EngineCore 加载权重后经 Worker 显存探测获取）后移除本类。
     """
 
     num_blocks: int
@@ -201,7 +205,6 @@ class EngineCore:
     ) -> None:
         kv_cache_config = engine_config.kv_cache_config
         assert isinstance(kv_cache_config, PagedCacheConfig)
-        speculative_config = engine_config.speculative_config
 
         self._is_closed = False
         self.worker = worker
@@ -221,22 +224,13 @@ class EngineCore:
             layout.num_blocks,
             is_prefix_caching_enabled=kv_cache_config.is_prefix_caching_enabled,
         )
-        num_speculative_tokens = (
-            speculative_config.num_speculative_tokens
-            if speculative_config is not None
-            else 0
-        )
         self.scheduler: BaseIterationScheduler = (
             scheduler_factory(self.kv_cache_manager)
             if scheduler_factory is not None
             else IterationScheduler(
-                replace(
-                    engine_config.scheduler_config,
-                    max_running_requests=layout.max_running_requests,
-                ),
-                engine_config.batching_method,
+                engine_config,
+                layout.max_running_requests,
                 self.kv_cache_manager,
-                num_speculative_tokens=num_speculative_tokens,
             )
         )
         max_step_tokens = self.scheduler.max_step_tokens(

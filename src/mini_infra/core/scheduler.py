@@ -41,8 +41,8 @@ from enum import Enum
 
 from mini_infra.config import (
     BatchingMethod,
+    EngineConfig,
     RaggedBatchConfig,
-    SchedulerConfig,
 )
 from mini_infra.core.block_manager import (
     BaseKVCacheManager,
@@ -371,16 +371,19 @@ class BaseIterationScheduler(abc.ABC):
 
     def __init__(
         self,
-        scheduler_config: SchedulerConfig,
-        batching_method: BatchingMethod,
+        engine_config: EngineConfig,
+        max_running_requests: int,
         kv_cache_manager: BaseKVCacheManager,
     ) -> None:
-        if scheduler_config.max_running_requests is None:
-            raise ValueError("scheduler_config.max_running_requests 必须为已解析的正整数")
-        self.scheduler_config = scheduler_config
-        self.batching_method = batching_method
+        if max_running_requests < 1:
+            raise ValueError(
+                f"max_running_requests 必须大于 0，实际为 {max_running_requests}"
+            )
+        self.engine_config = engine_config
+        self.scheduler_config = engine_config.scheduler_config
+        self.batching_method = engine_config.batching_method
         self.waiting_queue = WaitingQueue()
-        self.running_queue = RunningQueue(scheduler_config.max_running_requests)
+        self.running_queue = RunningQueue(max_running_requests)
         # 逻辑块管理器（Paged 注入 KVCacheManager，Dense 基线注入 NullKVCacheManager）
         self.kv_cache_manager = kv_cache_manager
         self._num_speculative_tokens: int = 0
@@ -772,28 +775,23 @@ class IterationScheduler(BaseIterationScheduler):
 
     def __init__(
         self,
-        scheduler_config: SchedulerConfig,
-        batching_method: BatchingMethod,
+        engine_config: EngineConfig,
+        max_running_requests: int,
         kv_cache_manager: BaseKVCacheManager,
-        *,
-        num_speculative_tokens: int = 0,
     ) -> None:
-        super().__init__(scheduler_config, batching_method, kv_cache_manager)
+        super().__init__(engine_config, max_running_requests, kv_cache_manager)
         policy = self.scheduler_config.batching_policy
         if not isinstance(policy, RaggedBatchConfig):
             raise TypeError(
                 "IterationScheduler 仅支持 RaggedBatchConfig，"
                 f"实际为 {type(policy).__name__}"
             )
-        if batching_method is not BatchingMethod.CONTINUOUS:
-            raise ValueError(
-                "IterationScheduler 仅支持 continuous-batching，"
-                f"实际为 {batching_method.value}"
-            )
-        if num_speculative_tokens < 0:
-            raise ValueError("num_speculative_tokens 不能为负数")
         self._token_budget = policy.token_budget
-        self._num_speculative_tokens = num_speculative_tokens
+        self._num_speculative_tokens = (
+            engine_config.speculative_config.num_speculative_tokens
+            if engine_config.speculative_config is not None
+            else 0
+        )
 
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
         return self._token_budget

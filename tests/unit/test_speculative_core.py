@@ -19,6 +19,8 @@ import pytest
 
 from mini_infra.config import (
     BatchingMethod,
+    EngineConfig,
+    PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -50,13 +52,25 @@ def _make_ragged_scheduler(
         is_prefix_caching_enabled=is_prefix_caching_enabled,
     )
     scheduler = IterationScheduler(
-        SchedulerConfig(
-            max_running_requests=max_running_requests,
-            batching_policy=RaggedBatchConfig(token_budget),
+        EngineConfig(
+            kv_cache_config=PagedCacheConfig(
+                block_size=block_size,
+                num_blocks=num_blocks,
+                is_prefix_caching_enabled=is_prefix_caching_enabled,
+            ),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=max_running_requests,
+                batching_policy=RaggedBatchConfig(token_budget),
+            ),
+            speculative_config=(
+                SpeculativeConfig(num_speculative_tokens)
+                if num_speculative_tokens != 0
+                else None
+            ),
         ),
-        BatchingMethod.CONTINUOUS,
+        max_running_requests,
         manager,
-        num_speculative_tokens=num_speculative_tokens,
     )
     return manager, scheduler
 
