@@ -27,14 +27,15 @@ from mini_infra.bench.result import (
 from mini_infra.bench.scheduler import run_case
 from mini_infra.cli import build_parser
 from mini_infra.cli.commands.bench import scheduler as sched_cmd
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
-    SequenceOutput,
     SpeculativeConfig,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.core import SequenceOutput
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     MODEL_REVISIONS,

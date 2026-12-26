@@ -17,8 +17,10 @@ from mini_infra.bench.spec.suite.loader import (
     get_suite_spec,
     load_suite_spec,
 )
-from mini_infra.core import SpeculativeConfig
-from mini_infra.engine import EngineConfig
+from mini_infra.config import (
+    EngineConfig,
+    SpeculativeConfig,
+)
 
 
 @dataclass(frozen=True, slots=True)

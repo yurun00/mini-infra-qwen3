@@ -12,7 +12,7 @@ from typing import Generic, TypeVar
 
 import torch
 
-from mini_infra.model.attention import AttentionBackendKind
+from mini_infra.config import AttentionBackendKind
 
 BackendT = TypeVar("BackendT")
 

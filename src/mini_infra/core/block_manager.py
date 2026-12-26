@@ -23,8 +23,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+from mini_infra.config import PagedCacheConfig
 from mini_infra.core.request import Request, RequestState
-from mini_infra.core.types import PagedCacheConfig
 
 # block 0 为 null block，永不分配，仅用于 block table 右侧补齐，保证补齐位寻址合法。
 NULL_BLOCK_ID = 0

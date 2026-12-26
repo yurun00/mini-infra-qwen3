@@ -8,13 +8,15 @@ from typing import Any
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     SchedulerConfig,
-    make_requests,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.core import make_requests
+from mini_infra.engine import run_scheduler
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,

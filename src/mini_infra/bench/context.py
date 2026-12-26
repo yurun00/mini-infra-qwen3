@@ -13,7 +13,8 @@ import torch
 from mini_infra.bench.correctness import CorrectnessReport
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
 from mini_infra.bench.env import git_info, gpu_info, require_cuda
-from mini_infra.engine import EngineConfig, Qwen3Tokenizer
+from mini_infra.config import EngineConfig
+from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import ModelConfig
 from mini_infra.worker import WorkerResourcePool, open_resource_pool
 

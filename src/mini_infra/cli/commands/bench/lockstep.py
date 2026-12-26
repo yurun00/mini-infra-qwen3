@@ -21,13 +21,15 @@ from mini_infra.bench.result import (
     save_benchmark_record,
 )
 from mini_infra.cli.commands.bench.args import add_common_args
-from mini_infra.core import DenseCacheConfig, NoCacheConfig
-from mini_infra.engine import BatchingMethod, Qwen3Tokenizer
-from mini_infra.model import (
+from mini_infra.config import (
     ATTENTION_BACKEND_KINDS,
-    ModelConfig,
+    BatchingMethod,
+    DenseCacheConfig,
+    NoCacheConfig,
     parse_attention_backend_kind,
 )
+from mini_infra.engine import Qwen3Tokenizer
+from mini_infra.model import ModelConfig
 from mini_infra.profiling import ProfilerConfig
 from mini_infra.worker import open_resource_pool
 

@@ -1,15 +1,16 @@
-"""CUDA Graph 模式定义、分桶计算与运行期分派器（归属 ④ worker，纯 CPU 策略与查表）。
+"""CUDA Graph 分桶计算与运行期分派器（归属 ④ worker，纯 CPU 策略与查表）。
 
-本模块不依赖 torch.cuda 运行时，以单一 CudaGraphMode(str, Enum) 统一表达引擎配置模式与
-单步实际执行路径（NONE / FULL_DECODE / PIECEWISE），并由 CudaGraphDispatcher 统一生成
-录制计划与运行期 O(1) 分派；GPU 录图、重放与显存池管理由 worker/cuda_graph.py 承担。
+本模块不依赖 torch.cuda 运行时，消费栈下共享配置包中的 CudaGraphMode，由
+CudaGraphDispatcher 统一生成录制计划与运行期 O(1) 分派；GPU 录图、重放与显存池管理由
+worker/cuda_graph.py 承担。
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from enum import Enum
 from typing import TYPE_CHECKING
+
+from mini_infra.config import CudaGraphMode
 
 if TYPE_CHECKING:
     from mini_infra.worker.input_batch import SeqInput
@@ -17,50 +18,6 @@ if TYPE_CHECKING:
 # Full Decode 批大小上限与 Piecewise Token 上限：超出回落 eager，控制录制耗时与图显存。
 _MAX_CUDAGRAPH_BATCH_SIZE = 512
 _MAX_PIECEWISE_CUDAGRAPH_TOKENS = 1024
-
-
-class CudaGraphMode(str, Enum):
-    """CUDA Graph 模式（兼具引擎配置与单步实际执行 / 录制路径两种语义）。
-
-    - NONE：关闭图捕获（单步走紧凑 eager）；
-    - FULL_DECODE：纯单 Token 步按 cudagraph batch size 补齐整图重放；
-    - PIECEWISE：按 cudagraph token size 分段录制 L+1 段非 Attention 图，层间紧凑
-      Attention；
-    - FULL_AND_PIECEWISE：仅作引擎配置——纯单 Token 步优先走 FULL_DECODE，其余步走
-      PIECEWISE。
-    """
-
-    NONE = "none"
-    FULL_DECODE = "full-decode"
-    PIECEWISE = "piecewise"
-    FULL_AND_PIECEWISE = "full-and-piecewise"
-
-    @property
-    def has_full(self) -> bool:
-        """该模式是否启用 Full Decode 整步 CUDA Graph。"""
-        return self in (CudaGraphMode.FULL_DECODE, CudaGraphMode.FULL_AND_PIECEWISE)
-
-    @property
-    def has_piecewise(self) -> bool:
-        """该模式是否启用 Piecewise 分段 CUDA Graph。"""
-        return self in (CudaGraphMode.PIECEWISE, CudaGraphMode.FULL_AND_PIECEWISE)
-
-    @classmethod
-    def from_str(cls, value: str | CudaGraphMode | None) -> CudaGraphMode:
-        """将字符串或 None 解析为合法的 CudaGraphMode（None 视为 NONE）。"""
-        if value is None:
-            return cls.NONE
-        if isinstance(value, cls):
-            return value
-        try:
-            return cls(value)
-        except ValueError as err:
-            raise ValueError(
-                f"未知 cudagraph mode: {value}，可选: {[m.value for m in cls]}"
-            ) from err
-
-    def __str__(self) -> str:
-        return self.value
 
 
 def compute_cudagraph_batch_sizes(max_num_reqs: int) -> tuple[int, ...]:
@@ -255,6 +212,5 @@ class CudaGraphDispatcher:
 
 __all__ = [
     "CudaGraphDispatcher",
-    "CudaGraphMode",
     "compute_cudagraph_batch_sizes",
 ]

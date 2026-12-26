@@ -26,8 +26,8 @@ from typing import Any
 
 import torch
 
+from mini_infra.config import CudaGraphMode
 from mini_infra.model.attention import AttentionBackend, AttentionMetadata, PagedKVPool
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.input_batch import FullCaptureInputs, PiecewiseCaptureInputs
 
 # 每个桶录制前的 eager 预热次数。

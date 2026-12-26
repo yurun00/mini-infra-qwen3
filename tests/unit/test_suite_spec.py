@@ -21,8 +21,11 @@ from mini_infra.bench.spec import (
     load_suite_spec,
 )
 from mini_infra.bench.suite import BenchmarkSuite, get_benchmark_suite
-from mini_infra.core import PagedCacheConfig, collapse_uniform
-from mini_infra.engine import BatchingMethod
+from mini_infra.config import (
+    BatchingMethod,
+    PagedCacheConfig,
+)
+from mini_infra.core import collapse_uniform
 
 GOLDEN = json.loads(
     (Path(__file__).parent / "data" / "suite_cases_golden.json").read_text(
@@ -377,7 +380,9 @@ def test_invalid_scheduler_specs_are_rejected_at_load(tmp_path, mutation, messag
 
 
 def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
-    from mini_infra.core import (
+    from mini_infra.config import (
+        DenseCacheConfig,
+        PagedCacheConfig,
         PrefillFirstConfig,
         SchedulerConfig,
         TokenBudgetConfig,
@@ -457,7 +462,6 @@ def test_scheduler_spec_sweep_expands_as_innermost_axis(tmp_path):
         + "      - {kind: paged-kv-cache, num_blocks: 64}\n"
     )
     inherited_cache = load_suite_spec(_write(tmp_path, inherit_cache_text))
-    from mini_infra.core import DenseCacheConfig, PagedCacheConfig
 
     assert [cs.caching_spec.kv_cache_config for cs in inherited_cache.cases] == [
         DenseCacheConfig(),
@@ -543,7 +547,10 @@ def test_invalid_scheduler_spec_combinations_are_rejected(tmp_path, tail, messag
 
 
 def test_baseline_scheduler_spec_and_lockstep_rejection(tmp_path):
-    from mini_infra.core import SchedulerConfig, TokenBudgetConfig
+    from mini_infra.config import (
+        SchedulerConfig,
+        TokenBudgetConfig,
+    )
 
     text = _SCHEDULER_BASE.replace(
         "  scheduler_spec:\n    max_running_requests: 4\n",
@@ -574,7 +581,7 @@ workload: {id: w, count: 1, prompt_len: 8, output_len: 4}
 def test_system_spec_scheduler_spec_default_engine_config():
     """验证 SystemSpec.scheduler_spec 解析与 default_engine_config 透传。"""
     from mini_infra.bench.spec.common import SystemSpec
-    from mini_infra.core import (
+    from mini_infra.config import (
         ChunkedPrefillConfig,
         PrefillFirstConfig,
         RaggedBatchConfig,

@@ -1,10 +1,13 @@
-"""静态 AST 架构守护单测：确保现代生产主干对 legacy 子包零反向依赖，且各层 legacy 严守五层
-单向依赖栈。"""
+"""静态 AST 架构守护单测：确保现代生产主干与 legacy 子包严守五层单向依赖栈、纯 CPU 红线
+与栈下共享配置包零 torch 独立性。"""
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import mini_infra
+import mini_infra.config
 import mini_infra.core
 import mini_infra.core.legacy
 import mini_infra.engine
@@ -19,6 +22,7 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "mini_infra"
 
 # 五层运行时栈及栈下横切基础设施（不含 cli / bench / verification 实验与命令门面）
 RUNTIME_DIRS = (
+    "config",
     "inputs",
     "model",
     "worker",
@@ -103,8 +107,8 @@ def test_spine_never_imports_legacy():
 
 
 def test_main_packages_do_not_reexport_legacy_symbols():
-    """顶层包与各层主包（model / core / engine / worker）严禁在公开命名空间重导出 legacy
-    符号。"""
+    """顶层包与各层主包（config / model / core / engine / worker）严禁在公开命名空间重导
+    出 legacy 符号。"""
     legacy_symbols = (
         set(mini_infra.model.legacy.__all__)
         | set(mini_infra.core.legacy.__all__)
@@ -115,6 +119,7 @@ def test_main_packages_do_not_reexport_legacy_symbols():
 
     main_packages = (
         mini_infra,
+        mini_infra.config,
         mini_infra.model,
         mini_infra.model.attention,
         mini_infra.core,
@@ -128,6 +133,138 @@ def test_main_packages_do_not_reexport_legacy_symbols():
             if sym in exported or hasattr(pkg, sym):
                 leaks.append(f"{pkg.__name__}.{sym}")
     assert not leaks, "主包命名空间泄漏了 legacy 符号:\n  " + "\n  ".join(leaks)
+
+
+def test_top_level_lazy_exports_all_resolve():
+    """顶层延迟导出 __all__ 中全部符号均可正常解析，杜绝拼写错漏。"""
+    for symbol in mini_infra.__all__:
+        assert hasattr(mini_infra, symbol), f"mini_infra.{symbol} 无法解析"
+
+
+def test_config_package_is_pure_cpu_and_below_stack():
+    """栈下共享配置包 mini_infra/config/ 必须零 torch 导入、严禁依赖五层栈任何模块，且运
+    行期独立导入不得间接拉入 torch。"""
+    forbidden_domains = frozenset(
+        {
+            "model",
+            "worker",
+            "core",
+            "engine",
+            "entrypoints",
+            "cli",
+            "bench",
+            "verification",
+        }
+    )
+    violations: list[str] = []
+    for py_path in sorted((SRC_ROOT / "config").rglob("*.py")):
+        rel = py_path.relative_to(SRC_ROOT)
+        for target in sorted(_extract_imported_modules(py_path)):
+            parts = target.split(".")
+            if parts[0] == "torch":
+                violations.append(f"{rel} -> {target} (config 严禁依赖 torch)")
+            if (
+                parts[0] == "mini_infra"
+                and len(parts) > 1
+                and parts[1] in forbidden_domains
+            ):
+                violations.append(f"{rel} -> {target}")
+    assert not violations, "mini_infra/config 违反栈下纯 CPU 红线:\n  " + "\n  ".join(
+        violations
+    )
+
+    # 独立子进程验证：导入 mini_infra.config 与 mini_infra.core 均不会间接加载 torch
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, mini_infra.config, mini_infra.core; "
+                "assert 'torch' not in sys.modules, 'torch leaked into sys.modules'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"独立导入纯 CPU 包意外拉入 torch:\n{proc.stderr}"
+
+
+def test_main_spine_respects_five_layer_stack():
+    """现代主干全量模块必须严格遵守五层纵向单向依赖栈与纯 CPU 红线（含 core 零 torch、
+    core/worker/model 严禁反向依赖 engine）。"""
+    rules: tuple[tuple[str, frozenset[str], bool], ...] = (
+        (
+            "inputs",
+            frozenset(
+                {
+                    "model",
+                    "worker",
+                    "core",
+                    "engine",
+                    "entrypoints",
+                    "cli",
+                    "bench",
+                    "verification",
+                }
+            ),
+            True,
+        ),
+        (
+            "model",
+            frozenset(
+                {
+                    "core",
+                    "worker",
+                    "engine",
+                    "entrypoints",
+                    "cli",
+                    "bench",
+                    "verification",
+                }
+            ),
+            False,
+        ),
+        (
+            "worker",
+            frozenset({"core", "engine", "entrypoints", "cli", "bench", "verification"}),
+            False,
+        ),
+        (
+            "core",
+            frozenset(
+                {"worker", "engine", "entrypoints", "cli", "bench", "verification"}
+            ),
+            True,
+        ),
+        (
+            "engine",
+            frozenset({"entrypoints", "cli", "bench", "verification"}),
+            False,
+        ),
+        (
+            "entrypoints",
+            frozenset({"cli", "bench", "verification"}),
+            False,
+        ),
+    )
+    violations: list[str] = []
+    for rel_dir, forbidden_domains, forbid_torch in rules:
+        for py_path in sorted((SRC_ROOT / rel_dir).rglob("*.py")):
+            rel = py_path.relative_to(SRC_ROOT)
+            if "legacy" in rel.parts:
+                continue
+            for target in sorted(_extract_imported_modules(py_path)):
+                parts = target.split(".")
+                if forbid_torch and parts[0] == "torch":
+                    violations.append(f"{rel} -> {target} ({rel_dir} 严禁依赖 torch)")
+                if (
+                    parts[0] == "mini_infra"
+                    and len(parts) > 1
+                    and parts[1] in forbidden_domains
+                ):
+                    violations.append(f"{rel} -> {target}")
+    assert not violations, "主干模块违反五层单向依赖栈约束:\n  " + "\n  ".join(violations)
 
 
 def test_legacy_subpackages_respect_five_layer_stack():

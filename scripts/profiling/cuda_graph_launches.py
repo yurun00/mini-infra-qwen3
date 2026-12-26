@@ -27,21 +27,23 @@ from typing import Any
 
 import torch
 
+from mini_infra.config import (
+    ATTENTION_BACKEND_KINDS,
+    AttentionBackendKind,
+    CudaGraphMode,
+    parse_attention_backend_kind,
+)
 from mini_infra.core import KVCacheManager, num_blocks_for_tokens
 from mini_infra.device import resolve_device, synchronize
 from mini_infra.model import (
-    ATTENTION_BACKEND_KINDS,
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    AttentionBackendKind,
     ModelConfig,
-    parse_attention_backend_kind,
 )
 from mini_infra.profiling import LaunchProfile, ProfilerConfig, profile_scope
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphCaptureProfile,
-    CudaGraphMode,
     ModelRunner,
     SeqInput,
     open_resource_pool,

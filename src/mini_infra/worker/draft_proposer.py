@@ -19,11 +19,13 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.config import (
+    AttentionBackendKind,
+    CudaGraphMode,
+)
 from mini_infra.device import resolve_device
-from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.model.config import ModelConfig
 from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
 from mini_infra.worker.model_runner import ModelRunner
 from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec

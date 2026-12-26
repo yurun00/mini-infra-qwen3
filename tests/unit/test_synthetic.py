@@ -9,9 +9,9 @@ from mini_infra.bench.synthetic import (
     make_sequence,
     make_sequences,
 )
-from mini_infra.core import DenseCacheConfig
-from mini_infra.engine import (
+from mini_infra.config import (
     BatchingMethod,
+    DenseCacheConfig,
     EngineConfig,
 )
 from mini_infra.entrypoints import GenerationOptions, generate

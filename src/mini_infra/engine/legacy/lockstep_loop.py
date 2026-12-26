@@ -15,14 +15,16 @@ from dataclasses import dataclass
 
 import torch
 
-from mini_infra.core.types import (
+from mini_infra.config import (
     DenseCacheConfig,
-    LogitsCaptureMode,
+    EngineConfig,
     PagedCacheConfig,
+)
+from mini_infra.core.types import (
+    LogitsCaptureMode,
     SequenceOutput,
 )
 from mini_infra.device import PendingStepLatencies, synchronize
-from mini_infra.engine.config import EngineConfig
 from mini_infra.engine.legacy.results import (
     LockstepResult,
     compute_lockstep_metrics,

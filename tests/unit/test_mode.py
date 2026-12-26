@@ -4,9 +4,12 @@ from dataclasses import replace
 
 import pytest
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     ChunkedPrefillConfig,
+    CudaGraphMode,
     DenseCacheConfig,
+    EngineConfig,
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
@@ -19,11 +22,6 @@ from mini_infra.core import (
     parse_kv_cache_kind,
     scheduler_config_from_str,
 )
-from mini_infra.engine.config import (
-    BatchingMethod,
-    EngineConfig,
-)
-from mini_infra.worker import CudaGraphMode
 
 
 def test_kv_cache_kind_and_config_from_str():

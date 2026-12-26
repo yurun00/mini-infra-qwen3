@@ -1,6 +1,6 @@
 """历史对照：Dense / No-Cache Attention backend 选择器。"""
 
-from mini_infra.model.attention.backend import AttentionBackendKind
+from mini_infra.config import AttentionBackendKind
 from mini_infra.model.legacy.attention.backend import DenseAttentionBackend
 from mini_infra.model.legacy.attention.dense_eager import DENSE_EAGER_ATTENTION_BACKEND
 

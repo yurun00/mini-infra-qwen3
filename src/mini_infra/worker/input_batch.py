@@ -32,8 +32,8 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.config import CudaGraphMode
 from mini_infra.model.attention import RawAttentionMetadata
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 # 与 control plane FreeKVCacheBlockQueue 的约定：block 0 为 null block（永不分配），用于
 # block table 右侧补齐。

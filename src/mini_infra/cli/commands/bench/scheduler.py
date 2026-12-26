@@ -33,26 +33,23 @@ from mini_infra.bench.scheduler.format import format_table
 from mini_infra.bench.scheduler.run_case import run_case
 from mini_infra.bench.spec.common.lengths import make_arrival_times
 from mini_infra.cli.commands.bench.args import add_common_args
-from mini_infra.core import (
+from mini_infra.config import (
+    ATTENTION_BACKEND_KINDS,
     BATCHING_POLICY_KINDS,
+    BatchingMethod,
+    CudaGraphMode,
     DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SpeculativeConfig,
     kv_cache_config_from_str,
+    parse_attention_backend_kind,
     scheduler_config_from_str,
 )
-from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
-    Qwen3Tokenizer,
-)
-from mini_infra.model import (
-    ATTENTION_BACKEND_KINDS,
-    ModelConfig,
-    parse_attention_backend_kind,
-)
-from mini_infra.worker import CudaGraphMode, open_resource_pool
+from mini_infra.engine import Qwen3Tokenizer
+from mini_infra.model import ModelConfig
+from mini_infra.worker import open_resource_pool
 
 
 def _add_scheduler_case_args(

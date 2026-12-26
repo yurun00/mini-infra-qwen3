@@ -23,9 +23,11 @@ from mini_infra.bench.spec.common.workload import (
     resolve_workload_body,
 )
 from mini_infra.bench.spec.suite.schema import SuiteSpec
-from mini_infra.engine import BatchingMethod
-from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
+    CudaGraphMode,
+)
 
 
 @dataclass(frozen=True)

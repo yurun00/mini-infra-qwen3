@@ -27,7 +27,10 @@ from mini_infra.bench.spec.common.schema import (
     SystemSpec,
     _Strict,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.config import (
+    BatchingMethod,
+    EngineConfig,
+)
 
 ReleaseScale = Literal["small", "medium", "large"]
 RELEASE_SCALES: tuple[ReleaseScale, ...] = ("small", "medium", "large")

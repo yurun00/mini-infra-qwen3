@@ -204,8 +204,8 @@ def test_check_correctness_flash_gates(tmp_path, monkeypatch):
     import torch
 
     import mini_infra.bench.correctness as correctness_mod
+    from mini_infra.config import EngineConfig
     from mini_infra.core import SequenceOutput
-    from mini_infra.engine import EngineConfig
     from mini_infra.model import DEFAULT_MODEL_ID, ModelConfig, Qwen3Config
 
     golden_path = tmp_path / "golden.json"

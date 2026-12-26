@@ -10,7 +10,6 @@ from mini_infra.worker.cuda_graph import (
 )
 from mini_infra.worker.cudagraph_dispatcher import (
     CudaGraphDispatcher,
-    CudaGraphMode,
     compute_cudagraph_batch_sizes,
 )
 from mini_infra.worker.draft_proposer import (
@@ -52,7 +51,6 @@ __all__ = [
     "BlockTableUpdate",
     "CudaGraphCaptureProfile",
     "CudaGraphDispatcher",
-    "CudaGraphMode",
     "CudaGraphWrapper",
     "DraftModelProposer",
     "DraftProposalOutput",

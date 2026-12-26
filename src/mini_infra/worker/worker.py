@@ -19,8 +19,11 @@ from typing import Literal
 
 import torch
 
+from mini_infra.config import (
+    AttentionBackendKind,
+    CudaGraphMode,
+)
 from mini_infra.device import resolve_device
-from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import (
     NULL_PROFILER,
@@ -30,7 +33,6 @@ from mini_infra.profiling import (
     create_profiler,
 )
 from mini_infra.worker.cuda_graph import CudaGraphCaptureProfile
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 from mini_infra.worker.draft_proposer import (
     DraftModelProposer,
     DraftProposalOutput,

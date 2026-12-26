@@ -27,18 +27,16 @@ from typing import Any, NamedTuple
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     ChunkedPrefillConfig,
     DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
 )
-from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
-    GenerationResult,
-)
+from mini_infra.engine import GenerationResult
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
     DEFAULT_MODEL_ID,

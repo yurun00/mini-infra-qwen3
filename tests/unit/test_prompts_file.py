@@ -261,13 +261,14 @@ def test_release_cli_speculative_model_args_and_prompts_file_forwarding(tmp_path
         _build_scheduler_case_cmd,
         _plan_release_steps,
     )
-    from mini_infra.core import (
+    from mini_infra.config import (
+        BatchingMethod,
+        EngineConfig,
         PagedCacheConfig,
         RaggedBatchConfig,
         SchedulerConfig,
         SpeculativeConfig,
     )
-    from mini_infra.engine import BatchingMethod, EngineConfig
 
     corpus = _write_jsonl(tmp_path / "r.jsonl", ["prompt a", "prompt b", "prompt c"])
     wl = WorkloadProfile(

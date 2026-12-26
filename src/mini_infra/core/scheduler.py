@@ -39,6 +39,11 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
+from mini_infra.config import (
+    BatchingMethod,
+    RaggedBatchConfig,
+    SchedulerConfig,
+)
 from mini_infra.core.block_manager import (
     BaseKVCacheManager,
     clamped_lookahead_tokens,
@@ -48,11 +53,6 @@ from mini_infra.core.request import (
     RequestState,
     RequestStatus,
     validate_requests,
-)
-from mini_infra.core.types import (
-    BatchingMethod,
-    RaggedBatchConfig,
-    SchedulerConfig,
 )
 
 

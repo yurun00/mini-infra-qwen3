@@ -23,10 +23,13 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.config import (
+    AttentionBackendKind,
+    CudaGraphMode,
+)
 from mini_infra.device import StagedStepTimer, resolve_device, synchronize
 from mini_infra.model.attention import (
     AttentionBackend,
-    AttentionBackendKind,
     AttentionMetadataBuilder,
     get_attn_backend,
 )
@@ -38,10 +41,7 @@ from mini_infra.worker.cuda_graph import (
     PiecewiseCudaGraphWrapper,
     cudagraph_capture_stream,
 )
-from mini_infra.worker.cudagraph_dispatcher import (
-    CudaGraphDispatcher,
-    CudaGraphMode,
-)
+from mini_infra.worker.cudagraph_dispatcher import CudaGraphDispatcher
 from mini_infra.worker.input_batch import (
     BlockTableUpdate,
     FullCaptureInputs,

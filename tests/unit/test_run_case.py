@@ -9,8 +9,11 @@ from mini_infra.bench.lockstep.run_case import (
     run_case,
     run_case_once,
 )
-from mini_infra.core import NoCacheConfig, Request
-from mini_infra.engine import EngineConfig
+from mini_infra.config import (
+    EngineConfig,
+    NoCacheConfig,
+)
+from mini_infra.core import Request
 
 
 def test_broadcast_case_lengths_scalars():
@@ -110,8 +113,10 @@ def test_run_case_on_cpu(tiny_model_config):
     assert once_res.metrics.throughput_tok_s > 0
 
     # 验证 run_case_once 对非 Lockstep 配置快速失败（跑模型前报错）
-    from mini_infra.core import PagedCacheConfig
-    from mini_infra.engine import BatchingMethod
+    from mini_infra.config import (
+        BatchingMethod,
+        PagedCacheConfig,
+    )
 
     bad_case = BenchmarkCase(
         workload_profile=WorkloadProfile.from_requests("bad", (req1,)),

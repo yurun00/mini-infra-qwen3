@@ -15,20 +15,23 @@ from mini_infra.bench.result.schema import (
 )
 from mini_infra.bench.scheduler.results import SchedulerCaseResult
 from mini_infra.cli.commands.run import print_result
-from mini_infra.core import (
+from mini_infra.config import (
     BatchingMethod,
+    CudaGraphMode,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
+    SchedulerConfig,
+)
+from mini_infra.core import (
     Request,
     RequestState,
     RequestStatus,
     SchedulePhase,
-    SchedulerConfig,
     make_requests,
 )
 from mini_infra.engine import (
     CudaGraphCaptureProfile,
-    EngineConfig,
     EngineCore,
     PiecewiseCaptureProfile,
     ScheduleEvent,
@@ -48,7 +51,6 @@ from mini_infra.verification.parity.compare_cuda_graph import (
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphDispatcher,
-    CudaGraphMode,
     FullCaptureInputs,
     InputBatch,
     ModelRunner,

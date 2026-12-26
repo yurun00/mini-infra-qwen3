@@ -15,9 +15,12 @@ from mini_infra.cli.commands.run import (
     shrink_budgets,
     uses_scheduler,
 )
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     ChunkedPrefillConfig,
+    CudaGraphMode,
     DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
@@ -26,15 +29,12 @@ from mini_infra.core import (
     TokenBudgetConfig,
 )
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     GenerationResult,
     ScheduleResult,
 )
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import CudaGraphMode
 
 KV = DenseCacheConfig()
 SEQS = [[3, 5, 7, 9], [11, 13], [2, 4, 6], [8, 10, 12, 14, 16]]

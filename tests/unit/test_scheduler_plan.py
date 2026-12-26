@@ -13,15 +13,15 @@ from mini_infra.bench.scheduler.plan import (
     build_scheduler_run_plan,
     format_scheduler_run_plan,
 )
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
     NoCacheConfig,
     PagedCacheConfig,
-    Request,
     SchedulerConfig,
     TokenBudgetConfig,
 )
-from mini_infra.engine import BatchingMethod
+from mini_infra.core import Request
 
 
 def make_dummy_case(

@@ -1,16 +1,13 @@
 """Qwen3 模型纯张量算子架构（现代主干公开导出）。"""
 
 from mini_infra.model.attention import (
-    ATTENTION_BACKEND_KINDS,
     EAGER_ATTENTION_BACKEND,
     AttentionBackend,
-    AttentionBackendKind,
     AttentionMetadata,
     AttentionMetadataBuilder,
     PagedKVPool,
     RawAttentionMetadata,
     get_attn_backend,
-    parse_attention_backend_kind,
 )
 from mini_infra.model.config import (
     DEFAULT_DRAFT_MODEL_ID,
@@ -41,18 +38,16 @@ from mini_infra.model.qwen3 import (
 )
 
 __all__ = [
-    "ATTENTION_BACKEND_KINDS",
     "DEFAULT_DRAFT_MODEL_ID",
     "DEFAULT_MODEL_ID",
     "DEFAULT_MODEL_REVISION",
     "DEFAULT_TARGET_MODEL_ID",
     "EAGER_ATTENTION_BACKEND",
     "MODEL_REVISIONS",
-    "ModelConfig",
     "AttentionBackend",
-    "AttentionBackendKind",
     "AttentionMetadata",
     "AttentionMetadataBuilder",
+    "ModelConfig",
     "PagedKVPool",
     "Qwen3Attention",
     "Qwen3Config",
@@ -67,7 +62,6 @@ __all__ = [
     "get_attn_backend",
     "load_model",
     "model_dtype_from_config",
-    "parse_attention_backend_kind",
     "resolve_model_directory",
     "rotate_half",
 ]

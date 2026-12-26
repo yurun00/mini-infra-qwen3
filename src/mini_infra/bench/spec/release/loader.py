@@ -14,7 +14,7 @@ from mini_infra.bench.spec.release.expand import (
     resolve_release_spec,
 )
 from mini_infra.bench.spec.release.schema import ReleaseScale, ReleaseSpec
-from mini_infra.engine import EngineConfig
+from mini_infra.config import EngineConfig
 
 
 @dataclass(frozen=True)

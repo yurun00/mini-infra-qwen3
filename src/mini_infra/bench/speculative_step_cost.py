@@ -21,15 +21,15 @@ from typing import Any
 import torch
 
 from mini_infra.bench.stats import DistributionStats
-from mini_infra.device import resolve_device, synchronize
-from mini_infra.model import (
+from mini_infra.config import (
     AttentionBackendKind,
-    ModelConfig,
+    CudaGraphMode,
     parse_attention_backend_kind,
 )
+from mini_infra.device import resolve_device, synchronize
+from mini_infra.model import ModelConfig
 from mini_infra.worker import (
     BlockTableUpdate,
-    CudaGraphMode,
     ModelRunner,
     SeqInput,
     ensure_resource_pool,

@@ -12,7 +12,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from mini_infra.model import ATTENTION_BACKEND_KINDS
+from mini_infra.config import (
+    ATTENTION_BACKEND_KINDS,
+    CudaGraphMode,
+)
 from mini_infra.verification.parity.compare_batch_lockstep import (
     execute_compare_lockstep_batch,
 )
@@ -50,7 +53,6 @@ from mini_infra.verification.parity.compare_speculative_decoding import (
 from mini_infra.verification.parity.compare_transformers import (
     execute_compare_transformers,
 )
-from mini_infra.worker import CudaGraphMode
 
 
 @dataclass(frozen=True)

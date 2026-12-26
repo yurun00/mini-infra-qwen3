@@ -20,12 +20,12 @@ flowchart TD
 
 | 层 | 模块 | 职责 |
 |---|---|---|
-| ⑤ Model | [`model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) / [`model/legacy/attention/backend.py`](../../src/mini_infra/model/legacy/attention/backend.py) | 同构的主干 `AttentionBackend` 与基线 `DenseAttentionBackend`（均仅 `get_builder_cls` / `forward`）、对应 `*MetadataBuilder`、`Raw*AttentionMetadata` 与 `*AttentionMetadata` 基类、`AttentionBackendKind` |
+| ⑤ Model | [`model/attention/backend.py`](../../src/mini_infra/model/attention/backend.py) / [`model/legacy/attention/backend.py`](../../src/mini_infra/model/legacy/attention/backend.py) | 同构的主干 `AttentionBackend` 与基线 `DenseAttentionBackend`（均仅 `get_builder_cls` / `forward`）、对应 `*MetadataBuilder`、`Raw*AttentionMetadata` 与 `*AttentionMetadata` 基类 |
 | ⑤ Model | [`model/attention/eager.py`](../../src/mini_infra/model/attention/eager.py) / [`model/legacy/attention/dense_eager.py`](../../src/mini_infra/model/legacy/attention/dense_eager.py) | `EagerAttentionBackend`（扁平 varlen + physical block pool）与 `DenseEagerAttentionBackend`：纯 PyTorch 精确参考实现，共用无状态 `eager_gqa_attention`；配对 builder 在前向前一次性预计算加性 `attn_bias`（与变长行映射） |
 | ⑤ Model | [`model/attention/flash.py`](../../src/mini_infra/model/attention/flash.py) / [`model/legacy/attention/dense_flash.py`](../../src/mini_infra/model/legacy/attention/dense_flash.py) | Triton Kernel `paged_flash_attention_forward`（`FlashAttentionBackend` + `FlashAttentionMetadataBuilder`）与 `flash_attention_forward`（`DenseFlashAttentionBackend` + `DenseFlashAttentionMetadataBuilder`，仅在选择 flash 时延迟导入 Triton） |
 | ⑤ Model | [`model/qwen3.py`](../../src/mini_infra/model/qwen3.py) / [`model/legacy/dense_qwen3.py`](../../src/mini_infra/model/legacy/dense_qwen3.py) | 主干 `Qwen3ForCausalLM.forward`（纯扁平 `[num_tokens]`，层内就地写池）与历史对照 `DenseQwen3ForCausalLM.forward`（零拷贝共享主干权重，服务 Dense / Lockstep 基线），通用算子由 [`model/layers.py`](../../src/mini_infra/model/layers.py) 提供 |
 | ④ Worker | [`worker/paged_runner.py`](../../src/mini_infra/worker/paged_runner.py) / [`worker/legacy/`](../../src/mini_infra/worker/legacy/) | 各专职 Runner（`PagedRunner`、`SlotRunner`、`LockstepRunner`）在构造期绑定对应 `AttentionBackend` 并实例化配对 builder，每步在计时区内先 `build` 专属 metadata 再前向 |
-| ② Engine | [`engine/config.py`](../../src/mini_infra/engine/config.py) | `EngineConfig.attention_backend`，与 KV Cache / batching / scheduler 维度正交；非默认时 `str(config)` 追加 `+flash-attention` |
+| 栈下 Config | [`config/`](../../src/mini_infra/config/__init__.py) | `AttentionBackendKind`（`config/execution.py`）与 `EngineConfig.attention_backend`（`config/engine.py`），与 KV Cache / batching / scheduler 维度正交；非默认时 `str(config)` 追加 `+flash-attention` |
 
 模型仍是 Pure Tensor-In, Tensor-Out：backend 是无状态计算策略，模型不感知其选择来源。
 

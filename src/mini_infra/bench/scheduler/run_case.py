@@ -12,7 +12,7 @@ from mini_infra.bench.cases import BenchmarkCase
 from mini_infra.bench.scheduler.results import (
     SchedulerCaseResult,
 )
-from mini_infra.core import PagedCacheConfig
+from mini_infra.config import PagedCacheConfig
 from mini_infra.core.request import Request
 from mini_infra.engine import (
     Qwen3Tokenizer,

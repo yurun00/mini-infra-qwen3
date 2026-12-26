@@ -1,95 +1,232 @@
-from mini_infra.core import (
-    ArrivalQueue,
-    BatchingPolicy,
-    ChunkedPrefillConfig,
-    DenseCacheConfig,
-    IterationScheduler,
-    KVCacheConfig,
-    NoCacheConfig,
-    PagedCacheConfig,
-    PrefillFirstConfig,
-    RaggedBatchConfig,
-    Request,
-    RequestMetrics,
-    RequestState,
-    RequestStatus,
-    SchedulePhase,
-    SchedulerConfig,
-    SchedulerOutput,
-    SequenceOutput,
-    SpeculativeConfig,
-    SpeculativeMethod,
-    TokenBudgetConfig,
-    make_requests,
-    validate_requests,
+"""mini-infra 顶层公开门面（PEP 562 延迟导出，避免导入纯 CPU 子包时拉入 torch）。"""
+
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mini_infra.config import (
+        BatchingMethod,
+        BatchingPolicy,
+        ChunkedPrefillConfig,
+        DenseCacheConfig,
+        EngineConfig,
+        KVCacheConfig,
+        NoCacheConfig,
+        PagedCacheConfig,
+        PrefillFirstConfig,
+        RaggedBatchConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+        SpeculativeMethod,
+        TokenBudgetConfig,
+    )
+    from mini_infra.core import (
+        ArrivalQueue,
+        IterationScheduler,
+        Request,
+        RequestMetrics,
+        RequestState,
+        RequestStatus,
+        SchedulePhase,
+        SchedulerOutput,
+        SequenceOutput,
+        make_requests,
+        validate_requests,
+    )
+    from mini_infra.device import (
+        peak_memory_mb,
+        reset_peak_memory,
+        synchronize,
+    )
+    from mini_infra.engine import (
+        BatchScheduleInfo,
+        ExecutionMetrics,
+        GenerationResult,
+        GenerationTrace,
+        KVCacheProfile,
+        MemoryProfile,
+        PagedCacheProfile,
+        Qwen3Tokenizer,
+        RequestVerifyEvent,
+        ScheduleEvent,
+        ScheduleMetrics,
+        ScheduleResult,
+        SpeculativeMetrics,
+        build_memory_profile,
+        pad_output_tokens,
+        run_scheduler,
+        summarize_schedule,
+    )
+    from mini_infra.entrypoints import (
+        GenerationOptions,
+        LogitsCaptureMode,
+        PromptInput,
+        generate,
+    )
+    from mini_infra.model import (
+        DEFAULT_DRAFT_MODEL_ID,
+        DEFAULT_MODEL_ID,
+        DEFAULT_MODEL_REVISION,
+        DEFAULT_TARGET_MODEL_ID,
+        MODEL_REVISIONS,
+        Qwen3Config,
+        Qwen3ForCausalLM,
+        load_model,
+        model_dtype_from_config,
+        resolve_model_directory,
+    )
+    from mini_infra.profiling import (
+        KERNEL_CATEGORIES,
+        MODULE_SCOPES,
+        NULL_PROFILER,
+        PROFILER_BACKENDS,
+        BaseProfiler,
+        CpuEvent,
+        CudaProfiler,
+        CudaRuntimeEvent,
+        KernelInfo,
+        LaunchProfile,
+        NullProfiler,
+        OpLatencyBreakdown,
+        ProfilerBackend,
+        ProfilerConfig,
+        TorchProfiler,
+        create_profiler,
+        install_scope_hooks,
+        kernel_category,
+        merge_op_latency_breakdowns,
+        profile_scope,
+    )
+    from mini_infra.utils import percentile
+
+_LAZY_EXPORT_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "mini_infra.config",
+        (
+            "BatchingMethod",
+            "BatchingPolicy",
+            "ChunkedPrefillConfig",
+            "DenseCacheConfig",
+            "EngineConfig",
+            "KVCacheConfig",
+            "NoCacheConfig",
+            "PagedCacheConfig",
+            "PrefillFirstConfig",
+            "RaggedBatchConfig",
+            "SchedulerConfig",
+            "SpeculativeConfig",
+            "SpeculativeMethod",
+            "TokenBudgetConfig",
+        ),
+    ),
+    (
+        "mini_infra.core",
+        (
+            "ArrivalQueue",
+            "IterationScheduler",
+            "Request",
+            "RequestMetrics",
+            "RequestState",
+            "RequestStatus",
+            "SchedulePhase",
+            "SchedulerOutput",
+            "SequenceOutput",
+            "make_requests",
+            "validate_requests",
+        ),
+    ),
+    (
+        "mini_infra.device",
+        (
+            "peak_memory_mb",
+            "reset_peak_memory",
+            "synchronize",
+        ),
+    ),
+    (
+        "mini_infra.engine",
+        (
+            "BatchScheduleInfo",
+            "ExecutionMetrics",
+            "GenerationResult",
+            "GenerationTrace",
+            "KVCacheProfile",
+            "MemoryProfile",
+            "PagedCacheProfile",
+            "Qwen3Tokenizer",
+            "RequestVerifyEvent",
+            "ScheduleEvent",
+            "ScheduleMetrics",
+            "ScheduleResult",
+            "SpeculativeMetrics",
+            "build_memory_profile",
+            "pad_output_tokens",
+            "run_scheduler",
+            "summarize_schedule",
+        ),
+    ),
+    (
+        "mini_infra.entrypoints",
+        (
+            "GenerationOptions",
+            "LogitsCaptureMode",
+            "PromptInput",
+            "generate",
+        ),
+    ),
+    (
+        "mini_infra.model",
+        (
+            "DEFAULT_DRAFT_MODEL_ID",
+            "DEFAULT_MODEL_ID",
+            "DEFAULT_MODEL_REVISION",
+            "DEFAULT_TARGET_MODEL_ID",
+            "MODEL_REVISIONS",
+            "Qwen3Config",
+            "Qwen3ForCausalLM",
+            "load_model",
+            "model_dtype_from_config",
+            "resolve_model_directory",
+        ),
+    ),
+    (
+        "mini_infra.profiling",
+        (
+            "KERNEL_CATEGORIES",
+            "MODULE_SCOPES",
+            "NULL_PROFILER",
+            "PROFILER_BACKENDS",
+            "BaseProfiler",
+            "CpuEvent",
+            "CudaProfiler",
+            "CudaRuntimeEvent",
+            "KernelInfo",
+            "LaunchProfile",
+            "NullProfiler",
+            "OpLatencyBreakdown",
+            "ProfilerBackend",
+            "ProfilerConfig",
+            "TorchProfiler",
+            "create_profiler",
+            "install_scope_hooks",
+            "kernel_category",
+            "merge_op_latency_breakdowns",
+            "profile_scope",
+        ),
+    ),
+    (
+        "mini_infra.utils",
+        ("percentile",),
+    ),
 )
-from mini_infra.device import (
-    peak_memory_mb,
-    reset_peak_memory,
-    synchronize,
-)
-from mini_infra.engine import (
-    BatchingMethod,
-    BatchScheduleInfo,
-    EngineConfig,
-    ExecutionMetrics,
-    GenerationResult,
-    GenerationTrace,
-    KVCacheProfile,
-    MemoryProfile,
-    PagedCacheProfile,
-    Qwen3Tokenizer,
-    RequestVerifyEvent,
-    ScheduleEvent,
-    ScheduleMetrics,
-    ScheduleResult,
-    SpeculativeMetrics,
-    build_memory_profile,
-    pad_output_tokens,
-    run_scheduler,
-    summarize_schedule,
-)
-from mini_infra.entrypoints import (
-    GenerationOptions,
-    LogitsCaptureMode,
-    PromptInput,
-    generate,
-)
-from mini_infra.model import (
-    DEFAULT_DRAFT_MODEL_ID,
-    DEFAULT_MODEL_ID,
-    DEFAULT_MODEL_REVISION,
-    DEFAULT_TARGET_MODEL_ID,
-    MODEL_REVISIONS,
-    Qwen3Config,
-    Qwen3ForCausalLM,
-    load_model,
-    model_dtype_from_config,
-    resolve_model_directory,
-)
-from mini_infra.profiling import (
-    KERNEL_CATEGORIES,
-    MODULE_SCOPES,
-    NULL_PROFILER,
-    PROFILER_BACKENDS,
-    BaseProfiler,
-    CpuEvent,
-    CudaProfiler,
-    CudaRuntimeEvent,
-    KernelInfo,
-    LaunchProfile,
-    NullProfiler,
-    OpLatencyBreakdown,
-    ProfilerBackend,
-    ProfilerConfig,
-    TorchProfiler,
-    create_profiler,
-    install_scope_hooks,
-    kernel_category,
-    merge_op_latency_breakdowns,
-    profile_scope,
-)
-from mini_infra.utils import percentile
+
+_LAZY_EXPORTS: dict[str, str] = {
+    symbol: module_name
+    for module_name, symbols in _LAZY_EXPORT_GROUPS
+    for symbol in symbols
+}
 
 __all__ = [
     "ArrivalQueue",
@@ -173,3 +310,16 @@ __all__ = [
     "synchronize",
     "validate_requests",
 ]
+
+
+def __getattr__(name: str) -> object:
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

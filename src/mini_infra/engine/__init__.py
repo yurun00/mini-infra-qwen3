@@ -1,22 +1,5 @@
-"""推理与 Serving 执行引擎域：包含配置、分词、预处理、EngineCore 主循环与结果度量。"""
+"""推理与 Serving 执行引擎域：包含分词、预处理、EngineCore 主循环与结果度量。"""
 
-from mini_infra.core import (
-    BatchingPolicy,
-    ChunkedPrefillConfig,
-    DenseCacheConfig,
-    KVCacheConfig,
-    NoCacheConfig,
-    PagedCacheConfig,
-    PrefillFirstConfig,
-    SchedulerConfig,
-    SpeculativeConfig,
-    SpeculativeMethod,
-    TokenBudgetConfig,
-)
-from mini_infra.engine.config import (
-    BatchingMethod,
-    EngineConfig,
-)
 from mini_infra.engine.dispatch import (
     create_engine_core,
     run_scheduler,
@@ -59,37 +42,24 @@ from mini_infra.engine.tokenizer import (
 )
 
 __all__ = [
+    "PRE_TOKEN_PATTERN",
     "BatchScheduleInfo",
-    "BatchingMethod",
-    "BatchingPolicy",
     "CudaGraphCaptureProfile",
-    "ChunkedPrefillConfig",
-    "DenseCacheConfig",
-    "EngineConfig",
     "EngineCore",
     "ExecutionMetrics",
     "GenerationResult",
     "GenerationTrace",
-    "KVCacheConfig",
     "KVCacheProfile",
     "MemoryProfile",
-    "NoCacheConfig",
-    "PRE_TOKEN_PATTERN",
-    "PagedCacheConfig",
     "PagedCacheProfile",
     "PiecewiseCaptureProfile",
-    "PrefillFirstConfig",
     "Qwen3Tokenizer",
     "RequestAggregatedMetrics",
     "RequestVerifyEvent",
     "ScheduleEvent",
     "ScheduleMetrics",
     "ScheduleResult",
-    "SchedulerConfig",
-    "SpeculativeConfig",
-    "SpeculativeMethod",
     "SpeculativeMetrics",
-    "TokenBudgetConfig",
     "build_memory_profile",
     "build_speculative_metrics",
     "compute_execution_metrics",

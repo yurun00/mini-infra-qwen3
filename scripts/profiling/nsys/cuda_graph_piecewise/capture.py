@@ -263,12 +263,16 @@ def _run_workload(args: argparse.Namespace) -> int:
     窗口内）。"""
     import torch
 
-    from mini_infra.core import (
+    from mini_infra.config import (
         BatchingMethod,
+        CudaGraphMode,
         PagedCacheConfig,
         RaggedBatchConfig,
-        Request,
         SchedulerConfig,
+        parse_attention_backend_kind,
+    )
+    from mini_infra.core import (
+        Request,
         infer_num_blocks_in_pool,
         num_blocks_for_tokens,
     )
@@ -277,10 +281,8 @@ def _run_workload(args: argparse.Namespace) -> int:
     from mini_infra.model import (
         DEFAULT_MODEL_ID,
         ModelConfig,
-        parse_attention_backend_kind,
     )
     from mini_infra.profiling import ProfilerConfig
-    from mini_infra.worker import CudaGraphMode
 
     if not torch.cuda.is_available():
         raise RuntimeError("Nsight Systems 采集需要可用的 NVIDIA CUDA GPU")

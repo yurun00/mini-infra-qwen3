@@ -15,9 +15,13 @@ from pydantic import (
 )
 
 from mini_infra.bench.cases import CaseDimension
-from mini_infra.core import (
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
     ChunkedPrefillConfig,
+    CudaGraphMode,
     DenseCacheConfig,
+    EngineConfig,
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
@@ -27,9 +31,6 @@ from mini_infra.core import (
     SpeculativeMethod,
     TokenBudgetConfig,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig
-from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 SuiteEngine = Literal["scheduler", "lockstep"]
 

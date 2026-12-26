@@ -34,7 +34,7 @@ from mini_infra.bench.scheduler.run_suite import (
 )
 from mini_infra.bench.suite import BenchmarkSuite
 from mini_infra.bench.sweep import SuiteRunSummary
-from mini_infra.engine import EngineConfig
+from mini_infra.config import EngineConfig
 from mini_infra.model import ModelConfig
 from mini_infra.profiling import ProfilerConfig
 

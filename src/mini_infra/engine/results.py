@@ -5,10 +5,12 @@ from dataclasses import dataclass, field
 
 import torch
 
-from mini_infra.core.types import (
+from mini_infra.config import (
     BatchingMethod,
     DenseCacheConfig,
     KVCacheConfig,
+)
+from mini_infra.core.types import (
     RequestMetrics,
     SequenceOutput,
 )

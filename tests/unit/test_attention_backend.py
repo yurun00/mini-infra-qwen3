@@ -16,13 +16,16 @@ from mini_infra.cli.commands.run import (
     build_engine_config,
     resolve_compare_feature,
 )
-from mini_infra.core import DenseCacheConfig
-from mini_infra.engine import BatchingMethod, EngineConfig
-from mini_infra.model import (
+from mini_infra.config import (
     ATTENTION_BACKEND_KINDS,
+    BatchingMethod,
+    DenseCacheConfig,
+    EngineConfig,
+    parse_attention_backend_kind,
+)
+from mini_infra.model import (
     EAGER_ATTENTION_BACKEND,
     get_attn_backend,
-    parse_attention_backend_kind,
 )
 from mini_infra.model.attention import (
     EagerAttentionMetadata,

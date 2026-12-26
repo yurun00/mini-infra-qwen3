@@ -9,7 +9,8 @@ import torch
 
 from mini_infra.bench.env import git_info
 from mini_infra.bench.paths import GOLDEN_OUTPUT_PATH
-from mini_infra.engine import EngineConfig, Qwen3Tokenizer
+from mini_infra.config import EngineConfig
+from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import ModelConfig
 from mini_infra.verification.numerics import (

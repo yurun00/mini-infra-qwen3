@@ -25,21 +25,24 @@ import pytest
 import torch
 
 from mini_infra.cli import main
-from mini_infra.core import (
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
+    CudaGraphMode,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
     SpeculativeConfig,
-    make_requests,
 )
+from mini_infra.core import make_requests
 from mini_infra.device import synchronize
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.engine import run_scheduler
 from mini_infra.model import (
     DEFAULT_DRAFT_MODEL_ID,
     DEFAULT_MODEL_ID,
     DEFAULT_TARGET_MODEL_ID,
     MODEL_REVISIONS,
-    AttentionBackendKind,
     ModelConfig,
     Qwen3Config,
     Qwen3ForCausalLM,
@@ -50,7 +53,6 @@ from mini_infra.verification.parity.compare_speculative_decoding import (
 )
 from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import (
-    CudaGraphMode,
     CudaGraphWrapper,
     PiecewiseCudaGraphWrapper,
     open_resource_pool,

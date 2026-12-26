@@ -19,17 +19,21 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
+    CudaGraphMode,
+    PagedCacheConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+)
 from mini_infra.core import (
     BaseIterationScheduler,
-    BatchingMethod,
     IterationScheduler,
     KVCacheManager,
-    PagedCacheConfig,
     Request,
     SchedulePhase,
-    SchedulerConfig,
     SchedulerOutput,
-    SpeculativeConfig,
     num_blocks_for_tokens,
     prepare_schedule,
 )
@@ -48,7 +52,6 @@ from mini_infra.engine.metrics import (
     summarize_schedule,
 )
 from mini_infra.engine.results import ScheduleResult
-from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import (
     MemorySnapshotTracker,
@@ -56,7 +59,6 @@ from mini_infra.profiling import (
 )
 from mini_infra.worker import (
     BlockTableUpdate,
-    CudaGraphMode,
     SeqInput,
     Worker,
 )

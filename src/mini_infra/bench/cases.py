@@ -15,26 +15,30 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 from mini_infra.bench.format import format_lengths
-from mini_infra.core import (
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
     BatchingPolicyKind,
     BudgetedBatchingPolicy,
+    CudaGraphMode,
     DenseCacheConfig,
+    EngineConfig,
     KVCacheConfig,
     KVCacheKind,
     PagedCacheConfig,
     PrefillFirstConfig,
-    Request,
     SchedulerConfig,
     SpeculativeConfig,
     kv_cache_config_from_str,
-    make_requests,
+    parse_attention_backend_kind,
     parse_batching_policy_kind,
     scheduler_config_from_str,
 )
-from mini_infra.engine.config import BatchingMethod, EngineConfig
-from mini_infra.model.attention import AttentionBackendKind, parse_attention_backend_kind
+from mini_infra.core import (
+    Request,
+    make_requests,
+)
 from mini_infra.utils import assert_never
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
 
 if TYPE_CHECKING:
     from mini_infra.engine.tokenizer import Qwen3Tokenizer

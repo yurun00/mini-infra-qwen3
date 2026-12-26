@@ -39,14 +39,14 @@ from mini_infra.cli.commands.bench.suite_runner import (
     execute_scheduler_suite,
     print_scheduler_dry_run,
 )
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
     SpeculativeConfig,
 )
-from mini_infra.engine import BatchingMethod
 from mini_infra.worker import open_resource_pool
 
 

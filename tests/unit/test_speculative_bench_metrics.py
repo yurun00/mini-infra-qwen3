@@ -25,16 +25,20 @@ from mini_infra.bench.result import (
 from mini_infra.bench.scheduler.format import format_table
 from mini_infra.bench.scheduler.results import SchedulerCaseResult
 from mini_infra.bench.stats import DistributionStats
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
-    RequestMetrics,
     SchedulerConfig,
-    SequenceOutput,
     SpeculativeConfig,
+)
+from mini_infra.core import (
+    RequestMetrics,
+    SequenceOutput,
     make_requests,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.engine import run_scheduler
 from mini_infra.engine.metrics import (
     ScheduleEvent,
     SpeculativeMetrics,

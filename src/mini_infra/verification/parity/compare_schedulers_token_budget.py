@@ -9,16 +9,16 @@ from typing import Any
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
+    EngineConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SchedulerConfig,
     TokenBudgetConfig,
-    make_requests,
 )
+from mini_infra.core import make_requests
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     ScheduleEvent,
     ScheduleResult,
     run_scheduler,

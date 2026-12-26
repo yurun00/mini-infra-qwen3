@@ -8,16 +8,20 @@ import torch
 
 from mini_infra.bench.cases import BenchmarkCase, ProfilingMode, WorkloadProfile
 from mini_infra.bench.lockstep.run_case import run_case
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
+    EngineConfig,
     NoCacheConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
-    Request,
     SchedulerConfig,
+)
+from mini_infra.core import (
+    Request,
     make_requests,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig, EngineCore
+from mini_infra.engine import EngineCore
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import (
     KERNEL_CATEGORIES,

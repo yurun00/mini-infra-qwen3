@@ -133,8 +133,8 @@ def test_mixed_prefill_and_decode_execute_model_gpu_parity(
 ) -> None:
     """真实权重 CUDA float32：验证 ModelRunner.execute_model 在 eager/flash 下单步 P+D 混
     批与独立 Dense 等价。"""
+    from mini_infra.config import AttentionBackendKind
     from mini_infra.core import KVCacheManager
-    from mini_infra.model.attention import AttentionBackendKind
     from mini_infra.verification.smoke import dense_eager_forward
     from mini_infra.worker import (
         BlockTableUpdate,

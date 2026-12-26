@@ -21,8 +21,12 @@ from mini_infra.bench.suite import (
     list_benchmark_suite_names,
     load_benchmark_suite,
 )
-from mini_infra.core import DenseCacheConfig, SchedulerConfig
-from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.config import (
+    BatchingMethod,
+    DenseCacheConfig,
+    EngineConfig,
+    SchedulerConfig,
+)
 
 
 def _tiny_suite(tmp_path: Path, name: str, body: str) -> BenchmarkSuite:

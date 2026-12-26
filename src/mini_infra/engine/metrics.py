@@ -6,12 +6,14 @@ from typing import Any, Generic, TypeVar
 
 import torch
 
-from mini_infra.core.request import RequestState
-from mini_infra.core.scheduler import SchedulePhase
-from mini_infra.core.types import (
+from mini_infra.config import (
     BatchingMethod,
     DenseCacheConfig,
     KVCacheConfig,
+)
+from mini_infra.core.request import RequestState
+from mini_infra.core.scheduler import SchedulePhase
+from mini_infra.core.types import (
     RequestMetrics,
     SequenceOutput,
 )

@@ -15,25 +15,26 @@ from typing import Any
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
+    CudaGraphMode,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
     SpeculativeConfig,
-    make_requests,
+    parse_attention_backend_kind,
 )
+from mini_infra.core import make_requests
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     ScheduleResult,
     run_scheduler,
 )
 from mini_infra.model import (
     DEFAULT_DRAFT_MODEL_ID,
     DEFAULT_MODEL_ID,
-    AttentionBackendKind,
     ModelConfig,
-    parse_attention_backend_kind,
 )
 from mini_infra.verification.numerics import first_token_logit_errors
 from mini_infra.verification.parity._common import (
@@ -41,7 +42,7 @@ from mini_infra.verification.parity._common import (
     dump_json,
     prepare_cuda_model_config,
 )
-from mini_infra.worker import CudaGraphMode, ensure_resource_pool
+from mini_infra.worker import ensure_resource_pool
 
 DEFAULT_PROMPTS = [
     "用一句话解释 Speculative Decoding。",

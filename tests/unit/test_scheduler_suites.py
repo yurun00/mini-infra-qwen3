@@ -28,14 +28,15 @@ from mini_infra.bench.suite import (
     list_benchmark_suite_names,
     load_benchmark_suite,
 )
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
+    EngineConfig,
     KVCacheConfig,
     NoCacheConfig,
     PagedCacheConfig,
     SchedulerConfig,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig
 
 FIXED_VS_CONTINUOUS = [
     "fixed-vs-continuous-prefill-interference",

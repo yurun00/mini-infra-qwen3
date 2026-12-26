@@ -40,9 +40,11 @@ from mini_infra.bench.spec.common.schema import (
     SystemSpec,
     _Strict,
 )
-from mini_infra.engine import BatchingMethod
-from mini_infra.model.attention import AttentionBackendKind
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
+    CudaGraphMode,
+)
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 

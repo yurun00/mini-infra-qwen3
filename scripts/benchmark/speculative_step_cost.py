@@ -30,15 +30,18 @@ from mini_infra.bench.speculative_step_cost import (
     format_speculative_step_cost_table,
     run_speculative_step_cost_benchmark,
 )
+from mini_infra.config import (
+    ATTENTION_BACKEND_KINDS,
+    CudaGraphMode,
+    parse_attention_backend_kind,
+)
 from mini_infra.engine import Qwen3Tokenizer
 from mini_infra.model import (
-    ATTENTION_BACKEND_KINDS,
     DEFAULT_DRAFT_MODEL_ID,
     DEFAULT_TARGET_MODEL_ID,
     ModelConfig,
-    parse_attention_backend_kind,
 )
-from mini_infra.worker import CudaGraphMode, open_resource_pool
+from mini_infra.worker import open_resource_pool
 
 DEFAULT_PROMPT = "请解释推测解码为什么需要验证候选 token。"
 DEFAULT_OUTPUT_PATH = Path("tmp/results/benchmark-speculative-step-cost.local.json")

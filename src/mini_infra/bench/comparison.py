@@ -9,10 +9,13 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from mini_infra.bench.cases import CaseDimension, CaseDimensionValue, CaseKey
-from mini_infra.core import parse_batching_policy_kind, parse_kv_cache_kind
-from mini_infra.engine import BatchingMethod
-from mini_infra.model.attention import parse_attention_backend_kind
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
+from mini_infra.config import (
+    BatchingMethod,
+    CudaGraphMode,
+    parse_attention_backend_kind,
+    parse_batching_policy_kind,
+    parse_kv_cache_kind,
+)
 
 if TYPE_CHECKING:
     from mini_infra.bench.spec.suite.schema import ComparisonSpec

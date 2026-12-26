@@ -8,23 +8,23 @@
 
 import pytest
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     ChunkedPrefillConfig,
     DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
-    SchedulePhase,
     SchedulerConfig,
     TokenBudgetConfig,
+)
+from mini_infra.core import (
+    SchedulePhase,
     infer_num_blocks_in_pool,
     make_requests,
 )
-from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
-    run_scheduler,
-)
+from mini_infra.engine import run_scheduler
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.worker import open_resource_pool
 

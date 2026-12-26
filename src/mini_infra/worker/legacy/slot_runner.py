@@ -8,8 +8,8 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.config import AttentionBackendKind
 from mini_infra.device import StepTimer
-from mini_infra.model import AttentionBackendKind
 from mini_infra.model.legacy import (
     DenseAttentionBackend,
     PastKeyValue,

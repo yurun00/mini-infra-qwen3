@@ -10,12 +10,15 @@ from dataclasses import replace
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    AttentionBackendKind,
     BatchingMethod,
     DenseCacheConfig,
+    SchedulerConfig,
+)
+from mini_infra.core import (
     Request,
     SchedulePhase,
-    SchedulerConfig,
     prepare_schedule,
 )
 from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER, PhaseExclusiveIterationScheduler
@@ -27,7 +30,6 @@ from mini_infra.device import (
 )
 from mini_infra.engine.metrics import ScheduleEvent, summarize_schedule
 from mini_infra.engine.results import ScheduleResult
-from mini_infra.model.attention import AttentionBackendKind
 from mini_infra.profiling import (
     MemorySnapshotTracker,
     ProfilerConfig,

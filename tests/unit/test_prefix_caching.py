@@ -11,26 +11,30 @@
 
 import pytest
 
-from mini_infra.core import (
-    BlockHash,
+from mini_infra.config import (
+    BatchingMethod,
     ChunkedPrefillConfig,
-    ComputedBlocks,
     DenseCacheConfig,
-    KVCacheManager,
+    EngineConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
+    SchedulerConfig,
+    TokenBudgetConfig,
+    kv_cache_config_from_str,
+)
+from mini_infra.core import (
+    BlockHash,
+    ComputedBlocks,
+    KVCacheManager,
     Request,
     RequestState,
     RequestStatus,
     SchedulePhase,
-    SchedulerConfig,
-    TokenBudgetConfig,
     hash_block_tokens,
-    kv_cache_config_from_str,
     make_requests,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.engine import run_scheduler
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.worker import open_resource_pool
 

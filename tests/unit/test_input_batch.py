@@ -4,13 +4,15 @@
 import pytest
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
     BatchingMethod,
+    RaggedBatchConfig,
+    SchedulerConfig,
+)
+from mini_infra.core import (
     IterationScheduler,
     KVCacheManager,
-    RaggedBatchConfig,
     Request,
-    SchedulerConfig,
     prepare_schedule,
 )
 from mini_infra.worker import BlockTableUpdate, InputBatch, SeqInput

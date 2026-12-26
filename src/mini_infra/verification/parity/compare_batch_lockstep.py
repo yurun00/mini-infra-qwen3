@@ -8,9 +8,9 @@ from typing import Any
 
 import torch
 
-from mini_infra.core import DenseCacheConfig
-from mini_infra.engine import (
+from mini_infra.config import (
     BatchingMethod,
+    DenseCacheConfig,
     EngineConfig,
 )
 from mini_infra.entrypoints import GenerationOptions, generate

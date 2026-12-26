@@ -17,17 +17,19 @@ from pathlib import Path
 
 import pytest
 
-from mini_infra.core import (
+from mini_infra.config import (
     BatchingMethod,
+    RaggedBatchConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+)
+from mini_infra.core import (
     IterationScheduler,
     KVCacheManager,
-    RaggedBatchConfig,
     Request,
     RequestState,
     RequestStatus,
     SchedulePhase,
-    SchedulerConfig,
-    SpeculativeConfig,
 )
 from mini_infra.core.block_manager import clamped_lookahead_tokens
 from mini_infra.core.legacy import NULL_KV_CACHE_MANAGER

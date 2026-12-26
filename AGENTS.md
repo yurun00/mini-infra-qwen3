@@ -40,7 +40,7 @@
 
 - **分层由依赖决定，不由目录名决定**：模块只要 `import torch` 并持有张量即属 data plane；**只能依赖下游层，严禁反向依赖**，新增模块先声明归属层。
 - **输入协议共享层（`inputs/`）**：`PromptInput` 等纯 Python 输入协议类型，**不 `import torch`、不持有张量、不含 tokenize**，供 `entrypoints/`（①）与 `engine/`（②）共同依赖。
-- **栈下公共设施（`device.py`、`profiling/`、`utils.py`）**：位于五层栈之下的横切基础设施，栈内任意层可依赖，但**严禁反向依赖栈内任何模块**。
+- **栈下公共设施（`config/`、`device.py`、`profiling/`、`utils.py`）**：位于五层栈之下的横切基础设施，栈内任意层可依赖，但**严禁反向依赖栈内任何模块**（其中 `config/` 与 `inputs/` 同为纯 CPU 零 `torch` 共享包）。
 
 ```text
 ① Entrypoints  (接入层)         用户级入口（generate / GenerationOptions）：参数校验、按 EngineConfig 分发、结果聚合

@@ -5,20 +5,22 @@ from collections.abc import Sequence
 
 import pytest
 
+from mini_infra.config import (
+    BatchingMethod,
+    PagedCacheConfig,
+    SchedulerConfig,
+)
 from mini_infra.core import (
     EMPTY_COMPUTED_BLOCKS,
     NULL_BLOCK_ID,
     BaseKVCacheManager,
-    BatchingMethod,
     ComputedBlocks,
     FreeKVCacheBlockQueue,
     KVCacheManager,
     KVCacheStats,
-    PagedCacheConfig,
     Request,
     RequestState,
     RequestStatus,
-    SchedulerConfig,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
 )

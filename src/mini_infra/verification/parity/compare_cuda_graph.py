@@ -20,19 +20,24 @@ from typing import Any, NamedTuple
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    AttentionBackendKind,
+    BatchingMethod,
+    CudaGraphMode,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
-    SchedulePhase,
     SchedulerConfig,
+)
+from mini_infra.core import (
+    SchedulePhase,
     make_requests,
     num_blocks_for_tokens,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig, run_scheduler
+from mini_infra.engine import run_scheduler
 from mini_infra.model import (
     DEFAULT_MODEL_ID,
     DEFAULT_MODEL_REVISION,
-    AttentionBackendKind,
     ModelConfig,
 )
 from mini_infra.verification.numerics import first_token_logit_errors
@@ -43,7 +48,6 @@ from mini_infra.verification.parity._common import (
 )
 from mini_infra.verification.parity._pairwise_paged_runner import PairwisePagedRunner
 from mini_infra.worker import (
-    CudaGraphMode,
     compute_cudagraph_batch_sizes,
     ensure_resource_pool,
 )

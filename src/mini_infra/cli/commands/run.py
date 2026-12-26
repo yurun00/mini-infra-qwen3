@@ -11,22 +11,25 @@ from typing import Any
 
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
+    ATTENTION_BACKEND_KINDS,
     BATCHING_POLICY_KINDS,
     KV_CACHE_KINDS,
+    BatchingMethod,
+    CudaGraphMode,
     DenseCacheConfig,
+    EngineConfig,
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SpeculativeConfig,
     kv_cache_config_from_str,
-    make_requests,
+    parse_attention_backend_kind,
     scheduler_config_from_str,
 )
+from mini_infra.core import make_requests
 from mini_infra.device import synchronize
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     EngineCore,
     GenerationResult,
     Qwen3Tokenizer,
@@ -39,13 +42,11 @@ from mini_infra.engine import (
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import (
-    ATTENTION_BACKEND_KINDS,
     DEFAULT_MODEL_ID,
     ModelConfig,
-    parse_attention_backend_kind,
 )
 from mini_infra.profiling import ProfilerConfig
-from mini_infra.worker import CudaGraphMode, open_resource_pool
+from mini_infra.worker import open_resource_pool
 
 _DTYPE_CHOICES: tuple[str, ...] = ("float32", "float16", "bfloat16")
 

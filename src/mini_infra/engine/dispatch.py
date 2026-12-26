@@ -11,21 +11,23 @@ from functools import partial
 
 import torch
 
-from mini_infra.core import (
-    BaseIterationScheduler,
+from mini_infra.config import (
     BatchingMethod,
     BudgetedBatchingPolicy,
-    KVCacheManager,
+    EngineConfig,
     NoCacheConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
+)
+from mini_infra.core import (
+    BaseIterationScheduler,
+    KVCacheManager,
     Request,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
 )
 from mini_infra.core.legacy import PhaseExclusiveIterationScheduler
 from mini_infra.device import resolve_device
-from mini_infra.engine.config import EngineConfig
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult

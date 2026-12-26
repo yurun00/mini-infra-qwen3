@@ -732,7 +732,7 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
     """验证 GenerationOptions.logits_capture 在串行、Lockstep 与 Scheduler 路径下统一生
     效。"""
     from mini_infra import BatchingMethod, EngineConfig, GenerationOptions, generate
-    from mini_infra.core import (
+    from mini_infra.config import (
         ChunkedPrefillConfig,
         DenseCacheConfig,
         PagedCacheConfig,

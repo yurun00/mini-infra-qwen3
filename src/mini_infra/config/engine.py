@@ -1,22 +1,27 @@
-"""引擎集中式运行配置（EngineConfig）定义。"""
+"""引擎集中式运行配置（EngineConfig）定义（栈下纯 CPU 共享配置层，零 torch 依赖）。"""
 
 from dataclasses import dataclass
 
-from mini_infra.core.types import (
-    BatchingMethod,
-    BudgetedBatchingPolicy,
-    ChunkedPrefillConfig,
+from mini_infra.config.execution import (
+    ATTENTION_BACKEND_KINDS,
+    AttentionBackendKind,
+    CudaGraphMode,
+)
+from mini_infra.config.kv_cache import (
     DenseCacheConfig,
     KVCacheConfig,
     NoCacheConfig,
     PagedCacheConfig,
+)
+from mini_infra.config.scheduler import (
+    BatchingMethod,
+    BudgetedBatchingPolicy,
+    ChunkedPrefillConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
     SchedulerConfig,
-    SpeculativeConfig,
 )
-from mini_infra.model.attention import ATTENTION_BACKEND_KINDS, AttentionBackendKind
-from mini_infra.worker.cudagraph_dispatcher import CudaGraphMode
+from mini_infra.config.speculative import SpeculativeConfig
 
 
 @dataclass(frozen=True)
@@ -166,7 +171,4 @@ class EngineConfig:
         return "+".join(parts)
 
 
-__all__ = [
-    "BatchingMethod",
-    "EngineConfig",
-]
+__all__ = ["EngineConfig"]

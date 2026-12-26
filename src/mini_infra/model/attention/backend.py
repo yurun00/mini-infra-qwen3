@@ -15,27 +15,15 @@ Chunked Prefill、Decode 与 ragged-batch P+D 混批：
 
 import abc
 from dataclasses import dataclass
-from typing import ClassVar, Generic, Literal, NamedTuple, TypeVar
+from typing import ClassVar, Generic, NamedTuple, TypeVar
 
 import torch
 
-AttentionBackendKind = Literal["eager", "flash"]
-ATTENTION_BACKEND_KINDS: tuple[AttentionBackendKind, ...] = ("eager", "flash")
+from mini_infra.config import AttentionBackendKind
 
 # Paged 单层 physical block pool：(key_pool, value_pool)，各 [num_blocks, block_size,
 # num_kv_heads, head_dim]
 PagedKVPool = tuple[torch.Tensor, torch.Tensor]
-
-
-def parse_attention_backend_kind(value: str) -> AttentionBackendKind:
-    """将字符串解析为合法的 AttentionBackendKind。"""
-    if value == "eager":
-        return "eager"
-    if value == "flash":
-        return "flash"
-    raise ValueError(
-        f"未知 attention backend: {value}，可选: {list(ATTENTION_BACKEND_KINDS)}"
-    )
 
 
 class RawAttentionMetadata(NamedTuple):
@@ -195,15 +183,12 @@ class AttentionBackend(abc.ABC, Generic[AttentionMetadataT]):
 
 
 __all__ = [
-    "ATTENTION_BACKEND_KINDS",
     "AttentionBackend",
-    "AttentionBackendKind",
     "AttentionMetadata",
     "AttentionMetadataBuilder",
     "AttentionMetadataT",
     "PagedKVPool",
     "RawAttentionMetadata",
-    "parse_attention_backend_kind",
     "validate_attention_out",
     "write_kv_to_paged_pool",
 ]

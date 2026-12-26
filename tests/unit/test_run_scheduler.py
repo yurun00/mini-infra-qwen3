@@ -16,13 +16,14 @@ from mini_infra.bench.scheduler import (
 )
 from mini_infra.bench.scheduler.run_case import run_dense_case_once
 from mini_infra.bench.suite import load_benchmark_suite
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
+    EngineConfig,
     PagedCacheConfig,
     SchedulerConfig,
-    make_requests,
 )
-from mini_infra.engine import BatchingMethod, EngineConfig
+from mini_infra.core import make_requests
 
 
 def test_parse_args_scheduler_sweep():
@@ -579,7 +580,10 @@ def test_handle_scheduler_case_token_budget_on_cpu(
 
     from mini_infra.cli import build_parser
     from mini_infra.cli.commands.bench import scheduler as sched_cmd
-    from mini_infra.core import SchedulerConfig, TokenBudgetConfig
+    from mini_infra.config import (
+        SchedulerConfig,
+        TokenBudgetConfig,
+    )
 
     captured: dict[str, EngineConfig] = {}
 
@@ -810,10 +814,10 @@ def test_run_suite_interleaved_paged_reuses_resident_engines_and_closes_between_
     1 次，跨组切换前先 close() 上一组实例并共享同一 CUDA graph pool。"""
     import mini_infra.worker.model_runner as model_runner_mod
     import mini_infra.worker.resource_pool as resource_pool_mod
+    from mini_infra.config import CudaGraphMode
     from mini_infra.engine import EngineCore
     from mini_infra.model import ModelConfig
     from mini_infra.worker import (
-        CudaGraphMode,
         ModelRunner,
         PagedBlockCache,
         open_resource_pool,

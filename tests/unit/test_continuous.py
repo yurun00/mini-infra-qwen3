@@ -6,17 +6,19 @@
 
 import pytest
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
     DenseCacheConfig,
-    Request,
-    SchedulePhase,
+    EngineConfig,
     SchedulerConfig,
     TokenBudgetConfig,
+)
+from mini_infra.core import (
+    Request,
+    SchedulePhase,
     make_requests,
 )
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     ExecutionMetrics,
     GenerationResult,
     ScheduleResult,

@@ -29,11 +29,16 @@ from pathlib import Path
 import pytest
 import torch
 
-from mini_infra.core import PagedCacheConfig, SchedulerConfig, make_requests
+from mini_infra.config import (
+    BatchingMethod,
+    CudaGraphMode,
+    EngineConfig,
+    PagedCacheConfig,
+    SchedulerConfig,
+)
+from mini_infra.core import make_requests
 from mini_infra.device import synchronize
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     compute_host_submit_reduction,
     run_scheduler,
 )
@@ -46,7 +51,6 @@ from mini_infra.verification.parity.compare_cuda_graph import (
 from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import (
     BlockTableUpdate,
-    CudaGraphMode,
     CudaGraphWrapper,
     InputBatch,
     ModelRunner,

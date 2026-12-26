@@ -11,8 +11,11 @@ from mini_infra.bench.lockstep.results import (
     DistributionStats,
     LockstepCaseResult,
 )
-from mini_infra.core import DenseCacheConfig, SchedulerConfig
-from mini_infra.engine import EngineConfig
+from mini_infra.config import (
+    DenseCacheConfig,
+    EngineConfig,
+    SchedulerConfig,
+)
 from mini_infra.engine.legacy import LockstepMetrics
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,

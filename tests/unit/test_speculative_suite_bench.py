@@ -33,8 +33,10 @@ from mini_infra.bench.suite import get_benchmark_suite, load_benchmark_suite
 from mini_infra.cli import build_parser, main
 from mini_infra.cli.commands.bench import sweep as sweep_cmd
 from mini_infra.cli.commands.bench.suite_runner import execute_scheduler_suite
-from mini_infra.core import SpeculativeConfig
-from mini_infra.engine import BatchingMethod
+from mini_infra.config import (
+    BatchingMethod,
+    SpeculativeConfig,
+)
 from mini_infra.model import Qwen3Config, Qwen3ForCausalLM
 from mini_infra.verification.smoke import save_model_dir
 from mini_infra.worker import open_resource_pool

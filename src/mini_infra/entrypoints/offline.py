@@ -10,12 +10,13 @@ from collections.abc import Sequence
 
 import torch
 
-from mini_infra.core import PagedCacheConfig, make_requests
-from mini_infra.device import resolve_device
-from mini_infra.engine.config import (
+from mini_infra.config import (
     BatchingMethod,
     EngineConfig,
+    PagedCacheConfig,
 )
+from mini_infra.core import make_requests
+from mini_infra.device import resolve_device
 from mini_infra.engine.dispatch import run_scheduler
 from mini_infra.engine.legacy import (
     LockstepResult,

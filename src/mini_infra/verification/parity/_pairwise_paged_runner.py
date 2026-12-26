@@ -14,13 +14,16 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.config import (
+    AttentionBackendKind,
+    CudaGraphMode,
+)
 from mini_infra.core import KVCacheManager
-from mini_infra.model import AttentionBackendKind, ModelConfig
+from mini_infra.model import ModelConfig
 from mini_infra.verification.numerics import are_tensors_finite, logits_abs_error
 from mini_infra.worker import (
     BlockTableUpdate,
     CudaGraphCaptureProfile,
-    CudaGraphMode,
     ModelRunner,
     SeqInput,
     WorkerResourcePool,

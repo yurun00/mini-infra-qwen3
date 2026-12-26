@@ -7,6 +7,13 @@ IterationScheduler（ragged-batch 统一 Token-Budget 混批）解耦，用于�
 
 from collections.abc import Sequence
 
+from mini_infra.config import (
+    BatchingMethod,
+    ChunkedPrefillConfig,
+    PrefillFirstConfig,
+    SchedulerConfig,
+    TokenBudgetConfig,
+)
 from mini_infra.core.block_manager import BaseKVCacheManager
 from mini_infra.core.request import RequestState
 from mini_infra.core.scheduler import (
@@ -14,13 +21,6 @@ from mini_infra.core.scheduler import (
     ScheduledRequest,
     SchedulePhase,
     SchedulerOutput,
-)
-from mini_infra.core.types import (
-    BatchingMethod,
-    ChunkedPrefillConfig,
-    PrefillFirstConfig,
-    SchedulerConfig,
-    TokenBudgetConfig,
 )
 
 

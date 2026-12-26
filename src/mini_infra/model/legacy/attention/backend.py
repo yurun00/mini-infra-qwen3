@@ -12,7 +12,7 @@ from typing import ClassVar, Generic, NamedTuple, TypeVar
 
 import torch
 
-from mini_infra.model.attention.backend import AttentionBackendKind
+from mini_infra.config import AttentionBackendKind
 
 # Dense / No-Cache 单层历史键值：(key, value)，各 [batch_size, num_kv_heads, kv_len,
 # head_dim]

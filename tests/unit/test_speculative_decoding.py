@@ -21,23 +21,25 @@ from pathlib import Path
 import pytest
 import torch
 
-from mini_infra.core import (
+from mini_infra.config import (
     BatchingMethod,
     ChunkedPrefillConfig,
     DenseCacheConfig,
-    IterationScheduler,
-    KVCacheManager,
+    EngineConfig,
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
-    Request,
     SchedulerConfig,
     SpeculativeConfig,
     TokenBudgetConfig,
 )
+from mini_infra.core import (
+    IterationScheduler,
+    KVCacheManager,
+    Request,
+)
 from mini_infra.engine import (
-    EngineConfig,
     EngineCore,
     ScheduleResult,
     run_scheduler,

@@ -10,16 +10,16 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from mini_infra.core import (
+from mini_infra.config import (
+    BatchingMethod,
+    EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
     SchedulerConfig,
     SpeculativeConfig,
-    make_requests,
 )
+from mini_infra.core import make_requests
 from mini_infra.engine import (
-    BatchingMethod,
-    EngineConfig,
     EngineCore,
     create_engine_core,
 )

@@ -25,7 +25,8 @@ from mini_infra.bench.scheduler.results import (
 )
 from mini_infra.bench.scheduler.run_case import run_dense_case_once
 from mini_infra.bench.suite import BenchmarkSuite
-from mini_infra.core import PagedCacheConfig, Request
+from mini_infra.config import PagedCacheConfig
+from mini_infra.core import Request
 from mini_infra.engine import (
     EngineCore,
     Qwen3Tokenizer,
