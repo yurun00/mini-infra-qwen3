@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -65,7 +65,7 @@ def _check_speculative_self_parity(
         options=options,
     )
     target_res = generate(
-        single_config.with_speculative_config(None),
+        replace(single_config, speculative_config=None),
         model_config,
         device,
         prompt_ids,
@@ -176,7 +176,10 @@ def check_correctness(
     # Golden 基准为单请求（batch=1）输出；单请求校验时将并发容量置空（按请求数推导为 1），
     # 避免 DenseSlotCache 因预分配空闲 batch slot 触发 cuBLAS GEMV -> Tensor Core GEMM 算
     # 子切换舍入翻转
-    single_config = config.with_max_running_requests(None)
+    single_config = replace(
+        config,
+        scheduler_config=replace(config.scheduler_config, max_running_requests=None),
+    )
     if config.speculative_config is not None:
         prompt_ids = tokenizer.encode_chat_prompt(GOLDEN_PROMPT)
         return _check_speculative_self_parity(
@@ -241,7 +244,7 @@ def check_correctness(
         and model_dtype != torch.float32
     ):
         eager_res = generate(
-            single_config.with_attention_backend("eager"),
+            replace(single_config, attention_backend="eager"),
             model_config,
             device,
             prompt_ids,

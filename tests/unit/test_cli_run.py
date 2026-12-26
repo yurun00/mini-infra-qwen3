@@ -1,6 +1,7 @@
 """`mini-infra run` 参数归一化、调度路径选择与调度器指标输出的 CPU 单元测试。"""
 
 import argparse
+from dataclasses import replace
 
 import pytest
 
@@ -17,7 +18,6 @@ from mini_infra.cli.commands.run import (
 from mini_infra.core import (
     ChunkedPrefillConfig,
     DenseCacheConfig,
-    NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
@@ -34,6 +34,7 @@ from mini_infra.engine import (
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions
 from mini_infra.profiling import ProfilerConfig
+from mini_infra.worker import CudaGraphMode
 
 KV = DenseCacheConfig()
 SEQS = [[3, 5, 7, 9], [11, 13], [2, 4, 6], [8, 10, 12, 14, 16]]
@@ -125,7 +126,12 @@ def test_run_config_token_budget_matches_prefill_first(diverse_model_config):
         cont, diverse_model_config, "cpu", SEQS, SEQS, budgets, opts, via_scheduler=True
     )
     budgeted = run_config(
-        cont.with_batching_policy(TokenBudgetConfig(4)),
+        replace(
+            cont,
+            scheduler_config=replace(
+                cont.scheduler_config, batching_policy=TokenBudgetConfig(4)
+            ),
+        ),
         diverse_model_config,
         "cpu",
         SEQS,
@@ -138,21 +144,11 @@ def test_run_config_token_budget_matches_prefill_first(diverse_model_config):
         s.token_ids for s in prefill_first.sequences
     ]
 
-    fixed = EngineConfig(
-        KV,
-        batching_method=BatchingMethod.FIXED,
-        scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(4)),
-    )
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
-        run_config(
-            fixed,
-            diverse_model_config,
-            "cpu",
-            SEQS,
-            SEQS,
-            budgets,
-            opts,
-            via_scheduler=True,
+        EngineConfig(
+            KV,
+            batching_method=BatchingMethod.FIXED,
+            scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(4)),
         )
 
 
@@ -462,7 +458,7 @@ def test_build_engine_config_from_flat_args():
         scheduler_config=SchedulerConfig(
             max_running_requests=4, batching_policy=TokenBudgetConfig(64)
         ),
-        cudagraph_mode="full-decode",
+        cudagraph_mode=CudaGraphMode.FULL_DECODE,
     )
 
 
@@ -481,12 +477,12 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
             *base,
             "--compare-feature",
             "caching-method",
-            "none",
+            "dense-kv-cache",
             "paged-kv-cache",
         )
     )
-    assert name == "caching-method: none vs paged-kv-cache"
-    assert configs[0].kv_cache_config == NoCacheConfig()
+    assert name == "caching-method: dense-kv-cache vs paged-kv-cache"
+    assert configs[0].kv_cache_config == DenseCacheConfig()
     assert configs[1].kv_cache_config == PagedCacheConfig(block_size=8)
     assert (
         configs[0].batching_method
@@ -551,11 +547,20 @@ def test_resolve_compare_feature_overrides_one_arg_and_keeps_the_rest():
 
     configs, name = resolve_compare_feature(
         parse_run_args(
-            *base, "--compare-feature", "cudagraph-mode", "none", "full-and-piecewise"
+            *base,
+            "--caching-method",
+            "paged-kv-cache",
+            "--compare-feature",
+            "cudagraph-mode",
+            "none",
+            "full-and-piecewise",
         )
     )
     assert name == "cudagraph-mode: none vs full-and-piecewise"
-    assert [c.cudagraph_mode for c in configs] == ["none", "full-and-piecewise"]
+    assert [c.cudagraph_mode for c in configs] == [
+        CudaGraphMode.NONE,
+        CudaGraphMode.FULL_AND_PIECEWISE,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -688,8 +693,9 @@ def test_run_args_speculative_flags_compare_feature_and_print_result(
         make_opts(),
         True,
     )
-    spec_run_cfg = spec_cfg.with_speculative_config(
-        SpeculativeConfig(4, model=diverse_model_config.model)
+    spec_run_cfg = replace(
+        spec_cfg,
+        speculative_config=SpeculativeConfig(4, model=diverse_model_config.model),
     )
     spec_res = run_config(
         spec_run_cfg,

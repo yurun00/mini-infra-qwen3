@@ -572,7 +572,7 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
                 PagedCacheConfig(block_size=4, num_blocks=16),
                 batching_method=BatchingMethod.CONTINUOUS,
                 scheduler_config=SchedulerConfig(max_running_requests=4),
-                cudagraph_mode="full-and-piecewise",
+                cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
             ),
             summary_with_mixed,
             _DummyTokenizer(),  # type: ignore[arg-type]
@@ -754,7 +754,7 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
         PagedCacheConfig(block_size=4, num_blocks=16),
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=4),
-        cudagraph_mode="full-decode",
+        cudagraph_mode=CudaGraphMode.FULL_DECODE,
     )
     print_result(cfg, run_res, _DummyTokenizer())  # type: ignore[arg-type]
     stdout = capsys.readouterr().out

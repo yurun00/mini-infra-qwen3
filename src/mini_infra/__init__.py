@@ -48,7 +48,6 @@ from mini_infra.engine import (
     pad_output_tokens,
     run_scheduler,
     summarize_schedule,
-    validate_engine_config,
 )
 from mini_infra.entrypoints import (
     GenerationOptions,
@@ -172,6 +171,5 @@ __all__ = [
     "run_scheduler",
     "summarize_schedule",
     "synchronize",
-    "validate_engine_config",
     "validate_requests",
 ]

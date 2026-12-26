@@ -21,7 +21,7 @@
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import Any, NamedTuple
 
@@ -539,8 +539,9 @@ def run_compare_flash_attention_model(
                 EngineConfig(
                     PagedCacheConfig(block_size=block_size),
                     batching_method=BatchingMethod.CONTINUOUS,
-                    scheduler_config=scheduler_config.with_batching_policy(
-                        ChunkedPrefillConfig(token_budget)
+                    scheduler_config=replace(
+                        scheduler_config,
+                        batching_policy=ChunkedPrefillConfig(token_budget),
                     ),
                 ),
                 first_token_options,
@@ -549,8 +550,9 @@ def run_compare_flash_attention_model(
                 EngineConfig(
                     PagedCacheConfig(block_size=block_size),
                     batching_method=BatchingMethod.CONTINUOUS,
-                    scheduler_config=scheduler_config.with_batching_policy(
-                        RaggedBatchConfig(token_budget)
+                    scheduler_config=replace(
+                        scheduler_config,
+                        batching_policy=RaggedBatchConfig(token_budget),
                     ),
                 ),
                 first_token_options,
@@ -567,7 +569,7 @@ def run_compare_flash_attention_model(
                 options=options,
             )
             flash_result = generate(
-                eager_config.with_attention_backend("flash"),
+                replace(eager_config, attention_backend="flash"),
                 model_config,
                 device,
                 prompt_list,

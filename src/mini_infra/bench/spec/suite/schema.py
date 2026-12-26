@@ -216,7 +216,7 @@ class SuiteSpec(_Strict):
              中）；
              token-budget 要求生效的 batching_method 全部为 continuous-batching，且
              token_budget 不小于每个生效的
-             max_running_requests（与 engine.config.validate_engine_config 同一约束，在展
+             max_running_requests（与 EngineConfig.__post_init__ 同一约束，在展
              开前提前拒绝）；
            - lockstep: 严格限制仅走固定批次和 Dense 路径，禁止使用 scheduler 特性
              （如并发容量、PagedKV、Continuous Batching、token-budget 等）。

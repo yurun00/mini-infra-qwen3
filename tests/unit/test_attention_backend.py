@@ -6,6 +6,7 @@ tests/gpu/parity/test_flash_attention_parity.py。
 """
 
 import argparse
+from dataclasses import replace
 
 import pytest
 import torch
@@ -561,7 +562,7 @@ def test_engine_config_attention_backend_identity():
     # 默认 eager 不进入 engine_config 标识，保持历史 Record 不变
     assert str(config) == "dense-kv-cache+continuous-batching"
 
-    flash_config = config.with_attention_backend("flash")
+    flash_config = replace(config, attention_backend="flash")
     assert flash_config.attention_backend == "flash"
     assert flash_config != config
     assert str(flash_config) == "dense-kv-cache+continuous-batching+flash-attention"
@@ -578,7 +579,7 @@ def test_cli_attention_backend_and_compare_feature():
     args = parser.parse_args(["--compare-feature", "attention-backend", "eager", "flash"])
     (eager_config, flash_config), description = resolve_compare_feature(args)
     assert eager_config.attention_backend == "eager"
-    assert flash_config == eager_config.with_attention_backend("flash")
+    assert flash_config == replace(eager_config, attention_backend="flash")
     assert description == "attention-backend: eager vs flash"
 
 

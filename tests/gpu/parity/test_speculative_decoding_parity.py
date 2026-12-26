@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import gc
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -194,8 +195,12 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
         monkeypatch.setattr(CudaGraphWrapper, "replay", spy_full_replay)
         monkeypatch.setattr(PiecewiseCudaGraphWrapper, "replay", spy_piecewise_replay)
 
-        spec_cfg = base_cfg.with_cudagraph_mode(cudagraph_mode).with_speculative_config(
-            SpeculativeConfig(num_speculative_tokens=4, model=draft_model_cfg.model)
+        spec_cfg = replace(
+            base_cfg,
+            cudagraph_mode=cudagraph_mode,
+            speculative_config=SpeculativeConfig(
+                num_speculative_tokens=4, model=draft_model_cfg.model
+            ),
         )
         spec_res = run_scheduler(
             spec_cfg,

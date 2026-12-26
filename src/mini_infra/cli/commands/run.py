@@ -35,7 +35,6 @@ from mini_infra.engine import (
     create_engine_core,
     estimate_capture_break_even_decode_steps,
     run_scheduler,
-    validate_engine_config,
 )
 from mini_infra.engine.legacy import LockstepResult
 from mini_infra.entrypoints import GenerationOptions, generate
@@ -602,8 +601,6 @@ def _handle_run(args: argparse.Namespace) -> int:
         configs, compare_feature_name = resolve_compare_feature(args)
     else:
         configs = (build_engine_config(args),)
-    for cfg in configs:
-        validate_engine_config(cfg)
     speculative_configs = [
         cfg.speculative_config for cfg in configs if cfg.speculative_config is not None
     ]

@@ -605,15 +605,10 @@ def test_token_budget_padding_efficiency_uses_scheduled_tokens(model):
 def test_run_scheduler_rejects_invalid_token_budget(model):
     requests = make_requests(make_prompts([3, 4, 5]), 2)
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
-        run_scheduler(
-            EngineConfig(
-                DenseCacheConfig(),
-                batching_method=BatchingMethod.FIXED,
-                scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(8)),
-            ),
-            model,
-            "cpu",
-            requests,
+        EngineConfig(
+            DenseCacheConfig(),
+            batching_method=BatchingMethod.FIXED,
+            scheduler_config=SchedulerConfig(batching_policy=TokenBudgetConfig(8)),
         )
     # max_running_requests=None 时按请求总数 3 推导，预算 2 小于实际并发上限
     with pytest.raises(ValueError, match="不能小于 max_running_requests=3"):
@@ -672,10 +667,9 @@ class TestGenerateDispatch:
         assert result.metrics.throughput_tok_s > 0
         assert result.padded_output_tokens(0).tolist() == expected[0]
 
-    def test_continuous_mode_requires_kv_cache(self, model):
-        config = EngineConfig(batching_method=BatchingMethod.CONTINUOUS)
+    def test_continuous_mode_requires_kv_cache(self):
         with pytest.raises(ValueError, match="KV Cache"):
-            generate(config, model, "cpu", make_prompts([3, 4]), 2)
+            EngineConfig(batching_method=BatchingMethod.CONTINUOUS)
 
     def test_continuous_mode_rejects_all_steps_logits_capture(self, model):
         config = EngineConfig(

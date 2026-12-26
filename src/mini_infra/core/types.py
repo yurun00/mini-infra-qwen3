@@ -5,7 +5,7 @@ SequenceOutput、RequestMetrics）。
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, ClassVar, Literal
 
@@ -342,16 +342,19 @@ class SchedulerConfig:
             raise ValueError(
                 f"max_running_requests 必须大于 0，实际为 {self.max_running_requests}"
             )
-
-    def with_max_running_requests(
-        self, max_running_requests: int | None
-    ) -> "SchedulerConfig":
-        """返回指定 max_running_requests 修改后的新 SchedulerConfig 实例。"""
-        return replace(self, max_running_requests=max_running_requests)
-
-    def with_batching_policy(self, batching_policy: BatchingPolicy) -> "SchedulerConfig":
-        """返回指定 batching_policy 修改后的新 SchedulerConfig 实例。"""
-        return replace(self, batching_policy=batching_policy)
+        if not isinstance(
+            self.batching_policy,
+            (
+                PrefillFirstConfig,
+                TokenBudgetConfig,
+                ChunkedPrefillConfig,
+                RaggedBatchConfig,
+            ),
+        ):
+            raise TypeError(
+                "batching_policy 必须为合法 BatchingPolicy，"
+                f"实际为 {type(self.batching_policy).__name__}"
+            )
 
     def __str__(self) -> str:
         if self.max_running_requests is None:

@@ -66,7 +66,7 @@ sequenceDiagram
 | `SchedulerConfig(max_running_requests=N, batching_policy=ChunkedPrefillConfig(token_budget))` | `chunked-prefill` | 入场上限内的 FCFS 前缀与在途 chunked prefill 请求共享 token budget，长 Prompt 切成 chunk 跨步推进，并启用 decode protection（P/D 相位互斥） |
 | `SchedulerConfig(max_running_requests=N, batching_policy=RaggedBatchConfig(token_budget))` | `ragged-batch` | 统一 Token-Budget 范式：先保障全部在途 Decode（1 Token/请求），剩余真实 Token 预算按 FCFS 贪心切分并混批在途与新入场 Prefill chunk（零 Padding 计费、无 P/D 相位互斥） |
 
-约束（`validate_engine_config` 与 `run_scheduler` 校验）：
+约束（`EngineConfig.__post_init__` 构造即校验，未显式指定 `max_running_requests` 时 `run_scheduler` / `create_engine_core` 按负载推导值补验预算下限）：
 
 - `token-budget` / `chunked-prefill` / `ragged-batch` 仅支持 `continuous-batching`（fixed 的 wave barrier 与 none 串行不存在跨步入场决策）；`chunked-prefill` / `ragged-batch` 另需 `paged-kv-cache`（chunk 与混批历史 K/V 取自 physical block pool）。
 - `token_budget ≥ max_running_requests`（`run_scheduler` 按实际生效的并发上限再校验一次），否则一次完整 Decode 即超预算。

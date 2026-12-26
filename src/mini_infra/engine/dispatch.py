@@ -6,6 +6,7 @@ run_dense_scheduler。
 """
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from functools import partial
 
 import torch
@@ -13,6 +14,7 @@ import torch
 from mini_infra.core import (
     BaseIterationScheduler,
     BatchingMethod,
+    BudgetedBatchingPolicy,
     KVCacheManager,
     NoCacheConfig,
     PagedCacheConfig,
@@ -23,7 +25,7 @@ from mini_infra.core import (
 )
 from mini_infra.core.legacy import PhaseExclusiveIterationScheduler
 from mini_infra.device import resolve_device
-from mini_infra.engine.config import EngineConfig, validate_engine_config
+from mini_infra.engine.config import EngineConfig
 from mini_infra.engine.engine_core import EngineCore
 from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult
@@ -35,6 +37,22 @@ __all__ = [
     "create_engine_core",
     "run_scheduler",
 ]
+
+
+def _validate_resolved_concurrency(
+    config: EngineConfig,
+    max_running_requests: int,
+) -> None:
+    """校验按工作负载推导出的并发上限是否满足 budgeted batching policy 的预算下限。"""
+    policy = config.scheduler_config.batching_policy
+    if (
+        isinstance(policy, BudgetedBatchingPolicy)
+        and policy.token_budget < max_running_requests
+    ):
+        raise ValueError(
+            f"token_budget={policy.token_budget} 不能小于 "
+            f"max_running_requests={max_running_requests}，否则一次完整 Decode 即超预算"
+        )
 
 
 def _resolve_engine_layout(
@@ -58,7 +76,7 @@ def _resolve_engine_layout(
     raw_mrr = config.scheduler_config.max_running_requests
     max_running_requests = raw_mrr if raw_mrr is not None else len(requests)
     batching_method = config.batching_method
-    validate_engine_config(config.with_max_running_requests(max_running_requests))
+    _validate_resolved_concurrency(config, max_running_requests)
     if batching_method not in (
         BatchingMethod.CONTINUOUS,
         BatchingMethod.FIXED,
@@ -85,7 +103,10 @@ def _resolve_engine_layout(
         if isinstance(config.scheduler_config.batching_policy, RaggedBatchConfig)
         else partial(
             PhaseExclusiveIterationScheduler,
-            config.scheduler_config.with_max_running_requests(max_running_requests),
+            replace(
+                config.scheduler_config,
+                max_running_requests=max_running_requests,
+            ),
             batching_method,
         )
     )
@@ -174,8 +195,8 @@ def run_scheduler(
     raw_mrr = config.scheduler_config.max_running_requests
     max_running_requests = raw_mrr if raw_mrr is not None else len(requests)
     batching_method = config.batching_method
-    # 按实际生效的并发上限校验配置：max_running_requests=None 时已推导为请求总数
-    validate_engine_config(config.with_max_running_requests(max_running_requests))
+    # 按实际生效的并发上限校验预算下限：max_running_requests=None 时已推导为请求总数
+    _validate_resolved_concurrency(config, max_running_requests)
 
     effective_max_running_requests = (
         1

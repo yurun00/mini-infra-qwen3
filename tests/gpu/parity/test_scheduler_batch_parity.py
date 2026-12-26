@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -383,7 +385,7 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
                     max_running_requests=max_running_requests
                 )
                 if policy is not None:
-                    scheduler_config = scheduler_config.with_batching_policy(policy)
+                    scheduler_config = replace(scheduler_config, batching_policy=policy)
                 result = run_scheduler(
                     EngineConfig(
                         PagedCacheConfig(block_size=16, is_prefix_caching_enabled=True),

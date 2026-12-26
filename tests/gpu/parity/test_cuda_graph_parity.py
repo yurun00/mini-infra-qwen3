@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import gc
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
@@ -417,7 +417,7 @@ def test_cuda_graph_engine_is_freed_by_refcount(tmp_path: Path) -> None:
         PagedCacheConfig(block_size=_BLOCK_SIZE, num_blocks=_NUM_BLOCKS),
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(max_running_requests=_MAX_NUM_REQS),
-        cudagraph_mode="full-decode",
+        cudagraph_mode=CudaGraphMode.FULL_DECODE,
     )
     requests = make_requests([[1, 2, 3, 4, 5]] * 3, [4] * 3)
     run_scheduler(
@@ -545,7 +545,7 @@ def test_cuda_graph_reduces_decode_host_submit_ms(tmp_path: Path) -> None:
             stop_on_eos=False,
         )
         graph_res = run_scheduler(
-            base_cfg.with_cudagraph_mode("full-decode"),
+            replace(base_cfg, cudagraph_mode=CudaGraphMode.FULL_DECODE),
             model_config,
             device,
             requests,

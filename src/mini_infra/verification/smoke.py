@@ -680,7 +680,13 @@ def check_token_budget_scheduling(model_config: ModelConfig):
             stop_on_eos=False,
         )
         token_budget_run = run_scheduler(
-            base_config.with_batching_policy(TokenBudgetConfig(token_budget)),
+            dataclasses.replace(
+                base_config,
+                scheduler_config=dataclasses.replace(
+                    base_config.scheduler_config,
+                    batching_policy=TokenBudgetConfig(token_budget),
+                ),
+            ),
             model_config,
             device,
             requests,
@@ -738,7 +744,13 @@ def check_chunked_prefill_scheduling(model_config: ModelConfig):
             stop_on_eos=False,
         )
         chunked = run_scheduler(
-            base_config.with_batching_policy(ChunkedPrefillConfig(token_budget)),
+            dataclasses.replace(
+                base_config,
+                scheduler_config=dataclasses.replace(
+                    base_config.scheduler_config,
+                    batching_policy=ChunkedPrefillConfig(token_budget),
+                ),
+            ),
             model_config,
             device,
             requests,
@@ -798,7 +810,13 @@ def check_ragged_batch_scheduling(model_config: ModelConfig):
             should_capture_first_token_logits=True,
         )
         ragged = run_scheduler(
-            base_config.with_batching_policy(RaggedBatchConfig(token_budget)),
+            dataclasses.replace(
+                base_config,
+                scheduler_config=dataclasses.replace(
+                    base_config.scheduler_config,
+                    batching_policy=RaggedBatchConfig(token_budget),
+                ),
+            ),
             model_config,
             device,
             requests,
@@ -879,10 +897,11 @@ def check_prefix_caching(model_config: ModelConfig):
                 should_capture_first_token_logits=True,
             )
             enabled = run_scheduler(
-                config.with_kv_cache_config(
-                    PagedCacheConfig(
+                dataclasses.replace(
+                    config,
+                    kv_cache_config=PagedCacheConfig(
                         block_size=4, num_blocks=5, is_prefix_caching_enabled=True
-                    )
+                    ),
                 ),
                 model_config,
                 device,
@@ -978,12 +997,13 @@ def check_speculative_decoding(model_config: ModelConfig):
             (model_config, True),
             (het_draft_config, False),
         ):
-            spec_config = base_config.with_speculative_config(
-                SpeculativeConfig(
+            spec_config = dataclasses.replace(
+                base_config,
+                speculative_config=SpeculativeConfig(
                     num_speculative_tokens=3,
                     model=draft_cfg.model,
                     revision=draft_cfg.revision,
-                )
+                ),
             )
             spec = run_scheduler(
                 spec_config,

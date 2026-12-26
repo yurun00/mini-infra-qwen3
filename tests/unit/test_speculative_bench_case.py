@@ -591,7 +591,7 @@ def test_bench_scheduler_case_cli_validation_errors(
     with pytest.raises(ValueError, match="--num-speculative-tokens"):
         sched_cmd.handle_case(args_orphan_rev)
 
-    # 4. 非 ragged-batch 策略被 validate_engine_config 拒绝
+    # 4. 非 ragged-batch 策略在构造 EngineConfig 时即被拒绝
     args_bad_policy = parser.parse_args(
         [
             "bench",

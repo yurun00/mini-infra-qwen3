@@ -288,8 +288,11 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
     assert engine.worker.profiler is NULL_PROFILER
 
     # 2. 纯配置 Speculative Decoding：仅由 speculative_config.model 驱动，输出与基线一致
-    spec_cfg = base_cfg.with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=3, model=str(draft_dir))
+    spec_cfg = dataclasses.replace(
+        base_cfg,
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=3, model=str(draft_dir)
+        ),
     )
     with create_engine_core(spec_cfg, model_cfg, "cpu", requests) as spec_engine:
         assert not hasattr(spec_engine, "model")

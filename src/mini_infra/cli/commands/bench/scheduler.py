@@ -46,7 +46,6 @@ from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
     Qwen3Tokenizer,
-    validate_engine_config,
 )
 from mini_infra.model import (
     ATTENTION_BACKEND_KINDS,
@@ -280,7 +279,6 @@ def handle_case(args: argparse.Namespace) -> int:
         cudagraph_mode=cudagraph_mode,
         speculative_config=speculative_config,
     )
-    validate_engine_config(target_config)
 
     device = require_cuda()
     model_config = ModelConfig.from_pretrained(

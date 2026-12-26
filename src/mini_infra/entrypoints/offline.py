@@ -15,7 +15,6 @@ from mini_infra.device import resolve_device
 from mini_infra.engine.config import (
     BatchingMethod,
     EngineConfig,
-    validate_engine_config,
 )
 from mini_infra.engine.dispatch import run_scheduler
 from mini_infra.engine.legacy import (
@@ -52,7 +51,6 @@ def generate(
     ``with open_resource_pool():``（或 ``bind_resource_pool(pool)``）动态作用域透明托管。
     """
     opts = options or GenerationOptions()
-    validate_engine_config(config)
 
     # 1. 规约输入 Prompt 与输出预算
     token_sequences, has_uniform_prompt_len = normalize_token_sequences(

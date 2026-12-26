@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -632,8 +632,9 @@ class BenchmarkCase:
             object.__setattr__(
                 self,
                 "scheduler_config",
-                self.scheduler_config.with_max_running_requests(
-                    self.workload_profile.num_total_requests
+                replace(
+                    self.scheduler_config,
+                    max_running_requests=self.workload_profile.num_total_requests,
                 ),
             )
 

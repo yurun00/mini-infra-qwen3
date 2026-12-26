@@ -85,7 +85,6 @@ from mini_infra.core import (
 from mini_infra.engine import (
     BatchingMethod,
     EngineConfig,
-    validate_engine_config,
 )
 from mini_infra.model import ATTENTION_BACKEND_KINDS, parse_attention_backend_kind
 from mini_infra.utils import assert_never
@@ -604,7 +603,6 @@ def _plan_release_steps(args: argparse.Namespace) -> list[_ReleaseStep]:
             cudagraph_mode=cudagraph_mode,
             speculative_config=speculative_config,
         )
-        validate_engine_config(target_config)
         block_size = getattr(args, "block_size", None)
         git = git_info()
         hist_file = SCHEDULER_RESULT_HISTORY_DIR / f"{git['commit']}_{args.tag}.json"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import replace
 from types import TracebackType
 from typing import NamedTuple
 
@@ -212,7 +213,10 @@ class EngineCore:
             scheduler_factory(self.kv_cache_manager)
             if scheduler_factory is not None
             else IterationScheduler(
-                scheduler_config.with_max_running_requests(max_running_requests),
+                replace(
+                    scheduler_config,
+                    max_running_requests=max_running_requests,
+                ),
                 batching_method,
                 self.kv_cache_manager,
                 num_speculative_tokens=num_speculative_tokens,

@@ -4,6 +4,7 @@
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -127,7 +128,13 @@ def run_compare_schedulers(
             stop_on_eos=False,
         )
         budgeted = run_scheduler(
-            base_config.with_batching_policy(TokenBudgetConfig(token_budget)),
+            replace(
+                base_config,
+                scheduler_config=replace(
+                    base_config.scheduler_config,
+                    batching_policy=TokenBudgetConfig(token_budget),
+                ),
+            ),
             model_config,
             device,
             requests,

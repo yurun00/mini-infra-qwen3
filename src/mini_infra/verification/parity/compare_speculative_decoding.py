@@ -10,6 +10,7 @@
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -123,12 +124,13 @@ def run_compare_speculative_decoding(
             baseline_tokens = baseline.sequences[0].token_ids
 
             for k in draft_lengths:
-                spec_cfg = single_base_config.with_speculative_config(
-                    SpeculativeConfig(
+                spec_cfg = replace(
+                    single_base_config,
+                    speculative_config=SpeculativeConfig(
                         k,
                         model=draft_model_config.model,
                         revision=draft_model_config.revision,
-                    )
+                    ),
                 )
                 spec_res = run_scheduler(
                     spec_cfg,
@@ -197,12 +199,13 @@ def run_compare_speculative_decoding(
             should_capture_first_token_logits=True,
         )
         concurrent_spec = run_scheduler(
-            concurrent_base_config.with_speculative_config(
-                SpeculativeConfig(
+            replace(
+                concurrent_base_config,
+                speculative_config=SpeculativeConfig(
                     concurrent_k,
                     model=draft_model_config.model,
                     revision=draft_model_config.revision,
-                )
+                ),
             ),
             model_config,
             device,

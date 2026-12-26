@@ -6,6 +6,7 @@ Token-Budget 混批）
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -135,7 +136,13 @@ def run_compare_ragged_batch(
             should_capture_first_token_logits=True,
         )
         ragged = run_scheduler(
-            base_config.with_batching_policy(RaggedBatchConfig(token_budget)),
+            replace(
+                base_config,
+                scheduler_config=replace(
+                    base_config.scheduler_config,
+                    batching_policy=RaggedBatchConfig(token_budget),
+                ),
+            ),
             model_config,
             device,
             requests,

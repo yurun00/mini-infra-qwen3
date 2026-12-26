@@ -26,6 +26,7 @@ from mini_infra.engine import (
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
 from mini_infra.worker import (
+    CudaGraphMode,
     PagedBlockCache,
     get_active_resource_pool,
     open_resource_pool,
@@ -182,8 +183,11 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
             batching_policy=RaggedBatchConfig(token_budget=16),
         ),
     )
-    spec_cfg = base_cfg.with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=3, model=str(draft_dir))
+    spec_cfg = dataclasses.replace(
+        base_cfg,
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=3, model=str(draft_dir)
+        ),
     )
 
     reqs_a = make_requests([[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 7, 8]], [4, 4])
@@ -249,7 +253,7 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
     """两个带不同 k 与 CUDA Graph 模式的 Speculative EngineCore 并存时，复用 Target/Draft
     权重与单一 graph pool handle，且各自独占 KV 池。"""
     import mini_infra.worker.model_runner as model_runner_mod
-    from mini_infra.worker import CudaGraphMode, ModelRunner
+    from mini_infra.worker import ModelRunner
 
     pool_counter = [0]
     pools_seen: list[tuple[int, int] | None] = []
@@ -331,11 +335,19 @@ def test_coresident_speculative_engines_share_draft_weights_and_graph_pool(
             batching_policy=RaggedBatchConfig(token_budget=16),
         ),
     )
-    cfg_1 = base_cfg.with_cudagraph_mode("full-decode").with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=2, model=str(draft_dir))
+    cfg_1 = dataclasses.replace(
+        base_cfg,
+        cudagraph_mode=CudaGraphMode.FULL_DECODE,
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=2, model=str(draft_dir)
+        ),
     )
-    cfg_2 = base_cfg.with_cudagraph_mode("full-and-piecewise").with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=4, model=str(draft_dir))
+    cfg_2 = dataclasses.replace(
+        base_cfg,
+        cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=4, model=str(draft_dir)
+        ),
     )
 
     with (

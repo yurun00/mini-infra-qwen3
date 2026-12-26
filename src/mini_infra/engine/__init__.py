@@ -16,7 +16,6 @@ from mini_infra.core import (
 from mini_infra.engine.config import (
     BatchingMethod,
     EngineConfig,
-    validate_engine_config,
 )
 from mini_infra.engine.dispatch import (
     create_engine_core,
@@ -103,5 +102,4 @@ __all__ = [
     "pad_output_tokens",
     "run_scheduler",
     "summarize_schedule",
-    "validate_engine_config",
 ]

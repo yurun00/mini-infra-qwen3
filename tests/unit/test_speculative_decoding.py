@@ -15,6 +15,7 @@
     时双 physical block pool 的 K/V 逐元素等价性（含 Verify 全接受结束补齐 d_{k-1}）。
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -40,7 +41,6 @@ from mini_infra.engine import (
     EngineCore,
     ScheduleResult,
     run_scheduler,
-    validate_engine_config,
 )
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
@@ -601,33 +601,45 @@ def test_engine_config_speculative_validation_and_pairing(
     )
     assert "speculative" not in str(base)
 
-    spec_cfg = base.with_speculative_config(SpeculativeConfig(num_speculative_tokens=4))
-    validate_engine_config(spec_cfg)
+    spec_cfg = replace(
+        base, speculative_config=SpeculativeConfig(num_speculative_tokens=4)
+    )
     assert "speculative(draft-model,k=4)" in str(spec_cfg)
 
-    # 非 paged / 非 continuous / 非 ragged-batch 必须拒绝
-    for invalid, match in (
-        (spec_cfg.with_kv_cache_config(NoCacheConfig()), "依赖 KV Cache"),
-        (spec_cfg.with_kv_cache_config(DenseCacheConfig()), "仅支持 paged-kv-cache"),
+    # 非 paged / 非 continuous / 非 ragged-batch 必须在构造期即拒绝
+    for overrides, match in (
+        ({"kv_cache_config": NoCacheConfig()}, "依赖 KV Cache"),
+        ({"kv_cache_config": DenseCacheConfig()}, "仅支持 paged-kv-cache"),
+        ({"batching_method": BatchingMethod.FIXED}, "仅支持 continuous-batching"),
         (
-            spec_cfg.with_batching_method(BatchingMethod.FIXED),
-            "仅支持 continuous-batching",
-        ),
-        (
-            spec_cfg.with_batching_policy(PrefillFirstConfig()),
+            {
+                "scheduler_config": replace(
+                    spec_cfg.scheduler_config, batching_policy=PrefillFirstConfig()
+                )
+            },
             "仅支持 ragged-batch",
         ),
         (
-            spec_cfg.with_batching_policy(TokenBudgetConfig(token_budget=16)),
+            {
+                "scheduler_config": replace(
+                    spec_cfg.scheduler_config,
+                    batching_policy=TokenBudgetConfig(token_budget=16),
+                )
+            },
             "仅支持 ragged-batch",
         ),
         (
-            spec_cfg.with_batching_policy(ChunkedPrefillConfig(token_budget=16)),
+            {
+                "scheduler_config": replace(
+                    spec_cfg.scheduler_config,
+                    batching_policy=ChunkedPrefillConfig(token_budget=16),
+                )
+            },
             "仅支持 ragged-batch",
         ),
     ):
         with pytest.raises(ValueError, match=match):
-            validate_engine_config(invalid)
+            replace(spec_cfg, **overrides)
 
     # 启用 speculative_config 时必须指定 speculative_config.model
     with pytest.raises(ValueError, match="speculative_config.model"):
@@ -713,8 +725,11 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
         assert baseline.first_token_logits is not None
 
         # 1. 同构模型：100% 接受率 + 输出与 first_token_logits 严格对齐
-        same_spec_cfg = base_cfg.with_speculative_config(
-            SpeculativeConfig(num_speculative_tokens=4, model=diverse_model_config.model)
+        same_spec_cfg = replace(
+            base_cfg,
+            speculative_config=SpeculativeConfig(
+                num_speculative_tokens=4, model=diverse_model_config.model
+            ),
         )
         same_res = generate(
             same_spec_cfg,
@@ -744,10 +759,11 @@ def test_engine_core_and_generate_speculative_e2e_parity_and_metrics(
         assert all(event.is_all_accepted for event in same_m.request_verify_events)
 
         # 2. 异构模型：输出与 first_token_logits 严格对齐 + SpeculativeMetrics 全量守恒
-        het_spec_cfg = base_cfg.with_speculative_config(
-            SpeculativeConfig(
+        het_spec_cfg = replace(
+            base_cfg,
+            speculative_config=SpeculativeConfig(
                 num_speculative_tokens=4, model=small_draft_model_config.model
-            )
+            ),
         )
         het_res = generate(
             het_spec_cfg,
@@ -832,8 +848,11 @@ def test_run_scheduler_speculative_preemption_and_staggered_arrivals(
             batching_policy=RaggedBatchConfig(token_budget=16),
         ),
     )
-    spec_cfg = base_cfg.with_speculative_config(
-        SpeculativeConfig(num_speculative_tokens=4, model=small_draft_model_config.model)
+    spec_cfg = replace(
+        base_cfg,
+        speculative_config=SpeculativeConfig(
+            num_speculative_tokens=4, model=small_draft_model_config.model
+        ),
     )
 
     with open_resource_pool():

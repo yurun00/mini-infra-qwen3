@@ -399,19 +399,12 @@ def test_concurrent_growth_exhaustion_preempts_and_matches_serial(model):
     )
 
 
-def test_paged_scheduling_rejects_none_batching(model):
-    requests = make_requests(make_prompts([4]), [2])
+def test_paged_scheduling_rejects_none_batching():
     with pytest.raises(ValueError, match="仅支持"):
-        run_scheduler(
-            EngineConfig(
-                PagedCacheConfig(),
-                batching_method=BatchingMethod.NONE,
-                scheduler_config=SchedulerConfig(max_running_requests=1),
-            ),
-            model,
-            "cpu",
-            requests,
-            -1,
+        EngineConfig(
+            PagedCacheConfig(),
+            batching_method=BatchingMethod.NONE,
+            scheduler_config=SchedulerConfig(max_running_requests=1),
         )
 
 
@@ -718,32 +711,20 @@ def test_chunked_prefill_requires_paged_continuous_and_budget_not_below_capacity
     requests = make_requests(make_prompts([4]), [2])
     policy = ChunkedPrefillConfig(4)
     with pytest.raises(ValueError, match="仅支持 paged-kv-cache"):
-        run_scheduler(
-            EngineConfig(
-                DenseCacheConfig(),
-                batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2, batching_policy=policy
-                ),
+        EngineConfig(
+            DenseCacheConfig(),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=policy
             ),
-            model,
-            "cpu",
-            requests,
-            -1,
         )
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
-        run_scheduler(
-            EngineConfig(
-                PagedCacheConfig(block_size=4),
-                batching_method=BatchingMethod.FIXED,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2, batching_policy=policy
-                ),
+        EngineConfig(
+            PagedCacheConfig(block_size=4),
+            batching_method=BatchingMethod.FIXED,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=policy
             ),
-            model,
-            "cpu",
-            requests,
-            -1,
         )
     with pytest.raises(ValueError, match="不能小于 max_running_requests"):
         run_paged(model, requests, 8, block_size=4, token_budget=4, chunked=True)
@@ -972,32 +953,20 @@ def test_ragged_batch_requires_paged_continuous_and_budget_not_below_capacity(mo
     requests = make_requests(make_prompts([4]), [2])
     policy = RaggedBatchConfig(4)
     with pytest.raises(ValueError, match="仅支持 paged-kv-cache"):
-        run_scheduler(
-            EngineConfig(
-                DenseCacheConfig(),
-                batching_method=BatchingMethod.CONTINUOUS,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2, batching_policy=policy
-                ),
+        EngineConfig(
+            DenseCacheConfig(),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=policy
             ),
-            model,
-            "cpu",
-            requests,
-            -1,
         )
     with pytest.raises(ValueError, match="仅支持 continuous-batching"):
-        run_scheduler(
-            EngineConfig(
-                PagedCacheConfig(block_size=4),
-                batching_method=BatchingMethod.FIXED,
-                scheduler_config=SchedulerConfig(
-                    max_running_requests=2, batching_policy=policy
-                ),
+        EngineConfig(
+            PagedCacheConfig(block_size=4),
+            batching_method=BatchingMethod.FIXED,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=policy
             ),
-            model,
-            "cpu",
-            requests,
-            -1,
         )
     with pytest.raises(ValueError, match="不能小于 max_running_requests"):
         run_paged(model, requests, 8, block_size=4, token_budget=4, ragged=True)

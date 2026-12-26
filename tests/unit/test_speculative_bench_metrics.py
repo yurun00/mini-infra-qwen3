@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -198,8 +199,9 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
             batching_policy=RaggedBatchConfig(32),
         ),
     )
-    spec_cfg = base_cfg.with_speculative_config(
-        SpeculativeConfig(2, model=small_draft_model_config.model)
+    spec_cfg = replace(
+        base_cfg,
+        speculative_config=SpeculativeConfig(2, model=small_draft_model_config.model),
     )
 
     with open_resource_pool():

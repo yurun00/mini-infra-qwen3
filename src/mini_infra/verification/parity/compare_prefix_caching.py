@@ -8,6 +8,7 @@ PagedCacheConfig.is_prefix_caching_enabled。
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -139,8 +140,11 @@ def run_compare_prefix_caching(
             batching_policy=ChunkedPrefillConfig(token_budget),
         ),
     )
-    enabled_config = disabled_config.with_kv_cache_config(
-        PagedCacheConfig(block_size=block_size, is_prefix_caching_enabled=True)
+    enabled_config = replace(
+        disabled_config,
+        kv_cache_config=PagedCacheConfig(
+            block_size=block_size, is_prefix_caching_enabled=True
+        ),
     )
     with ensure_resource_pool():
         disabled = run_scheduler(

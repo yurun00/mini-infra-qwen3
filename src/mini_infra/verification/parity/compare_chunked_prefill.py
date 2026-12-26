@@ -5,6 +5,7 @@ Logits 与调度轨迹。
 """
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -132,7 +133,13 @@ def run_compare_chunked_prefill(
             should_capture_first_token_logits=True,
         )
         chunked = run_scheduler(
-            base_config.with_batching_policy(ChunkedPrefillConfig(token_budget)),
+            replace(
+                base_config,
+                scheduler_config=replace(
+                    base_config.scheduler_config,
+                    batching_policy=ChunkedPrefillConfig(token_budget),
+                ),
+            ),
             model_config,
             device,
             requests,

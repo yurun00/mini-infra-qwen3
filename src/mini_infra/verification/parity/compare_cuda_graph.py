@@ -15,7 +15,7 @@ eager attention backend 的图捕获兼容性由 tests/gpu/parity/test_cuda_grap
 """
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, NamedTuple
 
 import torch
@@ -378,7 +378,7 @@ def _compare_ragged_schedule_cudagraph_modes(
     cases: list[SchedulerParityCase] = []
     for mode in cudagraph_modes:
         cuda_graph = run_scheduler(
-            base_config.with_cudagraph_mode(mode),
+            replace(base_config, cudagraph_mode=mode),
             model_config,
             device,
             requests,

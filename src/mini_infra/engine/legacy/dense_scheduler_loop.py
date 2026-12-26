@@ -6,6 +6,7 @@ Dense vs Paged、Fixed vs Continuous 等受控基线的完整可运行性与可�
 
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 
 import torch
 
@@ -69,7 +70,7 @@ def run_dense_scheduler(
 
         states, arrival_queue, clock_ms = prepare_schedule(requests, max_running_requests)
         scheduler = PhaseExclusiveIterationScheduler(
-            scheduler_config.with_max_running_requests(max_running_requests),
+            replace(scheduler_config, max_running_requests=max_running_requests),
             batching_method,
             NULL_KV_CACHE_MANAGER,
         )
