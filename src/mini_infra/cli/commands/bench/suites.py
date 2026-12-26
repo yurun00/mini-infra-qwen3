@@ -112,10 +112,7 @@ def _handle_show(args: argparse.Namespace) -> int:
         loaded = _resolve_target(args.target, args.engine)
     except ValueError as err:
         sys.exit(str(err))
-    suite = BenchmarkSuite.from_spec(
-        loaded,
-        default_draft_model="<unbound>" if loaded.has_unbound_draft_model else None,
-    )
+    suite = BenchmarkSuite.from_spec(loaded)
     print(f"# {loaded.path}  (sha256={loaded.sha256[:12]})")
     print(yaml.safe_dump(loaded.raw, sort_keys=False, allow_unicode=True).rstrip())
     print(f"\n# 展开后的用例（共 {len(suite)} 个，顺序即执行顺序）")

@@ -151,20 +151,19 @@ class CaseKey:
             )
         if self.draft_revision is not None and self.draft_model is None:
             raise ValueError("指定 draft_revision 时必须同时提供 draft_model")
-        if self.num_speculative_tokens is not None and self.draft_model is None:
-            raise ValueError("指定 num_speculative_tokens 时必须同时提供 draft_model")
 
     @property
     def engine_config(self) -> EngineConfig:
         """派生引擎运行所需的复合 EngineConfig 对象。"""
-        speculative_config: SpeculativeConfig | None = None
-        if self.num_speculative_tokens is not None:
-            assert self.draft_model is not None
-            speculative_config = SpeculativeConfig(
+        speculative_config = (
+            SpeculativeConfig(
                 self.num_speculative_tokens,
                 model=self.draft_model,
                 revision=self.draft_revision,
             )
+            if self.num_speculative_tokens is not None
+            else None
+        )
         return EngineConfig(
             kv_cache_config=kv_cache_config_from_str(
                 self.caching_method,

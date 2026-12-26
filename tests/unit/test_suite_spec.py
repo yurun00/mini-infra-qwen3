@@ -41,10 +41,7 @@ def _digest(token_ids: tuple[int, ...]) -> str:
 
 def _scheduler_entry(name: str) -> dict[str, Any]:
     loaded = get_suite_spec("scheduler", name)
-    suite = BenchmarkSuite.from_spec(
-        loaded,
-        default_draft_model="<unbound>" if loaded.has_unbound_draft_model else None,
-    )
+    suite = BenchmarkSuite.from_spec(loaded)
     cases = []
     for c in suite.cases:
         prof = c.workload_profile

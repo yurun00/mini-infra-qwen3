@@ -8612,10 +8612,10 @@
       ],
       "engine_configs": [
         "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention",
-        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=1)",
-        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=2)",
-        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=4)",
-        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=8)"
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
+        "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)"
       ],
       "comparison": {
         "metrics": [
@@ -8672,7 +8672,7 @@
         },
         {
           "workload_id": "explain_speculative",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=1)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8689,7 +8689,7 @@
         },
         {
           "workload_id": "explain_speculative",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=2)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8706,7 +8706,7 @@
         },
         {
           "workload_id": "explain_speculative",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=4)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8723,7 +8723,7 @@
         },
         {
           "workload_id": "explain_speculative",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=8)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8757,7 +8757,7 @@
         },
         {
           "workload_id": "code_is_prime",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=1)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8774,7 +8774,7 @@
         },
         {
           "workload_id": "code_is_prime",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=2)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8791,7 +8791,7 @@
         },
         {
           "workload_id": "code_is_prime",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=4)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8808,7 +8808,7 @@
         },
         {
           "workload_id": "code_is_prime",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=8)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8842,7 +8842,7 @@
         },
         {
           "workload_id": "repetitive_pattern",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=1)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=1)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8859,7 +8859,7 @@
         },
         {
           "workload_id": "repetitive_pattern",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=2)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=2)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8876,7 +8876,7 @@
         },
         {
           "workload_id": "repetitive_pattern",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=4)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=4)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -8893,7 +8893,7 @@
         },
         {
           "workload_id": "repetitive_pattern",
-          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,model=<unbound>,k=8)",
+          "engine_config": "paged-kv-cache(block_size=16)+continuous-batching+mrr=1+ragged-batch(token_budget=256)+flash-attention+speculative(draft-model,k=8)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,

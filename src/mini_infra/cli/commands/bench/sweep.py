@@ -201,23 +201,18 @@ def _handle_sweep(args: argparse.Namespace) -> int:
         sys.exit("指定 --draft-revision 时必须同时指定 --draft-model")
     overrides = parse_set_args(args.overrides)
     targets = _resolve_targets(args)
-    loaded_specs = _load_suite_specs(args.engine, targets, overrides)
-    if args.output is not None and len(loaded_specs) > 1:
+    if args.output is not None and len(targets) > 1:
         sys.exit("--output 仅支持单个 suite，多个 suite 请使用 --output-dir")
+    loaded_specs = _load_suite_specs(args.engine, targets, overrides)
+    suites = [BenchmarkSuite.from_spec(loaded) for loaded in loaded_specs]
     if args.draft_model is not None:
-        loaded_specs = [
-            loaded.with_default_draft_model(args.draft_model, args.draft_revision)
-            for loaded in loaded_specs
+        suites = [
+            suite.bind_default_draft_model(args.draft_model, args.draft_revision)
+            for suite in suites
         ]
 
     if args.dry_run:
-        for loaded in loaded_specs:
-            suite = BenchmarkSuite.from_spec(
-                loaded,
-                default_draft_model=(
-                    "<unbound>" if loaded.has_unbound_draft_model else None
-                ),
-            )
+        for suite in suites:
             if suite.engine == "scheduler":
                 print_scheduler_dry_run(args, suite)
             else:
@@ -225,15 +220,18 @@ def _handle_sweep(args: argparse.Namespace) -> int:
         return 0
 
     unbound_suites = [
-        loaded.spec.name for loaded in loaded_specs if loaded.has_unbound_draft_model
+        suite.name
+        for suite in suites
+        if any(
+            c.speculative_config is not None and c.speculative_config.model is None
+            for c in suite.cases
+        )
     ]
     if unbound_suites:
         sys.exit(
             f"以下 suite 包含未指定 draft_model 的 Speculative 用例: {unbound_suites}；"
             "请通过 --draft-model 指定草稿模型或在 YAML 中声明 speculative_spec.draft_model"
         )
-
-    suites = [BenchmarkSuite.from_spec(loaded) for loaded in loaded_specs]
 
     experimental_by_suite = {
         id(s): (not t.builtin or bool(overrides)) for s, t in zip(suites, targets)

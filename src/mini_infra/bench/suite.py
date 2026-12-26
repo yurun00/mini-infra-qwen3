@@ -1,7 +1,7 @@
 """评测套件通用容器（BenchmarkSuite）与套件加载、发现及查询服务。"""
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +59,37 @@ class BenchmarkSuite:
         """按用例展开顺序返回去重后的 EngineConfig 列表。"""
         return list(dict.fromkeys(c.engine_config for c in self.cases))
 
+    def bind_default_draft_model(
+        self,
+        draft_model: str,
+        draft_revision: str | None = None,
+    ) -> "BenchmarkSuite":
+        """将默认 Draft 模型绑定到套件中所有未显式声明 model 的 Speculative 用例。
+
+        已在 YAML 中显式指定 draft_model 的用例保持原值不变；非 Speculative 用例原样保留。
+        """
+        bound_cases: list[BenchmarkCase] = []
+        is_changed = False
+        for case in self.cases:
+            sc = case.speculative_config
+            if sc is not None and sc.model is None:
+                bound_cases.append(
+                    replace(
+                        case,
+                        speculative_config=replace(
+                            sc,
+                            model=draft_model,
+                            revision=draft_revision,
+                        ),
+                    )
+                )
+                is_changed = True
+            else:
+                bound_cases.append(case)
+        if not is_changed:
+            return self
+        return replace(self, cases=tuple(bound_cases))
+
     def to_dict(self) -> dict[str, Any]:
         """写入结果 JSON `suite` 块：合并后的完整 YAML 声明及其内容哈希（或执行画像字
         典）。"""
@@ -77,26 +108,11 @@ class BenchmarkSuite:
         return info
 
     @classmethod
-    def from_spec(
-        cls,
-        loaded: LoadedSuiteSpec,
-        *,
-        default_draft_model: str | None = None,
-        default_draft_revision: str | None = None,
-    ) -> "BenchmarkSuite":
-        """从已校验并展开的 LoadedSuiteSpec 降级构建不可变 BenchmarkSuite 实体。
-
-        若 YAML 中存在未声明 draft_model 的 SpeculativeSpec，须经 default_draft_model
-        （或先调 LoadedSuiteSpec.with_default_draft_model）补齐后方可实例化可执行套件。
-        """
-        resolved = (
-            loaded.with_default_draft_model(default_draft_model, default_draft_revision)
-            if default_draft_model is not None
-            else loaded
-        )
-        engine = resolved.spec.engine
+    def from_spec(cls, loaded: LoadedSuiteSpec) -> "BenchmarkSuite":
+        """从已校验并展开的 LoadedSuiteSpec 降级构建不可变 BenchmarkSuite 实体。"""
+        engine = loaded.spec.engine
         cases: list[BenchmarkCase] = []
-        for cs in resolved.cases:
+        for cs in loaded.cases:
             cases.append(
                 BenchmarkCase(
                     workload_profile=cs.workload.to_profile(),
@@ -110,20 +126,20 @@ class BenchmarkSuite:
                         if cs.speculative_spec is not None
                         else None
                     ),
-                    suite_name=resolved.spec.name,
+                    suite_name=loaded.spec.name,
                     engine=engine,
                 )
             )
-        comp = resolved.spec.comparison
+        comp = loaded.spec.comparison
         return cls(
-            name=resolved.spec.name,
+            name=loaded.spec.name,
             engine=engine,
             cases=tuple(cases),
-            warmup=resolved.spec.execution.warmup,
-            repeats=resolved.spec.execution.repeats,
-            interleave=tuple(resolved.spec.execution.interleave),
+            warmup=loaded.spec.execution.warmup,
+            repeats=loaded.spec.execution.repeats,
+            interleave=tuple(loaded.spec.execution.interleave),
             comparison=None if comp is None else Comparison.from_spec(comp),
-            spec_info=resolved.info(),
+            spec_info=loaded.info(),
         )
 
 
@@ -131,9 +147,6 @@ def load_benchmark_suite(
     path: Path,
     overrides: Mapping[str, Any] | None = None,
     expected_engine: SuiteEngine | None = None,
-    *,
-    default_draft_model: str | None = None,
-    default_draft_revision: str | None = None,
 ) -> BenchmarkSuite:
     """从任意 YAML 路径加载 BenchmarkSuite。若提供 expected_engine 则校验引擎一致性。"""
     loaded = load_suite_spec(path, overrides)
@@ -141,11 +154,7 @@ def load_benchmark_suite(
         raise ValueError(
             f"{path}: engine 必须是 {expected_engine}，实际为 {loaded.spec.engine}"
         )
-    return BenchmarkSuite.from_spec(
-        loaded,
-        default_draft_model=default_draft_model,
-        default_draft_revision=default_draft_revision,
-    )
+    return BenchmarkSuite.from_spec(loaded)
 
 
 def list_benchmark_suite_names(engine: SuiteEngine) -> list[str]:
@@ -157,33 +166,15 @@ def get_benchmark_suite(
     engine: SuiteEngine,
     name: str,
     overrides: Mapping[str, Any] | None = None,
-    *,
-    default_draft_model: str | None = None,
-    default_draft_revision: str | None = None,
 ) -> BenchmarkSuite:
     """获取指定引擎内置的命名套件。专供测试使用（Test-only）。"""
-    return BenchmarkSuite.from_spec(
-        get_suite_spec(engine, name, overrides=overrides),
-        default_draft_model=default_draft_model,
-        default_draft_revision=default_draft_revision,
-    )
+    return BenchmarkSuite.from_spec(get_suite_spec(engine, name, overrides=overrides))
 
 
-def get_all_benchmark_suites(
-    engine: SuiteEngine,
-    *,
-    default_draft_model: str | None = None,
-    default_draft_revision: str | None = None,
-) -> Sequence[BenchmarkSuite]:
+def get_all_benchmark_suites(engine: SuiteEngine) -> Sequence[BenchmarkSuite]:
     """获取指定引擎内置的全部套件。专供测试使用（Test-only）。"""
     return [
-        get_benchmark_suite(
-            engine,
-            name,
-            default_draft_model=default_draft_model,
-            default_draft_revision=default_draft_revision,
-        )
-        for name in list_benchmark_suite_names(engine)
+        get_benchmark_suite(engine, name) for name in list_benchmark_suite_names(engine)
     ]
 
 

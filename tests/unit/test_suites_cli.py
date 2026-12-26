@@ -76,7 +76,8 @@ def test_suites_list_and_show(capsys):
         main(["bench", "suites", "show", "target-only-vs-speculative-draft-lengths"]) == 0
     )
     spec_out = capsys.readouterr().out
-    assert "共 15 个" in spec_out and "model=<unbound>" in spec_out
+    assert "共 15 个" in spec_out and "speculative(draft-model,k=4)" in spec_out
+    assert "<unbound>" not in spec_out
 
 
 def test_suites_show_accepts_path_and_rejects_unknown(tmp_path, capsys):

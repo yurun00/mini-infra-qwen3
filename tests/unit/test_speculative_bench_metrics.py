@@ -190,8 +190,18 @@ def test_case_key_and_benchmark_case_for_speculative():
         CaseKey(workload_id="w", draft_model="Qwen/Qwen3-0.6B")
     with pytest.raises(ValueError, match="必须同时提供 draft_model"):
         CaseKey(workload_id="w", num_speculative_tokens=4, draft_revision="rev")
-    with pytest.raises(ValueError, match="必须同时提供 draft_model"):
-        CaseKey(workload_id="w", num_speculative_tokens=4)
+    unbound_key = CaseKey(
+        workload_id="w",
+        caching_method="paged-kv-cache",
+        batching_method=BatchingMethod.CONTINUOUS,
+        max_running_requests=1,
+        block_size=16,
+        batching_policy="ragged-batch",
+        token_budget=256,
+        num_speculative_tokens=4,
+    )
+    assert unbound_key.draft_model is None
+    assert unbound_key.engine_config.speculative_config == SpeculativeConfig(4)
 
 
 def test_speculative_metrics_end_to_end_results_schema_and_report(

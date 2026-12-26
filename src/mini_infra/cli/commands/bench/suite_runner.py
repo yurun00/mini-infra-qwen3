@@ -49,6 +49,10 @@ def _validate_speculative_suite_vocabs(
         sc = case.speculative_config
         if sc is None:
             continue
+        if sc.model is None:
+            raise ValueError(
+                "启用 speculative_config 时必须指定 speculative_config.model"
+            )
         spec = (sc.model, sc.revision)
         if spec in seen_specs:
             continue

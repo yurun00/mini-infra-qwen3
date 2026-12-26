@@ -659,6 +659,25 @@ def test_engine_config_speculative_validation_and_pairing(
         with pytest.raises(ValueError, match=match):
             replace(spec_cfg, **overrides)
 
+    # 启用 speculative_config 但未绑定 model 时在运行入口（Worker）立即报错
+    unbound_spec_cfg = replace(base, speculative_config=SpeculativeConfig(4))
+    assert "speculative(draft-model,k=4)" in str(unbound_spec_cfg)
+    with pytest.raises(ValueError, match="speculative_config.model"):
+        generate(
+            unbound_spec_cfg,
+            diverse_model_config,
+            "cpu",
+            [[1, 2, 3]],
+            max_new_tokens=4,
+        )
+    with pytest.raises(ValueError, match="speculative_config.model"):
+        run_scheduler(
+            unbound_spec_cfg,
+            diverse_model_config,
+            "cpu",
+            [Request(0, (1, 2, 3), max_new_tokens=4)],
+        )
+
     # vocab_size 不一致必须在 EngineCore 初始化阶段报错
     bad_draft = _build_heterogeneous_draft_model(
         vocab_size=diverse_model.config.vocab_size + 5
@@ -891,6 +910,15 @@ def test_worker_owns_drafter_lifecycle_and_validation(
         batching_method=BatchingMethod.CONTINUOUS,
         scheduler_config=SchedulerConfig(batching_policy=RaggedBatchConfig(8)),
     )
+
+    with pytest.raises(ValueError, match="speculative_config.model"):
+        Worker(
+            replace(
+                base_cfg, speculative_config=SpeculativeConfig(num_speculative_tokens=2)
+            ),
+            diverse_model_config,
+            "cpu",
+        )
 
     bad_draft = _build_heterogeneous_draft_model(
         vocab_size=diverse_model_config.vocab_size + 3

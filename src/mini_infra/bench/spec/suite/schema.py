@@ -47,7 +47,6 @@ from mini_infra.config import (
 )
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_UNBOUND_DRAFT_MODEL = "<unbound>"
 
 
 # --------------------------------------------------------------------------- 负载模板
@@ -216,11 +215,7 @@ class SuiteSpec(_Strict):
            名拼写错误；
         2. 引擎特异性约束：
            - scheduler: 必须明确指定 max_running_requests（在 system 基线或 sweep.system
-             中）；
-             token-budget 要求生效的 batching_method 全部为 continuous-batching，且
-             token_budget 不小于每个生效的
-             max_running_requests（与 EngineConfig.__post_init__ 同一约束，在展
-             开前提前拒绝）；
+             中）；静态跨字段与子配置约束统一委托给 EngineConfig.__post_init__；
            - lockstep: 严格限制仅走固定批次和 Dense 路径，禁止使用 scheduler 特性
              （如并发容量、PagedKV、Continuous Batching、token-budget 等）。
         """
@@ -309,11 +304,7 @@ class SuiteSpec(_Strict):
                 attention_backend=attn,
                 cudagraph_mode=cg,
                 speculative_config=(
-                    spec.bind_default_draft_model(
-                        _UNBOUND_DRAFT_MODEL
-                    ).speculative_config
-                    if spec is not None
-                    else None
+                    spec.speculative_config if spec is not None else None
                 ),
             )
 

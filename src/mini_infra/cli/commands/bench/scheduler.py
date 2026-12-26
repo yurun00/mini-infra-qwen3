@@ -283,6 +283,7 @@ def handle_case(args: argparse.Namespace) -> int:
         dtype=args.dtype,
     )
     if speculative_config is not None:
+        assert speculative_config.model is not None
         draft_model_config = ModelConfig.from_pretrained(
             speculative_config.model,
             revision=speculative_config.revision,
