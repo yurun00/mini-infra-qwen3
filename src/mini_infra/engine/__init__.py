@@ -4,7 +4,7 @@ from mini_infra.engine.dispatch import (
     create_engine_core,
     run_scheduler,
 )
-from mini_infra.engine.engine_core import EngineCore
+from mini_infra.engine.engine_core import EngineCore, EngineLayout
 from mini_infra.engine.metrics import (
     BatchScheduleInfo,
     CudaGraphCaptureProfile,
@@ -46,6 +46,7 @@ __all__ = [
     "BatchScheduleInfo",
     "CudaGraphCaptureProfile",
     "EngineCore",
+    "EngineLayout",
     "ExecutionMetrics",
     "GenerationResult",
     "GenerationTrace",

@@ -13,19 +13,16 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import TracebackType
 from typing import NamedTuple
 
 import torch
 
 from mini_infra.config import (
-    AttentionBackendKind,
-    BatchingMethod,
     CudaGraphMode,
+    EngineConfig,
     PagedCacheConfig,
-    SchedulerConfig,
-    SpeculativeConfig,
 )
 from mini_infra.core import (
     BaseIterationScheduler,
@@ -63,9 +60,42 @@ from mini_infra.worker import (
     Worker,
 )
 
-__all__ = ["EngineCore"]
+__all__ = ["EngineCore", "EngineLayout"]
 
 _NULL_CONTEXT: AbstractContextManager[None] = nullcontext()
+
+
+@dataclass(frozen=True)
+class EngineLayout:
+    """运行期按工作负载推导的物理与并发容量布局（与静态 EngineConfig 解耦）。
+
+    num_blocks:           physical block pool 大小（含 block 0 null block，>= 2）。
+    max_blocks_per_req:   单请求生命周期内最多持有的 logical block 数
+                          （1 <= max_blocks_per_req <= num_blocks - 1），决定
+                          InputBatch block table 列宽及 padded decode CUDA Graph 宽度。
+    max_running_requests: 运行期实际生效的最大并发请求数（>= 1）。
+    """
+
+    num_blocks: int
+    max_blocks_per_req: int
+    max_running_requests: int
+
+    def __post_init__(self) -> None:
+        if self.num_blocks < 2:
+            raise ValueError(
+                "num_blocks 至少为 2（block 0 为 null block，至少还需 1 个可分配块）"
+            )
+        if self.max_blocks_per_req < 1:
+            raise ValueError("max_blocks_per_req 必须大于 0")
+        if self.max_blocks_per_req > self.num_blocks - 1:
+            raise ValueError(
+                f"max_blocks_per_req={self.max_blocks_per_req} 不能超过可用物理块数 "
+                f"num_blocks - 1={self.num_blocks - 1}"
+            )
+        if self.max_running_requests < 1:
+            raise ValueError(
+                f"max_running_requests 必须大于 0，实际为 {self.max_running_requests}"
+            )
 
 
 class _StepExecution(NamedTuple):
@@ -89,42 +119,36 @@ class EngineCore:
 
     def __init__(
         self,
+        engine_config: EngineConfig,
         model_config: ModelConfig,
         device: torch.device | str,
-        num_blocks: int,
-        max_blocks_per_req: int,
-        max_running_requests: int,
-        paged_cache_config: PagedCacheConfig,
-        scheduler_config: SchedulerConfig,
-        batching_method: BatchingMethod = BatchingMethod.CONTINUOUS,
+        layout: EngineLayout,
         *,
         pad_token_id: int = 0,
-        attention_backend: AttentionBackendKind = "eager",
-        cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
         scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler]
         | None = None,
         profiler_config: ProfilerConfig | None = None,
-        speculative_config: SpeculativeConfig | None = None,
     ) -> None:
         """纯配置驱动构造 EngineCore：将 Target/Draft 模型加载与生命周期完全下沉至
         Worker（Worker 构造即经 WorkerResourcePool 加载权重）。
 
-        model_config: 目标模型描述（ID/路径、revision、dtype）；
-        device: 运行设备；
-        num_blocks: physical block pool 大小（含 null block）；
-        max_blocks_per_req: 单请求生命周期内最多持有的 logical block 数
-        （<= num_blocks - 1），决定 InputBatch block table 列宽，亦即 padded decode
-        CUDA Graph 的静态 block table 宽度；
-        cudagraph_mode: CUDA Graph 录制与重放模式（none / full-decode / piecewise /
-        full-and-piecewise；非 none 时在初始化末尾录制，录制耗时不计入 run() 的墙钟）；
+        engine_config:     静态引擎运行配置（构造即合法，kv_cache_config 须为
+                           PagedCacheConfig）；
+        model_config:      目标模型描述（ID/路径、revision、dtype）；
+        device:            运行设备；
+        layout:            运行期推导的物理与并发容量布局（num_blocks /
+                           max_blocks_per_req / max_running_requests）；
         scheduler_factory: 可选调度器工厂（接收本引擎创建的 KVCacheManager 返回
-        BaseIterationScheduler；None 时默认构造主干 IterationScheduler，供薄路由按配置
-        注入 legacy 或自定义调度器而不耦合子类构造签名）；
-        profiler_config: 可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开销；
-        录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps / max_steps 窗口采样）；
-        speculative_config: 可选 Speculative Decoding 配置（启用时须指定
-        speculative_config.model，由 Worker 按配置自行加载 Draft 权重）。
+                           BaseIterationScheduler；None 时默认构造主干
+                           IterationScheduler，供薄路由按配置注入 legacy 或自定义调度器
+                           而不耦合子类构造签名）；
+        profiler_config:   可选步级 Profiler 配置（None 时注入 NULL_PROFILER，运行期零开
+                           销；录制阶段保持未启动，仅在 run() 调度步期间按 delay_steps /
+                           max_steps 窗口采样）。
         """
+        kv_cache_config = engine_config.kv_cache_config
+        assert isinstance(kv_cache_config, PagedCacheConfig)
+        speculative_config = engine_config.speculative_config
         if speculative_config is not None and scheduler_factory is not None:
             raise ValueError(
                 "speculative decoding 仅支持主干 IterationScheduler，"
@@ -145,10 +169,10 @@ class EngineCore:
         worker = Worker(
             model_config,
             device,
-            paged_cache_config.block_size,
+            kv_cache_config.block_size,
             pad_token_id,
-            attention_backend,
-            cudagraph_mode=cudagraph_mode,
+            engine_config.attention_backend,
+            cudagraph_mode=engine_config.cudagraph_mode,
             speculative_method=(
                 speculative_config.method if speculative_config is not None else None
             ),
@@ -162,38 +186,29 @@ class EngineCore:
         )
         self._init_runtime(
             worker=worker,
-            num_blocks=num_blocks,
-            max_blocks_per_req=max_blocks_per_req,
-            max_running_requests=max_running_requests,
-            paged_cache_config=paged_cache_config,
-            scheduler_config=scheduler_config,
-            batching_method=batching_method,
+            engine_config=engine_config,
+            layout=layout,
             scheduler_factory=scheduler_factory,
-            speculative_config=speculative_config,
         )
 
     def _init_runtime(
         self,
         *,
         worker: Worker,
-        num_blocks: int,
-        max_blocks_per_req: int,
-        max_running_requests: int,
-        paged_cache_config: PagedCacheConfig,
-        scheduler_config: SchedulerConfig,
-        batching_method: BatchingMethod,
+        engine_config: EngineConfig,
+        layout: EngineLayout,
         scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler] | None,
-        speculative_config: SpeculativeConfig | None,
     ) -> None:
+        kv_cache_config = engine_config.kv_cache_config
+        assert isinstance(kv_cache_config, PagedCacheConfig)
+        speculative_config = engine_config.speculative_config
+
         self._is_closed = False
         self.worker = worker
         self.device = worker.device
-        self.num_blocks = num_blocks
-        self.max_blocks_per_req = max_blocks_per_req
-        self.max_running_requests = max_running_requests
-        self.batching_method = batching_method
-        self.paged_cache_config = paged_cache_config
-        self.speculative_config = speculative_config
+        self.engine_config = engine_config
+        self.layout = layout
+        self._paged_cache_config = kv_cache_config
 
         synchronize(self.device)
         self.baseline_mb = allocated_memory_mb(self.device)
@@ -202,9 +217,9 @@ class EngineCore:
         self.snapshot_tracker.start()
 
         self.kv_cache_manager = KVCacheManager(
-            paged_cache_config.block_size,
-            num_blocks,
-            is_prefix_caching_enabled=paged_cache_config.is_prefix_caching_enabled,
+            kv_cache_config.block_size,
+            layout.num_blocks,
+            is_prefix_caching_enabled=kv_cache_config.is_prefix_caching_enabled,
         )
         num_speculative_tokens = (
             speculative_config.num_speculative_tokens
@@ -216,24 +231,24 @@ class EngineCore:
             if scheduler_factory is not None
             else IterationScheduler(
                 replace(
-                    scheduler_config,
-                    max_running_requests=max_running_requests,
+                    engine_config.scheduler_config,
+                    max_running_requests=layout.max_running_requests,
                 ),
-                batching_method,
+                engine_config.batching_method,
                 self.kv_cache_manager,
                 num_speculative_tokens=num_speculative_tokens,
             )
         )
         max_step_tokens = self.scheduler.max_step_tokens(
-            num_blocks, paged_cache_config.block_size
+            layout.num_blocks, kv_cache_config.block_size
         )
         self.worker.initialize_input_batch(
-            max_blocks_per_req,
-            max_num_reqs=max_running_requests,
+            layout.max_blocks_per_req,
+            max_num_reqs=layout.max_running_requests,
             max_num_tokens=max_step_tokens,
         )
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
-        self.pool_specs = self.worker.initialize_kv_cache(num_blocks)
+        self.pool_specs = self.worker.initialize_kv_cache(layout.num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
         if self.worker.cudagraph_mode is not CudaGraphMode.NONE:
@@ -395,19 +410,19 @@ class EngineCore:
             raise RuntimeError(
                 "EngineCore 仍存在未完成请求或未释放物理块，无法开启新一轮 run()"
             )
-        block_size = self.paged_cache_config.block_size
+        block_size = self._paged_cache_config.block_size
         largest_request_blocks = max(
             num_blocks_for_tokens(req.prompt_len + req.max_new_tokens - 1, block_size)
             for req in requests
         )
-        if largest_request_blocks > self.max_blocks_per_req:
+        if largest_request_blocks > self.layout.max_blocks_per_req:
             raise ValueError(
                 f"单请求所需物理块数 ({largest_request_blocks}) 超过常驻 EngineCore "
-                f"上限 max_blocks_per_req={self.max_blocks_per_req}"
+                f"上限 max_blocks_per_req={self.layout.max_blocks_per_req}"
             )
 
         states, arrival_queue, clock_ms = prepare_schedule(
-            requests, self.max_running_requests
+            requests, self.layout.max_running_requests
         )
         self.scheduler.reset()
         self.kv_cache_manager.reset_stats()
@@ -502,7 +517,7 @@ class EngineCore:
                             block_table_update=step_exec.block_table_update,
                             eos_token_id=eos_token_id if stop_on_eos else None,
                             should_populate_prefix_cache=(
-                                self.paged_cache_config.is_prefix_caching_enabled
+                                self._paged_cache_config.is_prefix_caching_enabled
                             ),
                         )
                     draft_model_ms = proposal.draft_model_ms
@@ -606,9 +621,10 @@ class EngineCore:
             if first_token_logits_by_request_idx is not None
             else None
         )
+        speculative_config = self.engine_config.speculative_config
         speculative_metrics = (
             build_speculative_metrics(
-                num_speculative_tokens=self.speculative_config.num_speculative_tokens,
+                num_speculative_tokens=speculative_config.num_speculative_tokens,
                 request_verify_events=request_verify_events,
                 num_draft_forward_steps=num_draft_forward_steps,
                 num_target_verify_steps=num_target_verify_steps,
@@ -616,20 +632,20 @@ class EngineCore:
                 draft_prepare_ms=total_draft_prepare_ms,
                 draft_kv_cache_pool_bytes=self.pool_specs.draft_total_bytes,
             )
-            if self.speculative_config is not None
+            if speculative_config is not None
             else None
         )
 
         return summarize_schedule(
-            self.batching_method,
+            self.engine_config.batching_method,
             states,
             events,
-            self.max_running_requests,
+            self.layout.max_running_requests,
             *peak_memory_mb(self.device),
             baseline_mb=self.baseline_mb,
             e2e_wall_ms=e2e_wall_ms,
             is_cuda=self.device.type == "cuda",
-            kv_cache_config=self.paged_cache_config,
+            kv_cache_config=self._paged_cache_config,
             paged_cache_profile=self._collect_paged_cache_profile(),
             cudagraph_capture_profile=self.cudagraph_capture_profile,
             op_breakdown=(

@@ -21,6 +21,7 @@ from mini_infra.config import (
 from mini_infra.core import make_requests
 from mini_infra.engine import (
     EngineCore,
+    EngineLayout,
     create_engine_core,
 )
 from mini_infra.model import ModelConfig, Qwen3Config, Qwen3ForCausalLM
@@ -310,12 +311,14 @@ def test_pure_config_engine_core_end_to_end_speculative_and_warmup_profiling(
     missing_model_spec = SpeculativeConfig(num_speculative_tokens=3)
     with pytest.raises(ValueError, match="speculative_config.model"):
         EngineCore(
+            engine_config=dataclasses.replace(
+                base_cfg, speculative_config=missing_model_spec
+            ),
             model_config=model_cfg,
             device="cpu",
-            num_blocks=16,
-            max_blocks_per_req=4,
-            max_running_requests=2,
-            paged_cache_config=PagedCacheConfig(block_size=4),
-            scheduler_config=base_cfg.scheduler_config,
-            speculative_config=missing_model_spec,
+            layout=EngineLayout(
+                num_blocks=16,
+                max_blocks_per_req=4,
+                max_running_requests=2,
+            ),
         )

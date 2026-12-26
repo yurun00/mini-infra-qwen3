@@ -28,7 +28,7 @@ from mini_infra.core import (
 )
 from mini_infra.core.legacy import PhaseExclusiveIterationScheduler
 from mini_infra.device import resolve_device
-from mini_infra.engine.engine_core import EngineCore
+from mini_infra.engine.engine_core import EngineCore, EngineLayout
 from mini_infra.engine.legacy import run_dense_scheduler
 from mini_infra.engine.results import ScheduleResult
 from mini_infra.model.config import ModelConfig
@@ -61,13 +61,10 @@ def _resolve_engine_layout(
     config: EngineConfig,
     requests: Sequence[Request],
 ) -> tuple[
-    int,
-    int,
-    int,
-    PagedCacheConfig,
+    EngineLayout,
     Callable[[KVCacheManager], BaseIterationScheduler] | None,
 ]:
-    """校验主干 EngineCore 配置并按工作负载推导容量与可选 legacy 调度器工厂。"""
+    """校验主干 EngineCore 配置并按工作负载推导容量布局与可选 legacy 调度器工厂。"""
     if not requests:
         raise ValueError("requests 不能为空")
     kv_cache_config = config.kv_cache_config
@@ -77,16 +74,7 @@ def _resolve_engine_layout(
         )
     raw_mrr = config.scheduler_config.max_running_requests
     max_running_requests = raw_mrr if raw_mrr is not None else len(requests)
-    batching_method = config.batching_method
     _validate_resolved_concurrency(config, max_running_requests)
-    if batching_method not in (
-        BatchingMethod.CONTINUOUS,
-        BatchingMethod.FIXED,
-    ):
-        raise ValueError(
-            f"Paged KV Cache 仅支持 {BatchingMethod.CONTINUOUS.value} 或 {BatchingMethod.FIXED.value}，"
-            f"实际为 {batching_method.value}"
-        )
     block_size = kv_cache_config.block_size
     num_blocks = kv_cache_config.num_blocks or infer_num_blocks_in_pool(
         requests, max_running_requests, block_size
@@ -100,6 +88,11 @@ def _resolve_engine_layout(
             f"num_blocks={num_blocks} 无法容纳单个请求所需的 {largest_request_blocks} "
             "个物理块（另需 1 个 null block）"
         )
+    layout = EngineLayout(
+        num_blocks=num_blocks,
+        max_blocks_per_req=largest_request_blocks,
+        max_running_requests=max_running_requests,
+    )
     scheduler_factory: Callable[[KVCacheManager], BaseIterationScheduler] | None = (
         None
         if isinstance(config.scheduler_config.batching_policy, RaggedBatchConfig)
@@ -109,16 +102,10 @@ def _resolve_engine_layout(
                 config.scheduler_config,
                 max_running_requests=max_running_requests,
             ),
-            batching_method,
+            config.batching_method,
         )
     )
-    return (
-        max_running_requests,
-        num_blocks,
-        largest_request_blocks,
-        kv_cache_config,
-        scheduler_factory,
-    )
+    return layout, scheduler_factory
 
 
 def create_engine_core(
@@ -132,28 +119,15 @@ def create_engine_core(
 ) -> EngineCore:
     """按纯配置与工作负载构造可常驻复用的 EngineCore（由 Worker 负责加载 Target/Draft
     权重，处于活跃 WorkerResourcePool 作用域内时自动共享显存大头）。"""
-    (
-        max_running_requests,
-        num_blocks,
-        largest_request_blocks,
-        kv_cache_config,
-        scheduler_factory,
-    ) = _resolve_engine_layout(config, requests)
+    layout, scheduler_factory = _resolve_engine_layout(config, requests)
     return EngineCore(
+        engine_config=config,
         model_config=model_config,
         device=device,
-        num_blocks=num_blocks,
-        max_blocks_per_req=largest_request_blocks,
-        max_running_requests=max_running_requests,
-        paged_cache_config=kv_cache_config,
-        scheduler_config=config.scheduler_config,
-        batching_method=config.batching_method,
+        layout=layout,
         pad_token_id=pad_token_id,
-        attention_backend=config.attention_backend,
-        cudagraph_mode=config.cudagraph_mode,
         scheduler_factory=scheduler_factory,
         profiler_config=profiler_config,
-        speculative_config=config.speculative_config,
     )
 
 
@@ -209,14 +183,12 @@ def run_scheduler(
     with ensure_resource_pool() as pool:
         model = pool.acquire_model(model_config, resolved_device)
         return run_dense_scheduler(
+            engine_config=config,
             model=model,
             requests=requests,
             max_running_requests=effective_max_running_requests,
-            scheduler_config=config.scheduler_config,
-            batching_method=batching_method,
             eos_token_id=eos_token_id,
             pad_token_id=pad_token_id,
-            attention_backend=config.attention_backend,
             stop_on_eos=stop_on_eos,
             should_capture_first_token_logits=should_capture_first_token_logits,
             profiler_config=profiler_config,

@@ -24,10 +24,27 @@ from mini_infra.core import (
 )
 from mini_infra.engine import (
     EngineCore,
+    EngineLayout,
     create_engine_core,
 )
 from mini_infra.model import ModelConfig
 from mini_infra.worker import ModelRunner, open_resource_pool
+
+
+def test_engine_layout_validation():
+    layout = EngineLayout(num_blocks=8, max_blocks_per_req=7, max_running_requests=2)
+    assert layout.num_blocks == 8
+    assert layout.max_blocks_per_req == 7
+    assert layout.max_running_requests == 2
+
+    with pytest.raises(ValueError, match="num_blocks 至少为 2"):
+        EngineLayout(num_blocks=1, max_blocks_per_req=1, max_running_requests=1)
+    with pytest.raises(ValueError, match="max_blocks_per_req 必须大于 0"):
+        EngineLayout(num_blocks=4, max_blocks_per_req=0, max_running_requests=1)
+    with pytest.raises(ValueError, match="不能超过可用物理块数"):
+        EngineLayout(num_blocks=4, max_blocks_per_req=4, max_running_requests=1)
+    with pytest.raises(ValueError, match="max_running_requests 必须大于 0"):
+        EngineLayout(num_blocks=4, max_blocks_per_req=2, max_running_requests=0)
 
 
 def test_kv_cache_manager_reset_stats_and_prefix_cache():

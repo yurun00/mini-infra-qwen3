@@ -21,7 +21,7 @@ from mini_infra.core import (
     Request,
     make_requests,
 )
-from mini_infra.engine import EngineCore
+from mini_infra.engine import EngineCore, EngineLayout
 from mini_infra.entrypoints import GenerationOptions, generate
 from mini_infra.profiling import (
     KERNEL_CATEGORIES,
@@ -936,16 +936,20 @@ def test_memory_snapshot_tracker_explicit_device_and_engine_close(
         MemorySnapshotTracker, "stop", lambda self, *a, **kw: stop_calls.append(True)
     )
     with EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=8),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+            ),
+        ),
         model_config=tiny_model_config,
         device="cpu",
-        num_blocks=8,
-        max_blocks_per_req=4,
-        max_running_requests=2,
-        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=8),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+        layout=EngineLayout(
+            num_blocks=8,
+            max_blocks_per_req=4,
+            max_running_requests=2,
         ),
-        batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         assert engine.snapshot_tracker.device == torch.device("cpu")
         assert engine.worker.profiler is NULL_PROFILER
@@ -971,16 +975,20 @@ def test_engine_core_runtime_steps_record_snapshot_without_per_step_dump(
     # MIXED（含 Decode + 剩余 chunk），随后纯 Decode。
     requests = make_requests([[1, 2, 3, 4], [5, 6, 7, 8]], [3, 2])
     with EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=6)
+            ),
+        ),
         model_config=tiny_model_config,
         device="cpu",
-        num_blocks=16,
-        max_blocks_per_req=4,
-        max_running_requests=2,
-        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=6)
+        layout=EngineLayout(
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=2,
         ),
-        batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         engine.run(requests, stop_on_eos=False)
 
@@ -1007,16 +1015,20 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
 
     # 1. 未配置 profiler_config：注入 NULL_PROFILER，op_breakdown 为 None
     with EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+            ),
+        ),
         model_config=tiny_model_config,
         device="cpu",
-        num_blocks=16,
-        max_blocks_per_req=4,
-        max_running_requests=2,
-        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+        layout=EngineLayout(
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=2,
         ),
-        batching_method=BatchingMethod.CONTINUOUS,
     ) as baseline_engine:
         assert baseline_engine.worker.profiler is NULL_PROFILER
         baseline = baseline_engine.run(requests, stop_on_eos=False)
@@ -1026,16 +1038,20 @@ def test_engine_core_step_window_profiling_skips_prefill_and_populates_breakdown
     #    动停止
     active_trace: list[bool] = []
     with EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+            ),
+        ),
         model_config=tiny_model_config,
         device="cpu",
-        num_blocks=16,
-        max_blocks_per_req=4,
-        max_running_requests=2,
-        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=16)
+        layout=EngineLayout(
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=2,
         ),
-        batching_method=BatchingMethod.CONTINUOUS,
         profiler_config=ProfilerConfig(delay_steps=1, max_steps=2, report_top_kernels=5),
     ) as profiled_engine:
         orig_execute = profiled_engine._execute_step
@@ -1279,16 +1295,20 @@ def test_engine_core_emits_step_level_phase_ranges(monkeypatch, tiny_model_confi
     # 通过 MINI_INFRA_NVTX=1 零侵入激活（不传 profiler_config）
     monkeypatch.setenv("MINI_INFRA_NVTX", "1")
     with EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=6)
+            ),
+        ),
         model_config=tiny_model_config,
         device="cpu",
-        num_blocks=16,
-        max_blocks_per_req=4,
-        max_running_requests=2,
-        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=2, batching_policy=RaggedBatchConfig(token_budget=6)
+        layout=EngineLayout(
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=2,
         ),
-        batching_method=BatchingMethod.CONTINUOUS,
     ) as engine:
         assert isinstance(engine.worker.profiler, CudaProfiler)
         assert engine.worker.profiler.config.should_toggle_cuda_profiler is False

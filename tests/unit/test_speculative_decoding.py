@@ -41,6 +41,7 @@ from mini_infra.core import (
 )
 from mini_infra.engine import (
     EngineCore,
+    EngineLayout,
     ScheduleResult,
     run_scheduler,
 )
@@ -664,16 +665,20 @@ def test_engine_config_speculative_validation_and_pairing(
     bad_draft_cfg = save_model_dir(bad_draft, tmp_path / "bad_draft")
     with pytest.raises(ValueError, match="vocab_size"):
         EngineCore(
+            engine_config=EngineConfig(
+                kv_cache_config=PagedCacheConfig(block_size=4),
+                batching_method=BatchingMethod.CONTINUOUS,
+                scheduler_config=spec_cfg.scheduler_config,
+                speculative_config=SpeculativeConfig(
+                    num_speculative_tokens=3, model=bad_draft_cfg.model
+                ),
+            ),
             model_config=diverse_model_config,
             device="cpu",
-            num_blocks=16,
-            max_blocks_per_req=4,
-            max_running_requests=2,
-            paged_cache_config=PagedCacheConfig(block_size=4),
-            scheduler_config=spec_cfg.scheduler_config,
-            batching_method=BatchingMethod.CONTINUOUS,
-            speculative_config=SpeculativeConfig(
-                num_speculative_tokens=3, model=bad_draft_cfg.model
+            layout=EngineLayout(
+                num_blocks=16,
+                max_blocks_per_req=4,
+                max_running_requests=2,
             ),
         )
 

@@ -494,17 +494,24 @@ def test_same_middle_block_under_different_prefix_never_hits(model):
 
 
 def test_engine_core_rejects_unreleased_blocks_when_idle(model):
-    from mini_infra.engine import EngineCore
+    from mini_infra.engine import EngineCore, EngineLayout
 
     engine = EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(
+                block_size=4, is_prefix_caching_enabled=True
+            ),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=1, batching_policy=RaggedBatchConfig(token_budget=4)
+            ),
+        ),
         model_config=model,
         device="cpu",
-        num_blocks=4,
-        max_blocks_per_req=3,
-        max_running_requests=1,
-        paged_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=1, batching_policy=RaggedBatchConfig(token_budget=4)
+        layout=EngineLayout(
+            num_blocks=4,
+            max_blocks_per_req=3,
+            max_running_requests=1,
         ),
     )
     assert engine.scheduler.kv_cache_manager is engine.kv_cache_manager

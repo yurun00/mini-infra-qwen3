@@ -33,6 +33,7 @@ from mini_infra.core import (
 from mini_infra.engine import (
     CudaGraphCaptureProfile,
     EngineCore,
+    EngineLayout,
     PiecewiseCaptureProfile,
     ScheduleEvent,
     compute_host_submit_reduction,
@@ -667,17 +668,21 @@ def test_capture_model_engine_core_snapshot_and_schema_roundtrip(
     )
 
     engine = EngineCore(
+        engine_config=EngineConfig(
+            kv_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=4, batching_policy=RaggedBatchConfig(token_budget=16)
+            ),
+            cudagraph_mode=CudaGraphMode.FULL_DECODE,
+        ),
         model_config=tiny_model_config,
         device="cpu",
-        num_blocks=16,
-        max_blocks_per_req=4,
-        max_running_requests=4,
-        paged_cache_config=PagedCacheConfig(block_size=4, num_blocks=16),
-        scheduler_config=SchedulerConfig(
-            max_running_requests=4, batching_policy=RaggedBatchConfig(token_budget=16)
+        layout=EngineLayout(
+            num_blocks=16,
+            max_blocks_per_req=4,
+            max_running_requests=4,
         ),
-        batching_method=BatchingMethod.CONTINUOUS,
-        cudagraph_mode="full-decode",
     )
 
     # 降序先全部 warmup，再全部 capture

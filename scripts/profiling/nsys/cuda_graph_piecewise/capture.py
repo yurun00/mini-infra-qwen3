@@ -266,6 +266,7 @@ def _run_workload(args: argparse.Namespace) -> int:
     from mini_infra.config import (
         BatchingMethod,
         CudaGraphMode,
+        EngineConfig,
         PagedCacheConfig,
         RaggedBatchConfig,
         SchedulerConfig,
@@ -277,7 +278,7 @@ def _run_workload(args: argparse.Namespace) -> int:
         num_blocks_for_tokens,
     )
     from mini_infra.device import synchronize
-    from mini_infra.engine.engine_core import EngineCore
+    from mini_infra.engine import EngineCore, EngineLayout
     from mini_infra.model import (
         DEFAULT_MODEL_ID,
         ModelConfig,
@@ -323,18 +324,24 @@ def _run_workload(args: argparse.Namespace) -> int:
     )
     cudagraph_mode = CudaGraphMode.from_str(args.cudagraph_mode)
     attention_backend = parse_attention_backend_kind(args.attention_backend)
-
-    with EngineCore(
-        model_config=model_config,
-        device=device,
+    engine_config = EngineConfig(
+        kv_cache_config=paged_cache_config,
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=scheduler_config,
+        attention_backend=attention_backend,
+        cudagraph_mode=cudagraph_mode,
+    )
+    layout = EngineLayout(
         num_blocks=num_blocks,
         max_blocks_per_req=max_blocks_per_req,
         max_running_requests=max_running_requests,
-        paged_cache_config=paged_cache_config,
-        scheduler_config=scheduler_config,
-        batching_method=BatchingMethod.CONTINUOUS,
-        attention_backend=attention_backend,
-        cudagraph_mode=cudagraph_mode,
+    )
+
+    with EngineCore(
+        engine_config=engine_config,
+        model_config=model_config,
+        device=device,
+        layout=layout,
         profiler_config=ProfilerConfig.for_cuda(),
     ) as engine:
         # 1. Warmup（在 cudaProfilerStart 之外，吸收 Triton JIT 与 Allocator 冷启动）

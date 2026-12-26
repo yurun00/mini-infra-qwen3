@@ -11,10 +11,9 @@ from dataclasses import replace
 import torch
 
 from mini_infra.config import (
-    AttentionBackendKind,
     BatchingMethod,
     DenseCacheConfig,
-    SchedulerConfig,
+    EngineConfig,
 )
 from mini_infra.core import (
     Request,
@@ -42,20 +41,21 @@ __all__ = ["run_dense_scheduler"]
 
 @torch.inference_mode()
 def run_dense_scheduler(
+    engine_config: EngineConfig,
     model: torch.nn.Module,
     requests: Sequence[Request],
     max_running_requests: int,
-    scheduler_config: SchedulerConfig,
-    batching_method: BatchingMethod,
     eos_token_id: int | None = None,
     *,
     pad_token_id: int = 0,
-    attention_backend: AttentionBackendKind = "eager",
     stop_on_eos: bool = True,
     should_capture_first_token_logits: bool = False,
     profiler_config: ProfilerConfig | None = None,
 ) -> ScheduleResult:
     """驱动基于 DenseSlotCache + SlotRunner 的历史对照调度主循环。"""
+    assert isinstance(engine_config.kv_cache_config, DenseCacheConfig)
+    batching_method = engine_config.batching_method
+    scheduler_config = engine_config.scheduler_config
     device = next(model.parameters()).device
     synchronize(device)
     baseline_mb = allocated_memory_mb(device)
@@ -65,7 +65,7 @@ def run_dense_scheduler(
 
     try:
         is_continuous = batching_method is BatchingMethod.CONTINUOUS
-        runner = SlotRunner(model, pad_token_id, attention_backend)
+        runner = SlotRunner(model, pad_token_id, engine_config.attention_backend)
         profiler = create_profiler(profiler_config, device=device, model=runner.model)
         dense_slot_cache = DenseSlotCache(max_running_requests, device)
         snapshot_tracker.record_stage("01_dense_init")
@@ -260,7 +260,7 @@ def run_dense_scheduler(
             baseline_mb=baseline_mb,
             e2e_wall_ms=e2e_wall_ms,
             is_cuda=device.type == "cuda",
-            kv_cache_config=DenseCacheConfig(),
+            kv_cache_config=engine_config.kv_cache_config,
             paged_cache_profile=None,
             op_breakdown=profiler.get_latency_breakdown(),
             first_token_logits=first_token_logits,
