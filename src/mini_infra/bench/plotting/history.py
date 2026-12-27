@@ -2,6 +2,7 @@
 数）。"""
 
 import math
+import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -48,6 +49,9 @@ from mini_infra.bench.result import (
 )
 
 _MIB = float(1024**2)
+_BUDGETED_POLICY_RE = re.compile(
+    r"(token-budget|chunked-prefill|ragged-batch)\((?:token_budget=)?(\d+)\)"
+)
 
 
 def _resolve_model_title(records: Sequence[BenchmarkRecord]) -> str:
@@ -177,42 +181,63 @@ def plot_profiling_and_optimization(
     target_rec: RecordInput,
     out_path: Path,
 ) -> None:
-    """绘制当前版本深度剖析与优化指引（固定 2x2 通用健康面板 + 条件式 Active Feature
-    诊断行，支持 Lockstep 与 Scheduler 双域）。"""
+    """绘制当前版本白盒执行剖析与 Feature 诊断图（支持 Lockstep 与 Scheduler 双域）。
+
+    Scheduler 路径聚焦与黑盒（Evolution / Serving）零重叠的白盒信息：
+    Row 1（2 列）：墙钟时间归因 + 迭代阶段分布、当前版本 7 段显存拆解；
+    Row 2（全宽）：Iteration Step Trace 微观时序轨迹；
+    Row 3（条件式）：按激活 Feature 动态渲染（1~3 项用 1xN，>=4 项自动排 2 列网格）。
+    """
     plt = import_pyplot()
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
 
     if isinstance(validated_target, SchedulerBenchmarkRecord):
         sched_case = extract_primary_case(validated_target)
         feature_renderers = _collect_scheduler_feature_panels(sched_case)
-        if feature_renderers:
-            fig = plt.figure(figsize=(15.5, 13.8), layout="constrained")
-            outer = fig.add_gridspec(2, 1, height_ratios=[2.08, 0.96], hspace=0.06)
-            top_grid = outer[0].subgridspec(2, 2, hspace=0.14, wspace=0.08)
-            if len(feature_renderers) == 1:
-                feat_grid = outer[1].subgridspec(
-                    1, 3, width_ratios=[0.16, 0.68, 0.16], wspace=0.04
-                )
-            else:
-                feat_grid = outer[1].subgridspec(1, len(feature_renderers), wspace=0.08)
-        else:
+        n_feat = len(feature_renderers)
+
+        if n_feat == 0:
             fig = plt.figure(figsize=(15.5, 9.8), layout="constrained")
-            top_grid = fig.add_gridspec(2, 2, hspace=0.14, wspace=0.08)
-            feat_grid = None
-
-        _plot_scheduler_efficiency_and_time_panel(fig, top_grid[0, 0], sched_case)
-        ax_mem = fig.add_subplot(top_grid[0, 1])
-        _plot_target_memory_breakdown_panel(ax_mem, validated_target)
-        ax_trace = fig.add_subplot(top_grid[1, 0])
-        _plot_scheduler_step_trace_panel(ax_trace, sched_case)
-        _plot_scheduler_latency_percentiles_panel(fig, top_grid[1, 1], sched_case)
-
-        if feat_grid is not None:
-            if len(feature_renderers) == 1:
-                feature_renderers[0](fig, feat_grid[0, 1], 5)
+            outer = fig.add_gridspec(2, 1, height_ratios=[1.15, 1.0], hspace=0.08)
+            row1 = outer[0].subgridspec(1, 2, wspace=0.08)
+            trace_slot = outer[1]
+            feat_slots: list[SubplotSpec] = []
+        elif n_feat <= 3:
+            fig = plt.figure(figsize=(15.5, 14.0), layout="constrained")
+            outer = fig.add_gridspec(3, 1, height_ratios=[1.10, 0.94, 1.06], hspace=0.08)
+            row1 = outer[0].subgridspec(1, 2, wspace=0.08)
+            trace_slot = outer[1]
+            if n_feat == 1:
+                feat_grid = outer[2].subgridspec(
+                    1, 3, width_ratios=[0.18, 0.64, 0.18], wspace=0.04
+                )
+                feat_slots = [feat_grid[0, 1]]
             else:
-                for feat_idx, render_fn in enumerate(feature_renderers):
-                    render_fn(fig, feat_grid[0, feat_idx], 5 + feat_idx)
+                feat_grid = outer[2].subgridspec(1, n_feat, wspace=0.08)
+                feat_slots = [feat_grid[0, idx] for idx in range(n_feat)]
+        else:
+            feat_cols = 2 if n_feat == 4 else 3
+            feat_rows = math.ceil(n_feat / feat_cols)
+            fig = plt.figure(figsize=(15.5, 17.6), layout="constrained")
+            outer = fig.add_gridspec(3, 1, height_ratios=[1.02, 0.88, 1.92], hspace=0.08)
+            row1 = outer[0].subgridspec(1, 2, wspace=0.08)
+            trace_slot = outer[1]
+            feat_grid = outer[2].subgridspec(
+                feat_rows, feat_cols, hspace=0.14, wspace=0.10
+            )
+            feat_slots = [
+                feat_grid[idx // feat_cols, idx % feat_cols] for idx in range(n_feat)
+            ]
+
+        _plot_scheduler_walltime_and_phase_panel(fig, row1[0, 0], sched_case)
+        ax_mem = fig.add_subplot(row1[0, 1])
+        _plot_target_memory_breakdown_panel(ax_mem, validated_target)
+        ax_trace = fig.add_subplot(trace_slot)
+        _plot_scheduler_step_trace_panel(ax_trace, sched_case)
+
+        for feat_idx, (render_fn, slot) in enumerate(zip(feature_renderers, feat_slots)):
+            render_fn(fig, slot, 4 + feat_idx)
+        title_kind = "White-Box Execution Anatomy"
     else:
         lockstep_case = extract_primary_case(validated_target)
         fig = plt.figure(figsize=(15.0, 9.8), layout="constrained")
@@ -224,15 +249,13 @@ def plot_profiling_and_optimization(
         _plot_lockstep_ceiling_panel(ax_ceil, lockstep_case)
         _plot_target_memory_breakdown_panel(ax_mem, validated_target)
         _plot_lockstep_op_breakdown_panels(ax_mod, ax_cat, lockstep_case)
+        title_kind = "White-Box Profiling & Op Breakdown"
 
     model_label = _resolve_model_title([validated_target])
-    suptitle = (
-        f"{model_label}: Profiling & Optimization Guidance "
-        f"({resolve_record_label(validated_target)})"
-    )
+    suptitle = f"{model_label}: {title_kind} ({resolve_record_label(validated_target)})"
     subtitle = _format_figure_subtitle(validated_target)
     save_figure(fig, out_path, suptitle, subtitle=subtitle)
-    print(f"当前版本剖析与优化指引图已保存：{out_path}")
+    print(f"当前版本白盒剖析图已保存：{out_path}")
 
 
 # ============================================================================
@@ -528,72 +551,127 @@ def _plot_lockstep_ceiling_panel(ax: "Axes", lockstep_case: LockstepCaseRecord) 
     )
 
 
-def _plot_scheduler_efficiency_and_time_panel(
+def _extract_phase_step_stats(
+    sched_case: SchedulerCaseRecord,
+) -> list[tuple[str, float, float | None, str]]:
+    """提取各调度阶段（Prefill / Mixed / Decode）的步数与均步耗时（ms）。"""
+    sched = sched_case.schedule
+    events = sched_case.sample_event_trace
+    phase_latencies: dict[str, list[float]] = {"prefill": [], "mixed": [], "decode": []}
+    for ev in events:
+        ph = str(ev.get("phase", "")).lower()
+        if ph in phase_latencies:
+            phase_latencies[ph].append(float(ev.get("step_ms", 0.0)))
+
+    def _mean_or_none(vals: list[float]) -> float | None:
+        return sum(vals) / len(vals) if vals else None
+
+    n_prefill = (
+        sched.num_prefill_steps.median
+        if sched.num_prefill_steps is not None
+        else float(len(phase_latencies["prefill"]))
+    )
+    n_mixed = (
+        sched.num_mixed_steps.median
+        if sched.num_mixed_steps is not None
+        else float(len(phase_latencies["mixed"]))
+    )
+    n_decode = (
+        sched.num_decode_steps.median
+        if sched.num_decode_steps is not None
+        else float(len(phase_latencies["decode"]))
+    )
+
+    mean_pf = _mean_or_none(phase_latencies["prefill"])
+    mean_mx = (
+        sched.mean_mixed_step_ms.median
+        if sched.mean_mixed_step_ms is not None and sched.mean_mixed_step_ms.median > 0.0
+        else _mean_or_none(phase_latencies["mixed"])
+    )
+    mean_dc = (
+        sched.mean_decode_step_ms.median
+        if sched.mean_decode_step_ms is not None
+        and sched.mean_decode_step_ms.median > 0.0
+        else _mean_or_none(phase_latencies["decode"])
+    )
+
+    items: list[tuple[str, float, float | None, str]] = []
+    for label, count, mean_ms, color_key in (
+        ("Prefill", n_prefill, mean_pf, "prefill"),
+        ("Mixed", n_mixed, mean_mx, "mixed"),
+        ("Decode", n_decode, mean_dc, "decode"),
+    ):
+        if count > 0.0:
+            items.append((label, count, mean_ms, PHASE_COLORS[color_key]))
+    return items
+
+
+def _plot_scheduler_walltime_and_phase_panel(
     fig: "Figure",
     slot: "SubplotSpec",
     sched_case: SchedulerCaseRecord,
 ) -> None:
-    """Scheduler Panel 1：上方资源与硬件效率，下方端到端墙钟时间归因堆叠条。"""
-    sub = slot.subgridspec(2, 1, height_ratios=[1.85, 1.0], hspace=0.18)
-    ax_util = fig.add_subplot(sub[0])
+    """Scheduler Panel 1（纯白盒）：上方迭代阶段步数与均时，下方墙钟时间归因。"""
+    sub = slot.subgridspec(2, 1, height_ratios=[2.35, 0.78], hspace=0.22)
+    ax_phase = fig.add_subplot(sub[0])
     ax_time = fig.add_subplot(sub[1])
 
+    # 上方：各阶段步数与均步耗时拆解（早期未饱和版本附加 Slot / Padding 浪费提示）
+    phase_items = _extract_phase_step_stats(sched_case)
     pack = sched_case.packing
-    eff = sched_case.efficiency
-    paged = sched_case.memory.kv_cache.paged_cache
-
-    util_items: list[tuple[str, float, str]] = []
-    if sched_case.gpu_time_ratio is not None:
-        util_items.append(
-            ("GPU Busy", 100.0 * sched_case.gpu_time_ratio.median, "#27ae60")
-        )
-    if pack is not None and pack.running_capacity_utilization is not None:
-        util_items.append(
-            ("Capacity Util", 100.0 * pack.running_capacity_utilization.median, "#8e44ad")
-        )
-    if paged is not None and paged.num_blocks > 0:
-        util_items.append(
-            (
-                "KV Pool Peak",
-                100.0 * paged.peak_used_blocks / paged.num_blocks,
-                "#2980b9",
+    note_parts: list[str] = []
+    if phase_items:
+        total_steps = sum(cnt for _, cnt, _, _ in phase_items)
+        names = [name for name, _, _, _ in phase_items]
+        counts = [cnt for _, cnt, _, _ in phase_items]
+        colors = [color for _, _, _, color in phase_items]
+        bars = ax_phase.bar(names, counts, color=colors, alpha=0.88, width=0.46)
+        for bar, (_, cnt, mean_ms, _) in zip(bars, phase_items):
+            pct = 100.0 * cnt / total_steps if total_steps > 0 else 0.0
+            label_text = (
+                f"{cnt:.0f} ({pct:.0f}%)\n{mean_ms:.1f} ms"
+                if mean_ms is not None and mean_ms > 0.0
+                else f"{cnt:.0f} ({pct:.0f}%)"
             )
+            ax_phase.annotate(
+                label_text,
+                xy=(bar.get_x() + bar.get_width() / 2.0, bar.get_height()),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=7.8,
+                color="#2c3e50",
+            )
+        ax_phase.set_ylim(0, max(counts) * 1.56)
+        note_parts.append(f"Total: {total_steps:.0f} steps")
+    else:
+        ax_phase.text(
+            0.5,
+            0.5,
+            "No step phase statistics",
+            ha="center",
+            va="center",
+            transform=ax_phase.transAxes,
         )
-    if paged is not None and paged.mean_block_utilization is not None:
-        util_items.append(("Block Fill", 100.0 * paged.mean_block_utilization, "#3498db"))
-    if eff is not None and eff.prefill_mfu is not None:
-        util_items.append(("Prefill MFU", 100.0 * eff.prefill_mfu, "#e67e22"))
-    if eff is not None and eff.decode_mbu is not None:
-        util_items.append(("Decode MBU", 100.0 * eff.decode_mbu, "#16a085"))
-    # 仅在未饱和（<99.5%）或可用指标不足 3 项时展示 Slot Util / Padding Eff，
-    # 避免常量 100% 占满面板
+        ax_phase.set_yticks([])
+
     if pack is not None:
-        if pack.slot_utilization.median < 0.995 or len(util_items) < 3:
-            util_items.append(
-                ("Slot Util", 100.0 * pack.slot_utilization.median, "#34495e")
-            )
+        if pack.slot_utilization.median < 0.995:
+            note_parts.append(f"Slot Util: {pack.slot_utilization.median * 100:.1f}%")
         if pack.padding_efficiency.median < 0.995:
-            util_items.append(
-                ("Padding Eff", 100.0 * pack.padding_efficiency.median, "#d35400")
-            )
+            note_parts.append(f"Padding Eff: {pack.padding_efficiency.median * 100:.1f}%")
 
-    should_wrap_labels = len(util_items) >= 5
-    names = [
-        "\n".join(name.rsplit(" ", 1)) if should_wrap_labels else name
-        for name, _, _ in util_items
-    ]
-    vals = [val for _, val, _ in util_items]
-    colors = [color for _, _, color in util_items]
-    bars = ax_util.bar(names, vals, color=colors, alpha=0.88, width=0.52)
-    annotate_vertical_bars(ax_util, bars, fmt="{:.1f}%", fontsize=7.8, y_offset=2.5)
-    ax_util.set_ylim(0, max(114.0, max(vals, default=0.0) * 1.18))
-    ax_util.tick_params(axis="x", labelsize=8.0 if should_wrap_labels else 8.5)
     style_axis(
-        ax_util,
-        title="1. Resource Utilization & Wall-Time Attribution",
-        ylabel="Utilization (%)",
+        ax_phase,
+        title="1. Step Phase Breakdown & Wall-Time Attribution",
+        ylabel="Steps",
+        xlabel="  |  ".join(note_parts),
         title_size=10.5,
     )
+    if note_parts:
+        ax_phase.xaxis.label.set_fontsize(7.8)
+        ax_phase.xaxis.label.set_color("#55606e")
 
     # 下方：端到端墙钟时间构成（100% 横向堆叠条）
     sched = sched_case.schedule
@@ -832,12 +910,25 @@ def _plot_target_memory_breakdown_panel(
         columnspacing=0.9,
         handlelength=1.2,
     )
+    primary_case = extract_primary_case(target_rec)
+    moved_bytes = primary_case.memory.kv_cache.cache_realign_moved_bytes
+    realign_note = (
+        f"Dense cache realign moved ({primary_case.scale or 'primary'}): "
+        f"{moved_bytes / _MIB:.1f} MiB"
+        if moved_bytes > 0
+        else ""
+    )
     title = (
         f"2. Current Release Memory Breakdown ({total_vram_mb / 1024.0:.1f} GiB VRAM)"
         if total_vram_mb is not None
         else "2. Current Release Memory Breakdown"
     )
-    style_axis(ax, title=title, ylabel="Memory (MiB)", title_size=10.5)
+    style_axis(
+        ax, title=title, ylabel="Memory (MiB)", xlabel=realign_note, title_size=10.5
+    )
+    if realign_note:
+        ax.xaxis.label.set_fontsize(7.8)
+        ax.xaxis.label.set_color("#55606e")
 
 
 def _plot_scheduler_step_trace_panel(
@@ -961,185 +1052,18 @@ def _plot_scheduler_step_trace_panel(
         ax_right.set_ylim(0, max(max_cap + 1, 5))
 
 
-def _plot_percentile_bar_group(
-    ax: "Axes",
-    entries: Sequence[tuple[str, float, float, float | None]],
-    *,
-    title_prefix: str,
-    ylabel: str,
-    xlabel: str = "",
-) -> None:
-    categories = [label for label, _, _, _ in entries]
-    p50_vals = [p50 for _, p50, _, _ in entries]
-    p95_vals = [p95 for _, _, p95, _ in entries]
-    has_p99 = all(p99 is not None for _, _, _, p99 in entries)
-    x_ticks = list(range(len(categories)))
-
-    if has_p99:
-        p99_vals = [p99 for _, _, _, p99 in entries if p99 is not None]
-        bar_width = 0.26
-        bars_50 = ax.bar(
-            [x - bar_width for x in x_ticks],
-            p50_vals,
-            width=bar_width,
-            label="P50",
-            color="#3498db",
-            alpha=0.9,
-        )
-        bars_95 = ax.bar(
-            x_ticks,
-            p95_vals,
-            width=bar_width,
-            label="P95",
-            color="#f39c12",
-            alpha=0.9,
-        )
-        bars_99 = ax.bar(
-            [x + bar_width for x in x_ticks],
-            p99_vals,
-            width=bar_width,
-            label="P99",
-            color="#e74c3c",
-            alpha=0.9,
-        )
-        max_val = max((*p50_vals, *p95_vals, *p99_vals), default=0.0)
-        num_fmt = "{:.0f}" if max_val >= 100.0 else "{:.1f}"
-        annotate_vertical_bars(
-            ax, (*bars_50, *bars_95, *bars_99), fmt=num_fmt, fontsize=6.6
-        )
-    else:
-        bar_width = 0.36
-        bars_50 = ax.bar(
-            [x - bar_width / 2 for x in x_ticks],
-            p50_vals,
-            width=bar_width,
-            label="P50",
-            color="#3498db",
-            alpha=0.9,
-        )
-        bars_95 = ax.bar(
-            [x + bar_width / 2 for x in x_ticks],
-            p95_vals,
-            width=bar_width,
-            label="P95",
-            color="#e74c3c",
-            alpha=0.9,
-        )
-        max_val = max((*p50_vals, *p95_vals), default=0.0)
-        num_fmt = "{:.0f}" if max_val >= 1000.0 else "{:.1f}"
-        annotate_vertical_bars(ax, (*bars_50, *bars_95), fmt=num_fmt, fontsize=7.5)
-
-    ax.set_xticks(x_ticks)
-    ax.set_xticklabels(categories, fontsize=8.5)
-    ax.margins(y=0.22 if has_p99 else 0.20)
-    ax.legend(fontsize=7.6, loc="upper left", ncol=3 if has_p99 else 1)
-    title_suffix = "(P50 / P95 / P99)" if has_p99 else "(P50 vs P95)"
-    style_axis(
-        ax,
-        title=f"{title_prefix} {title_suffix}",
-        ylabel=ylabel,
-        xlabel=xlabel,
-        title_size=10.0,
-    )
-
-
-def _plot_scheduler_latency_percentiles_panel(
-    fig: "Figure",
-    slot: "SubplotSpec",
-    sched_case: SchedulerCaseRecord,
-) -> None:
-    """Scheduler Panel 4：拆分请求级长延迟与 Token 级短延迟双独立纵轴，消除量纲挤压。"""
-    sched = sched_case.schedule
-    req_entries: list[tuple[str, float, float, float | None]] = [
-        (
-            "Queue",
-            sched.queue_ms_p50.median,
-            sched.queue_ms_p95.median,
-            sched.queue_ms_p99.median if sched.queue_ms_p99 is not None else None,
-        ),
-    ]
-    if sched.prefill_ms_p50 is not None and sched.prefill_ms_p95 is not None:
-        pf_p99 = sched.prefill_ms_p99.median if sched.prefill_ms_p99 is not None else None
-        req_entries.append(
-            ("Prefill", sched.prefill_ms_p50.median, sched.prefill_ms_p95.median, pf_p99)
-        )
-    req_entries.append(
-        (
-            "TTFT",
-            sched.ttft_ms_p50.median,
-            sched.ttft_ms_p95.median,
-            sched.ttft_ms_p99.median if sched.ttft_ms_p99 is not None else None,
-        )
-    )
-    req_entries.append(
-        (
-            "E2E",
-            sched.end_to_end_ms_p50.median,
-            sched.end_to_end_ms_p95.median,
-            (
-                sched.end_to_end_ms_p99.median
-                if sched.end_to_end_ms_p99 is not None
-                else None
-            ),
-        )
-    )
-
-    tok_entries: list[tuple[str, float, float, float | None]] = []
-    if sched.decode_tpot_ms_p50 is not None and sched.decode_tpot_ms_p95 is not None:
-        tpot_p99 = (
-            sched.decode_tpot_ms_p99.median
-            if sched.decode_tpot_ms_p99 is not None
-            else None
-        )
-        tok_entries.append(
-            (
-                "TPOT",
-                sched.decode_tpot_ms_p50.median,
-                sched.decode_tpot_ms_p95.median,
-                tpot_p99,
-            )
-        )
-    tok_entries.append(
-        (
-            "ITL",
-            sched.itl_ms_p50.median,
-            sched.itl_ms_p95.median,
-            sched.itl_ms_p99.median if sched.itl_ms_p99 is not None else None,
-        )
-    )
-
-    sub = slot.subgridspec(1, 2, width_ratios=[1.52, 1.0], wspace=0.14)
-    ax_req = fig.add_subplot(sub[0])
-    ax_tok = fig.add_subplot(sub[1])
-
-    _plot_percentile_bar_group(
-        ax_req,
-        req_entries,
-        title_prefix="4a. Request Latency",
-        ylabel="Latency (ms)",
-    )
-    tok_note = (
-        "* multi-tok verify => ITL P50=0"
-        if sched_case.speculative_metrics is not None and sched.itl_ms_p50.median == 0.0
-        else ""
-    )
-    _plot_percentile_bar_group(
-        ax_tok,
-        tok_entries,
-        title_prefix="4b. Token Latency",
-        ylabel="Latency (ms/tok)",
-        xlabel=tok_note,
-    )
-    if tok_note:
-        ax_tok.xaxis.label.set_fontsize(7.5)
-        ax_tok.xaxis.label.set_color("#55606e")
-
-
 # ============================================================================
 # 单点剖析图：条件渲染 Active Feature Diagnostics（Row 3）
 # ============================================================================
 
 _FeaturePanelRenderer = Callable[["Figure", "SubplotSpec", int], None]
+
+
+def _parse_budgeted_policy(engine_config: str) -> tuple[str, int] | None:
+    match = _BUDGETED_POLICY_RE.search(engine_config)
+    if match is None:
+        return None
+    return match.group(1), int(match.group(2))
 
 
 def _collect_scheduler_feature_panels(
@@ -1149,16 +1073,21 @@ def _collect_scheduler_feature_panels(
     renderers: list[_FeaturePanelRenderer] = []
 
     paged = sched_case.memory.kv_cache.paged_cache
-    is_prefix_caching_active = (
-        sched_case.paged_cache_config is not None
-        and sched_case.paged_cache_config.prefix_caching
-        and paged is not None
-        and paged.prefix_cache_prompt_tokens > 0
-    )
-    if is_prefix_caching_active:
+    if paged is not None and paged.num_blocks > 0:
         renderers.append(
-            lambda fig, slot, panel_number: _plot_prefix_caching_feature_panel(
+            lambda fig, slot, panel_number: _plot_paged_kv_feature_panel(
                 fig.add_subplot(slot), sched_case, panel_number
+            )
+        )
+
+    policy_info = _parse_budgeted_policy(sched_case.engine_config)
+    if policy_info is not None:
+        policy_name, token_budget = policy_info
+        renderers.append(
+            lambda fig, slot, panel_number, pn=policy_name, tb=token_budget: (
+                _plot_batching_policy_feature_panel(
+                    fig.add_subplot(slot), sched_case, panel_number, pn, tb
+                )
             )
         )
 
@@ -1189,16 +1118,19 @@ def _collect_scheduler_feature_panels(
     return renderers
 
 
-def _plot_prefix_caching_feature_panel(
+def _plot_paged_kv_feature_panel(
     ax: "Axes",
     sched_case: SchedulerCaseRecord,
     panel_number: int,
 ) -> None:
+    """Feature 面板：Paged KV Cache physical block pool 利用率与 Prefix Caching。"""
     paged = sched_case.memory.kv_cache.paged_cache
     assert paged is not None
-    prompt_toks = paged.prefix_cache_prompt_tokens
-    hit_toks = paged.prefix_cache_hit_tokens
-    hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
+    is_prefix_active = (
+        sched_case.paged_cache_config is not None
+        and sched_case.paged_cache_config.prefix_caching
+        and paged.prefix_cache_prompt_tokens > 0
+    )
     total_allocs = paged.block_cold_allocation_count + paged.block_reuse_count
     reuse_pct = (
         100.0 * paged.block_reuse_count / total_allocs if total_allocs > 0 else 0.0
@@ -1207,11 +1139,19 @@ def _plot_prefix_caching_feature_panel(
         100.0 * paged.peak_used_blocks / paged.num_blocks if paged.num_blocks > 0 else 0.0
     )
 
-    items = [
-        ("Token Hit\nRate", hit_rate_pct, "#27ae60" if hit_rate_pct > 0 else "#95a5a6"),
-        ("Block\nReuse", reuse_pct, "#2980b9"),
-        ("KV Pool\nPeak", pool_peak_pct, "#8e44ad"),
-    ]
+    items: list[tuple[str, float, str]] = []
+    if is_prefix_active:
+        prompt_toks = paged.prefix_cache_prompt_tokens
+        hit_toks = paged.prefix_cache_hit_tokens
+        hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
+        items.append(
+            ("Prefix\nHit", hit_rate_pct, "#27ae60" if hit_rate_pct > 0 else "#95a5a6")
+        )
+    if paged.mean_block_utilization is not None:
+        items.append(("Block\nFill", 100.0 * paged.mean_block_utilization, "#3498db"))
+    items.append(("Block\nReuse", reuse_pct, "#2980b9"))
+    items.append(("KV Pool\nPeak", pool_peak_pct, "#8e44ad"))
+
     bars = ax.bar(
         [name for name, _, _ in items],
         [val for _, val, _ in items],
@@ -1219,27 +1159,124 @@ def _plot_prefix_caching_feature_panel(
         alpha=0.88,
         width=0.48,
     )
-    annotate_vertical_bars(ax, bars, fmt="{:.1f}%", fontsize=8.0, y_offset=2.5)
+    annotate_vertical_bars(ax, bars, fmt="{:.1f}%", fontsize=7.9, y_offset=2.5)
     ax.set_ylim(0, 118)
-    ax.tick_params(axis="x", labelsize=8.3)
-    if hit_toks == 0:
-        note = (
-            f"Hit: 0/{prompt_toks} tok (0% — independent workload)\n"
-            f"Evictions: {paged.prefix_cache_block_eviction_count}"
+    ax.tick_params(axis="x", labelsize=8.2)
+
+    if is_prefix_active:
+        prompt_toks = paged.prefix_cache_prompt_tokens
+        hit_toks = paged.prefix_cache_hit_tokens
+        hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
+        hit_desc = (
+            f"Hit: 0/{prompt_toks} tok (independent)"
+            if hit_toks == 0
+            else f"Hit: {hit_toks}/{prompt_toks} tok (saved {hit_rate_pct:.1f}%)"
         )
+        note = (
+            f"{hit_desc} | Evictions: {paged.prefix_cache_block_eviction_count}\n"
+            f"block_size={paged.block_size} | Peak: {paged.peak_used_blocks}/{paged.num_blocks} blks"
+        )
+        title = f"{panel_number}. Feature: Paged KV & Prefix Caching"
     else:
         note = (
-            f"Hit: {hit_toks}/{prompt_toks} tok (Prefill saved {hit_rate_pct:.1f}%)\n"
-            f"Evictions: {paged.prefix_cache_block_eviction_count}"
+            f"block_size={paged.block_size} | "
+            f"Peak: {paged.peak_used_blocks}/{paged.num_blocks} blks\n"
+            f"Cold allocs: {paged.block_cold_allocation_count} | "
+            f"Reuses: {paged.block_reuse_count}"
         )
+        title = f"{panel_number}. Feature: Paged KV Cache"
+
     style_axis(
         ax,
-        title=f"{panel_number}. Feature: Prefix Caching",
+        title=title,
         ylabel="Ratio (%)",
         xlabel=note,
         title_size=10.0,
     )
-    ax.xaxis.label.set_fontsize(7.6)
+    ax.xaxis.label.set_fontsize(7.4)
+    ax.xaxis.label.set_color("#55606e")
+
+
+def _plot_batching_policy_feature_panel(
+    ax: "Axes",
+    sched_case: SchedulerCaseRecord,
+    panel_number: int,
+    policy_name: str,
+    token_budget: int,
+) -> None:
+    """Feature 面板：Token Budget / Chunked Prefill / Ragged Batch 预算填充与切块统计。"""
+    sched = sched_case.schedule
+    pm_tokens = [
+        int(e["num_scheduled_tokens"])
+        for e in sched_case.sample_event_trace
+        if str(e.get("phase", "")).lower() in ("prefill", "mixed")
+        and e.get("num_scheduled_tokens") is not None
+    ]
+    peak_toks = (
+        sched.max_prefill_step_tokens.median
+        if sched.max_prefill_step_tokens is not None
+        else (float(max(pm_tokens)) if pm_tokens else 0.0)
+    )
+    mean_toks = sum(pm_tokens) / len(pm_tokens) if pm_tokens else None
+
+    items: list[tuple[str, float, str]] = [("Peak P/M\nStep", peak_toks, "#2980b9")]
+    if mean_toks is not None:
+        items.append(("Mean P/M\nStep", mean_toks, "#16a085"))
+
+    bars = ax.bar(
+        [name for name, _, _ in items],
+        [val for _, val, _ in items],
+        color=[color for _, _, color in items],
+        alpha=0.88,
+        width=0.44,
+    )
+    for bar, (_, val, _) in zip(bars, items):
+        pct = 100.0 * val / token_budget if token_budget > 0 else 0.0
+        ax.annotate(
+            f"{val:.0f} ({pct:.0f}%)",
+            xy=(bar.get_x() + bar.get_width() / 2.0, bar.get_height()),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=7.9,
+            color="#2c3e50",
+        )
+    ax.axhline(
+        token_budget,
+        color="#c0392b",
+        linestyle="--",
+        linewidth=1.4,
+        label=f"Budget = {token_budget} tok",
+    )
+    y_top = max(float(token_budget), peak_toks, mean_toks or 0.0) * 1.32
+    ax.set_ylim(0, max(y_top, 1.0))
+    ax.legend(loc="upper right", fontsize=7.4, framealpha=0.88)
+
+    line1_parts: list[str] = []
+    if sched.num_prefill_chunks is not None:
+        line1_parts.append(f"Chunks: {sched.num_prefill_chunks.median:.0f}")
+    if sched.max_prefill_step_ms is not None:
+        line1_parts.append(f"Max P/M step: {sched.max_prefill_step_ms.median:.1f} ms")
+    line2_parts: list[str] = []
+    if sched.num_oversize_prefill_steps is not None:
+        line2_parts.append(f"Oversize: {sched.num_oversize_prefill_steps.median:.0f}")
+    if sched.max_consecutive_prefill_steps is not None:
+        line2_parts.append(
+            f"Max streak: {sched.max_consecutive_prefill_steps.median:.0f}"
+        )
+    if sched.num_mixed_steps is not None and sched.num_mixed_steps.median > 0:
+        line2_parts.append(f"Mixed: {sched.num_mixed_steps.median:.0f} steps")
+
+    note_lines = [p for p in (" | ".join(line1_parts), " | ".join(line2_parts)) if p]
+    style_axis(
+        ax,
+        title=f"{panel_number}. Feature: Batching Policy ({policy_name})",
+        ylabel="Scheduled Tokens / Step",
+        xlabel="\n".join(note_lines),
+        title_size=10.0,
+    )
+    ax.xaxis.label.set_fontsize(7.4)
     ax.xaxis.label.set_color("#55606e")
 
 
@@ -1290,14 +1327,26 @@ def _plot_speculative_feature_panel(
         if sched_case.e2e_model_ms is not None
         else sched_case.schedule.busy_ms.median
     )
+    target_model_ms = max(0.0, total_model_ms - sm.draft_model_ms.median)
+    n_draft = sm.num_draft_forward_steps.median
+    n_verify = sm.num_target_verify_steps.median
+    c_suffix = ""
+    if n_draft > 0.0 and n_verify > 0.0 and target_model_ms > 0.0:
+        c_ratio = (sm.draft_model_ms.median / n_draft) / (target_model_ms / n_verify)
+        c_suffix = f" | c={c_ratio:.2f}"
     draft_share_pct = (
         100.0 * sm.draft_model_ms.median / total_model_ms if total_model_ms > 0 else 0.0
     )
     draft_kv_mb = sm.draft_kv_cache_pool_bytes / _MIB
+    prep_suffix = (
+        f" (Prep {sm.draft_prepare_ms.median:.0f} ms)"
+        if sm.draft_prepare_ms.median > 0.0
+        else ""
+    )
     note = (
         f"Acc: {sm.acceptance_rate.median * 100:.1f}% | "
-        f"τ: {sm.mean_acceptance_length.median:.2f} tok/rd\n"
-        f"Draft: {draft_share_pct:.1f}% model | Draft KV: {draft_kv_mb:.0f} MiB"
+        f"τ: {sm.mean_acceptance_length.median:.2f} tok/rd{c_suffix}\n"
+        f"Draft: {draft_share_pct:.1f}% model{prep_suffix} | Draft KV: {draft_kv_mb:.0f} MiB"
     )
     style_axis(
         ax,
@@ -1306,7 +1355,7 @@ def _plot_speculative_feature_panel(
         xlabel=note,
         title_size=10.0,
     )
-    ax.xaxis.label.set_fontsize(7.5)
+    ax.xaxis.label.set_fontsize(7.4)
     ax.xaxis.label.set_color("#55606e")
 
 
@@ -1383,7 +1432,7 @@ def _plot_cudagraph_feature_panel(
         ax.set_xticks(xs)
         ax.set_xticklabels([label for label, _, _ in step_groups], fontsize=8.5)
         max_bar_val = max(max(step_ms, hs_ms) for _, step_ms, hs_ms in step_groups)
-        ax.set_ylim(0, max_bar_val * 1.42)
+        ax.set_ylim(0, max_bar_val * 1.68)
         ax.legend(fontsize=7.4, loc="upper center", ncol=2, frameon=True, framealpha=0.88)
         ylabel = "Latency (ms/step)"
     else:

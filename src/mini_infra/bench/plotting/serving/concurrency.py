@@ -394,7 +394,9 @@ def generate_concurrency_report(
     return render_serving_report_markdown(
         [validated],
         [series],
-        report_subtitle="Serving 并发扫描性能报告 (Concurrency Sweep)",
+        report_subtitle=(
+            "并发扩展与 Pareto 前沿报告 (Concurrency Scaling & Pareto Frontier)"
+        ),
         sweep_desc=_format_mrr_range([series]),
         load_col_header="Concurrency (`mrr`)",
         figures=(
@@ -656,7 +658,9 @@ def generate_compare_concurrency_report(
     return render_serving_report_markdown(
         validated,
         series_list,
-        report_subtitle="Serving 多系列并发前沿对比报告 (Concurrency Comparison)",
+        report_subtitle=(
+            "并发扩展与 Pareto 前沿多系列对比报告 (Concurrency Pareto Comparison)"
+        ),
         sweep_desc=_format_mrr_range(series_list),
         load_col_header="Concurrency (`mrr`)",
         figures=(

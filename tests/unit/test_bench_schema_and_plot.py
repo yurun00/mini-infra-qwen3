@@ -845,12 +845,12 @@ def test_legacy_scheduler_records_without_tpot_omit_empty_panel_and_column(
             orig_close(fig)
 
 
-def test_profiling_conditional_feature_panels_and_dual_latency_axes(
+def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """验证单版本剖析图的双量纲延迟子轴（4a/4b）以及按启用状态条件渲染的第 3 行
-    Active Feature Diagnostics（0 / 1 / 4 特性组合）。"""
+    """验证白盒剖析图已剔除黑盒重复延迟面板，全宽展示 Step Trace，并按激活状态条件渲染
+    第 3 行 Active Feature Diagnostics（0 / 1 / 5 特性组合及 Paged 无 Prefix 场景）。"""
     import matplotlib.pyplot as plt
 
     captured_figs = []
@@ -858,34 +858,57 @@ def test_profiling_conditional_feature_panels_and_dual_latency_axes(
     monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
 
     try:
-        # 1. 无激活 Feature（基础 Dense）：仅 2x2 通用健康面板（含 4a / 4b 双延迟轴，
-        #    无 Feature 面板）
+        # 1. 无激活 Feature（基础 Dense）：仅白盒 Row 1（时间归因+显存）+ Row 2（Trace），
+        #    无黑盒延迟柱图、无 Feature 面板
         plain_dict = _make_single_case_scheduler_dict(
             "v0.4.0", "dense-kv-cache+continuous-batching", 2000.0, 42.0
         )
+        plain_dict["cases"][0]["memory"]["kv_cache"]["cache_realign_moved_bytes"] = (
+            12 * 1024 * 1024
+        )
+        plain_dict["cases"][0]["sample_event_trace"] = [
+            {
+                "phase": "prefill",
+                "step_ms": 60.0,
+                "num_active_requests": 2,
+                "num_generated_tokens": 2,
+            },
+            {
+                "phase": "decode",
+                "step_ms": 40.0,
+                "num_active_requests": 2,
+                "num_generated_tokens": 2,
+            },
+        ]
         plot_profiling_and_optimization(plain_dict, tmp_path / "prof_plain.png")
         plain_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
-        assert any("1. Resource Utilization" in t for t in plain_titles)
-        assert any("2. Current Release Memory Breakdown" in t for t in plain_titles)
-        assert any("4a. Request Latency" in t for t in plain_titles)
-        assert any("4b. Token Latency" in t for t in plain_titles)
-        assert not any("Feature:" in t for t in plain_titles)
-
-        # 2. 仅启用 Prefix Caching（含非零命中）：追加 Panel 5 Prefix Caching
-        pc_dict = _make_single_case_scheduler_dict(
-            "v0.8.0",
-            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching",
-            1600.0,
-            24.0,
+        assert any(
+            "1. Step Phase Breakdown & Wall-Time Attribution" in t for t in plain_titles
         )
-        pc_case = pc_dict["cases"][0]
-        pc_case["paged_cache_config"] = {
+        assert any("2. Current Release Memory Breakdown" in t for t in plain_titles)
+        assert any("3. Iteration Step Trace" in t for t in plain_titles)
+        assert not any("Request Latency" in t for t in plain_titles)
+        assert not any("Token Latency" in t for t in plain_titles)
+        assert not any("Feature:" in t for t in plain_titles)
+        assert "Dense 扩容/重排累计搬移 **12.0 MiB**" in generate_optimization_guidance(
+            plain_dict
+        )
+
+        # 2. Paged KV Cache（关闭 Prefix Caching）：渲染 Panel 4 Paged KV Cache
+        paged_only_dict = _make_single_case_scheduler_dict(
+            "v0.5.0",
+            "paged-kv-cache(block_size=16)+continuous-batching",
+            1750.0,
+            30.0,
+        )
+        paged_only_case = paged_only_dict["cases"][0]
+        paged_only_case["paged_cache_config"] = {
             "block_size": 16,
             "num_blocks": 64,
-            "prefix_caching": True,
+            "prefix_caching": False,
         }
-        pc_case["memory"]["kv_cache"]["peak_kv_cache_pool_mb"] = 128.0
-        pc_case["memory"]["kv_cache"]["paged_cache"] = {
+        paged_only_case["memory"]["kv_cache"]["peak_kv_cache_pool_mb"] = 128.0
+        paged_only_case["memory"]["kv_cache"]["paged_cache"] = {
             "block_size": 16,
             "bytes_per_block": 2097152,
             "num_blocks": 64,
@@ -893,25 +916,54 @@ def test_profiling_conditional_feature_panels_and_dual_latency_axes(
             "block_cold_allocation_count": 30,
             "block_reuse_count": 70,
             "block_release_count": 100,
-            "prefix_cache_block_eviction_count": 5,
-            "prefix_cache_prompt_tokens": 1000,
-            "prefix_cache_hit_tokens": 600,
+            "prefix_cache_block_eviction_count": 0,
+            "prefix_cache_prompt_tokens": 0,
+            "prefix_cache_hit_tokens": 0,
+            "mean_block_utilization": 0.91,
         }
+        plot_profiling_and_optimization(paged_only_dict, tmp_path / "prof_paged.png")
+        paged_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
+        assert "4. Feature: Paged KV Cache" in paged_titles
+        assert sum("Feature:" in t for t in paged_titles) == 1
+
+        # 3. 启用 Prefix Caching（含非零命中）：合并升级为 Paged KV & Prefix Caching
+        pc_dict = json.loads(json.dumps(paged_only_dict))
+        pc_dict["tag"] = "v0.8.0"
+        pc_dict["engine_config"] = (
+            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching"
+        )
+        pc_case = pc_dict["cases"][0]
+        pc_case["engine_config"] = pc_dict["engine_config"]
+        pc_case["paged_cache_config"]["prefix_caching"] = True
+        pc_case["memory"]["kv_cache"]["paged_cache"][
+            "prefix_cache_block_eviction_count"
+        ] = 5
+        pc_case["memory"]["kv_cache"]["paged_cache"]["prefix_cache_prompt_tokens"] = 1000
+        pc_case["memory"]["kv_cache"]["paged_cache"]["prefix_cache_hit_tokens"] = 600
         plot_profiling_and_optimization(pc_dict, tmp_path / "prof_pc.png")
         pc_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
-        assert "5. Feature: Prefix Caching" in pc_titles
+        assert "4. Feature: Paged KV & Prefix Caching" in pc_titles
         assert sum("Feature:" in t for t in pc_titles) == 1
 
-        # 3. 全部 4 类 Feature 同时激活（Prefix Caching + Speculative + CUDA Graph +
-        #    Preemption）
+        # 4. 全部 5 类 Feature 同时激活（Paged+Prefix + Ragged Batch + Speculative +
+        #    CUDA Graph + Preemption）
         full_dict = json.loads(json.dumps(pc_dict))
+        full_dict["engine_config"] = (
+            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching"
+            "+ragged-batch(token_budget=512)+cuda-graph(full-and-piecewise)"
+        )
         full_case = full_dict["cases"][0]
+        full_case["engine_config"] = full_dict["engine_config"]
         full_case["schedule"]["num_preemptions"] = {"median": 3.0, "mean": 3.0}
         full_case["schedule"]["num_recomputed_tokens"] = {"median": 128.0, "mean": 128.0}
         full_case["schedule"]["num_computed_prompt_tokens"] = {
             "median": 400.0,
             "mean": 400.0,
         }
+        full_case["schedule"]["max_prefill_step_tokens"] = {"median": 480.0}
+        full_case["schedule"]["max_prefill_step_ms"] = {"median": 95.0}
+        full_case["schedule"]["num_prefill_chunks"] = {"median": 18.0}
+        full_case["schedule"]["num_mixed_steps"] = {"median": 12.0}
         full_case["schedule"]["mean_decode_step_ms"] = {"median": 40.0, "mean": 40.0}
         full_case["schedule"]["mean_decode_host_submit_ms"] = {
             "median": 0.4,
@@ -962,17 +1014,20 @@ def test_profiling_conditional_feature_panels_and_dual_latency_axes(
         }
         plot_profiling_and_optimization(full_dict, tmp_path / "prof_full.png")
         full_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
-        assert "5. Feature: Prefix Caching" in full_titles
+        assert "4. Feature: Paged KV & Prefix Caching" in full_titles
+        assert "5. Feature: Batching Policy (ragged-batch)" in full_titles
         assert "6. Feature: Speculative Decoding (k=3)" in full_titles
         assert "7. Feature: CUDA Graph" in full_titles
         assert "8. Feature: Preemption (Recompute)" in full_titles
 
-        # 验证文本诊断同步覆盖 Prefix Caching 与 CUDA Graph，且环境元信息头完整渲染
+        # 验证文本诊断同步覆盖 Prefix Caching、CUDA Graph 与 Speculative c 比值
         guidance = generate_optimization_guidance(full_dict)
         assert "**Prefix Caching**" in guidance
         assert "Token 命中率 `60.0%`" in guidance
         assert "**CUDA Graph（`full-and-piecewise`）**" in guidance
         assert "Decode Host Submit `0.40 ms`" in guidance
+        assert "Draft/Target 单步比 `c=" in guidance
+        assert "Draft Prep `10.0 ms`" in guidance
 
         env_md = format_environment_header(full_dict, plain_dict)
         assert "Experiment Environment & Methodology" in env_md
@@ -1142,7 +1197,7 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
     assert "步级分派：Full `24` (75%) / Piecewise `6` (19%) / Eager `2` (6%)" in guidance
     assert "Block Fill）为 **87.5%**" in guidance
 
-    # 绘图零 Matplotlib UserWarning，且正确渲染 P50/P95/P99、Step Dispatch 与 Draft 堆叠
+    # 零 Matplotlib UserWarning，正确渲染 4 个 Feature（2x2）、Step Dispatch 与 Draft 堆叠
     captured_figs: list = []
     orig_close = plt.close
     monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
@@ -1151,11 +1206,13 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
             warnings.simplefilter("error", UserWarning)
             plot_profiling_and_optimization(validated, tmp_path / "prof_p2.png")
         titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
-        assert "4a. Request Latency (P50 / P95 / P99)" in titles
-        assert "4b. Token Latency (P50 / P95 / P99)" in titles
+        assert "4. Feature: Paged KV & Prefix Caching" in titles
+        assert "5. Feature: Batching Policy (ragged-batch)" in titles
+        assert "6. Feature: Speculative Decoding (k=3)" in titles
+        assert "7. Feature: CUDA Graph" in titles
         assert any("Step Dispatch Share" in t for t in titles)
 
-        # 缺失全部阶段二字段的旧版记录保持 100% 兼容（退回 P50 vs P95，省略总吞吐列）
+        # 缺失全部阶段二字段的旧版记录保持 100% 兼容（省略总吞吐列，零告警渲染）
         legacy_dict = _make_single_case_scheduler_dict(
             "v0.4.0-legacy", "kv-cache+continuous-batching", 2200.0, 45.0
         )
@@ -1174,7 +1231,9 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
         legacy_titles = [
             ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()
         ]
-        assert "4a. Request Latency (P50 vs P95)" in legacy_titles
+        assert any(
+            "1. Step Phase Breakdown & Wall-Time Attribution" in t for t in legacy_titles
+        )
     finally:
         for fig in captured_figs:
             orig_close(fig)

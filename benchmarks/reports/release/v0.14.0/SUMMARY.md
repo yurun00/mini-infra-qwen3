@@ -50,9 +50,28 @@
 
 ![Evolution & Scaling](./evolution/scheduler/evolution_and_scaling.png)
 
-## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)
+## 二、在线服务压力扫描摘要 (Serving Load & SLO Benchmarks)
 
-![Profiling](./profiling/scheduler/profiling_and_optimization.png)
+| 评测场景 | 负载模型 | Peak Output (tok/s) | Peak Total (tok/s) | Best Interactivity (tok/s/user) | Peak Goodput (tok/s) | Max Load @ ≥90% SLO | Max Load @ ≥99% SLO | Peak Decode MBU | Peak VRAM |
+| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 并发扩展与 Pareto 前沿 | Closed-Loop (mrr) | 384.7 (`mrr=32`) | 1393.2 | 27.6 (`mrr=1`) | 171.3 (`mrr=32`) | — | — | 74.5% | 8.57 GiB (39%) |
+| 在线到达率压测与 SLO | Open-Loop (Poisson QPS) | 270.7 (`26.3 QPS`) | 905.1 | 25.0 (`3.3 QPS`) | 248.5 (`6.6 QPS`) | `6.6 QPS` (248.5 tok/s) | `6.6 QPS` (248.5 tok/s) | 71.9% | 8.14 GiB (37%) |
+
+### 1. 并发扩展与 Pareto 前沿 (Concurrency Scaling & Pareto Frontier)
+
+- 套件规范：`concurrency-pareto-serving` · SLO 约束口径：TTFT ≤ `1000 ms` · TPOT ≤ `50 ms/tok` (≥ `20.0 tok/s/user`) · [完整扫描点明细报告](./serving/concurrency-pareto-serving/REPORT.md)
+
+![Concurrency Pareto & Interactivity](./serving/concurrency-pareto-serving/pareto_and_interactivity.png)
+
+### 2. 在线到达率压测与 SLO (Online Serving Load Sweep & SLO)
+
+- 套件规范：`arrival-rate-slo-sweep` · SLO 约束口径：TTFT ≤ `1000 ms` · TPOT ≤ `50 ms/tok` (≥ `20.0 tok/s/user`) · [完整扫描点明细报告](./serving/arrival-rate-slo-sweep/REPORT.md)
+
+![Online Serving Load Sweep & SLO](./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png)
+
+## 三、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)
+
+![White-Box Execution Anatomy](./profiling/scheduler/profiling_and_optimization.png)
 
 基于当前调度器版本 `v0.14.0 (piecewise cuda graph)`（`requests=32, max_running=8`）下的基准测量与轨迹剖析，诊断如下：
 
@@ -74,26 +93,3 @@
 - 🔹 **峰值活跃 KV Cache 为 227.2 MiB**，动态显存峰值增量为 **334.8 MiB**，Allocator 预留碎片为 **108.7 MiB**，Cache 搬移开销占比为 **0.50%**，physical block 内部槽位利用率（Block Fill）为 **95.6%**。
 - 👉 **下一步核心演进方向**：引入 **异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）**、**Speculative Decoding（多 Token 并行验证）** 与 **Tensor Parallelism / 算子融合**，进一步突破单卡延迟与吞吐上限。
 
-
-## 三、在线服务压力扫描摘要 (Serving Load & SLO Benchmarks)
-
-| Serving 套件 | 扫描类型 | Peak Output (tok/s) | Peak Total (tok/s) | Best Interactivity (tok/s/user) | Peak Goodput (tok/s) | Max Load @ ≥90% SLO | Max Load @ ≥99% SLO | Peak Decode MBU | Peak VRAM |
-| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| `arrival-rate-slo-sweep` | QPS | 270.7 (`26.3 QPS`) | 905.1 | 25.0 (`3.3 QPS`) | 248.5 (`6.6 QPS`) | `6.6 QPS` (248.5 tok/s) | `6.6 QPS` (248.5 tok/s) | 71.9% | 8.14 GiB (37%) |
-| `concurrency-pareto-serving` | Concurrency | 384.7 (`mrr=32`) | 1393.2 | 27.6 (`mrr=1`) | 171.3 (`mrr=32`) | — | — | 74.5% | 8.57 GiB (39%) |
-
-### `arrival-rate-slo-sweep`
-
-- SLO 约束口径：TTFT ≤ `1000 ms` · TPOT ≤ `50 ms/tok` (≥ `20.0 tok/s/user`) · [完整扫描点明细报告](./serving/arrival-rate-slo-sweep/REPORT.md)
-
-![QPS Load Sweep & SLO](./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png)
-
-![Interactivity & Efficiency](./serving/arrival-rate-slo-sweep/qps_interactivity_and_efficiency.png)
-
-### `concurrency-pareto-serving`
-
-- SLO 约束口径：TTFT ≤ `1000 ms` · TPOT ≤ `50 ms/tok` (≥ `20.0 tok/s/user`) · [完整扫描点明细报告](./serving/concurrency-pareto-serving/REPORT.md)
-
-![Pareto & Interactivity](./serving/concurrency-pareto-serving/pareto_and_interactivity.png)
-
-![Concurrency Scaling & SLO](./serving/concurrency-pareto-serving/concurrency_scaling_and_slo.png)

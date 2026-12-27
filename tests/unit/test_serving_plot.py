@@ -443,6 +443,12 @@ def test_concurrency_single_kpis_plots_report_and_cli(tmp_path: Path):
     assert (out_dir / "concurrency_scaling_and_slo.png").stat().st_size > 1000
 
     report_md = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert report_md.startswith(
+        "# Qwen/Qwen3-4B — 并发扩展与 Pareto 前沿报告 "
+        "(Concurrency Scaling & Pareto Frontier)"
+    )
+    assert "[concurrency-pareto-serving]" not in report_md
+    assert "- **套件规范**：`concurrency-pareto-serving`" in report_md
     assert "Experiment Environment & Methodology" in report_md
     assert "✅ Passed (match `100.0%`)" in report_md
     assert "Headline Serving KPIs" in report_md
@@ -478,6 +484,11 @@ def test_qps_single_kpis_plots_report_and_cli(tmp_path: Path):
     assert (out_dir / "qps_interactivity_and_efficiency.png").stat().st_size > 1000
 
     report_md = (out_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert report_md.startswith(
+        "# Qwen/Qwen3-4B — 在线到达率压测与 SLO 报告 (Online Serving Load Sweep & SLO)"
+    )
+    assert "[arrival-rate-slo-sweep]" not in report_md
+    assert "- **套件规范**：`arrival-rate-slo-sweep`" in report_md
     assert "Offered QPS Sweep (mrr=16)" in report_md
     assert "`mrr=16`" in report_md
     assert "`10.0 QPS`" in report_md
@@ -517,6 +528,10 @@ def test_compare_concurrency_single_file_and_multi_file_cli(tmp_path: Path):
             [multi_policy_rec], tmp_path / "mp_scaling.png", percentile="p50"
         )
     mp_report = generate_compare_concurrency_report([multi_policy_rec])
+    assert mp_report.startswith(
+        "# Qwen/Qwen3-4B [chunked-prefill-vs-ragged-batch-pareto] — "
+        "并发扩展与 Pareto 前沿多系列对比报告 (Concurrency Pareto Comparison)"
+    )
     assert "`chunked-prefill(token_budget=256)`" in mp_report
     assert "`ragged-batch(token_budget=256)`" in mp_report
 
@@ -850,7 +865,7 @@ def test_serving_cli_release_mode_and_mirrored_output(
     )
     assert (
         "./serving/concurrency-pareto-serving/concurrency_scaling_and_slo.png"
-        in v16_summary
+        not in v16_summary
     )
     assert "./serving/concurrency-pareto-serving/REPORT.md" in v16_summary
 
@@ -861,11 +876,12 @@ def test_serving_cli_release_mode_and_mirrored_output(
     )
     assert (v17_qps_report_dir / "REPORT.md").exists()
     assert (v17_qps_report_dir / "qps_load_sweep_and_slo.png").exists()
+    assert (v17_qps_report_dir / "qps_interactivity_and_efficiency.png").exists()
     v17_summary = (release_reports / "v0.17.0" / "SUMMARY.md").read_text(encoding="utf-8")
     assert "./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png" in v17_summary
     assert (
         "./serving/arrival-rate-slo-sweep/qps_interactivity_and_efficiency.png"
-        in v17_summary
+        not in v17_summary
     )
 
     # 3. 跨版本 compare-concurrency --release v0.16.0 v0.17.0
@@ -1013,12 +1029,34 @@ def test_release_self_contained_summary_aggregates_evolution_profiling_and_servi
     )
     assert (
         "./serving/concurrency-pareto-serving/concurrency_scaling_and_slo.png"
-        in summary_md
+        not in summary_md
     )
     assert "./serving/concurrency-pareto-serving/REPORT.md" in summary_md
     assert "./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png" in summary_md
     assert (
         "./serving/arrival-rate-slo-sweep/qps_interactivity_and_efficiency.png"
-        in summary_md
+        not in summary_md
     )
     assert "./serving/arrival-rate-slo-sweep/REPORT.md" in summary_md
+    # 严格遵守「先黑盒（Evolution -> Serving）、后白盒（白盒执行剖析）」章节顺序
+    evo_pos = summary_md.index("## 一、跨版本演化与扩展趋势")
+    serving_pos = summary_md.index("## 二、在线服务压力扫描摘要")
+    whitebox_pos = summary_md.index("## 三、白盒执行剖析与优化指引")
+    assert evo_pos < serving_pos < whitebox_pos
+
+    # 展示层采用正式场景名与负载模型，并按 Concurrency -> QPS 确定性排序，
+    # 同时保留套件规范标识以便复现追溯
+    assert "| 评测场景 | 负载模型 |" in summary_md
+    assert "| 并发扩展与 Pareto 前沿 | Closed-Loop (mrr) |" in summary_md
+    assert "| 在线到达率压测与 SLO | Open-Loop (Poisson QPS) |" in summary_md
+    assert "### `concurrency-pareto-serving`" not in summary_md
+    assert "### `arrival-rate-slo-sweep`" not in summary_md
+    conc_heading_pos = summary_md.index(
+        "### 1. 并发扩展与 Pareto 前沿 (Concurrency Scaling & Pareto Frontier)"
+    )
+    qps_heading_pos = summary_md.index(
+        "### 2. 在线到达率压测与 SLO (Online Serving Load Sweep & SLO)"
+    )
+    assert conc_heading_pos < qps_heading_pos
+    assert "套件规范：`concurrency-pareto-serving`" in summary_md
+    assert "套件规范：`arrival-rate-slo-sweep`" in summary_md

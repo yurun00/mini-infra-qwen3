@@ -1,4 +1,4 @@
-# Qwen/Qwen3-4B [arrival-rate-slo-sweep] — Serving 到达率压力扫描报告 (QPS Load Sweep)
+# Qwen/Qwen3-4B — 在线到达率压测与 SLO 报告 (Online Serving Load Sweep & SLO)
 
 ## 实验环境与评测口径 (Experiment Environment & Methodology)
 
@@ -11,6 +11,7 @@
 | **Correctness Gate** | ✅ Passed (match `100.0%`)（golden 逐 token / 首 token logits 门禁） |
 | **Revision** | `73577f0` (clean) |
 
+- **套件规范**：`arrival-rate-slo-sweep`
 - **扫描维度**：Offered QPS Sweep (mrr=16)
 - **SLO 约束口径**：TTFT ≤ `1000 ms` · TPOT ≤ `50 ms/tok` (≥ `20.0 tok/s/user`)
 - **并发上限 (`max_running_requests`)**：`mrr=16`
@@ -21,13 +22,13 @@
 | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | `paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise) (v0.14.0)` | 270.7 (`26.3 QPS`) | 905.1 | 25.0 (`3.3 QPS`) | 248.5 (`6.6 QPS`) | `6.6 QPS` (248.5 tok/s) | `6.6 QPS` (248.5 tok/s) | 71.9% | 8.14 GiB (37%) |
 
-## 二、QPS 临界拐点与 SLO Goodput (Load Sweep & SLO)
+## 二、到达率饱和拐点与 SLO Goodput (Online Serving Load Sweep & SLO)
 
-![QPS Load Sweep & SLO](./qps_load_sweep_and_slo.png)
+![Online Serving Load Sweep & SLO](./qps_load_sweep_and_slo.png)
 
-## 三、用户交互速度与硬件效率 (Interactivity & Efficiency)
+## 三、用户交互速度与硬件效率 (User Interactivity & Hardware Efficiency)
 
-![Interactivity & Efficiency](./qps_interactivity_and_efficiency.png)
+![User Interactivity & Hardware Efficiency](./qps_interactivity_and_efficiency.png)
 
 ## 四、全扫描点详细测量数据 (Operating Points)
 

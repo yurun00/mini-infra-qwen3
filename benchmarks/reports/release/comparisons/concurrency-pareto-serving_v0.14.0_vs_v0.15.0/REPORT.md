@@ -1,4 +1,4 @@
-# Qwen/Qwen3-4B [concurrency-pareto-serving] — Serving 多系列并发前沿对比报告 (Concurrency Comparison)
+# Qwen/Qwen3-4B — 并发扩展与 Pareto 前沿多系列对比报告 (Concurrency Pareto Comparison)
 
 ## 实验环境与评测口径 (Experiment Environment & Methodology)
 
@@ -11,6 +11,7 @@
 | **Correctness Gate** | ✅ Passed (match `100.0%`)（golden 逐 token / 首 token logits 门禁） |
 | **Revision** | `73577f0` (clean) |
 
+- **套件规范**：`concurrency-pareto-serving`
 - **扫描维度**：Concurrency Sweep (mrr=1..32)
 - **SLO 约束口径**：TTFT ≤ `1000 ms` · TPOT ≤ `50 ms/tok` (≥ `20.0 tok/s/user`)
 

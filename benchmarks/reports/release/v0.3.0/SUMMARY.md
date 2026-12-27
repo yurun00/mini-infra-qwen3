@@ -32,9 +32,9 @@
 
 ![Evolution & Scaling](./evolution/lockstep/evolution_and_scaling.png)
 
-## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)
+## 二、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)
 
-![Profiling](./profiling/lockstep/profiling_and_optimization.png)
+![White-Box Execution Anatomy](./profiling/lockstep/profiling_and_optimization.png)
 
 基于当前版本 `v0.3.0 (fixed batching)`（`prompt=[40, 58, 19, 27]`）下的基准测量与 profiling 结果，诊断如下：
 

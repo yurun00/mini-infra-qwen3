@@ -25,6 +25,32 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
 
 PercentileChoice = Literal["p50", "p95", "p99"]
+ServingSweepKind = Literal["concurrency", "qps"]
+
+
+@dataclass(frozen=True)
+class ServingSuiteDisplay:
+    """Serving 评测场景在报告与图表展示层的名称与负载模型元数据。"""
+
+    table_label: str
+    section_heading: str
+    load_model_label: str
+
+
+_STANDARD_SERVING_SUITE_DISPLAYS: dict[str, ServingSuiteDisplay] = {
+    "concurrency-pareto-serving": ServingSuiteDisplay(
+        table_label="并发扩展与 Pareto 前沿",
+        section_heading=(
+            "并发扩展与 Pareto 前沿 (Concurrency Scaling & Pareto Frontier)"
+        ),
+        load_model_label="Closed-Loop (mrr)",
+    ),
+    "arrival-rate-slo-sweep": ServingSuiteDisplay(
+        table_label="在线到达率压测与 SLO",
+        section_heading="在线到达率压测与 SLO (Online Serving Load Sweep & SLO)",
+        load_model_label="Open-Loop (Poisson QPS)",
+    ),
+}
 
 _MRR_TOKEN_RE = re.compile(r"\+mrr=\d+")
 SERIES_PALETTE: tuple[str, ...] = (
@@ -583,9 +609,28 @@ def shared_slo_target(series_list: Sequence[ServingSeries]) -> SloTargetRecord |
     return None
 
 
-def resolve_suite_title_prefix(records: Sequence[SchedulerBenchmarkRecord]) -> str:
-    """生成图表顶部主标题的模型与套件前缀。"""
-    model_name = records[0].model.model or "Model"
+def resolve_serving_suite_display(
+    suite_name: str,
+    *,
+    kind: ServingSweepKind,
+) -> ServingSuiteDisplay:
+    """将 YAML suite 标识映射为报告展示层的场景名称与负载模型。"""
+    standard = _STANDARD_SERVING_SUITE_DISPLAYS.get(suite_name)
+    if standard is not None:
+        return standard
+    load_model = (
+        "Closed-Loop (mrr)" if kind == "concurrency" else "Open-Loop (Poisson QPS)"
+    )
+    return ServingSuiteDisplay(
+        table_label=f"`{suite_name}`",
+        section_heading=f"`{suite_name}`",
+        load_model_label=load_model,
+    )
+
+
+def _extract_single_suite_name(
+    records: Sequence[SchedulerBenchmarkRecord],
+) -> str | None:
     suite_names = list(
         dict.fromkeys(
             str(r.suite["name"])
@@ -593,8 +638,15 @@ def resolve_suite_title_prefix(records: Sequence[SchedulerBenchmarkRecord]) -> s
             if isinstance(r.suite, dict) and r.suite.get("name")
         )
     )
-    if len(suite_names) == 1:
-        return f"{model_name} [{suite_names[0]}]"
+    return suite_names[0] if len(suite_names) == 1 else None
+
+
+def resolve_suite_title_prefix(records: Sequence[SchedulerBenchmarkRecord]) -> str:
+    """生成图表主标题与报告 H1 的模型前缀（标准发布套件不重复附加 `[suite]`）。"""
+    model_name = records[0].model.model or "Model"
+    suite_name = _extract_single_suite_name(records)
+    if suite_name is not None and suite_name not in _STANDARD_SERVING_SUITE_DISPLAYS:
+        return f"{model_name} [{suite_name}]"
     return model_name
 
 
@@ -1634,6 +1686,10 @@ def render_serving_report_markdown(
         compute_serving_kpis(s, total_vram_mb=total_vram_mb) for s in series_list
     ]
     title_prefix = resolve_suite_title_prefix(records)
+    suite_name = _extract_single_suite_name(records)
+    suite_spec_bullets = (
+        (f"- **套件规范**：`{suite_name}`",) if suite_name is not None else ()
+    )
     gpu_labels = _format_gpu_labels(records)
     multi_gpu_bullets = (
         (f"- **对比硬件**：{' vs '.join(gpu_labels)}",) if len(gpu_labels) > 1 else ()
@@ -1644,6 +1700,7 @@ def render_serving_report_markdown(
         "",
         format_environment_header(records[0]),
         "",
+        *suite_spec_bullets,
         f"- **扫描维度**：{sweep_desc}",
         f"- **SLO 约束口径**：{format_slo_spec_text(slo)}",
         *multi_gpu_bullets,
@@ -1761,6 +1818,8 @@ __all__ = [
     "ServingHeadlineKpis",
     "ServingPoint",
     "ServingSeries",
+    "ServingSuiteDisplay",
+    "ServingSweepKind",
     "annotate_pareto_points_multi",
     "annotate_pareto_points_single",
     "build_serving_point",
@@ -1782,6 +1841,7 @@ __all__ = [
     "plot_single_latency_panel",
     "plot_single_throughput_and_e2e",
     "render_serving_report_markdown",
+    "resolve_serving_suite_display",
     "resolve_suite_title_prefix",
     "shared_slo_target",
     "simplify_group_labels",

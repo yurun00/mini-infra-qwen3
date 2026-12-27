@@ -368,7 +368,10 @@ def plot_qps_load_sweep_and_slo(record: RecordInput, out_path: Path) -> None:
         slo_e2e_ms=slo.end_to_end_ms if slo is not None else None,
     )
 
-    suptitle = f"{resolve_suite_title_prefix([validated])}: QPS Load Sweep, Saturation Knee & SLO"
+    suptitle = (
+        f"{resolve_suite_title_prefix([validated])}: "
+        "Online Serving Load Sweep, Saturation Knee & SLO"
+    )
     subtitle = format_serving_subtitle([validated], _format_qps_sweep_desc([series]))
     save_figure(fig, out_path, suptitle, subtitle=subtitle)
     print(f"QPS 负载扫描与 SLO Goodput 图已保存：{out_path}")
@@ -415,18 +418,18 @@ def generate_qps_report(
     return render_serving_report_markdown(
         [validated],
         [series],
-        report_subtitle="Serving 到达率压力扫描报告 (QPS Load Sweep)",
+        report_subtitle="在线到达率压测与 SLO 报告 (Online Serving Load Sweep & SLO)",
         sweep_desc=_format_qps_sweep_desc([series]),
         load_col_header="Offered QPS",
         figures=(
             (
-                "QPS 临界拐点与 SLO Goodput (Load Sweep & SLO)",
-                "QPS Load Sweep & SLO",
+                "到达率饱和拐点与 SLO Goodput (Online Serving Load Sweep & SLO)",
+                "Online Serving Load Sweep & SLO",
                 load_sweep_figure_name,
             ),
             (
-                "用户交互速度与硬件效率 (Interactivity & Efficiency)",
-                "Interactivity & Efficiency",
+                "用户交互速度与硬件效率 (User Interactivity & Hardware Efficiency)",
+                "User Interactivity & Hardware Efficiency",
                 efficiency_figure_name,
             ),
         ),
@@ -570,7 +573,10 @@ def plot_compare_qps_load_sweep_and_slo(
         slo_e2e_ms=slo.end_to_end_ms if slo is not None else None,
     )
 
-    suptitle = f"{resolve_suite_title_prefix(validated)}: QPS Load Sweep & SLO Comparison"
+    suptitle = (
+        f"{resolve_suite_title_prefix(validated)}: "
+        "Online Serving Load Sweep & SLO Comparison"
+    )
     subtitle = format_serving_subtitle(
         validated,
         f"{_format_qps_sweep_desc(series_list)} · {pct_name} (shaded P50–P99)",
@@ -612,7 +618,10 @@ def plot_compare_qps_interactivity_and_efficiency(
         title="2. Hardware Efficiency & Memory vs. Offered QPS",
     )
 
-    suptitle = f"{resolve_suite_title_prefix(validated)}: QPS Interactivity & Efficiency Comparison"
+    suptitle = (
+        f"{resolve_suite_title_prefix(validated)}: "
+        "User Interactivity & Hardware Efficiency Comparison"
+    )
     subtitle = format_serving_subtitle(
         validated, f"{_format_qps_sweep_desc(series_list)} · {pct_name}"
     )
@@ -633,18 +642,23 @@ def generate_compare_qps_report(
     return render_serving_report_markdown(
         validated,
         series_list,
-        report_subtitle="Serving 多系列 QPS 拐点对比报告 (QPS Comparison)",
+        report_subtitle=(
+            "在线到达率压测与 SLO 多系列对比报告 "
+            "(Online Serving Load Sweep & SLO Comparison)"
+        ),
         sweep_desc=_format_qps_sweep_desc(series_list),
         load_col_header="Offered QPS",
         figures=(
             (
-                "多系列 QPS 临界拐点与 SLO Goodput 对比 (QPS & SLO Comparison)",
-                "QPS & SLO Comparison",
+                "多系列到达率饱和拐点与 SLO Goodput 对比 "
+                "(Online Serving Load Sweep & SLO Comparison)",
+                "Online Serving Load Sweep & SLO Comparison",
                 load_sweep_figure_name,
             ),
             (
-                "多系列交互速度与硬件效率对比 (Interactivity & Efficiency)",
-                "Interactivity & Efficiency Comparison",
+                "多系列交互速度与硬件效率对比 "
+                "(User Interactivity & Hardware Efficiency Comparison)",
+                "User Interactivity & Hardware Efficiency Comparison",
                 efficiency_figure_name,
             ),
         ),

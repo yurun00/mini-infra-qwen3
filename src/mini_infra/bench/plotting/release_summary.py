@@ -2,7 +2,8 @@
 
 按 `results/release/<version>/{evolution,serving}/` 与 `reports/release/<version>/` 中的
 实际产物，确定性地拼装单版本全景 `SUMMARY.md`（包含环境头、截至该版本的跨版本演进表、
-Evolution 图、Profiling 图与诊断、以及已产出的 Serving KPI 摘要与全部 Serving 图表）。
+Evolution 图、Serving KPI 摘要与每套核心主图，以及白盒执行剖析图与诊断；次级副图与
+全扫描点明细保留于各自 `serving/<suite>/REPORT.md`）。
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 from mini_infra.bench.paths import (
     RELEASE_REPORTS_DIR,
@@ -36,10 +36,12 @@ from mini_infra.bench.plotting.serving import (
     extract_qps_series,
 )
 from mini_infra.bench.plotting.serving._common import (
+    ServingSweepKind,
     extract_suite_spec_sections,
     extract_total_vram_mb,
     format_serving_kpi_cells,
     format_slo_spec_text,
+    resolve_serving_suite_display,
     shared_slo_target,
 )
 from mini_infra.bench.plotting.tidy import BenchmarkRecord
@@ -48,22 +50,18 @@ from mini_infra.bench.result import (
     load_benchmark_record,
 )
 
-ServingSweepKind = Literal["concurrency", "qps"]
-
 _ENGINE_TITLES: dict[EngineDomain, str] = {
     "scheduler": "Scheduler 队列调度基准演进与性能剖析",
     "lockstep": "Lockstep 齐步推理基准演进与性能剖析",
 }
 
+# SUMMARY.md 作为版本总览每套 Serving 套件仅内嵌 1 张代表主图；
+# 副图（concurrency_scaling_and_slo / qps_interactivity_and_efficiency）留在各自 REPORT.md
 _SERVING_FIGURES_BY_KIND: dict[ServingSweepKind, tuple[tuple[str, str], ...]] = {
     "concurrency": (
-        ("Pareto & Interactivity", "pareto_and_interactivity.png"),
-        ("Concurrency Scaling & SLO", "concurrency_scaling_and_slo.png"),
+        ("Concurrency Pareto & Interactivity", "pareto_and_interactivity.png"),
     ),
-    "qps": (
-        ("QPS Load Sweep & SLO", "qps_load_sweep_and_slo.png"),
-        ("Interactivity & Efficiency", "qps_interactivity_and_efficiency.png"),
-    ),
+    "qps": (("Online Serving Load Sweep & SLO", "qps_load_sweep_and_slo.png"),),
 }
 
 
@@ -231,6 +229,7 @@ def _collect_serving_contexts(
                 figures=figures,
             )
         )
+    contexts.sort(key=lambda c: (0 if c.kind == "concurrency" else 1, c.suite_name))
     return contexts
 
 
@@ -243,17 +242,26 @@ def _render_serving_section(
     lines: list[str] = [
         section_heading,
         "",
-        "| Serving 套件 | 扫描类型 | Peak Output (tok/s) | Peak Total (tok/s) | Best Interactivity (tok/s/user) | Peak Goodput (tok/s) | Max Load @ ≥90% SLO | Max Load @ ≥99% SLO | Peak Decode MBU | Peak VRAM |",
+        "| 评测场景 | 负载模型 | Peak Output (tok/s) | Peak Total (tok/s) | Best Interactivity (tok/s/user) | Peak Goodput (tok/s) | Max Load @ ≥90% SLO | Max Load @ ≥99% SLO | Peak Decode MBU | Peak VRAM |",
         "| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |",
     ]
     for ctx in serving_contexts:
-        kind_label = "Concurrency" if ctx.kind == "concurrency" else "QPS"
+        display = resolve_serving_suite_display(ctx.suite_name, kind=ctx.kind)
         cells = " | ".join(format_serving_kpi_cells(ctx.kpi))
-        lines.append(f"| `{ctx.suite_name}` | {kind_label} | {cells} |")
+        lines.append(f"| {display.table_label} | {display.load_model_label} | {cells} |")
 
-    for ctx in serving_contexts:
-        lines.extend(["", f"### `{ctx.suite_name}`", ""])
-        meta_parts = [f"SLO 约束口径：{ctx.slo_text}"]
+    for idx, ctx in enumerate(serving_contexts, start=1):
+        display = resolve_serving_suite_display(ctx.suite_name, kind=ctx.kind)
+        heading = (
+            f"### {idx}. {display.section_heading}"
+            if len(serving_contexts) > 1
+            else f"### {display.section_heading}"
+        )
+        lines.extend(["", heading, ""])
+        meta_parts = [
+            f"套件规范：`{ctx.suite_name}`",
+            f"SLO 约束口径：{ctx.slo_text}",
+        ]
         if ctx.report_path is not None:
             rep_link = relative_markdown_link(ctx.report_path, summary_dir)
             meta_parts.append(f"[完整扫描点明细报告]({rep_link})")
@@ -276,8 +284,8 @@ def render_release_summary(
 ) -> Path:
     """渲染并写入版本自包含汇总报告 `reports/release/<version>/SUMMARY.md`。
 
-    自动聚合该版本已存在的 Evolution 跨版本演进表与图、Profiling 单点剖析图与诊断，
-    以及全部已产出的 Serving KPI 摘要与图表。
+    自动聚合该版本已存在的 Evolution 跨版本演进表与图、Serving KPI 摘要与每套核心主图，
+    以及白盒执行剖析图与诊断。
     """
     out_path = (
         summary_path
@@ -322,7 +330,11 @@ def render_release_summary(
                 "",
                 f"![Evolution & Scaling]({evo_ref})",
                 "",
-                generate_optimization_guidance(ctx.target, profiling_figure_ref=prof_ref),
+                generate_optimization_guidance(
+                    ctx.target,
+                    profiling_figure_ref=prof_ref,
+                    section_heading="## 二、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)",
+                ),
                 "",
             ]
         )
@@ -330,6 +342,7 @@ def render_release_summary(
         ctx = evo_contexts[0]
         evo_ref = relative_markdown_link(ctx.evolution_figure, summary_dir)
         prof_ref = relative_markdown_link(ctx.profiling_figure, summary_dir)
+        # 先黑盒（Evolution 宏观演进 + Serving 在线压力扫描），后白盒（微观执行剖析）
         lines.extend(
             [
                 f"# Release {version} — 基准评测与演进汇总报告",
@@ -342,12 +355,16 @@ def render_release_summary(
                 "",
                 f"![Evolution & Scaling]({evo_ref})",
                 "",
-                generate_optimization_guidance(ctx.target, profiling_figure_ref=prof_ref),
-                "",
                 *_render_serving_section(
                     serving_contexts,
                     summary_dir=summary_dir,
-                    section_heading="## 三、在线服务压力扫描摘要 (Serving Load & SLO Benchmarks)",
+                    section_heading="## 二、在线服务压力扫描摘要 (Serving Load & SLO Benchmarks)",
+                ),
+                "",
+                generate_optimization_guidance(
+                    ctx.target,
+                    profiling_figure_ref=prof_ref,
+                    section_heading="## 三、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)",
                 ),
                 "",
             ]
@@ -356,10 +373,6 @@ def render_release_summary(
         lines.append(f"# Release {version} — 多引擎基准评测与演进汇总报告")
         for ctx in evo_contexts:
             evo_ref = relative_markdown_link(ctx.evolution_figure, summary_dir)
-            prof_ref = relative_markdown_link(ctx.profiling_figure, summary_dir)
-            guidance = generate_optimization_guidance(
-                ctx.target, profiling_figure_ref=prof_ref
-            ).replace("## 二、", "### ", 1)
             lines.extend(
                 [
                     "",
@@ -372,8 +385,6 @@ def render_release_summary(
                     "### 跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)",
                     "",
                     f"![Evolution & Scaling ({ctx.engine})]({evo_ref})",
-                    "",
-                    guidance,
                 ]
             )
         if serving_contexts:
@@ -387,6 +398,16 @@ def render_release_summary(
                     ),
                 ]
             )
+        for ctx in evo_contexts:
+            prof_ref = relative_markdown_link(ctx.profiling_figure, summary_dir)
+            guidance = generate_optimization_guidance(
+                ctx.target,
+                profiling_figure_ref=prof_ref,
+                section_heading=(
+                    f"## 白盒执行剖析与优化指引（{ctx.engine} · White-Box Execution Anatomy）"
+                ),
+            )
+            lines.extend(["", guidance])
         lines.append("")
     else:
         lines.extend(

@@ -179,13 +179,14 @@ def generate_optimization_guidance(
     target_rec: RecordInput,
     *,
     profiling_figure_ref: str = "./profiling_and_optimization.png",
+    section_heading: str = "## 二、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)",
 ) -> str:
-    """根据当前版本代表性 Case 的测量数据提炼瓶颈诊断与下一步演进建议。"""
+    """根据当前版本代表性 Case 的测量数据提炼白盒瓶颈诊断与下一步演进建议。"""
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
     header_lines = [
-        "## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)",
+        section_heading,
         "",
-        f"![Profiling]({profiling_figure_ref})",
+        f"![White-Box Execution Anatomy]({profiling_figure_ref})",
         "",
     ]
     if isinstance(validated_target, SchedulerBenchmarkRecord):
@@ -507,13 +508,35 @@ def _format_scheduler_guidance(
             if sched.decode_tpot_ms_p50 is not None
             else ""
         )
+        total_model_ms = (
+            sched_case.e2e_model_ms.median
+            if sched_case.e2e_model_ms is not None
+            else sched.busy_ms.median
+        )
+        target_model_ms = max(0.0, total_model_ms - sm.draft_model_ms.median)
+        n_draft = sm.num_draft_forward_steps.median
+        n_verify = sm.num_target_verify_steps.median
+        cost_ratio_note = ""
+        if n_draft > 0.0 and n_verify > 0.0 and target_model_ms > 0.0:
+            mean_draft_ms = sm.draft_model_ms.median / n_draft
+            mean_target_ms = target_model_ms / n_verify
+            c_ratio = mean_draft_ms / mean_target_ms
+            cost_ratio_note = (
+                f"，Draft/Target 单步比 `c={c_ratio:.2f}`"
+                f"（Draft `{mean_draft_ms:.1f} ms` / Target `{mean_target_ms:.1f} ms`）"
+            )
+        prep_note = (
+            f"，Draft Prep `{sm.draft_prepare_ms.median:.1f} ms`"
+            if sm.draft_prepare_ms.median > 0.0
+            else ""
+        )
         lines.append(
             f"- 🔹 **Speculative Decoding（k={sm.num_speculative_tokens}）**："
             f"{tpot_text}草稿接受率 `{sm.acceptance_rate.median * 100:.1f}%`，"
             f"平均单轮有效产出 `{sm.mean_acceptance_length.median:.2f}` Token，"
             f"Draft 前向耗时 `{sm.draft_model_ms.median:.2f} ms`"
-            f"（Draft `{sm.num_draft_forward_steps.median:.0f}` 步 / "
-            f"Target 验证 `{sm.num_target_verify_steps.median:.0f}` 步）。"
+            f"（Draft `{n_draft:.0f}` 步 / Target 验证 `{n_verify:.0f}` 步）"
+            f"{cost_ratio_note}{prep_note}。"
         )
 
     paged = mem.kv_cache.paged_cache
@@ -602,13 +625,20 @@ def _format_scheduler_guidance(
         if paged is not None and paged.mean_block_utilization is not None
         else ""
     )
+    moved_bytes = mem.kv_cache.cache_realign_moved_bytes
+    realign_note = (
+        f"，Dense 扩容/重排累计搬移 **{moved_bytes / (1024**2):.1f} MiB**"
+        if moved_bytes > 0
+        else ""
+    )
     lines.extend(
         [
             "### 3. 显存足迹与 KV Cache 管理诊断",
             f"- 🔹 **峰值活跃 KV Cache 为 {kv_mb:.1f} MiB**，"
             f"动态显存峰值增量为 **{mem.dynamic_peak_mb:.1f} MiB**，"
             f"Allocator 预留碎片为 **{mem.fragmentation_mb:.1f} MiB**，"
-            f"Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**{block_fill_note}。",
+            f"Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**"
+            f"{realign_note}{block_fill_note}。",
             f"- 👉 **下一步核心演进方向**：{_resolve_scheduler_roadmap(target_rec, sched_case)}",
             "",
         ]
