@@ -109,6 +109,9 @@ def _aggregate_speculative_metrics(
         acceptance_rate=DistributionStats.from_samples(
             [s.acceptance_rate for s in samples]
         ),
+        all_accepted_rate=DistributionStats.from_samples(
+            [s.all_accepted_rate for s in samples]
+        ),
         mean_accepted_tokens_per_round=DistributionStats.from_samples(
             [s.mean_accepted_tokens_per_round for s in samples]
         ),
@@ -445,6 +448,16 @@ class SchedulerCaseResult:
             f.name: getattr(req_agg_dist, f.name)
             for f in fields(RequestAggregatedMetrics)
         }
+        cg_pad_eff_samples = [
+            r.schedule_metrics.cudagraph_padding_efficiency
+            for r in runs
+            if r.schedule_metrics.cudagraph_padding_efficiency is not None
+        ]
+        decode_splits_samples = [
+            r.schedule_metrics.mean_decode_num_splits
+            for r in runs
+            if r.schedule_metrics.mean_decode_num_splits is not None
+        ]
         sched_dist: ScheduleMetrics[DistributionStats] = ScheduleMetrics(
             **req_agg_kwargs,
             max_running_requests=first_run.schedule_metrics.max_running_requests,
@@ -484,6 +497,9 @@ class SchedulerCaseResult:
             max_prefill_step_tokens=DistributionStats.from_samples(
                 [r.schedule_metrics.max_prefill_step_tokens for r in runs]
             ),
+            mean_prefill_step_tokens=DistributionStats.from_samples(
+                [r.schedule_metrics.mean_prefill_step_tokens for r in runs]
+            ),
             max_prefill_step_ms=DistributionStats.from_samples(
                 [r.schedule_metrics.max_prefill_step_ms for r in runs]
             ),
@@ -516,6 +532,19 @@ class SchedulerCaseResult:
             ),
             num_eager_steps=DistributionStats.from_samples(
                 [r.schedule_metrics.num_eager_steps for r in runs]
+            ),
+            num_split_kv_decode_steps=DistributionStats.from_samples(
+                [r.schedule_metrics.num_split_kv_decode_steps for r in runs]
+            ),
+            cudagraph_padding_efficiency=(
+                DistributionStats.from_samples(cg_pad_eff_samples)
+                if cg_pad_eff_samples
+                else None
+            ),
+            mean_decode_num_splits=(
+                DistributionStats.from_samples(decode_splits_samples)
+                if decode_splits_samples
+                else None
             ),
         )
 

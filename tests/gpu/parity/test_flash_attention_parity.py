@@ -272,7 +272,9 @@ def test_flash_attention_backend_out_buffer_zero_copy_and_sentinel_isolation(
         dtype=dtype,
         generator=generator,
     )
-    attn_meta = flash.get_builder_cls()(block_size=block_size, dtype=dtype).build(
+    attn_meta = flash.get_builder_cls()(
+        block_size=block_size, dtype=dtype, num_kv_heads=num_kv_heads
+    ).build(
         RawAttentionMetadata(
             slot_mapping=slot_mapping,
             query_start_loc=query_start_loc,
@@ -316,7 +318,9 @@ def test_flash_attention_backend_rejects_invalid_out_without_polluting_kv_pool()
         torch.zeros((2, 4, 2, 64), device=device),
         torch.zeros((2, 4, 2, 64), device=device),
     )
-    attn_meta = flash.get_builder_cls()(block_size=4, dtype=torch.float32).build(
+    attn_meta = flash.get_builder_cls()(
+        block_size=4, dtype=torch.float32, num_kv_heads=2
+    ).build(
         RawAttentionMetadata(
             slot_mapping=torch.tensor([4, 5], device=device),
             query_start_loc=torch.tensor([0, 2], device=device),

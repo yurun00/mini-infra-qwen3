@@ -1041,7 +1041,7 @@ def test_release_self_contained_summary_aggregates_evolution_profiling_and_servi
     # 严格遵守「先黑盒（Evolution -> Serving）、后白盒（白盒执行剖析）」章节顺序
     evo_pos = summary_md.index("## 一、跨版本演化与扩展趋势")
     serving_pos = summary_md.index("## 二、在线服务压力扫描摘要")
-    whitebox_pos = summary_md.index("## 三、白盒执行剖析与优化指引")
+    whitebox_pos = summary_md.index("## 三、白盒执行剖析摘要")
     assert evo_pos < serving_pos < whitebox_pos
 
     # 展示层采用正式场景名与负载模型，并按 Concurrency -> QPS 确定性排序，

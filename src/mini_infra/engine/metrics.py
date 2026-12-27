@@ -394,6 +394,7 @@ class SpeculativeMetrics(Generic[_MetricT]):
     num_proposed_tokens: _MetricT
     num_accepted_tokens: _MetricT
     acceptance_rate: _MetricT
+    all_accepted_rate: _MetricT
     mean_accepted_tokens_per_round: _MetricT
     mean_acceptance_length: _MetricT
     num_accepted_tokens_per_pos: tuple[_MetricT, ...]
@@ -416,6 +417,7 @@ class SpeculativeMetrics(Generic[_MetricT]):
             "num_proposed_tokens": _serialize_metric(self.num_proposed_tokens),
             "num_accepted_tokens": _serialize_metric(self.num_accepted_tokens),
             "acceptance_rate": _serialize_metric(self.acceptance_rate),
+            "all_accepted_rate": _serialize_metric(self.all_accepted_rate),
             "mean_accepted_tokens_per_round": _serialize_metric(
                 self.mean_accepted_tokens_per_round
             ),
@@ -479,6 +481,8 @@ def build_speculative_metrics(
     acceptance_rate = (
         num_accepted_tokens / num_proposed_tokens if num_proposed_tokens else 0.0
     )
+    num_all_accepted_events = sum(1 for event in event_tuple if event.is_all_accepted)
+    all_accepted_rate = num_all_accepted_events / num_events if num_events else 0.0
     mean_accepted_per_round = num_accepted_tokens / num_events if num_events else 0.0
     mean_acceptance_length = 1.0 + mean_accepted_per_round if num_events else 0.0
     acc_rate_per_pos = tuple(
@@ -491,6 +495,7 @@ def build_speculative_metrics(
         num_proposed_tokens=num_proposed_tokens,
         num_accepted_tokens=num_accepted_tokens,
         acceptance_rate=acceptance_rate,
+        all_accepted_rate=all_accepted_rate,
         mean_accepted_tokens_per_round=mean_accepted_per_round,
         mean_acceptance_length=mean_acceptance_length,
         num_accepted_tokens_per_pos=tuple(accepted_per_pos),
@@ -544,7 +549,36 @@ class ScheduleEvent:
     cudagraph_mode: CudaGraphMode = (
         CudaGraphMode.NONE
     )  # 本步 Target 实际命中的 CUDA Graph 路径（NONE / FULL_DECODE / PIECEWISE）
+    cudagraph_actual_tokens: int = (
+        0  # 本步命中 CUDA Graph 时实际送入模型的真实 Token 数（NONE 时为 0）
+    )
+    cudagraph_bucket_tokens: int = (
+        0  # 本步命中 CUDA Graph 时的图桶尺寸（Token 数，NONE 时为 0）
+    )
+    decode_num_splits: int = (
+        0  # FlashAttention Paged Decode 通路使用的 Split-KV 分片数（0 表示未进入该通路）
+    )
     draft_model_ms: float = 0.0  # 本步 Draft 模型前向耗时（ms，包含在 model_ms 内；Target 耗时为 model_ms - draft_model_ms）
+
+    def __post_init__(self) -> None:
+        if self.cudagraph_bucket_tokens < 0 or self.cudagraph_actual_tokens < 0:
+            raise ValueError("CUDA Graph Token 计数不可为负")
+        if self.cudagraph_bucket_tokens == 0 and self.cudagraph_actual_tokens != 0:
+            raise ValueError(
+                "cudagraph_bucket_tokens == 0 时 cudagraph_actual_tokens 必须为 0"
+            )
+        if self.cudagraph_bucket_tokens > 0 and not (
+            0 < self.cudagraph_actual_tokens <= self.cudagraph_bucket_tokens
+        ):
+            raise ValueError(
+                "CUDA Graph 重放步须满足 0 < cudagraph_actual_tokens <= "
+                f"cudagraph_bucket_tokens，实际为 {self.cudagraph_actual_tokens} / "
+                f"{self.cudagraph_bucket_tokens}"
+            )
+        if self.decode_num_splits < 0:
+            raise ValueError(
+                f"decode_num_splits 不可为负，实际为 {self.decode_num_splits}"
+            )
 
 
 @dataclass(frozen=True)
@@ -666,6 +700,7 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
         _MetricT  # 含 Prefill 的步内各请求的 Prompt 区间总数；非 chunked 策略下等于请求数
     )
     max_prefill_step_tokens: _MetricT  # 含 Prefill 的单步最大计费 token 数（chunked-prefill / ragged-batch 下 <= token_budget）
+    mean_prefill_step_tokens: _MetricT  # 含 Prefill 步（PREFILL / MIXED）的平均单步计费 token 数；无含 Prefill 步时为 0.0
     max_prefill_step_ms: _MetricT  # 含 Prefill 的单步最长耗时：在途 Decode 延迟波动的上界
     mean_decode_step_ms: _MetricT  # 纯 Decode 步（SchedulePhase.DECODE）的平均单步耗时；无纯 Decode 步时为 0.0
     mean_mixed_step_ms: (
@@ -685,9 +720,18 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
     num_full_cudagraph_steps: _MetricT  # Target 走 Full Decode CUDA Graph 的步数
     num_piecewise_cudagraph_steps: _MetricT  # Target 走 Piecewise CUDA Graph 的步数
     num_eager_steps: _MetricT  # Target 走 Eager 路径的步数
+    num_split_kv_decode_steps: (
+        _MetricT  # FlashAttention Decode 触发 Split-KV（num_splits > 1）的步数
+    )
+    cudagraph_padding_efficiency: _MetricT | None = (
+        None  # CUDA Graph 重放步分桶有效率：sum(actual) / sum(padded)；无图重放步时为 None
+    )
+    mean_decode_num_splits: _MetricT | None = (
+        None  # FlashAttention Decode 通路平均 Split-KV 分片数；未进入该通路时为 None
+    )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             **super().to_dict(),
             "max_running_requests": self.max_running_requests,
             "makespan_ms": _serialize_metric(self.makespan_ms),
@@ -708,6 +752,7 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
             ),
             "num_prefill_chunks": _serialize_metric(self.num_prefill_chunks),
             "max_prefill_step_tokens": _serialize_metric(self.max_prefill_step_tokens),
+            "mean_prefill_step_tokens": _serialize_metric(self.mean_prefill_step_tokens),
             "max_prefill_step_ms": _serialize_metric(self.max_prefill_step_ms),
             "mean_decode_step_ms": _serialize_metric(self.mean_decode_step_ms),
             "mean_mixed_step_ms": _serialize_metric(self.mean_mixed_step_ms),
@@ -725,7 +770,19 @@ class ScheduleMetrics(RequestAggregatedMetrics[_MetricT]):
                 self.num_piecewise_cudagraph_steps
             ),
             "num_eager_steps": _serialize_metric(self.num_eager_steps),
+            "num_split_kv_decode_steps": _serialize_metric(
+                self.num_split_kv_decode_steps
+            ),
         }
+        if self.cudagraph_padding_efficiency is not None:
+            data["cudagraph_padding_efficiency"] = _serialize_metric(
+                self.cudagraph_padding_efficiency
+            )
+        if self.mean_decode_num_splits is not None:
+            data["mean_decode_num_splits"] = _serialize_metric(
+                self.mean_decode_num_splits
+            )
+        return data
 
 
 def _max_consecutive_prefill_steps(events: Sequence[ScheduleEvent]) -> int:
@@ -886,6 +943,21 @@ def summarize_schedule(
         slot_utilization=slot_util,
         running_capacity_utilization=running_capacity_util,
     )
+    cg_bucket_total = sum(e.cudagraph_bucket_tokens for e in events)
+    cg_actual_total = sum(e.cudagraph_actual_tokens for e in events)
+    cudagraph_padding_efficiency = (
+        cg_actual_total / cg_bucket_total if cg_bucket_total > 0 else None
+    )
+    flash_decode_events = [e for e in events if e.decode_num_splits > 0]
+    num_split_kv_decode_steps = sum(
+        1 for e in flash_decode_events if e.decode_num_splits > 1
+    )
+    mean_decode_num_splits = (
+        sum(e.decode_num_splits for e in flash_decode_events) / len(flash_decode_events)
+        if flash_decode_events
+        else None
+    )
+
     req_agg_kwargs = {
         f.name: getattr(req_agg_metrics, f.name) for f in fields(RequestAggregatedMetrics)
     }
@@ -908,6 +980,12 @@ def summarize_schedule(
         ),
         max_prefill_step_tokens=max(
             (e.num_scheduled_tokens for e in prefill_bearing_events), default=0
+        ),
+        mean_prefill_step_tokens=(
+            sum(e.num_scheduled_tokens for e in prefill_bearing_events)
+            / len(prefill_bearing_events)
+            if prefill_bearing_events
+            else 0.0
         ),
         max_prefill_step_ms=max((e.step_ms for e in prefill_bearing_events), default=0.0),
         mean_decode_step_ms=(
@@ -940,6 +1018,9 @@ def summarize_schedule(
             1 for e in events if e.cudagraph_mode is CudaGraphMode.PIECEWISE
         ),
         num_eager_steps=sum(1 for e in events if e.cudagraph_mode is CudaGraphMode.NONE),
+        num_split_kv_decode_steps=num_split_kv_decode_steps,
+        cudagraph_padding_efficiency=cudagraph_padding_efficiency,
+        mean_decode_num_splits=mean_decode_num_splits,
     )
     trace = GenerationTrace(
         step_latencies_ms=[event.step_ms for event in events],

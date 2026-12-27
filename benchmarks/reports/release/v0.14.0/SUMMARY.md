@@ -69,17 +69,17 @@
 
 ![Online Serving Load Sweep & SLO](./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png)
 
-## 三、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)
+## 三、白盒执行剖析摘要 (White-Box Execution Anatomy)
 
 ![White-Box Execution Anatomy](./profiling/scheduler/profiling_and_optimization.png)
 
-基于当前调度器版本 `v0.14.0 (piecewise cuda graph)`（`requests=32, max_running=8`）下的基准测量与轨迹剖析，诊断如下：
+基于当前调度器版本 `v0.14.0 (piecewise cuda graph)`（`requests=32, max_running=8`）下的基准测量与轨迹剖析，关键实测指标如下：
 
-### 1. batch slot 与并发容量利用率诊断（调度效率）
+### 1. batch slot 与并发容量利用率（调度效率）
 - 🔹 **执行 batch slot 有效率（Slot Utilization）为 100.0%**，**并发容量利用率（Running Capacity Utilization）为 88.7%**，**Prompt Padding 有效率为 100.0%**。
 - 🔹 **硬件屋顶线利用率**：Prefill MFU `19.8%`，Decode MBU `72.3%`，Decode MFU `1.24%`。
 
-### 2. 请求排队与尾延迟诊断（P50 / P95 / P99）
+### 2. 请求排队、尾延迟与特性实测（P50 / P95 / P99）
 - 🔹 **排队延迟**：P50 = `2338.1 ms`，P95 = `5386.6 ms`，P99 = `5398.7 ms`；**Prefill 延迟**：P50 = `53.9 ms`，P95 = `205.7 ms`，P99 = `232.0 ms`；**TTFT**：P50 = `2411.5 ms`，P95 = `5434.8 ms`，P99 = `5453.4 ms`。
 - 🔹 **请求级每 Token 解码延迟（TPOT）**：P50 = `39.72 ms`，P95 = `42.21 ms`，P99 = `42.33 ms`。
 - 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `38.00 ms`，P95 = `48.77 ms`，P99 = `63.24 ms`，Max = `120.53 ms`。
@@ -87,9 +87,7 @@
 - 🔹 **Prefill 步规模**：共 `34` 个 Prompt chunk，单步最大 padded token `512`，最长 Prefill 步 `120.53 ms`（在途 Decode 的阻塞上界）。
 - 🔹 **Prefix Caching**：Token 命中率 `0.0%`（`0/12744`）（独立 Prompt 负载无共享前缀），physical block 复用率 `65.3%`，惰性淘汰 `723` 个 cached block。
 - 🔹 **CUDA Graph（`full-and-piecewise`）**：录制耗时 `1675.6 ms`，Full Decode `4` 桶 + Piecewise `27` 桶 × `37` 段，静态缓冲与工作区 `12.8 MiB`，Decode Host Submit `0.18 ms` / Mixed Host Submit `8.96 ms`，步级分派：Full `239` (90%) / Piecewise `26` (10%) / Eager `0` (0%)。
-- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**：建议引入 **更小的 token_budget** 以缩短单步混批（MIXED）计算量，或引入 **异步调度流水线** 与 **算子融合** 进一步压低步间延迟。
 
-### 3. 显存足迹与 KV Cache 管理诊断
+### 3. 显存足迹与 KV Cache 管理
 - 🔹 **峰值活跃 KV Cache 为 227.2 MiB**，动态显存峰值增量为 **334.8 MiB**，Allocator 预留碎片为 **108.7 MiB**，Cache 搬移开销占比为 **0.50%**，physical block 内部槽位利用率（Block Fill）为 **95.6%**。
-- 👉 **下一步核心演进方向**：引入 **异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）**、**Speculative Decoding（多 Token 并行验证）** 与 **Tensor Parallelism / 算子融合**，进一步突破单卡延迟与吞吐上限。
 

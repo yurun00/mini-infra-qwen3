@@ -116,6 +116,9 @@ class _StepExecution(NamedTuple):
     kv_cache_pool_bytes: int
     accessed_kv_cache_tokens: int
     executed_cudagraph_mode: CudaGraphMode
+    cudagraph_actual_tokens: int = 0
+    cudagraph_bucket_tokens: int = 0
+    decode_num_splits: int = 0
     first_token_logits: list[tuple[int, torch.Tensor]] | None = None
 
 
@@ -307,6 +310,10 @@ class EngineCore:
             sampled_token_ids = step_out.sampled_token_ids
         else:
             sampled_token_ids = tuple((token_id,) for token_id in step_out.next_tokens)
+        is_cudagraph_step = step_out.executed_cudagraph_mode is not CudaGraphMode.NONE
+        cudagraph_actual_tokens = (
+            sum(len(seq.token_ids) for seq in seq_inputs) if is_cudagraph_step else 0
+        )
         return _StepExecution(
             seq_inputs=seq_inputs,
             block_table_update=block_table_update,
@@ -321,6 +328,9 @@ class EngineCore:
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
             first_token_logits=first_token_logits,
             executed_cudagraph_mode=step_out.executed_cudagraph_mode,
+            cudagraph_actual_tokens=cudagraph_actual_tokens,
+            cudagraph_bucket_tokens=step_out.cudagraph_bucket_tokens,
+            decode_num_splits=step_out.decode_num_splits,
         )
 
     def _kv_cache_manager(self) -> KVCacheManager:
@@ -574,6 +584,9 @@ class EngineCore:
                         preempted_request_ids=output.preempted_request_ids,
                         num_recomputed_tokens=output.num_recomputed_tokens,
                         cudagraph_mode=step_exec.executed_cudagraph_mode,
+                        cudagraph_actual_tokens=step_exec.cudagraph_actual_tokens,
+                        cudagraph_bucket_tokens=step_exec.cudagraph_bucket_tokens,
+                        decode_num_splits=step_exec.decode_num_splits,
                         draft_model_ms=draft_model_ms,
                     )
                 )

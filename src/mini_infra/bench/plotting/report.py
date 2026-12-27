@@ -1,4 +1,4 @@
-"""跨版本历史演进 Markdown 汇总表与瓶颈诊断报告生成（纯文本报表，零 Matplotlib 依赖）。"""
+"""跨版本演进 Markdown 汇总表与白盒执行剖析摘要（纯文本，零 Matplotlib 依赖）。"""
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -175,13 +175,13 @@ def markdown_table(records: Sequence[RecordInput], base: RecordInput) -> str:
     return "\n".join(lines)
 
 
-def generate_optimization_guidance(
+def generate_profiling_summary(
     target_rec: RecordInput,
     *,
     profiling_figure_ref: str = "./profiling_and_optimization.png",
-    section_heading: str = "## 二、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)",
+    section_heading: str = "## 二、白盒执行剖析摘要 (White-Box Execution Anatomy)",
 ) -> str:
-    """根据当前版本代表性 Case 的测量数据提炼白盒瓶颈诊断与下一步演进建议。"""
+    """根据当前版本代表性 Case 的测量数据生成客观的白盒执行剖析摘要。"""
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
     header_lines = [
         section_heading,
@@ -191,10 +191,10 @@ def generate_optimization_guidance(
     ]
     if isinstance(validated_target, SchedulerBenchmarkRecord):
         sched_case = extract_primary_case(validated_target)
-        body_lines = _format_scheduler_guidance(validated_target, sched_case)
+        body_lines = _format_scheduler_profiling_summary(validated_target, sched_case)
     else:
         lockstep_case = extract_primary_case(validated_target)
-        body_lines = _format_lockstep_guidance(validated_target, lockstep_case)
+        body_lines = _format_lockstep_profiling_summary(validated_target, lockstep_case)
     return "\n".join([*header_lines, *body_lines])
 
 
@@ -372,11 +372,11 @@ def _resolve_table_columns(
 
 
 # ============================================================================
-# Scheduler 与 Lockstep 瓶颈诊断与下一步建议组装
+# Scheduler 与 Lockstep 白盒执行实测摘要组装
 # ============================================================================
 
 
-def _format_scheduler_guidance(
+def _format_scheduler_profiling_summary(
     target_rec: SchedulerBenchmarkRecord,
     sched_case: SchedulerCaseRecord,
 ) -> list[str]:
@@ -400,17 +400,12 @@ def _format_scheduler_guidance(
     lines = [
         f"基于当前调度器版本 `{resolve_record_label(target_rec)}`"
         f"（`requests={sched_case.num_total_requests}, "
-        f"max_running={sched.max_running_requests}`）下的基准测量与轨迹剖析，诊断如下：\n",
-        "### 1. batch slot 与并发容量利用率诊断（调度效率）",
+        f"max_running={sched.max_running_requests}`）下的基准测量与轨迹剖析，关键实测指标如下：\n",
+        "### 1. batch slot 与并发容量利用率（调度效率）",
         f"- 🔹 **执行 batch slot 有效率（Slot Utilization）为 {slot_u * 100:.1f}%**，"
         f"**并发容量利用率（Running Capacity Utilization）为 {cap_u * 100:.1f}%**，"
         f"**Prompt Padding 有效率为 {pad_e * 100:.1f}%**。",
     ]
-    if pad_e < 0.75:
-        lines.append(
-            "- 🟡 **变长 Prompt 左填充浪费明显**：建议后续演进引入 "
-            "**FlashAttention-Varlen / Ragged Prefill** 消除无效 Padding 计算。"
-        )
     eff = sched_case.efficiency
     if eff is not None:
         eff_parts: list[str] = []
@@ -450,7 +445,7 @@ def _format_scheduler_guidance(
     pct_title = "P50 / P95 / P99" if has_p99 else "P50 vs P95"
     lines.extend(
         [
-            f"### 2. 请求排队与尾延迟诊断（{pct_title}）",
+            f"### 2. 请求排队、尾延迟与特性实测（{pct_title}）",
             f"- 🔹 **排队延迟**：P50 = `{sched.queue_ms_p50.median:.1f} ms`，"
             f"P95 = `{sched.queue_ms_p95.median:.1f} ms`{_fmt_p99(sched.queue_ms_p99)}；"
             f"{pf_text}**TTFT**：P50 = `{sched.ttft_ms_p50.median:.1f} ms`，"
@@ -484,9 +479,15 @@ def _format_scheduler_guidance(
         and sched.max_prefill_step_ms is not None
     ):
         num_chunks = sched.num_prefill_chunks.median if sched.num_prefill_chunks else 0.0
+        mean_toks_note = (
+            f"，单步均值 `{sched.mean_prefill_step_tokens.median:.1f}` token"
+            if sched.mean_prefill_step_tokens is not None
+            else ""
+        )
         lines.append(
             f"- 🔹 **Prefill 步规模**：共 `{num_chunks:.0f}` 个 Prompt chunk，"
-            f"单步最大 padded token `{sched.max_prefill_step_tokens.median:.0f}`，"
+            f"单步最大 padded token `{sched.max_prefill_step_tokens.median:.0f}`"
+            f"{mean_toks_note}，"
             f"最长 Prefill 步 `{sched.max_prefill_step_ms.median:.2f} ms`（在途 Decode 的阻塞上界）。"
         )
 
@@ -530,9 +531,15 @@ def _format_scheduler_guidance(
             if sm.draft_prepare_ms.median > 0.0
             else ""
         )
+        all_acc_note = (
+            f"（全中率 `{sm.all_accepted_rate.median * 100:.1f}%`）"
+            if sm.all_accepted_rate is not None
+            else ""
+        )
         lines.append(
             f"- 🔹 **Speculative Decoding（k={sm.num_speculative_tokens}）**："
-            f"{tpot_text}草稿接受率 `{sm.acceptance_rate.median * 100:.1f}%`，"
+            f"{tpot_text}草稿接受率 `{sm.acceptance_rate.median * 100:.1f}%`"
+            f"{all_acc_note}，"
             f"平均单轮有效产出 `{sm.mean_acceptance_length.median:.2f}` Token，"
             f"Draft 前向耗时 `{sm.draft_model_ms.median:.2f} ms`"
             f"（Draft `{n_draft:.0f}` 步 / Target 验证 `{n_verify:.0f}` 步）"
@@ -606,17 +613,30 @@ def _format_scheduler_guidance(
                     f"Piecewise `{n_pw:.0f}` ({100.0 * n_pw / total_disp:.0f}%) / "
                     f"Eager `{n_eager:.0f}` ({100.0 * n_eager / total_disp:.0f}%)"
                 )
+        pad_eff_suffix = (
+            f"，分桶 Padding 有效率 `{sched.cudagraph_padding_efficiency.median * 100:.1f}%`"
+            if sched.cudagraph_padding_efficiency is not None
+            else ""
+        )
         lines.append(
             f"- 🔹 **CUDA Graph（`{cg.cudagraph_mode}`）**：录制耗时 `{cg.capture_ms:.1f} ms`，"
             f"{' + '.join(bucket_parts) or '未录制桶'}，"
-            f"静态缓冲与工作区 `{cg_mem_mb:.1f} MiB`{hs_suffix}{disp_suffix}。"
+            f"静态缓冲与工作区 `{cg_mem_mb:.1f} MiB`{hs_suffix}{disp_suffix}"
+            f"{pad_eff_suffix}。"
         )
 
-    if itl_p50 > 0 and itl_max > itl_p50 * 1.4:
-        lines.append(
-            "- 🟡 **观测到新请求 Prefill 插队导致的 Decode 尾延迟毛刺（ITL Max > 1.4x P50）**："
-            f"建议引入 {_resolve_itl_spike_advice(sched_case.engine_config)}"
+    if sched.mean_decode_num_splits is not None:
+        split_steps = (
+            sched.num_split_kv_decode_steps.median
+            if sched.num_split_kv_decode_steps is not None
+            else 0.0
         )
+        lines.append(
+            f"- 🔹 **FlashAttention Split-KV（Decode）**：触发 Split-KV "
+            f"`{split_steps:.0f}` 步，Decode 平均分片数 "
+            f"`{sched.mean_decode_num_splits.median:.2f}`。"
+        )
+
     lines.append("")
 
     block_fill_note = (
@@ -633,142 +653,19 @@ def _format_scheduler_guidance(
     )
     lines.extend(
         [
-            "### 3. 显存足迹与 KV Cache 管理诊断",
+            "### 3. 显存足迹与 KV Cache 管理",
             f"- 🔹 **峰值活跃 KV Cache 为 {kv_mb:.1f} MiB**，"
             f"动态显存峰值增量为 **{mem.dynamic_peak_mb:.1f} MiB**，"
             f"Allocator 预留碎片为 **{mem.fragmentation_mb:.1f} MiB**，"
             f"Cache 搬移开销占比为 **{cache_frac * 100:.2f}%**"
             f"{realign_note}{block_fill_note}。",
-            f"- 👉 **下一步核心演进方向**：{_resolve_scheduler_roadmap(target_rec, sched_case)}",
             "",
         ]
     )
     return lines
 
 
-def _resolve_itl_spike_advice(engine_config: str) -> str:
-    if "ragged-batch" in engine_config and "piecewise" in engine_config:
-        return (
-            "**更小的 token_budget** 以缩短单步混批（MIXED）计算量，或引入 "
-            "**异步调度流水线** 与 **算子融合** 进一步压低步间延迟。"
-        )
-    if "ragged-batch" in engine_config and "cuda-graph" in engine_config:
-        return (
-            "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，或开启 "
-            "**Piecewise CUDA Graph**（`--cudagraph-mode full-and-piecewise`）"
-            "捕获混批步的非 Attention 算子。"
-        )
-    if "ragged-batch" in engine_config:
-        return (
-            "**更小的 token_budget** 以缩短单步混批（MIXED）耗时，并结合 **CUDA Graph** "
-            "压低纯 Decode 步发射底噪。"
-        )
-    if "chunked-prefill" in engine_config:
-        return (
-            "**Ragged Batch 统一混批策略**（`--batching-policy ragged-batch`，解除 P/D 相位互斥，"
-            "在单步内与在途 Decode 混批执行），或调小 `token_budget`。"
-        )
-    if "token-budget" in engine_config:
-        return (
-            "**Chunked Prefill 组批策略**（`--batching-policy chunked-prefill`，需 paged-kv-cache），"
-            "将长 Prompt 切成 chunk 与 Decode 交织执行（软预算下 oversize prefill 仍会整段阻塞）。"
-        )
-    return (
-        "**token-budget 组批策略**（`--batching-policy token-budget`）限制单次 Prefill 规模并启用 "
-        "decode protection，再演进到 **Chunked Prefill**（`--batching-policy chunked-prefill`）。"
-    )
-
-
-def _resolve_scheduler_roadmap(
-    target_rec: SchedulerBenchmarkRecord,
-    sched_case: SchedulerCaseRecord,
-) -> str:
-    engine_cfg_lower = sched_case.engine_config.lower()
-    feature_lower = (target_rec.release_feature or "").lower()
-
-    has_speculative = (
-        "speculative(" in engine_cfg_lower
-        or "speculative" in feature_lower
-        or sched_case.speculative_metrics is not None
-    )
-    has_piecewise_cuda_graph = (
-        "piecewise" in engine_cfg_lower
-        or "piecewise" in feature_lower
-        or (
-            sched_case.cudagraph_capture_profile is not None
-            and (
-                sched_case.cudagraph_capture_profile.piecewise is not None
-                or "piecewise"
-                in str(sched_case.cudagraph_capture_profile.cudagraph_mode).lower()
-            )
-        )
-    )
-    has_cuda_graph = (
-        "cuda-graph" in engine_cfg_lower
-        or "cuda graph" in feature_lower
-        or sched_case.cudagraph_capture_profile is not None
-    )
-    has_ragged_batch = "ragged-batch" in engine_cfg_lower or "ragged" in feature_lower
-    has_varlen_attention = "varlen" in feature_lower
-    has_flash_attention = "flash-attention" in engine_cfg_lower
-    has_prefix_caching = "prefix_caching" in engine_cfg_lower or bool(
-        sched_case.paged_cache_config and sched_case.paged_cache_config.prefix_caching
-    )
-    is_paged = "paged" in engine_cfg_lower or "paged" in feature_lower
-
-    if has_speculative:
-        return (
-            "引入 **CUDA Graph（捕获 Draft 单步提议与 Target 分桶验证步以压低每轮 Launch 墙）**、"
-            "**异步调度流水线（消除每步验证后的 D2H 同步）** 与 "
-            "**轻量级 Draft Head（如 EAGLE / Medusa）或动态调整 Draft Length**，进一步降低验证轮开销并提升有效加速比。"
-        )
-    if has_piecewise_cuda_graph:
-        return (
-            "引入 **异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）**、"
-            "**Speculative Decoding（多 Token 并行验证）** 与 "
-            "**Tensor Parallelism / 算子融合**，进一步突破单卡延迟与吞吐上限。"
-        )
-    if has_cuda_graph:
-        return (
-            "引入 **Piecewise CUDA Graph（分段捕获 Prefill / MIXED 步非 Attention 算子）**、"
-            "**异步调度流水线（GPU 侧采样与多步重叠以消除每步 D2H 同步）** 与 "
-            "**Tensor Parallelism / 算子融合**，进一步压低混批步发射底噪并扩展单卡吞吐上限。"
-        )
-    if has_ragged_batch:
-        return (
-            "引入 **CUDA Graph（捕获 Decode 与分桶 MIXED 步以消除主机侧 Kernel Launch 墙）**、"
-            "**Split-KV Scratchpad 复用** 与 **Preemption / Watermark 容量治理**，"
-            "将单步发射底噪压低后进一步释放 Ragged Batch 的端到端吞吐与流式延迟上限。"
-        )
-    if has_varlen_attention:
-        return (
-            "引入 **CUDA Graph（捕获 Decode 步以消除主机侧 Kernel Launch 墙）**、"
-            "**P+D 混批（Unified Token-Budget 调度）** 与 **Split-KV Scratchpad 复用**，"
-            "进一步压缩小模型 Decode 步底噪并释放 Paged Varlen 引擎的端到端吞吐上限。"
-        )
-    if has_flash_attention:
-        return (
-            "引入 **FlashAttention-Varlen（变长无 Padding 前向与 P/D 混批）** 与 "
-            "**融合 Paged / Split-KV Attention Kernel**，"
-            "按 block table 直接寻址 physical block pool，消除变长 Padding 计算与 Paged Decode 跨层 gather 拷贝开销。"
-        )
-    if has_prefix_caching:
-        return (
-            "引入 **FlashAttention / SDPA 算子融合** 与 **融合 Paged Attention Kernel**，"
-            "消除 Prefill 阶段的二次方 Attention 显存占用与跨层 gather 拷贝开销。"
-        )
-    if is_paged:
-        return (
-            "引入 **Prefix Cache（前缀缓存与物理块复用）** 与 **融合 Paged Attention Kernel**，"
-            "按物理 Block 按需复用长 Prompt 并消除 Prefill 阶段的高峰值激活与跨层 gather 拷贝开销。"
-        )
-    return (
-        "引入 **Paged KV Cache（分页键值缓存）** 与 **Prefix Cache**，"
-        "按固定大小物理 Block 按需分配与复用，彻底消除按最长序列预分配的显存碎片与稠密 batch slot 搬移。"
-    )
-
-
-def _format_lockstep_guidance(
+def _format_lockstep_profiling_summary(
     target_rec: LockstepBenchmarkRecord,
     lockstep_case: LockstepCaseRecord,
 ) -> list[str]:
@@ -776,7 +673,7 @@ def _format_lockstep_guidance(
     if not (isinstance(breakdown, dict) and breakdown.get("time_share_by_module")):
         return [
             f"> 提示：当前版本 `{resolve_record_label(target_rec)}` 中未包含详细的算子剖析采样数据。"
-            "使用 `mini-infra bench lockstep case --profiling-mode dedicated-pass` 重跑可获取完整算子诊断。"
+            "使用 `mini-infra bench lockstep case --profiling-mode dedicated-pass` 重跑可获取完整算子剖析。"
         ]
 
     by_mod = breakdown.get("time_share_by_module", {})
@@ -789,35 +686,23 @@ def _format_lockstep_guidance(
         else 1.0
     )
 
+    sorted_mods = sorted(
+        ((str(k), float(v)) for k, v in by_mod.items() if float(v) >= 0.0005),
+        key=lambda kv: kv[1],
+        reverse=True,
+    )
+    mod_desc = (
+        "，".join(f"`{name}` `{share * 100:.1f}%`" for name, share in sorted_mods)
+        if sorted_mods
+        else "无模块占比数据"
+    )
     lines = [
         f"基于当前版本 `{resolve_record_label(target_rec)}`"
-        f"（`prompt={lockstep_case.prompt_len}`）下的基准测量与 profiling 结果，诊断如下：\n",
-        "### 1. 架构模块瓶颈诊断（改哪里？）",
+        f"（`prompt={lockstep_case.prompt_len}`）下的基准测量与 profiling 结果，关键实测指标如下：\n",
+        "### 1. 架构模块耗时占比",
+        f"- 🔹 **模块耗时分布**：{mod_desc}。",
+        "",
     ]
-
-    attn_share = float(by_mod.get("attention_block", 0.0))
-    norm_share = float(by_mod.get("norm", 0.0))
-    mlp_share = float(by_mod.get("mlp_block", 0.0))
-    if attn_share >= 0.25:
-        lines.append(
-            f"- 🔴 **Attention 模块耗时占比最高（{attn_share * 100:.1f}%）**：\n"
-            "  - 👉 **优先优化行动**：引入 KV Cache / FlashAttention 算子融合。"
-        )
-    if norm_share > 0.08:
-        lines.append(
-            f"- 🟡 **RMSNorm 调用开销显著（耗时占比 {norm_share * 100:.1f}%）**：建议实施 Fused RMSNorm。"
-        )
-    if mlp_share > 0.15:
-        lines.append(
-            f"- 🟡 **MLP Block 占比偏高（耗时占比 {mlp_share * 100:.1f}%）**：建议针对 Gate/Up 实施 SwiGLU 融合。"
-        )
-    if not (attn_share >= 0.25 or norm_share > 0.08 or mlp_share > 0.15):
-        top_mod = max(by_mod.items(), key=lambda kv: kv[1])[0] if by_mod else "unknown"
-        lines.append(
-            f"- 🔹 当前耗时最高的架构模块为 `{top_mod}`"
-            f"（占比 {float(by_mod.get(top_mod, 0.0)) * 100:.1f}%）。"
-        )
-    lines.append("")
 
     gemm_share = float(by_cat.get("gemm", 0.0))
     elem_mem_share = float(by_cat.get("elementwise", 0.0)) + float(
@@ -825,29 +710,22 @@ def _format_lockstep_guidance(
     )
     lines.extend(
         [
-            "### 2. 算子类型与访存诊断（怎么改？）",
+            "### 2. 算子类型与访存占比",
             f"- 🔹 **GEMM 矩阵乘占 {gemm_share * 100:.1f}%**，"
             f"**Elementwise + Memory 搬运占 {elem_mem_share * 100:.1f}%**。",
             "",
-            "### 3. 硬件物理天花板差距",
+            "### 3. 硬件利用效率",
         ]
     )
     if eff is not None and eff.decode_mbu is not None:
         lines.append(
             f"- 🔹 **Decode MBU（显存带宽利用率）为 {eff.decode_mbu * 100:.1f}%**。"
         )
-    if busy < 0.90:
-        lines.append(
-            f"- 🔹 **GPU 忙碌比例为 {busy * 100:.1f}%**：建议引入 CUDA Graph 消除 CPU 发射开销。"
-        )
-    else:
-        lines.append(
-            f"- 🔹 **GPU 忙碌比例达到 {busy * 100:.1f}%**：瓶颈主要在 GPU 端计算与访存。"
-        )
+    lines.append(f"- 🔹 **GPU 忙碌比例（GPU Busy）为 {busy * 100:.1f}%**。")
     lines.extend(
         [
             "",
-            "### 4. 显存足迹与碎片诊断",
+            "### 4. 显存足迹与碎片",
             f"- 🔹 纯动态增量为 **{mem.dynamic_peak_mb:.1f} MiB**，"
             f"Allocator 碎片与预留为 **{mem.fragmentation_mb:.1f} MiB**。",
             "",
@@ -877,6 +755,6 @@ def _format_lockstep_guidance(
 
 __all__ = [
     "format_environment_header",
-    "generate_optimization_guidance",
+    "generate_profiling_summary",
     "markdown_table",
 ]

@@ -100,7 +100,9 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
     """EagerAttentionMetadataBuilder 按 num_decode_seqs 预计算纯 Decode、纯 Varlen 与 P+D
     混批分流偏置。"""
     assert EAGER_ATTENTION_BACKEND.get_builder_cls() is EagerAttentionMetadataBuilder
-    builder = EagerAttentionMetadataBuilder(block_size=4, dtype=torch.float32)
+    builder = EagerAttentionMetadataBuilder(
+        block_size=4, dtype=torch.float32, num_kv_heads=2
+    )
     decode_metadata = builder.build(
         RawAttentionMetadata(
             slot_mapping=torch.tensor([5, 6]),
@@ -177,6 +179,88 @@ def test_eager_metadata_builder_decode_varlen_and_mixed_split():
         mixed_metadata.prefill_padded_row_indices is not None
         and mixed_metadata.prefill_padded_row_indices.tolist() == [0, 1, 2, 3]
     )
+
+
+def test_flash_metadata_builder_split_kv_plan_on_cpu(monkeypatch):
+    """纯 CPU 验证 FlashAttentionMetadataBuilder 的 Split-KV 分片方案与层间透传（零
+    Triton 依赖）。"""
+    import mini_infra.model.attention.flash as flash_mod
+    from mini_infra.model.attention.flash import (
+        FlashAttentionBackend,
+        FlashAttentionMetadata,
+        FlashAttentionMetadataBuilder,
+    )
+
+    def _build_meta(
+        *,
+        num_decode_seqs: int,
+        num_kv_heads: int,
+        max_blocks: int,
+        block_size: int = 16,
+        dtype: torch.dtype = torch.float16,
+    ) -> FlashAttentionMetadata:
+        num_seqs = max(1, num_decode_seqs)
+        q_len = 1 if num_decode_seqs > 0 else 3
+        builder = FlashAttentionMetadataBuilder(
+            block_size=block_size, dtype=dtype, num_kv_heads=num_kv_heads
+        )
+        return builder.build(
+            RawAttentionMetadata(
+                slot_mapping=torch.arange(16, 16 + num_seqs * q_len),
+                query_start_loc=torch.arange(0, num_seqs * q_len + 1, q_len),
+                block_tables=torch.zeros((num_seqs, max_blocks), dtype=torch.long),
+                context_lens=torch.full((num_seqs,), q_len, dtype=torch.long),
+                max_query_len=q_len,
+                num_decode_seqs=num_decode_seqs,
+            )
+        )
+
+    # 无 Decode 序列（纯 Prefill / Speculative Verify）返回 (0, 0)
+    prefill_meta = _build_meta(num_decode_seqs=0, num_kv_heads=8, max_blocks=64)
+    assert prefill_meta.decode_num_splits == 0
+    assert prefill_meta.decode_split_kv_len == 0
+
+    # 短上下文容量 (< 256) 或大并发 (base_ctas >= 64) 保持单 pass (= 1)
+    short_meta = _build_meta(num_decode_seqs=1, num_kv_heads=8, max_blocks=15)
+    assert short_meta.decode_num_splits == 1
+    assert short_meta.decode_split_kv_len == 15 * 16
+
+    wide_meta = _build_meta(num_decode_seqs=8, num_kv_heads=8, max_blocks=64)
+    assert wide_meta.decode_num_splits == 1
+    assert wide_meta.decode_split_kv_len == 64 * 16
+
+    # float32 使用 block_n=32，同样可触发 Split-KV 且上限不超过 8
+    fp32_meta = _build_meta(
+        num_decode_seqs=1, num_kv_heads=4, max_blocks=256, dtype=torch.float32
+    )
+    assert fp32_meta.decode_num_splits == 8
+    assert fp32_meta.decode_split_kv_len == 512
+
+    # 小并发长上下文触发 Split-KV（max_context_capacity=1024 -> 4 splits × 256）
+    split_meta = _build_meta(num_decode_seqs=2, num_kv_heads=8, max_blocks=64)
+    assert isinstance(split_meta, FlashAttentionMetadata)
+    assert split_meta.decode_num_splits == 4
+    assert split_meta.decode_split_kv_len == 256
+
+    # 验证 FlashAttentionBackend.forward 直接透传 metadata 算好的 split plan，不在层内重算
+    captured_plans: list[tuple[int, int] | None] = []
+
+    def _fake_paged_forward(*args, decode_split_kv_plan=None, **_kwargs):
+        captured_plans.append(decode_split_kv_plan)
+        return torch.zeros_like(args[0])
+
+    monkeypatch.setattr(flash_mod, "write_kv_to_paged_pool", lambda *_a, **_kw: None)
+    monkeypatch.setattr(flash_mod, "paged_flash_attention_forward", _fake_paged_forward)
+    backend = object.__new__(FlashAttentionBackend)
+    q = torch.zeros((2, 32, 16), dtype=torch.float16)
+    k = torch.zeros((2, 8, 16), dtype=torch.float16)
+    v = torch.zeros((2, 8, 16), dtype=torch.float16)
+    pool = (
+        torch.zeros((4, 16, 8, 16), dtype=torch.float16),
+        torch.zeros((4, 16, 8, 16), dtype=torch.float16),
+    )
+    backend.forward(q, k, v, pool, split_meta, scaling=0.25)
+    assert captured_plans == [(4, 256)]
 
 
 def test_paged_runner_and_eager_backend_mixed_split_matches_serial(tiny_model_config):

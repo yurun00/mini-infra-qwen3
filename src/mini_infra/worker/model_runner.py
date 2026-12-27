@@ -30,9 +30,11 @@ from mini_infra.config import (
 from mini_infra.device import StagedStepTimer, resolve_device, synchronize
 from mini_infra.model.attention import (
     AttentionBackend,
+    AttentionMetadata,
     AttentionMetadataBuilder,
     get_attn_backend,
 )
+from mini_infra.model.attention.flash import FlashAttentionMetadata
 from mini_infra.model.config import ModelConfig
 from mini_infra.worker.cuda_graph import (
     CudaGraphCaptureProfile,
@@ -77,6 +79,10 @@ class ModelRunnerOutput(NamedTuple):
                              + Correction / Bonus）；未启用时为 None
     executed_cudagraph_mode: 本步实际命中的 CUDA Graph 执行路径（NONE / FULL_DECODE /
                              PIECEWISE，由 CudaGraphDispatcher 在 CPU 侧 O(1) 决定）
+    cudagraph_bucket_tokens: 本步命中 CUDA Graph 时的图桶尺寸（Token 数，NONE 时为 0）
+    decode_num_splits:       FlashAttention Paged Decode 通路使用的 Split-KV 分片数
+                             （非 Flash backend 或本步无 Decode 序列时为 0，单 pass
+                             为 1，触发 Split-KV 为 >= 2）
     """
 
     next_tokens: list[int]
@@ -86,6 +92,8 @@ class ModelRunnerOutput(NamedTuple):
     captured_logits: torch.Tensor | None = None
     sampled_token_ids: tuple[tuple[int, ...], ...] | None = None
     executed_cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
+    cudagraph_bucket_tokens: int = 0
+    decode_num_splits: int = 0
 
 
 class ModelRunner:
@@ -135,6 +143,7 @@ class ModelRunner:
         self._input_batch: InputBatch | None = None
         self._cudagraph_dispatcher: CudaGraphDispatcher | None = None
         self._full_cudagraph_wrapper: CudaGraphWrapper | None = None
+        self._full_decode_num_splits_by_batch_size: dict[int, int] = {}
         self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
         self._step_timer = StagedStepTimer(self.device)
 
@@ -143,7 +152,11 @@ class ModelRunner:
         self._model: torch.nn.Module | None = loaded_model
         self._dtype: torch.dtype | None = param.dtype
         self._attn_metadata_builder: AttentionMetadataBuilder | None = (
-            self.attn_backend.get_builder_cls()(self.block_size, param.dtype)
+            self.attn_backend.get_builder_cls()(
+                self.block_size,
+                param.dtype,
+                self.model_config.arch_config.num_key_value_heads,
+            )
         )
 
     @property
@@ -257,6 +270,7 @@ class ModelRunner:
     def close(self) -> None:
         """确定性释放模型引用、physical block pool 与 CUDA Graph 句柄（幂等）。"""
         self._full_cudagraph_wrapper = None
+        self._full_decode_num_splits_by_batch_size = {}
         self._piecewise_cudagraph_wrapper = None
         self._block_cache = None
         if self._is_resource_pool_owned:
@@ -267,16 +281,25 @@ class ModelRunner:
         self._dtype = None
         self._attn_metadata_builder = None
 
-    def _run_backbone(self, inputs: ModelInputs | FullCaptureInputs) -> torch.Tensor:
+    def _run_backbone(
+        self,
+        inputs: ModelInputs | FullCaptureInputs,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
         """构建 backend 专属 metadata 并执行单步 Paged 骨干前向（层内经 AttentionBackend
         就地写池）。
 
         Returns: [num_tokens, hidden_size], model_dtype, contiguous
         """
+        resolved_metadata = (
+            attn_metadata
+            if attn_metadata is not None
+            else self.attn_metadata_builder.build(inputs.raw_attn_metadata)
+        )
         return self.model(
             inputs.input_ids,
             position_ids=inputs.position_ids,
-            attn_metadata=self.attn_metadata_builder.build(inputs.raw_attn_metadata),
+            attn_metadata=resolved_metadata,
             attn_backend=self.attn_backend,
             kv_pools=self._require_block_cache().kv_pools,
         )
@@ -359,6 +382,16 @@ class ModelRunner:
 
             allocated_before = torch.cuda.memory_allocated(self.device)
             reserved_before = torch.cuda.memory_reserved(self.device)
+            full_decode_num_splits_by_batch_size: dict[int, int] = {}
+
+            def _run_full_decode_backbone(inp: FullCaptureInputs) -> torch.Tensor:
+                built_meta = self.attn_metadata_builder.build(inp.raw_attn_metadata)
+                if isinstance(built_meta, FlashAttentionMetadata):
+                    full_decode_num_splits_by_batch_size[inp.input_ids.shape[0]] = (
+                        built_meta.decode_num_splits
+                    )
+                return self._run_backbone(inp, attn_metadata=built_meta)
+
             capture_start = time.perf_counter()
             for kind, size in capture_plan:
                 if kind is CudaGraphMode.PIECEWISE:
@@ -369,7 +402,7 @@ class ModelRunner:
                 else:
                     assert full_wrapper is not None
                     full_wrapper.capture(
-                        self._run_backbone,
+                        _run_full_decode_backbone,
                         self.input_batch.prepare_dummy_full_decode(size),
                     )
             synchronize(self.device)
@@ -382,6 +415,7 @@ class ModelRunner:
         )
 
         self._full_cudagraph_wrapper = full_wrapper
+        self._full_decode_num_splits_by_batch_size = full_decode_num_splits_by_batch_size
         self._piecewise_cudagraph_wrapper = piecewise_wrapper
         return CudaGraphCaptureProfile(
             cudagraph_mode=self.cudagraph_mode,
@@ -450,6 +484,7 @@ class ModelRunner:
             else None
         )
         self._step_timer.start_model()
+        built_attn_metadata: AttentionMetadata | None = None
         if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
             # [padded_num_seqs, hidden_size] 图内静态骨干输出 -> 图外仅对真实待采样行计算
             # lm_head
@@ -457,17 +492,22 @@ class ModelRunner:
                 step_inputs.input_ids.shape[0]
             )
         elif step_inputs.cudagraph_mode is CudaGraphMode.PIECEWISE:
-            attn_metadata = self.attn_metadata_builder.build(
+            built_attn_metadata = self.attn_metadata_builder.build(
                 step_inputs.raw_attn_metadata
             )
             hidden_states = self._require_piecewise_cudagraph_wrapper().replay(
                 step_inputs.input_ids.shape[0],
-                attn_metadata,
+                built_attn_metadata,
                 self.attn_backend,
                 self._require_block_cache().kv_pools,
             )
         else:
-            hidden_states = self._run_backbone(step_inputs)
+            built_attn_metadata = self.attn_metadata_builder.build(
+                step_inputs.raw_attn_metadata
+            )
+            hidden_states = self._run_backbone(
+                step_inputs, attn_metadata=built_attn_metadata
+            )
         logits = self._compute_logits(hidden_states, step_inputs, len(seq_inputs))
         next_token, sampled_logits = greedy_sample(logits)
         rejection_output = (
@@ -476,6 +516,15 @@ class ModelRunner:
             else None
         )
         timings = self._step_timer.finish()
+        if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
+            # 直接读取录制期固化的 Split-KV 分片数（与图内实际录制的分片严格同源）
+            decode_num_splits = self._full_decode_num_splits_by_batch_size.get(
+                step_inputs.input_ids.shape[0], 0
+            )
+        elif isinstance(built_attn_metadata, FlashAttentionMetadata):
+            decode_num_splits = built_attn_metadata.decode_num_splits
+        else:
+            decode_num_splits = 0
         captured_logits = (
             sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
             if should_capture_logits
@@ -495,6 +544,10 @@ class ModelRunner:
             captured_logits=captured_logits,
             sampled_token_ids=sampled_token_ids,
             executed_cudagraph_mode=step_inputs.cudagraph_mode,
+            cudagraph_bucket_tokens=(
+                padded_num_tokens if padded_num_tokens is not None else 0
+            ),
+            decode_num_splits=decode_num_splits,
         )
 
 

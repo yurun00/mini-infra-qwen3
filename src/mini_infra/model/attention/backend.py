@@ -131,13 +131,16 @@ class AttentionMetadataBuilder(abc.ABC, Generic[AttentionMetadataT]):
     """按 backend 需要将 RawAttentionMetadata 组装为专属 AttentionMetadata（每步一次）。
 
     由 ModelRunner 构造时按引擎静态配置实例化一次：
-    block_size: 每个 physical block 容纳的 Token 数
-    dtype:      模型计算 dtype（如 eager 加性 attn_bias 的 dtype）
+    block_size:   每个 physical block 容纳的 Token 数
+    dtype:        模型计算 dtype（如 eager 加性 attn_bias 的 dtype 与 flash Split-KV
+                  BLOCK_N 选择）
+    num_kv_heads: KV 头数（供 flash 在纯 CPU 侧确定性推导 Split-KV 分片数）
     """
 
-    def __init__(self, block_size: int, dtype: torch.dtype) -> None:
+    def __init__(self, block_size: int, dtype: torch.dtype, num_kv_heads: int) -> None:
         self.block_size = block_size
         self.dtype = dtype
+        self.num_kv_heads = num_kv_heads
 
     @abc.abstractmethod
     def build(self, raw_attn_metadata: RawAttentionMetadata) -> AttentionMetadataT:

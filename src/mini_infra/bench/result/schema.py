@@ -197,6 +197,7 @@ class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
     # 段，缺省为 None（不回填）
     num_prefill_chunks: DistributionStatsRecord | None = None
     max_prefill_step_tokens: DistributionStatsRecord | None = None
+    mean_prefill_step_tokens: DistributionStatsRecord | None = None
     max_prefill_step_ms: DistributionStatsRecord | None = None
     # 纯 Decode / 混批 MIXED 步平均单步耗时：早于对应版本的历史记录无此字段，缺省为 None
     mean_decode_step_ms: DistributionStatsRecord | None = None
@@ -209,10 +210,15 @@ class ScheduleMetricsRecord(RequestAggregatedMetricsRecord):
     # None（不回填）
     num_preemptions: DistributionStatsRecord | None = None
     num_recomputed_tokens: DistributionStatsRecord | None = None
-    # Target 步级 CUDA Graph 实际执行路径计数：早于阶段二的历史记录缺省为 None
+    # Target 步级 CUDA Graph 实际执行路径计数与分桶有效率：早于对应版本的历史记录缺省
+    # 为 None
     num_full_cudagraph_steps: DistributionStatsRecord | None = None
     num_piecewise_cudagraph_steps: DistributionStatsRecord | None = None
     num_eager_steps: DistributionStatsRecord | None = None
+    cudagraph_padding_efficiency: DistributionStatsRecord | None = None
+    # FlashAttention Decode Split-KV 触发统计：非 Flash 或历史记录缺省为 None
+    num_split_kv_decode_steps: DistributionStatsRecord | None = None
+    mean_decode_num_splits: DistributionStatsRecord | None = None
 
 
 # ============================================================================
@@ -309,6 +315,7 @@ class SpeculativeMetricsRecord(_RecordModel):
     num_proposed_tokens: DistributionStatsRecord
     num_accepted_tokens: DistributionStatsRecord
     acceptance_rate: DistributionStatsRecord
+    all_accepted_rate: DistributionStatsRecord | None = None
     mean_accepted_tokens_per_round: DistributionStatsRecord
     mean_acceptance_length: DistributionStatsRecord
     num_accepted_tokens_per_pos: list[DistributionStatsRecord] = Field(

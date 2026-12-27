@@ -68,6 +68,7 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "num_oversize_prefill_steps",
     "num_prefill_chunks",
     "max_prefill_step_tokens",
+    "mean_prefill_step_tokens",
     "max_prefill_step_ms",
     "mean_decode_step_ms",
     "mean_mixed_step_ms",
@@ -80,6 +81,9 @@ _SCHEDULER_PROMOTED_KEYS: tuple[str, ...] = (
     "num_full_cudagraph_steps",
     "num_piecewise_cudagraph_steps",
     "num_eager_steps",
+    "cudagraph_padding_efficiency",
+    "num_split_kv_decode_steps",
+    "mean_decode_num_splits",
 )
 
 _PACKING_PROMOTED_KEYS: tuple[str, ...] = (

@@ -435,7 +435,7 @@ def _run_paged_kernel_cases(
                 key_pool.to(dtype=torch.float32, copy=True),
                 value_pool.to(dtype=torch.float32, copy=True),
             ),
-            eager.get_builder_cls()(case.block_size, torch.float32).build(
+            eager.get_builder_cls()(case.block_size, torch.float32, num_kv_heads).build(
                 raw_attn_metadata
             ),
             scaling,
@@ -445,7 +445,9 @@ def _run_paged_kernel_cases(
             key,
             value,
             (key_pool.clone(), value_pool.clone()),
-            flash.get_builder_cls()(case.block_size, dtype).build(raw_attn_metadata),
+            flash.get_builder_cls()(case.block_size, dtype, num_kv_heads).build(
+                raw_attn_metadata
+            ),
             scaling,
         )
         difference = (candidate.float() - reference).abs()

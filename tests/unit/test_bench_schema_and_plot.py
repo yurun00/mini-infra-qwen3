@@ -16,7 +16,7 @@ from mini_infra.bench.plotting.history import (
 )
 from mini_infra.bench.plotting.report import (
     format_environment_header,
-    generate_optimization_guidance,
+    generate_profiling_summary,
     markdown_table,
 )
 from mini_infra.bench.plotting.tidy import (
@@ -375,8 +375,8 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     hist_md = markdown_table(records, records[0])
     assert "v0.4.0-cont" in hist_md
     assert "TPOT (ms)" in hist_md
-    guidance = generate_optimization_guidance(records[-1])
-    assert "v0.4.0-cont" in guidance
+    summary = generate_profiling_summary(records[-1])
+    assert "v0.4.0-cont" in summary
 
     evo_png = tmp_path / "evolution.png"
     prof_png = tmp_path / "profiling.png"
@@ -626,71 +626,26 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert (tmp_path / "mixed.png").exists()
     assert "token-budget" in markdown_table([rec_legacy, rec_current], rec_legacy)
 
-    current_guidance = generate_optimization_guidance(rec_current)
-    assert "**Prefill 延迟**：P50 = `18.0 ms`，P95 = `36.0 ms`" in current_guidance
-    assert "最长连续 Prefill `1` 步" in current_guidance
-    assert "oversize prefill `2` 次" in current_guidance
-    assert "Chunked Prefill" in current_guidance
-    assert "共 `9` 个 Prompt chunk" in current_guidance
-    assert "最长 Prefill 步 `31.50 ms`" in current_guidance
-    legacy_guidance = generate_optimization_guidance(rec_legacy)
-    assert "**Prefill 延迟**" not in legacy_guidance
-    assert "迭代调度步数" not in legacy_guidance
+    current_summary = generate_profiling_summary(rec_current)
+    assert "**Prefill 延迟**：P50 = `18.0 ms`，P95 = `36.0 ms`" in current_summary
+    assert "最长连续 Prefill `1` 步" in current_summary
+    assert "oversize prefill `2` 次" in current_summary
+    assert "共 `9` 个 Prompt chunk" in current_summary
+    assert "最长 Prefill 步 `31.50 ms`" in current_summary
+    # 摘要只呈现客观实测指标，不输出硬编码的下一步优化建议
+    for forbidden in ("下一步核心演进方向", "建议引入", "优先优化行动", "建议实施"):
+        assert forbidden not in current_summary
+    legacy_summary = generate_profiling_summary(rec_legacy)
+    assert "**Prefill 延迟**" not in legacy_summary
+    assert "迭代调度步数" not in legacy_summary
 
-    flash_dict = _make_single_case_scheduler_dict(
-        "v0.9.0",
-        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+chunked-prefill(token_budget=512)+flash-attention",
-        2000.0,
-        40.0,
-    )
-    flash_guidance = generate_optimization_guidance(flash_dict)
-    assert "FlashAttention-Varlen" in flash_guidance
-
-    varlen_dict = _make_single_case_scheduler_dict(
-        "v0.10.0",
-        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+chunked-prefill(token_budget=512)+flash-attention",
-        1800.0,
-        38.0,
-    )
-    varlen_dict["release_feature"] = "varlen attention"
-    varlen_guidance = generate_optimization_guidance(varlen_dict)
-    assert "CUDA Graph" in varlen_guidance
-
-    ragged_dict = _make_single_case_scheduler_dict(
-        "v0.11.0",
-        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+ragged-batch(token_budget=512)+flash-attention",
-        1500.0,
-        35.0,
-    )
-    ragged_dict["release_feature"] = "ragged batch"
-    ragged_guidance = generate_optimization_guidance(ragged_dict)
-    assert "CUDA Graph" in ragged_guidance
-    assert "Ragged Batch" in ragged_guidance
-
-    cudagraph_dict = _make_single_case_scheduler_dict(
-        "v0.12.0",
-        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16+ragged-batch(token_budget=512)+flash-attention+cuda-graph",
-        900.0,
-        14.0,
-    )
-    cudagraph_dict["release_feature"] = "cuda graph"
-    cudagraph_guidance = generate_optimization_guidance(cudagraph_dict)
-    assert "Piecewise CUDA Graph" in cudagraph_guidance
-
-    for mode_suffix in ("piecewise", "full-and-piecewise"):
-        pw_dict = _make_single_case_scheduler_dict(
-            "v0.14.0",
-            "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=16"
-            f"+ragged-batch(token_budget=512)+flash-attention+cuda-graph({mode_suffix})",
-            750.0,
-            12.0,
-        )
-        pw_dict["release_feature"] = "piecewise cuda graph"
-        pw_dict["cases"][0]["schedule"]["itl_ms_max"] = {"median": 90.0, "mean": 90.0}
-        pw_guidance = generate_optimization_guidance(pw_dict)
-        assert "Piecewise CUDA Graph" not in pw_guidance
-        assert "异步调度流水线" in pw_guidance
-        assert "Speculative Decoding" in pw_guidance
+    # 验证 Lockstep 剖析摘要同样只呈现客观模块占比、MBU/GPU Busy 与 Top Kernel
+    lockstep_rec = load_results(Path("benchmarks/results/release"), engine="lockstep")[-1]
+    lockstep_summary = generate_profiling_summary(lockstep_rec)
+    assert "### 1. 架构模块耗时占比" in lockstep_summary
+    assert "GPU 忙碌比例（GPU Busy）" in lockstep_summary
+    for forbidden in ("下一步核心演进方向", "建议引入", "优先优化行动", "建议实施"):
+        assert forbidden not in lockstep_summary
 
 
 def test_evolution_plot_version_only_xticks_and_tag_legend_panel(
@@ -890,7 +845,7 @@ def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
         assert not any("Request Latency" in t for t in plain_titles)
         assert not any("Token Latency" in t for t in plain_titles)
         assert not any("Feature:" in t for t in plain_titles)
-        assert "Dense 扩容/重排累计搬移 **12.0 MiB**" in generate_optimization_guidance(
+        assert "Dense 扩容/重排累计搬移 **12.0 MiB**" in generate_profiling_summary(
             plain_dict
         )
 
@@ -1020,14 +975,14 @@ def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
         assert "7. Feature: CUDA Graph" in full_titles
         assert "8. Feature: Preemption (Recompute)" in full_titles
 
-        # 验证文本诊断同步覆盖 Prefix Caching、CUDA Graph 与 Speculative c 比值
-        guidance = generate_optimization_guidance(full_dict)
-        assert "**Prefix Caching**" in guidance
-        assert "Token 命中率 `60.0%`" in guidance
-        assert "**CUDA Graph（`full-and-piecewise`）**" in guidance
-        assert "Decode Host Submit `0.40 ms`" in guidance
-        assert "Draft/Target 单步比 `c=" in guidance
-        assert "Draft Prep `10.0 ms`" in guidance
+        # 验证白盒剖析摘要同步覆盖 Prefix Caching、CUDA Graph 与 Speculative c 比值
+        summary = generate_profiling_summary(full_dict)
+        assert "**Prefix Caching**" in summary
+        assert "Token 命中率 `60.0%`" in summary
+        assert "**CUDA Graph（`full-and-piecewise`）**" in summary
+        assert "Decode Host Submit `0.40 ms`" in summary
+        assert "Draft/Target 单步比 `c=" in summary
+        assert "Draft Prep `10.0 ms`" in summary
 
         env_md = format_environment_header(full_dict, plain_dict)
         assert "Experiment Environment & Methodology" in env_md
@@ -1107,9 +1062,16 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
     sched["mean_decode_host_submit_ms"] = stat(0.35)
     sched["mean_mixed_step_ms"] = stat(45.0)
     sched["mean_mixed_host_submit_ms"] = stat(0.80)
+    sched["max_prefill_step_tokens"] = stat(240.0)
+    sched["mean_prefill_step_tokens"] = stat(180.0)
+    sched["max_prefill_step_ms"] = stat(48.0)
+    sched["num_prefill_chunks"] = stat(12.0)
     sched["num_full_cudagraph_steps"] = stat(24.0)
     sched["num_piecewise_cudagraph_steps"] = stat(6.0)
     sched["num_eager_steps"] = stat(2.0)
+    sched["cudagraph_padding_efficiency"] = stat(0.875)
+    sched["num_split_kv_decode_steps"] = stat(18.0)
+    sched["mean_decode_num_splits"] = stat(3.25)
     case_d["cudagraph_capture_profile"] = {
         "cudagraph_mode": "full-and-piecewise",
         "captured_batch_sizes": [1, 2, 4],
@@ -1129,6 +1091,7 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
         "num_proposed_tokens": stat(60.0),
         "num_accepted_tokens": stat(39.0),
         "acceptance_rate": stat(0.65),
+        "all_accepted_rate": stat(0.35),
         "mean_accepted_tokens_per_round": stat(1.95),
         "mean_acceptance_length": stat(2.95),
         "num_accepted_tokens_per_pos": [stat(16.0), stat(13.0), stat(10.0)],
@@ -1176,6 +1139,12 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
     assert v_case.total_throughput_tok_s is not None
     assert v_case.schedule.ttft_ms_p99 is not None
     assert v_case.schedule.num_full_cudagraph_steps is not None
+    assert v_case.schedule.cudagraph_padding_efficiency is not None
+    assert v_case.schedule.mean_prefill_step_tokens is not None
+    assert v_case.schedule.num_split_kv_decode_steps is not None
+    assert v_case.schedule.mean_decode_num_splits is not None
+    assert v_case.speculative_metrics is not None
+    assert v_case.speculative_metrics.all_accepted_rate is not None
     assert v_case.memory.kv_cache.paged_cache is not None
     assert v_case.memory.kv_cache.paged_cache.mean_block_utilization == pytest.approx(
         0.875
@@ -1185,17 +1154,26 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
     assert "total_throughput_tok_s.median" in wide_df.columns
     assert "ttft_ms_p99.median" in wide_df.columns
     assert "num_full_cudagraph_steps.median" in wide_df.columns
+    assert "cudagraph_padding_efficiency.median" in wide_df.columns
+    assert "mean_prefill_step_tokens.median" in wide_df.columns
+    assert "num_split_kv_decode_steps.median" in wide_df.columns
+    assert "mean_decode_num_splits.median" in wide_df.columns
 
     # Markdown 表格与诊断文本同步包含总吞吐、P99、MFU/MBU、CUDA Graph 分派与 Block Fill
     md_tbl = markdown_table([validated], validated)
     assert "总吞吐 (tok/s)" in md_tbl
-    guidance = generate_optimization_guidance(validated)
-    assert "硬件屋顶线利用率" in guidance
-    assert "Decode MBU `65.0%`（Target 纯模型口径）" in guidance
-    assert "P50 / P95 / P99" in guidance
-    assert "P99 = `105.0 ms`" in guidance
-    assert "步级分派：Full `24` (75%) / Piecewise `6` (19%) / Eager `2` (6%)" in guidance
-    assert "Block Fill）为 **87.5%**" in guidance
+    summary = generate_profiling_summary(validated)
+    assert "硬件屋顶线利用率" in summary
+    assert "Decode MBU `65.0%`（Target 纯模型口径）" in summary
+    assert "P50 / P95 / P99" in summary
+    assert "P99 = `105.0 ms`" in summary
+    assert "单步均值 `180.0` token" in summary
+    assert "（全中率 `35.0%`）" in summary
+    assert "步级分派：Full `24` (75%) / Piecewise `6` (19%) / Eager `2` (6%)" in summary
+    assert "分桶 Padding 有效率 `87.5%`" in summary
+    assert "FlashAttention Split-KV（Decode）" in summary
+    assert "触发 Split-KV `18` 步，Decode 平均分片数 `3.25`" in summary
+    assert "Block Fill）为 **87.5%**" in summary
 
     # 零 Matplotlib UserWarning，正确渲染 4 个 Feature（2x2）、Step Dispatch 与 Draft 堆叠
     captured_figs: list = []
@@ -1211,6 +1189,9 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
         assert "6. Feature: Speculative Decoding (k=3)" in titles
         assert "7. Feature: CUDA Graph" in titles
         assert any("Step Dispatch Share" in t for t in titles)
+        xlabels = [ax.get_xlabel() for ax in captured_figs[-1].axes if ax.get_xlabel()]
+        assert any("All-Acc: 35.0%" in xl for xl in xlabels)
+        assert any("Pad Eff: 87.5%" in xl for xl in xlabels)
 
         # 缺失全部阶段二字段的旧版记录保持 100% 兼容（省略总吞吐列，零告警渲染）
         legacy_dict = _make_single_case_scheduler_dict(

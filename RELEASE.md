@@ -210,5 +210,5 @@ git push origin main --tags
 * **`benchmarks/golden/golden_output_tokens.json`**：固定 Prompt 下的 Golden 输出 Token 序列（用于版本发布与日常的正确性 0/1 门禁校验）。
 * **`benchmarks/reports/release/<tag>/SUMMARY.md`**：该版本的自包含汇总报告（含跨版本演化汇总表、Profiling 诊断、Serving KPI 摘要与全部图表链接）。
 * **`benchmarks/reports/release/<tag>/evolution/{lockstep,scheduler}/evolution_and_scaling.png`**：截至该版本的跨版本演化趋势大图。
-* **`benchmarks/reports/release/<tag>/profiling/{lockstep,scheduler}/profiling_and_optimization.png`**：该版本的单点深度剖析与优化指引大图。
+* **`benchmarks/reports/release/<tag>/profiling/{lockstep,scheduler}/profiling_and_optimization.png`**：该版本的单点白盒执行剖析大图。
 * **`benchmarks/reports/release/<tag>/serving/<suite>/{REPORT.md, *.png}`**：该版本的 Serving Pareto / Interactivity 与 QPS 拐点 / SLO Goodput 详细报告与图表。

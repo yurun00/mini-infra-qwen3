@@ -411,6 +411,7 @@ def test_compute_comparisons():
             num_oversize_prefill_steps=dist(0.0),
             num_prefill_chunks=dist(8.0),
             max_prefill_step_tokens=dist(512.0),
+            mean_prefill_step_tokens=dist(512.0),
             max_prefill_step_ms=dist(20.0),
             mean_decode_step_ms=dist(5.0),
             mean_mixed_step_ms=dist(0.0),
@@ -423,6 +424,7 @@ def test_compute_comparisons():
             num_full_cudagraph_steps=dist(0.0),
             num_piecewise_cudagraph_steps=dist(0.0),
             num_eager_steps=dist(64.0),
+            num_split_kv_decode_steps=dist(0.0),
         )
         key = CaseKey(
             workload_id=wid,

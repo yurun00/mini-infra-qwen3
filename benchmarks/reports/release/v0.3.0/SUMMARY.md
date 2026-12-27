@@ -32,25 +32,23 @@
 
 ![Evolution & Scaling](./evolution/lockstep/evolution_and_scaling.png)
 
-## 二、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)
+## 二、白盒执行剖析摘要 (White-Box Execution Anatomy)
 
 ![White-Box Execution Anatomy](./profiling/lockstep/profiling_and_optimization.png)
 
-基于当前版本 `v0.3.0 (fixed batching)`（`prompt=[40, 58, 19, 27]`）下的基准测量与 profiling 结果，诊断如下：
+基于当前版本 `v0.3.0 (fixed batching)`（`prompt=[40, 58, 19, 27]`）下的基准测量与 profiling 结果，关键实测指标如下：
 
-### 1. 架构模块瓶颈诊断（改哪里？）
-- 🔴 **Attention 模块耗时占比最高（62.5%）**：
-  - 👉 **优先优化行动**：引入 KV Cache / FlashAttention 算子融合。
-- 🟡 **RMSNorm 调用开销显著（耗时占比 16.0%）**：建议实施 Fused RMSNorm。
+### 1. 架构模块耗时占比
+- 🔹 **模块耗时分布**：`attention_block` `62.5%`，`norm` `16.0%`，`mlp_block` `8.2%`，`lm_head` `1.6%`，`rope` `0.2%`。
 
-### 2. 算子类型与访存诊断（怎么改？）
+### 2. 算子类型与访存占比
 - 🔹 **GEMM 矩阵乘占 63.6%**，**Elementwise + Memory 搬运占 29.3%**。
 
-### 3. 硬件物理天花板差距
+### 3. 硬件利用效率
 - 🔹 **Decode MBU（显存带宽利用率）为 7.4%**。
-- 🔹 **GPU 忙碌比例达到 99.4%**：瓶颈主要在 GPU 端计算与访存。
+- 🔹 **GPU 忙碌比例（GPU Busy）为 99.4%**。
 
-### 4. 显存足迹与碎片诊断
+### 4. 显存足迹与碎片
 - 🔹 纯动态增量为 **93.8 MiB**，Allocator 碎片与预留为 **47.1 MiB**。
 
 ### 5. 当前 Top 8 热点 Kernel 明细

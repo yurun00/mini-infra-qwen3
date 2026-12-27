@@ -72,17 +72,17 @@
 
 ![Online Serving Load Sweep & SLO](./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png)
 
-## 三、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)
+## 三、白盒执行剖析摘要 (White-Box Execution Anatomy)
 
 ![White-Box Execution Anatomy](./profiling/scheduler/profiling_and_optimization.png)
 
-基于当前调度器版本 `v0.15.0 (speculative decoding)`（`requests=32, max_running=8`）下的基准测量与轨迹剖析，诊断如下：
+基于当前调度器版本 `v0.15.0 (speculative decoding)`（`requests=32, max_running=8`）下的基准测量与轨迹剖析，关键实测指标如下：
 
-### 1. batch slot 与并发容量利用率诊断（调度效率）
+### 1. batch slot 与并发容量利用率（调度效率）
 - 🔹 **执行 batch slot 有效率（Slot Utilization）为 100.0%**，**并发容量利用率（Running Capacity Utilization）为 84.2%**，**Prompt Padding 有效率为 100.0%**。
 - 🔹 **硬件屋顶线利用率**：Prefill MFU `23.2%`，Decode MBU `66.1%`（Target 纯模型口径），Decode MFU `4.82%`。
 
-### 2. 请求排队与尾延迟诊断（P50 / P95 / P99）
+### 2. 请求排队、尾延迟与特性实测（P50 / P95 / P99）
 - 🔹 **排队延迟**：P50 = `1286.3 ms`，P95 = `3377.6 ms`，P99 = `3488.4 ms`；**Prefill 延迟**：P50 = `109.6 ms`，P95 = `299.5 ms`，P99 = `343.3 ms`；**TTFT**：P50 = `1374.5 ms`，P95 = `3493.8 ms`，P99 = `3612.8 ms`。
 - 🔹 **请求级每 Token 解码延迟（TPOT）**：P50 = `27.06 ms`，P95 = `35.86 ms`，P99 = `38.72 ms`。
 - 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `0.00 ms`，P95 = `96.17 ms`，P99 = `130.99 ms`，Max = `175.00 ms`。
@@ -92,7 +92,6 @@
 - 🔹 **Prefix Caching**：Token 命中率 `0.0%`（`0/12744`）（独立 Prompt 负载无共享前缀），physical block 复用率 `70.2%`，惰性淘汰 `795` 个 cached block。
 - 🔹 **CUDA Graph（`full-and-piecewise`）**：录制耗时 `1719.0 ms`，Full Decode `4` 桶 + Piecewise `27` 桶 × `37` 段，静态缓冲与工作区 `12.8 MiB`，Decode Host Submit `6.67 ms` / Mixed Host Submit `6.98 ms`，步级分派：Full `0` (0%) / Piecewise `99` (100%) / Eager `0` (0%)。
 
-### 3. 显存足迹与 KV Cache 管理诊断
+### 3. 显存足迹与 KV Cache 管理
 - 🔹 **峰值活跃 KV Cache 为 424.0 MiB**，动态显存峰值增量为 **595.0 MiB**，Allocator 预留碎片为 **107.6 MiB**，Cache 搬移开销占比为 **1.12%**，physical block 内部槽位利用率（Block Fill）为 **93.4%**。
-- 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Draft 单步提议与 Target 分桶验证步以压低每轮 Launch 墙）**、**异步调度流水线（消除每步验证后的 D2H 同步）** 与 **轻量级 Draft Head（如 EAGLE / Medusa）或动态调整 Draft Length**，进一步降低验证轮开销并提升有效加速比。
 

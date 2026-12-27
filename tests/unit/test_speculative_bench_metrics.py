@@ -15,7 +15,7 @@ from mini_infra.bench.cases import (
     WorkloadProfile,
 )
 from mini_infra.bench.efficiency import HardwarePeakSpecs, ModelCostProfile
-from mini_infra.bench.plotting.report import generate_optimization_guidance
+from mini_infra.bench.plotting.report import generate_profiling_summary
 from mini_infra.bench.plotting.tidy import records_to_wide_df
 from mini_infra.bench.result import (
     SchedulerBenchmarkRecord,
@@ -255,9 +255,17 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     )
     sm0 = spec_runs[0].speculative_metrics
     assert sm0 is not None
+    expected_all_acc = (
+        sum(1 for ev in sm0.request_verify_events if ev.is_all_accepted)
+        / len(sm0.request_verify_events)
+        if sm0.request_verify_events
+        else 0.0
+    )
+    assert sm0.all_accepted_rate == pytest.approx(expected_all_acc)
     d_no_ev = sm0.to_dict()
     assert "request_verify_events" not in d_no_ev
     assert d_no_ev["num_speculative_tokens"] == 2
+    assert d_no_ev["all_accepted_rate"] == pytest.approx(expected_all_acc)
     d_with_ev = sm0.to_dict(should_include_events=True)
     assert len(d_with_ev["request_verify_events"]) == sm0.num_request_verify_events
     json.dumps(d_with_ev)
@@ -306,6 +314,10 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
         spec_res.schedule_metrics.ttft_ms_p95.median
     )
     assert spec_res.schedule_metrics.num_eager_steps.median == len(spec_res.sample_events)
+    assert spec_res.schedule_metrics.mean_prefill_step_tokens.median > 0.0
+    assert spec_res.schedule_metrics.cudagraph_padding_efficiency is None
+    assert spec_res.schedule_metrics.num_split_kv_decode_steps.median == 0.0
+    assert spec_res.schedule_metrics.mean_decode_num_splits is None
     assert any(ev.draft_model_ms > 0.0 for ev in spec_res.sample_events)
 
     assert base_res.speculative_metrics is None
@@ -321,6 +333,10 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
         spec_res.speculative_metrics.num_draft_forward_steps, DistributionStats
     )
     assert isinstance(spec_res.speculative_metrics.acceptance_rate, DistributionStats)
+    assert isinstance(spec_res.speculative_metrics.all_accepted_rate, DistributionStats)
+    assert spec_res.speculative_metrics.all_accepted_rate.median == pytest.approx(
+        expected_all_acc
+    )
     assert isinstance(
         spec_res.speculative_metrics.mean_accepted_tokens_per_round, DistributionStats
     )
@@ -419,10 +435,11 @@ def test_speculative_metrics_end_to_end_results_schema_and_report(
     assert "decode_tpot_ms_p95.median" in wide_df.columns
     assert wide_df["model"].iloc[0] == diverse_model_config.model
 
-    guidance = generate_optimization_guidance(validated)
-    assert "Speculative Decoding（k=2）" in guidance
-    assert "草稿接受率" in guidance
-    assert "CUDA Graph" in guidance
+    summary = generate_profiling_summary(validated)
+    assert "Speculative Decoding（k=2）" in summary
+    assert "草稿接受率" in summary
+    assert "Draft 前向耗时" in summary
+    assert "下一步核心演进方向" not in summary
 
 
 def test_slot_utilization_uses_scheduled_requests_not_output_tokens():

@@ -460,6 +460,41 @@ def _validate_inputs(
             raise ValueError("out 必须内存连续（contiguous）")
 
 
+def _cdiv(numerator: int, denominator: int) -> int:
+    return (numerator + denominator - 1) // denominator
+
+
+def _compute_decode_split_kv_plan(
+    *,
+    num_decode_seqs: int,
+    num_kv_heads: int,
+    max_blocks: int,
+    block_size: int,
+    dtype: torch.dtype,
+) -> tuple[int, int]:
+    """纯 CPU 推导 Paged Decode GQA 的 (num_splits, split_kv_len) 分片方案。
+
+    与 `_paged_flash_decode_gqa_kernel` 共享唯一切分逻辑（零 Triton 依赖、零同步）：
+    - `num_decode_seqs == 0` 时返回 `(0, 0)`（本步未进入 Decode GQA 通路）；
+    - 小并发（`num_decode_seqs * num_kv_heads < 64`）且长上下文容量
+      （`max_blocks * block_size >= 256`）时沿 KV 维切分并行归约；
+    - 其余情形保持单 pass 零归约开销（`num_splits = 1`）。
+    """
+    if num_decode_seqs <= 0:
+        return 0, 0
+    block_n = 32 if dtype == torch.float32 else 64
+    max_context_capacity = max_blocks * block_size
+    base_ctas = num_decode_seqs * num_kv_heads
+    if base_ctas < 64 and max_context_capacity >= 256:
+        target_splits = min(8, max_context_capacity // 256)
+        split_kv_len = (
+            _cdiv(_cdiv(max_context_capacity, target_splits), block_n) * block_n
+        )
+        num_splits = _cdiv(max_context_capacity, split_kv_len)
+        return num_splits, split_kv_len
+    return 1, max_context_capacity
+
+
 def _select_varlen_block_sizes(
     max_query_len: int, dtype: torch.dtype
 ) -> tuple[int, int, int, int]:
@@ -488,25 +523,29 @@ def paged_flash_attention_forward(
     softmax_scale: float | None = None,
     *,
     out: torch.Tensor | None = None,
+    decode_split_kv_plan: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """直接基于 physical block pool 执行 Paged FlashAttention（按 num_decode_seqs 分流
     Decode 与 Varlen）。
 
-    query:           [num_tokens, num_heads, head_dim],                 model_dtype,
-                     contiguous
-    key_pool:        [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype,
-                     contiguous
-    value_pool:      [num_blocks, block_size, num_kv_heads, head_dim],  model_dtype,
-                     contiguous
-    query_start_loc: [num_seqs + 1],                                    long, contiguous
-    block_tables:    [num_seqs, max_blocks],                            long, contiguous
-    context_lens:    [num_seqs],                                        long, contiguous
-    max_query_len:   单请求最大 Query 长度
-    num_decode_seqs: 前导单 Token（Decode）序列数（0 <= num_decode_seqs <= num_seqs）；
-                     前缀走 GQA 头折叠 + Split-KV Decode 通路，后缀走 Varlen
-                     FlashAttention 通路
-    out:             可选预分配输出缓冲 [num_tokens, num_heads, head_dim]，同 device /
-                     dtype、contiguous；提供时由 Kernel 原地直写并返回 out 本身。
+    query:                [num_tokens, num_heads, head_dim], model_dtype, contiguous
+    key_pool:             [num_blocks, block_size, num_kv_heads, head_dim], model_dtype,
+                          contiguous
+    value_pool:           [num_blocks, block_size, num_kv_heads, head_dim], model_dtype,
+                          contiguous
+    query_start_loc:      [num_seqs + 1], long, contiguous
+    block_tables:         [num_seqs, max_blocks], long, contiguous
+    context_lens:         [num_seqs], long, contiguous
+    max_query_len:        单请求最大 Query 长度
+    num_decode_seqs:      前导单 Token（Decode）序列数（0 <= num_decode_seqs <=
+                          num_seqs）；前缀走 GQA 头折叠 + Split-KV Decode 通路，后缀走
+                          Varlen FlashAttention 通路
+    out:                  可选预分配输出缓冲 [num_tokens, num_heads, head_dim]，同
+                          device / dtype、contiguous；提供时由 Kernel 原地直写并返回
+                          out 本身
+    decode_split_kv_plan: 可选预计算的 Decode Split-KV 方案 (num_splits, split_kv_len)；
+                          由 FlashAttentionMetadataBuilder 单步算一次跨层共享传入，
+                          外部直接调用时为 None 自动现场推导
 
     Returns:
         output: [num_tokens, num_heads, head_dim], model_dtype, contiguous
@@ -554,20 +593,16 @@ def paged_flash_attention_forward(
 
         block_m = max(16, triton.next_power_of_2(num_kv_groups))
         block_n = 32 if query.dtype == torch.float32 else 64
-        max_context_capacity = max_blocks * block_size
-        base_ctas = num_decode_seqs * num_kv_heads
-        # 小并发长上下文 Decode 下沿 KV 维切分并行归约以打满 GPU SM；大并发或短序列保持单
-        # pass 零归约开销。
-        if base_ctas < 64 and max_context_capacity >= 256:
-            target_splits = min(8, max_context_capacity // 256)
-            split_kv_len = (
-                triton.cdiv(triton.cdiv(max_context_capacity, target_splits), block_n)
-                * block_n
-            )
-            num_splits = triton.cdiv(max_context_capacity, split_kv_len)
+        if decode_split_kv_plan is not None:
+            num_splits, split_kv_len = decode_split_kv_plan
         else:
-            num_splits = 1
-            split_kv_len = max_context_capacity
+            num_splits, split_kv_len = _compute_decode_split_kv_plan(
+                num_decode_seqs=num_decode_seqs,
+                num_kv_heads=num_kv_heads,
+                max_blocks=max_blocks,
+                block_size=block_size,
+                dtype=query.dtype,
+            )
 
         is_split_kv = num_splits > 1
         if is_split_kv:
@@ -683,19 +718,35 @@ def paged_flash_attention_forward(
 @dataclass(frozen=True)
 class FlashAttentionMetadata(AttentionMetadata):
     """FlashAttentionBackend 单次前向跨层共享的专属 metadata（直接持有扁平分页寻址元数
-    据）。"""
+    据）。
+
+    decode_num_splits:   本步前导 Decode 通路使用的 Split-KV 分片数（0 表示本步无 Decode
+                         序列，1 表示单 pass，>= 2 表示触发二阶段 Split-KV 归约）。
+    decode_split_kv_len: 单片 Split-KV 覆盖的 KV 长度（无 Decode 序列时为 0），与
+                         decode_num_splits 成对供每层 Kernel 直接复用、零重复推导。
+    """
 
     query_start_loc: torch.Tensor
     max_query_len: int
     num_decode_seqs: int
     block_tables: torch.Tensor
     context_lens: torch.Tensor
+    decode_num_splits: int = 0
+    decode_split_kv_len: int = 0
 
 
 class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
-    """Kernel 直接消费扁平分页寻址张量与前导 Decode 序列数，无需额外预计算。"""
+    """Kernel 直接消费扁平分页寻址张量与前导 Decode 序列数，并在纯 CPU 侧计算
+    Split-KV 分片方案供本步全部 Transformer 层复用。"""
 
     def build(self, raw_attn_metadata: RawAttentionMetadata) -> FlashAttentionMetadata:
+        decode_num_splits, decode_split_kv_len = _compute_decode_split_kv_plan(
+            num_decode_seqs=raw_attn_metadata.num_decode_seqs,
+            num_kv_heads=self.num_kv_heads,
+            max_blocks=raw_attn_metadata.block_tables.shape[1],
+            block_size=self.block_size,
+            dtype=self.dtype,
+        )
         return FlashAttentionMetadata(
             slot_mapping=raw_attn_metadata.slot_mapping,
             query_start_loc=raw_attn_metadata.query_start_loc,
@@ -703,6 +754,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             num_decode_seqs=raw_attn_metadata.num_decode_seqs,
             block_tables=raw_attn_metadata.block_tables,
             context_lens=raw_attn_metadata.context_lens,
+            decode_num_splits=decode_num_splits,
+            decode_split_kv_len=decode_split_kv_len,
         )
 
 
@@ -760,6 +813,10 @@ class FlashAttentionBackend(AttentionBackend[FlashAttentionMetadata]):
             # view_as: [num_tokens, num_heads * head_dim] -> [num_tokens, num_heads,
             # head_dim], contiguous（零拷贝）
             out=out.view_as(query) if out is not None else None,
+            decode_split_kv_plan=(
+                attn_metadata.decode_num_splits,
+                attn_metadata.decode_split_kv_len,
+            ),
         )
         if out is not None:
             return out

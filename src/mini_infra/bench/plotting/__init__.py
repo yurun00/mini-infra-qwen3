@@ -15,7 +15,7 @@ from mini_infra.bench.plotting.release_summary import (
 )
 from mini_infra.bench.plotting.report import (
     format_environment_header,
-    generate_optimization_guidance,
+    generate_profiling_summary,
     markdown_table,
 )
 from mini_infra.bench.plotting.serving import (
@@ -79,7 +79,7 @@ __all__ = [
     "generate_compare_qps_report",
     "generate_comparison_table",
     "generate_concurrency_report",
-    "generate_optimization_guidance",
+    "generate_profiling_summary",
     "generate_qps_report",
     "load_results",
     "markdown_table",

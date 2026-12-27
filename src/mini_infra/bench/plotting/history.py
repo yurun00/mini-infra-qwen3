@@ -1217,7 +1217,11 @@ def _plot_batching_policy_feature_panel(
         if sched.max_prefill_step_tokens is not None
         else (float(max(pm_tokens)) if pm_tokens else 0.0)
     )
-    mean_toks = sum(pm_tokens) / len(pm_tokens) if pm_tokens else None
+    mean_toks = (
+        sched.mean_prefill_step_tokens.median
+        if sched.mean_prefill_step_tokens is not None
+        else (sum(pm_tokens) / len(pm_tokens) if pm_tokens else None)
+    )
 
     items: list[tuple[str, float, str]] = [("Peak P/M\nStep", peak_toks, "#2980b9")]
     if mean_toks is not None:
@@ -1343,8 +1347,13 @@ def _plot_speculative_feature_panel(
         if sm.draft_prepare_ms.median > 0.0
         else ""
     )
+    all_acc_suffix = (
+        f" | All-Acc: {sm.all_accepted_rate.median * 100:.1f}%"
+        if sm.all_accepted_rate is not None
+        else ""
+    )
     note = (
-        f"Acc: {sm.acceptance_rate.median * 100:.1f}% | "
+        f"Acc: {sm.acceptance_rate.median * 100:.1f}%{all_acc_suffix} | "
         f"τ: {sm.mean_acceptance_length.median:.2f} tok/rd{c_suffix}\n"
         f"Draft: {draft_share_pct:.1f}% model{prep_suffix} | Draft KV: {draft_kv_mb:.0f} MiB"
     )
@@ -1464,8 +1473,13 @@ def _plot_cudagraph_feature_panel(
             f"PW={len(cg.piecewise.captured_token_sizes)}x{cg.piecewise.num_segments}seg"
         )
     cg_mem_mb = _cudagraph_memory_mb(sched_case)
+    pad_eff_suffix = (
+        f" | Pad Eff: {sched.cudagraph_padding_efficiency.median * 100:.1f}%"
+        if sched.cudagraph_padding_efficiency is not None
+        else ""
+    )
     note = (
-        f"Mode: {cg.cudagraph_mode} | Capture: {cg.capture_ms:.0f} ms\n"
+        f"Mode: {cg.cudagraph_mode} | Capture: {cg.capture_ms:.0f} ms{pad_eff_suffix}\n"
         f"{', '.join(bucket_parts) or 'no buckets'} | Mem: {cg_mem_mb:.1f} MiB"
     )
     style_axis(

@@ -26,7 +26,7 @@ from mini_infra.bench.paths import (
 from mini_infra.bench.plotting.history import load_results
 from mini_infra.bench.plotting.report import (
     format_environment_header,
-    generate_optimization_guidance,
+    generate_profiling_summary,
     markdown_table,
 )
 from mini_infra.bench.plotting.serving import (
@@ -330,10 +330,10 @@ def render_release_summary(
                 "",
                 f"![Evolution & Scaling]({evo_ref})",
                 "",
-                generate_optimization_guidance(
+                generate_profiling_summary(
                     ctx.target,
                     profiling_figure_ref=prof_ref,
-                    section_heading="## 二、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)",
+                    section_heading="## 二、白盒执行剖析摘要 (White-Box Execution Anatomy)",
                 ),
                 "",
             ]
@@ -361,10 +361,10 @@ def render_release_summary(
                     section_heading="## 二、在线服务压力扫描摘要 (Serving Load & SLO Benchmarks)",
                 ),
                 "",
-                generate_optimization_guidance(
+                generate_profiling_summary(
                     ctx.target,
                     profiling_figure_ref=prof_ref,
-                    section_heading="## 三、白盒执行剖析与优化指引 (White-Box Execution Anatomy & Next Steps)",
+                    section_heading="## 三、白盒执行剖析摘要 (White-Box Execution Anatomy)",
                 ),
                 "",
             ]
@@ -400,14 +400,14 @@ def render_release_summary(
             )
         for ctx in evo_contexts:
             prof_ref = relative_markdown_link(ctx.profiling_figure, summary_dir)
-            guidance = generate_optimization_guidance(
+            profiling_summary = generate_profiling_summary(
                 ctx.target,
                 profiling_figure_ref=prof_ref,
                 section_heading=(
-                    f"## 白盒执行剖析与优化指引（{ctx.engine} · White-Box Execution Anatomy）"
+                    f"## 白盒执行剖析摘要（{ctx.engine} · White-Box Execution Anatomy）"
                 ),
             )
-            lines.extend(["", guidance])
+            lines.extend(["", profiling_summary])
         lines.append("")
     else:
         lines.extend(

@@ -459,6 +459,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             live_kv_cache_bytes=0,
             host_submit_ms=0.4,
             cudagraph_mode=CudaGraphMode.FULL_DECODE,
+            cudagraph_actual_tokens=1,
+            cudagraph_bucket_tokens=2,
+            decode_num_splits=4,
         ),
         ScheduleEvent(
             phase=SchedulePhase.DECODE,
@@ -476,6 +479,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             live_kv_cache_bytes=0,
             host_submit_ms=0.6,
             cudagraph_mode=CudaGraphMode.FULL_DECODE,
+            cudagraph_actual_tokens=1,
+            cudagraph_bucket_tokens=2,
+            decode_num_splits=1,
         ),
     ]
     state = RequestState(
@@ -503,6 +509,44 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     assert summary_with_decode.schedule_metrics.num_full_cudagraph_steps == 2
     assert summary_with_decode.schedule_metrics.num_piecewise_cudagraph_steps == 0
     assert summary_with_decode.schedule_metrics.num_eager_steps == 1
+    assert summary_with_decode.schedule_metrics.cudagraph_padding_efficiency == (
+        pytest.approx(0.5)
+    )
+    assert summary_with_decode.schedule_metrics.mean_prefill_step_tokens == (
+        pytest.approx(8.0)
+    )
+    assert summary_with_decode.schedule_metrics.num_split_kv_decode_steps == 1
+    assert summary_with_decode.schedule_metrics.mean_decode_num_splits == pytest.approx(
+        2.5
+    )
+
+    # 纯 Eager 且未触发 Flash Decode 时，可选指标应为 None
+    eager_only = summarize_schedule(
+        BatchingMethod.CONTINUOUS, [state], [events[0]], 1, 0.0, 0.0
+    )
+    assert eager_only.schedule_metrics.cudagraph_padding_efficiency is None
+    assert eager_only.schedule_metrics.mean_decode_num_splits is None
+    assert eager_only.schedule_metrics.num_split_kv_decode_steps == 0
+
+    with pytest.raises(ValueError, match="cudagraph_actual_tokens"):
+        ScheduleEvent(
+            phase=SchedulePhase.DECODE,
+            admitted_request_ids=(),
+            finished_request_ids=(),
+            physical_batch_size=1,
+            num_scheduled_requests=1,
+            num_active_requests=1,
+            num_generated_tokens=1,
+            num_scheduled_tokens=1,
+            step_ms=1.0,
+            model_ms=1.0,
+            cache_management_ms=0.0,
+            scheduler_ms=0.0,
+            live_kv_cache_bytes=0,
+            cudagraph_mode=CudaGraphMode.FULL_DECODE,
+            cudagraph_actual_tokens=4,
+            cudagraph_bucket_tokens=2,
+        )
 
     mixed_events = [
         events[0],
@@ -522,6 +566,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             live_kv_cache_bytes=0,
             host_submit_ms=2.0,
             cudagraph_mode=CudaGraphMode.PIECEWISE,
+            cudagraph_actual_tokens=17,
+            cudagraph_bucket_tokens=24,
+            decode_num_splits=2,
         ),
         ScheduleEvent(
             phase=SchedulePhase.MIXED,
@@ -539,6 +586,9 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
             live_kv_cache_bytes=0,
             host_submit_ms=1.0,
             cudagraph_mode=CudaGraphMode.PIECEWISE,
+            cudagraph_actual_tokens=9,
+            cudagraph_bucket_tokens=16,
+            decode_num_splits=2,
         ),
         events[2],
     ]
@@ -558,6 +608,18 @@ def test_cudagraph_capture_profile_aggregation_and_break_even_helpers():
     )
     assert summary_with_mixed.schedule_metrics.num_full_cudagraph_steps == 1
     assert summary_with_mixed.schedule_metrics.num_piecewise_cudagraph_steps == 2
+    # (17 + 9 + 1) / (24 + 16 + 2) = 27 / 42
+    assert summary_with_mixed.schedule_metrics.cudagraph_padding_efficiency == (
+        pytest.approx(27.0 / 42.0)
+    )
+    # PREFILL(8) + MIXED(17) + MIXED(9) -> mean = 34 / 3
+    assert summary_with_mixed.schedule_metrics.mean_prefill_step_tokens == pytest.approx(
+        34.0 / 3.0
+    )
+    assert summary_with_mixed.schedule_metrics.num_split_kv_decode_steps == 2
+    assert summary_with_mixed.schedule_metrics.mean_decode_num_splits == pytest.approx(
+        5.0 / 3.0
+    )
     assert summary_with_mixed.schedule_metrics.num_eager_steps == 1
 
     summary_prefill_only = summarize_schedule(

@@ -873,7 +873,15 @@ def test_full_and_piecewise_shared_pool_and_refcount_cleanup(
                     new_blocks_by_batch_slot=[(0, (1, 2))]
                 ),
             )
-            runner.execute_model([SeqInput(0, (out.next_tokens[0],), start_pos=5)])
+            assert out.executed_cudagraph_mode is CudaGraphMode.PIECEWISE
+            assert out.cudagraph_bucket_tokens >= 5
+            assert out.decode_num_splits == 0
+            dec_out = runner.execute_model(
+                [SeqInput(0, (out.next_tokens[0],), start_pos=5)]
+            )
+            assert dec_out.executed_cudagraph_mode is CudaGraphMode.FULL_DECODE
+            assert dec_out.cudagraph_bucket_tokens == 1
+            assert dec_out.decode_num_splits >= 1
 
     with open_resource_pool():
         # 预热一次吸收权重缓存、Triton JIT 与 Allocator 冷启动
