@@ -9,7 +9,7 @@
 | **Software Stack** | PyTorch `2.14.1+cu130` · CUDA `13.0` · Triton `3.8.0` · Python `3.10.12` |
 | **Protocol** | `warmup=1`, `repeats=3`, 聚合口径：`median ± std` |
 | **Correctness Gate** | ✅ Passed (match `100.0%`)（golden 逐 token / 首 token logits 门禁） |
-| **Revision** | `73577f0` (clean) · Baseline: `baseline (fixed batching)*` (`236fe2f`) |
+| **Revision** | `22221c9` (clean) · Baseline: `baseline (fixed batching)*` (`236fe2f`) |
 
 基准版本：`baseline (fixed batching)*` (`236fe2f`)，GPU：NVIDIA L4，数值为 median，括号内为相对同 Scale 基准的变化比（>1 表示更快/更高）。
 
@@ -42,12 +42,12 @@
 | v0.12.0 (cuda graph)* | `small` | 236fe2f | 16 | 24..63(μ=42) | 9..31(μ=17) | 1958.31 (2.18x) | 109.79 (7.90x) | 41.00 (1.43x) | 56.62 | 142.5 (2.18x) | — | 7850 | 72.0 | 94.5 | 100.0% | ✅ |
 | v0.12.0 (cuda graph)* | `medium` | 236fe2f | 32 | 64..253(μ=133) | 33..96(μ=58) | 10662.53 (2.05x) | 2412.26 (2.56x) | 40.10 (1.45x) | 58.62 | 175.4 (2.05x) | — | 8094 | 227.2 | 310.5 | 99.9% | ✅ |
 | v0.12.0 (cuda graph)* | `large` | 236fe2f | 64 | 258..1017(μ=578) | 65..189(μ=117) | 45319.02 (3.26x) | 18448.62 (3.32x) | 45.00 (2.14x) | 103.89 | 164.7 (3.26x) | — | 9079 | 861.8 | 1226.2 | 99.4% | ✅ |
-| v0.14.0 (piecewise cuda graph) | `small` | 73577f0 | 16 | 24..63(μ=42) | 9..31(μ=17) | 1889.18 (2.26x) | 86.73 (10.00x) | 38.71 (1.52x) | 44.53 | 147.7 (2.26x) | 500.2 | 7854 | 72.0 | 94.5 | 100.0% | ✅ |
-| v0.14.0 (piecewise cuda graph) | `medium` | 73577f0 | 32 | 64..253(μ=133) | 33..96(μ=58) | 10605.60 (2.06x) | 2411.50 (2.56x) | 39.72 (1.46x) | 48.77 | 176.3 (2.06x) | 576.9 | 8069 | 227.2 | 310.5 | 100.0% | ✅ |
-| v0.14.0 (piecewise cuda graph) | `large` | 73577f0 | 64 | 258..1017(μ=578) | 65..189(μ=117) | 45887.04 (3.22x) | 18772.77 (3.26x) | 45.40 (2.12x) | 107.55 | 162.6 (3.22x) | 968.6 | 9054 | 861.8 | 1226.2 | 100.0% | ✅ |
-| v0.15.0 (speculative decoding) | `small` | 73577f0 | 16 | 24..63(μ=42) | 9..31(μ=17) | 1471.63 (2.90x) | 150.41 (5.77x) | 25.85 (2.28x) | 83.64 | 189.6 (2.90x) | 642.1 | 9080 | 152.0 | 168.0 | 100.0% | ✅ |
-| v0.15.0 (speculative decoding) | `medium` | 73577f0 | 32 | 64..253(μ=133) | 33..96(μ=58) | 8344.82 (2.62x) | 1374.52 (4.50x) | 27.06 (2.15x) | 96.17 | 224.1 (2.62x) | 733.1 | 9466 | 424.0 | 552.0 | 100.0% | ✅ |
-| v0.15.0 (speculative decoding) | `large` | 73577f0 | 64 | 258..1017(μ=578) | 65..189(μ=117) | 36476.36 (4.06x) | 15638.51 (3.91x) | 34.91 (2.76x) | 169.22 | 204.6 (4.06x) | 1218.5 | 11201 | 1532.0 | 2180.0 | 100.0% | ✅ |
+| v0.14.0 (piecewise cuda graph) | `small` | 22221c9 | 16 | 24..63(μ=42) | 9..31(μ=17) | 1881.13 (2.27x) | 84.97 (10.21x) | 38.53 (1.53x) | 44.38 | 148.3 (2.27x) | 502.4 | 7854 | 72.0 | 94.5 | 100.0% | ✅ |
+| v0.14.0 (piecewise cuda graph) | `medium` | 22221c9 | 32 | 64..253(μ=133) | 33..96(μ=58) | 10530.49 (2.08x) | 2380.39 (2.60x) | 39.46 (1.47x) | 48.46 | 177.6 (2.08x) | 581.0 | 8069 | 227.2 | 310.5 | 100.0% | ✅ |
+| v0.14.0 (piecewise cuda graph) | `large` | 22221c9 | 64 | 258..1017(μ=578) | 65..189(μ=117) | 45855.88 (3.23x) | 18741.38 (3.26x) | 45.43 (2.12x) | 106.53 | 162.7 (3.23x) | 969.3 | 9054 | 861.8 | 1226.2 | 100.0% | ✅ |
+| v0.15.0 (speculative decoding) | `small` | 22221c9 | 16 | 24..63(μ=42) | 9..31(μ=17) | 1470.79 (2.90x) | 150.47 (5.77x) | 25.86 (2.27x) | 83.69 | 189.7 (2.90x) | 642.5 | 9080 | 152.0 | 168.0 | 100.0% | ✅ |
+| v0.15.0 (speculative decoding) | `medium` | 22221c9 | 32 | 64..253(μ=133) | 33..96(μ=58) | 8344.65 (2.62x) | 1374.07 (4.50x) | 27.08 (2.15x) | 96.98 | 224.1 (2.62x) | 733.2 | 9466 | 424.0 | 552.0 | 100.0% | ✅ |
+| v0.15.0 (speculative decoding) | `large` | 22221c9 | 64 | 258..1017(μ=578) | 65..189(μ=117) | 36404.40 (4.06x) | 15616.43 (3.92x) | 34.84 (2.77x) | 169.33 | 205.0 (4.06x) | 1220.9 | 11201 | 1532.0 | 2180.0 | 100.0% | ✅ |
 
 ## 一、跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)
 
@@ -80,18 +80,19 @@
 
 ### 1. batch slot 与并发容量利用率（调度效率）
 - 🔹 **执行 batch slot 有效率（Slot Utilization）为 100.0%**，**并发容量利用率（Running Capacity Utilization）为 84.2%**，**Prompt Padding 有效率为 100.0%**。
-- 🔹 **硬件屋顶线利用率**：Prefill MFU `23.2%`，Decode MBU `66.1%`（Target 纯模型口径），Decode MFU `4.82%`。
+- 🔹 **硬件屋顶线利用率**：Prefill MFU `23.4%`，Decode MBU `66.0%`（Target 纯模型口径），Decode MFU `4.82%`。
 
 ### 2. 请求排队、尾延迟与特性实测（P50 / P95 / P99）
-- 🔹 **排队延迟**：P50 = `1286.3 ms`，P95 = `3377.6 ms`，P99 = `3488.4 ms`；**Prefill 延迟**：P50 = `109.6 ms`，P95 = `299.5 ms`，P99 = `343.3 ms`；**TTFT**：P50 = `1374.5 ms`，P95 = `3493.8 ms`，P99 = `3612.8 ms`。
-- 🔹 **请求级每 Token 解码延迟（TPOT）**：P50 = `27.06 ms`，P95 = `35.86 ms`，P99 = `38.72 ms`。
-- 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `0.00 ms`，P95 = `96.17 ms`，P99 = `130.99 ms`，Max = `175.00 ms`。
+- 🔹 **排队延迟**：P50 = `1285.6 ms`，P95 = `3375.0 ms`，P99 = `3485.1 ms`；**Prefill 延迟**：P50 = `109.8 ms`，P95 = `297.8 ms`，P99 = `342.2 ms`；**TTFT**：P50 = `1374.1 ms`，P95 = `3490.5 ms`，P99 = `3610.2 ms`。
+- 🔹 **请求级每 Token 解码延迟（TPOT）**：P50 = `27.08 ms`，P95 = `35.90 ms`，P99 = `38.73 ms`。
+- 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `0.00 ms`，P95 = `96.98 ms`，P99 = `129.52 ms`，Max = `169.12 ms`。
 - 🔹 **迭代调度步数**：Prefill `1` 步 / Decode `76` 步 / Mixed `22` 步，最长连续 Prefill `1` 步，oversize prefill `0` 次。
-- 🔹 **Prefill 步规模**：共 `34` 个 Prompt chunk，单步最大 padded token `512`，最长 Prefill 步 `175.00 ms`（在途 Decode 的阻塞上界）。
-- 🔹 **Speculative Decoding（k=4）**：TPOT P50 = `27.06 ms`，草稿接受率 `52.5%`，平均单轮有效产出 `3.04` Token，Draft 前向耗时 `3643.92 ms`（Draft `388` 步 / Target 验证 `98` 步），Draft/Target 单步比 `c=0.20`（Draft `9.4 ms` / Target `47.0 ms`），Draft Prep `66.6 ms`。
+- 🔹 **Prefill 步规模**：共 `34` 个 Prompt chunk，单步最大 padded token `512`，单步均值 `215.2` token，最长 Prefill 步 `171.80 ms`（在途 Decode 的阻塞上界）。
+- 🔹 **Speculative Decoding（k=4）**：TPOT P50 = `27.08 ms`，草稿接受率 `52.5%`（全中率 `37.0%`），平均单轮有效产出 `3.04` Token，Draft 前向耗时 `3653.54 ms`（Draft `388` 步 / Target 验证 `98` 步），Draft/Target 单步比 `c=0.20`（Draft `9.4 ms` / Target `46.9 ms`），Draft Prep `64.2 ms`。
 - 🔹 **Prefix Caching**：Token 命中率 `0.0%`（`0/12744`）（独立 Prompt 负载无共享前缀），physical block 复用率 `70.2%`，惰性淘汰 `795` 个 cached block。
-- 🔹 **CUDA Graph（`full-and-piecewise`）**：录制耗时 `1719.0 ms`，Full Decode `4` 桶 + Piecewise `27` 桶 × `37` 段，静态缓冲与工作区 `12.8 MiB`，Decode Host Submit `6.67 ms` / Mixed Host Submit `6.98 ms`，步级分派：Full `0` (0%) / Piecewise `99` (100%) / Eager `0` (0%)。
+- 🔹 **CUDA Graph（`full-and-piecewise`）**：录制耗时 `1700.4 ms`，Full Decode `4` 桶 + Piecewise `27` 桶 × `37` 段，静态缓冲与工作区 `12.8 MiB`，Decode Host Submit `6.53 ms` / Mixed Host Submit `6.83 ms`，步级分派：Full `0` (0%) / Piecewise `99` (100%) / Eager `0` (0%)，分桶 Padding 有效率 `94.4%`。
+- 🔹 **FlashAttention Split-KV（Decode）**：触发 Split-KV `0` 步，Decode 平均分片数 `1.00`。
 
 ### 3. 显存足迹与 KV Cache 管理
-- 🔹 **峰值活跃 KV Cache 为 424.0 MiB**，动态显存峰值增量为 **595.0 MiB**，Allocator 预留碎片为 **107.6 MiB**，Cache 搬移开销占比为 **1.12%**，physical block 内部槽位利用率（Block Fill）为 **93.4%**。
+- 🔹 **峰值活跃 KV Cache 为 424.0 MiB**，动态显存峰值增量为 **595.0 MiB**，Allocator 预留碎片为 **107.6 MiB**，Cache 搬移开销占比为 **1.09%**，physical block 内部槽位利用率（Block Fill）为 **93.4%**。
 
