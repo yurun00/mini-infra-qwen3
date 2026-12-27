@@ -17,6 +17,11 @@ from mini_infra.config.kv_cache import (
     kv_cache_config_from_str,
     parse_kv_cache_kind,
 )
+from mini_infra.config.offloading import (
+    EVICTION_POLICIES,
+    EvictionPolicyKind,
+    KVOffloadingConfig,
+)
 from mini_infra.config.scheduler import (
     BATCHING_POLICY_KINDS,
     BatchingMethod,
@@ -41,6 +46,7 @@ from mini_infra.config.speculative import (
 __all__ = [
     "ATTENTION_BACKEND_KINDS",
     "BATCHING_POLICY_KINDS",
+    "EVICTION_POLICIES",
     "KV_CACHE_KINDS",
     "SPECULATIVE_METHODS",
     "AttentionBackendKind",
@@ -52,8 +58,10 @@ __all__ = [
     "CudaGraphMode",
     "DenseCacheConfig",
     "EngineConfig",
+    "EvictionPolicyKind",
     "KVCacheConfig",
     "KVCacheKind",
+    "KVOffloadingConfig",
     "NoCacheConfig",
     "PagedCacheConfig",
     "PrefillFirstConfig",

@@ -13,6 +13,7 @@ from mini_infra.config.kv_cache import (
     NoCacheConfig,
     PagedCacheConfig,
 )
+from mini_infra.config.offloading import KVOffloadingConfig
 from mini_infra.config.scheduler import (
     BatchingMethod,
     BudgetedBatchingPolicy,
@@ -40,6 +41,9 @@ class EngineConfig:
       full-and-piecewise）；非 none 仅支持 paged-kv-cache 且需 CUDA。
     - speculative_config: 可选 Greedy Speculative Decoding 配置（None 表示关闭）；
       启用时仅支持 paged-kv-cache + continuous-batching + ragged-batch。
+    - kv_offloading_config: 可选 L2 Host CPU KV Cache Offloading 配置（None 表示关闭）；
+      启用时仅支持开启 prefix caching 的 paged-kv-cache + continuous-batching +
+      ragged-batch，且暂不支持与 speculative_config 同时启用。
     """
 
     kv_cache_config: KVCacheConfig = NoCacheConfig()
@@ -48,6 +52,7 @@ class EngineConfig:
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     speculative_config: SpeculativeConfig | None = None
+    kv_offloading_config: KVOffloadingConfig | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(
@@ -83,6 +88,13 @@ class EngineConfig:
             raise TypeError(
                 "speculative_config 必须为 SpeculativeConfig 或 None，"
                 f"实际为 {type(self.speculative_config).__name__}"
+            )
+        if self.kv_offloading_config is not None and not isinstance(
+            self.kv_offloading_config, KVOffloadingConfig
+        ):
+            raise TypeError(
+                "kv_offloading_config 必须为 KVOffloadingConfig 或 None，"
+                f"实际为 {type(self.kv_offloading_config).__name__}"
             )
 
         if (
@@ -127,6 +139,25 @@ class EngineConfig:
                 raise ValueError(
                     f"speculative decoding 仅支持 ragged-batch 组批策略，实际为 {policy_kind}"
                 )
+        if self.kv_offloading_config is not None:
+            if not isinstance(self.kv_cache_config, PagedCacheConfig):
+                raise ValueError("kv offloading 仅支持 paged-kv-cache")
+            if not self.kv_cache_config.is_prefix_caching_enabled:
+                raise ValueError(
+                    "kv offloading 依赖 prefix caching，请启用 is_prefix_caching_enabled"
+                )
+            if self.batching_method is not BatchingMethod.CONTINUOUS:
+                raise ValueError(
+                    "kv offloading 仅支持 continuous-batching，"
+                    f"实际为 {self.batching_method.value}"
+                )
+            if not isinstance(self.scheduler_config.batching_policy, RaggedBatchConfig):
+                policy_kind = self.scheduler_config.batching_policy.kind
+                raise ValueError(
+                    f"kv offloading 仅支持 ragged-batch 组批策略，实际为 {policy_kind}"
+                )
+            if self.speculative_config is not None:
+                raise ValueError("kv offloading 暂不支持与 speculative decoding 同时启用")
         policy = self.scheduler_config.batching_policy
         if (
             isinstance(policy, BudgetedBatchingPolicy)
@@ -164,6 +195,9 @@ class EngineConfig:
         # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
         if self.speculative_config is not None:
             parts.append(str(self.speculative_config))
+        # 默认关闭不输出，保证历史 Record 的 engine_config 标识不变
+        if self.kv_offloading_config is not None:
+            parts.append(str(self.kv_offloading_config))
         return "+".join(parts)
 
 
