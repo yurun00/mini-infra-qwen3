@@ -21,6 +21,13 @@ def require_cuda() -> torch.device:
     return torch.device("cuda")
 
 
+# 仅存放评测产出物的目录不参与脏树判定，避免多步 release 流水线被自身前序产物自污染
+_DIRTY_EXCLUDE_PATHSPECS: tuple[str, ...] = (
+    ":!benchmarks/results",
+    ":!benchmarks/reports",
+)
+
+
 @functools.cache
 def git_info() -> dict[str, str | bool]:
     """获取当前工作区 Git 提交摘要（进程内缓存，并带超时保护）。"""
@@ -37,10 +44,11 @@ def git_info() -> dict[str, str | bool]:
         except (OSError, subprocess.TimeoutExpired):
             return ""
 
+    dirty_out = run("status", "--porcelain", "--", ".", *_DIRTY_EXCLUDE_PATHSPECS)
     return {
         "commit": run("rev-parse", "--short", "HEAD") or "unknown",
         "branch": run("rev-parse", "--abbrev-ref", "HEAD") or "unknown",
-        "dirty": bool(run("status", "--porcelain")),
+        "dirty": bool(dirty_out),
         "message": run("log", "-1", "--pretty=%s"),
     }
 

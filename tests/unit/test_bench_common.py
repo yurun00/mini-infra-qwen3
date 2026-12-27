@@ -504,3 +504,55 @@ def test_efficiency_compute_for_schedule_prefix_cache_mixed_and_speculative():
         cost, HardwarePeakSpecs(None, None), runs
     )
     assert unknown_eff == EfficiencyMetrics(None, None, None)
+
+
+def test_git_info_ignores_benchmark_output_dirs(tmp_path, monkeypatch):
+    """验证 git_info 排除 benchmarks/{results,reports}，但保留代码与 specs 判脏。"""
+    import subprocess
+
+    import mini_infra.bench.env as env_mod
+
+    def _git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test")
+    (tmp_path / "src.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "benchmarks" / "specs").mkdir(parents=True)
+    (tmp_path / "benchmarks" / "specs" / "s.yaml").write_text("a: 1\n", encoding="utf-8")
+    (tmp_path / "benchmarks" / "results").mkdir(parents=True)
+    (tmp_path / "benchmarks" / "results" / "r.json").write_text("{}\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "init")
+
+    monkeypatch.setattr(env_mod, "REPO_ROOT", tmp_path)
+    try:
+        env_mod.git_info.cache_clear()
+        assert env_mod.git_info()["dirty"] is False
+
+        # 修改/新增 benchmarks/results 与 benchmarks/reports 下产物不触发脏树标记
+        (tmp_path / "benchmarks" / "results" / "r.json").write_text(
+            '{"v": 2}\n', encoding="utf-8"
+        )
+        (tmp_path / "benchmarks" / "reports").mkdir(parents=True)
+        (tmp_path / "benchmarks" / "reports" / "SUMMARY.md").write_text(
+            "# ok\n", encoding="utf-8"
+        )
+        env_mod.git_info.cache_clear()
+        assert env_mod.git_info()["dirty"] is False
+
+        # 修改 benchmarks/specs 或代码文件仍严格判脏
+        (tmp_path / "benchmarks" / "specs" / "s.yaml").write_text(
+            "a: 2\n", encoding="utf-8"
+        )
+        env_mod.git_info.cache_clear()
+        assert env_mod.git_info()["dirty"] is True
+    finally:
+        env_mod.git_info.cache_clear()
