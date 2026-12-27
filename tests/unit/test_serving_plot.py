@@ -660,7 +660,7 @@ def test_serving_without_slo_and_error_guards(tmp_path: Path):
         extract_compare_concurrency_series([no_slo_rec, no_slo_rec], labels=["only-one"])
 
     # Lockstep 记录误传应报错
-    lockstep_path = Path("benchmarks/results/history/lockstep/1c21386_v0.3.0.json")
+    lockstep_path = Path("benchmarks/results/release/v0.3.0/evolution/lockstep.json")
     with pytest.raises(ValueError, match="仅支持 scheduler"):
         main(
             [
@@ -793,3 +793,232 @@ def test_scheme_a_suite_sweep_invariants_and_comparability(tmp_path: Path):
         )
     cross_md = generate_compare_concurrency_report([conc_rec, a100_rec])
     assert "NVIDIA L4 (22.0 GiB) vs NVIDIA A100 (80.0 GiB)" in cross_md
+
+
+def test_serving_cli_release_mode_and_mirrored_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """验证 plot serving 的 --release 主路径、自动最新发版寻址、跨版本对比与
+    results/->reports/ 自动镜像输出。"""
+    from mini_infra.cli.commands.bench import plot
+
+    results_root = tmp_path / "results"
+    reports_root = tmp_path / "reports"
+    release_results = results_root / "release"
+    release_reports = reports_root / "release"
+    monkeypatch.setattr(plot, "RESULTS_DIR", results_root)
+    monkeypatch.setattr(plot, "REPORTS_DIR", reports_root)
+    monkeypatch.setattr(plot, "RELEASE_RESULTS_DIR", release_results)
+    monkeypatch.setattr(plot, "RELEASE_REPORTS_DIR", release_reports)
+
+    # 准备 v0.16.0 与 v0.17.0 两份 release serving 结果
+    v16_conc = _make_concurrency_pareto_record(tag="v0.16.0", scale_factor=0.92)
+    v16_conc["timestamp"] = "2026-12-26T20:00:00+0000"
+    v17_conc = _make_concurrency_pareto_record(tag="v0.17.0", scale_factor=1.10)
+    v17_conc["timestamp"] = "2026-12-27T20:00:00+0000"
+    v17_qps = _make_qps_sweep_record(tag="v0.17.0")
+    v17_qps["timestamp"] = "2026-12-27T20:05:00+0000"
+
+    v16_conc_path = (
+        release_results / "v0.16.0" / "serving" / "concurrency-pareto-serving.json"
+    )
+    v17_conc_path = (
+        release_results / "v0.17.0" / "serving" / "concurrency-pareto-serving.json"
+    )
+    v17_qps_path = release_results / "v0.17.0" / "serving" / "arrival-rate-slo-sweep.json"
+    for path, payload in (
+        (v16_conc_path, v16_conc),
+        (v17_conc_path, v17_conc),
+        (v17_qps_path, v17_qps),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    # 1. --release v0.16.0 自动镜像输出至 reports/release/v0.16.0/serving/<suite>/
+    #    并自动刷新 reports/release/v0.16.0/SUMMARY.md
+    assert main(["bench", "plot", "serving", "concurrency", "--release", "v0.16.0"]) == 0
+    v16_report_dir = (
+        release_reports / "v0.16.0" / "serving" / "concurrency-pareto-serving"
+    )
+    assert (v16_report_dir / "REPORT.md").exists()
+    assert (v16_report_dir / "pareto_and_interactivity.png").exists()
+    assert (v16_report_dir / "concurrency_scaling_and_slo.png").exists()
+    assert not (v16_conc_path.parent / "REPORT.md").exists()
+    v16_summary = (release_reports / "v0.16.0" / "SUMMARY.md").read_text(encoding="utf-8")
+    assert (
+        "./serving/concurrency-pareto-serving/pareto_and_interactivity.png" in v16_summary
+    )
+    assert (
+        "./serving/concurrency-pareto-serving/concurrency_scaling_and_slo.png"
+        in v16_summary
+    )
+    assert "./serving/concurrency-pareto-serving/REPORT.md" in v16_summary
+
+    # 2. 不传路径与 --release 时自动选取最新 release (v0.17.0) 并刷新 v0.17.0/SUMMARY.md
+    assert main(["bench", "plot", "serving", "qps"]) == 0
+    v17_qps_report_dir = (
+        release_reports / "v0.17.0" / "serving" / "arrival-rate-slo-sweep"
+    )
+    assert (v17_qps_report_dir / "REPORT.md").exists()
+    assert (v17_qps_report_dir / "qps_load_sweep_and_slo.png").exists()
+    v17_summary = (release_reports / "v0.17.0" / "SUMMARY.md").read_text(encoding="utf-8")
+    assert "./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png" in v17_summary
+    assert (
+        "./serving/arrival-rate-slo-sweep/qps_interactivity_and_efficiency.png"
+        in v17_summary
+    )
+
+    # 3. 跨版本 compare-concurrency --release v0.16.0 v0.17.0
+    assert (
+        main(
+            [
+                "bench",
+                "plot",
+                "serving",
+                "compare-concurrency",
+                "--release",
+                "v0.16.0",
+                "v0.17.0",
+            ]
+        )
+        == 0
+    )
+    cmp_dir = (
+        release_reports / "comparisons" / "concurrency-pareto-serving_v0.16.0_vs_v0.17.0"
+    )
+    cmp_md = (cmp_dir / "REPORT.md").read_text(encoding="utf-8")
+    assert "v0.16.0" in cmp_md and "v0.17.0" in cmp_md
+    assert (cmp_dir / "pareto_comparison.png").exists()
+
+    # 4. results/ablation/ 下的单文件多策略 JSON 自动镜像输出至 reports/ablation/
+    rec_a = _make_concurrency_pareto_record(tag="dev", scale_factor=0.88)
+    rec_b = _make_concurrency_pareto_record(tag="dev", scale_factor=1.08)
+    for c in rec_a["cases"]:
+        c["engine_config"] = (
+            "paged-kv-cache(block_size=16)+continuous-batching"
+            f"+mrr={c['max_running_requests']}+chunked-prefill(token_budget=256)"
+        )
+    for c in rec_b["cases"]:
+        c["engine_config"] = (
+            "paged-kv-cache(block_size=16)+continuous-batching"
+            f"+mrr={c['max_running_requests']}+ragged-batch(token_budget=256)"
+        )
+    ablation_json = (
+        results_root
+        / "ablation"
+        / "scheduler"
+        / "chunked-prefill-vs-ragged-batch-pareto"
+        / "abc1234_dev.json"
+    )
+    ablation_json.parent.mkdir(parents=True, exist_ok=True)
+    ablation_json.write_text(
+        json.dumps({**rec_a, "cases": [*rec_a["cases"], *rec_b["cases"]]}),
+        encoding="utf-8",
+    )
+    assert (
+        main(["bench", "plot", "serving", "compare-concurrency", str(ablation_json)]) == 0
+    )
+    ablation_report_dir = (
+        reports_root / "ablation" / "scheduler" / "chunked-prefill-vs-ragged-batch-pareto"
+    )
+    assert (ablation_report_dir / "REPORT.md").exists()
+    assert not (ablation_json.parent / "REPORT.md").exists()
+
+    # 5. 非法参数组合防护
+    with pytest.raises(ValueError, match="不能同时指定"):
+        main(
+            [
+                "bench",
+                "plot",
+                "serving",
+                "concurrency",
+                str(v16_conc_path),
+                "--release",
+                "v0.16.0",
+            ]
+        )
+    with pytest.raises(ValueError, match="至少需要指定 2 个版本号"):
+        main(["bench", "plot", "serving", "compare-qps", "--release", "v0.17.0"])
+    with pytest.raises(FileNotFoundError, match="v9.9.9"):
+        main(["bench", "plot", "serving", "qps", "--release", "v9.9.9"])
+
+
+def test_release_self_contained_summary_aggregates_evolution_profiling_and_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """验证 bench plot history 截断截至目标版本的演进，并与 plot serving 协同自动汇总
+    同一版本的完整 SUMMARY.md（含 evolution / profiling / serving 全部图片）。"""
+    import shutil
+
+    from mini_infra.cli.commands.bench import plot
+
+    results_root = tmp_path / "results"
+    reports_root = tmp_path / "reports"
+    release_results = results_root / "release"
+    release_reports = reports_root / "release"
+    monkeypatch.setattr(plot, "RESULTS_DIR", results_root)
+    monkeypatch.setattr(plot, "REPORTS_DIR", reports_root)
+    monkeypatch.setattr(plot, "RELEASE_RESULTS_DIR", release_results)
+    monkeypatch.setattr(plot, "RELEASE_REPORTS_DIR", release_reports)
+
+    # 复制 3 个真实 scheduler 演进版本（baseline -> v0.4.0 -> v0.5.0）
+    real_rel = Path("benchmarks/results/release")
+    for ver in ("baseline", "v0.4.0", "v0.5.0"):
+        dst = release_results / ver / "evolution" / "scheduler.json"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(real_rel / ver / "evolution" / "scheduler.json", dst)
+
+    # 为 v0.4.0 补充两份 serving 扫描结果
+    conc_path = release_results / "v0.4.0" / "serving" / "concurrency-pareto-serving.json"
+    qps_path = release_results / "v0.4.0" / "serving" / "arrival-rate-slo-sweep.json"
+    conc_path.parent.mkdir(parents=True, exist_ok=True)
+    conc_path.write_text(
+        json.dumps(_make_concurrency_pareto_record(tag="v0.4.0")), encoding="utf-8"
+    )
+    qps_path.write_text(
+        json.dumps(_make_qps_sweep_record(tag="v0.4.0")), encoding="utf-8"
+    )
+
+    # 1. plot history --target v0.4.0：只包含截至 v0.4.0 的演进（不得混入 v0.5.0）
+    assert (
+        main(["bench", "plot", "history", "--engine", "scheduler", "--target", "v0.4.0"])
+        == 0
+    )
+    assert (
+        release_reports
+        / "v0.4.0"
+        / "evolution"
+        / "scheduler"
+        / "evolution_and_scaling.png"
+    ).exists()
+    assert (
+        release_reports
+        / "v0.4.0"
+        / "profiling"
+        / "scheduler"
+        / "profiling_and_optimization.png"
+    ).exists()
+
+    # 2. 依次运行两套 plot serving --release v0.4.0，自动刷新同一份 v0.4.0/SUMMARY.md
+    assert main(["bench", "plot", "serving", "concurrency", "--release", "v0.4.0"]) == 0
+    assert main(["bench", "plot", "serving", "qps", "--release", "v0.4.0"]) == 0
+
+    summary_md = (release_reports / "v0.4.0" / "SUMMARY.md").read_text(encoding="utf-8")
+    assert "v0.4.0" in summary_md
+    assert "v0.5.0" not in summary_md
+    assert "./evolution/scheduler/evolution_and_scaling.png" in summary_md
+    assert "./profiling/scheduler/profiling_and_optimization.png" in summary_md
+    assert (
+        "./serving/concurrency-pareto-serving/pareto_and_interactivity.png" in summary_md
+    )
+    assert (
+        "./serving/concurrency-pareto-serving/concurrency_scaling_and_slo.png"
+        in summary_md
+    )
+    assert "./serving/concurrency-pareto-serving/REPORT.md" in summary_md
+    assert "./serving/arrival-rate-slo-sweep/qps_load_sweep_and_slo.png" in summary_md
+    assert (
+        "./serving/arrival-rate-slo-sweep/qps_interactivity_and_efficiency.png"
+        in summary_md
+    )
+    assert "./serving/arrival-rate-slo-sweep/REPORT.md" in summary_md

@@ -13,9 +13,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mini_infra.bench.context import BenchmarkExecutionContext
-from mini_infra.bench.paths import REPO_ROOT, SUITES_DIR
+from mini_infra.bench.paths import (
+    ABLATION_RESULTS_DIR,
+    RELEASE_RESULTS_DIR,
+    REPO_ROOT,
+    release_serving_result_path,
+)
 from mini_infra.bench.spec import (
+    SUITE_CATEGORIES,
     LoadedSuiteSpec,
+    SuiteCategory,
     SuiteEngine,
     discover_suite_specs,
     load_suite_spec,
@@ -37,9 +44,23 @@ from mini_infra.cli.commands.bench.suite_runner import (
 
 
 @dataclass(frozen=True)
-class _Target:
+class _SuiteSource:
+    """待加载的 suite YAML 来源定位（路径、是否内置及所属分类）。
+
+    示例：
+    - 内置 ablation：
+      `_SuiteSource(path=.../ablation/scheduler/dense-vs-paged-block-size.yaml,
+      is_builtin=True, category="ablation")`
+    - 内置 serving：
+      `_SuiteSource(path=.../release/serving/concurrency-pareto-serving.yaml,
+      is_builtin=True, category="serving")`
+    - 外部 `--spec`：
+      `_SuiteSource(path=tmp/custom.yaml, is_builtin=False, category="ablation")`
+    """
+
     path: Path
-    builtin: bool
+    is_builtin: bool
+    category: SuiteCategory
 
 
 def _use_suite_execution_defaults(parser: argparse.ArgumentParser) -> None:
@@ -58,18 +79,36 @@ def suite_output_path(
     commit: str,
     *,
     experimental: bool,
+    category: SuiteCategory = "ablation",
 ) -> Path:
-    """`--output` 优先；内置套件写入 benchmarks/results/suites/<engine>/<name>/；
+    """`--output` 优先；内置套件按 specs/ 镜像目录落盘：
 
-    experimental（`--spec` 或带 `--set` 覆盖的非标准配置）写入被 .gitignore 忽略的
-    tmp/results/suites/<engine>/<name>/，
-    以免污染受控的 benchmarks/。公开导出亦供单测直接验证落盘路径规则（Test-only 外部调
-    用）。
+    - `specs/ablation/<engine>/<name>.yaml`
+      -> `benchmarks/results/ablation/<engine>/<name>/<commit>_<tag>.json`
+    - `specs/release/serving/<name>.yaml`
+      -> `benchmarks/results/release/<tag>/serving/<name>.json`
+
+    experimental（外部 `--spec` 或带 `--set` 覆盖）写入被 `.gitignore` 忽略的
+    `tmp/results/` 对应镜像目录，以免污染受控的 `benchmarks/`。公开导出亦供单测直接验证
+    落盘路径规则（Test-only 外部调用）。
     """
     if args.output is not None:
         return args.output
-    root = REPO_ROOT / "tmp" / "results" / "suites" if experimental else SUITES_DIR
-    return root / engine / suite_name / f"{commit}_{args.tag}.json"
+    if category == "serving":
+        release_root = (
+            REPO_ROOT / "tmp" / "results" / "release"
+            if experimental
+            else RELEASE_RESULTS_DIR
+        )
+        return release_serving_result_path(
+            args.tag, suite_name, release_results_dir=release_root
+        )
+    ablation_root = (
+        REPO_ROOT / "tmp" / "results" / "ablation"
+        if experimental
+        else ABLATION_RESULTS_DIR
+    )
+    return ablation_root / engine / suite_name / f"{commit}_{args.tag}.json"
 
 
 def _add_sweep_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -105,7 +144,7 @@ def _add_sweep_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         default=[],
         metavar="KEY=VALUE",
         help="覆盖 suite 声明中的字段，KEY 为点分路径、VALUE 按 YAML 解析（可重复），如 --set execution.repeats=5；"
-        "带覆盖的运行视为实验，结果默认写入 tmp/results/suites/",
+        "带覆盖的运行视为实验，结果默认写入 tmp/results/",
     )
     parser.add_argument(
         "--output-dir",
@@ -152,35 +191,55 @@ def register_parser(
     return p
 
 
-def _resolve_targets(args: argparse.Namespace) -> list[_Target]:
-    """把 --suite / --spec / --all 解析为有序、去重后的运行目标；非法组合直接退出。"""
+def _resolve_suite_sources(args: argparse.Namespace) -> list[_SuiteSource]:
+    """把 --suite / --spec / --all 解析为有序 suite YAML 来源；非法组合直接退出。
+
+    示例（`-e scheduler`）：
+    - `--suite concurrency-pareto-serving` ->
+      `_SuiteSource(path=.../release/serving/concurrency-pareto-serving.yaml,
+      is_builtin=True, category="serving")`
+    - `--spec tmp/custom.yaml` ->
+      `_SuiteSource(path=tmp/custom.yaml, is_builtin=False, category="ablation")`
+    - `--all` -> 按名称排序的全部内置 `_SuiteSource` 列表
+    """
     chosen = [bool(args.suite), bool(args.spec), args.all]
     if sum(chosen) != 1:
         sys.exit("必须且只能指定 --suite、--spec、--all 之一")
-    builtin = discover_suite_specs(args.engine)
+    builtin_by_name: dict[str, tuple[Path, SuiteCategory]] = {}
+    for category in SUITE_CATEGORIES:
+        for name, path in discover_suite_specs(args.engine, category=category).items():
+            builtin_by_name[name] = (path, category)
     if args.all:
-        return [_Target(path, True) for path in builtin.values()]
+        return [
+            _SuiteSource(path, True, category)
+            for _name, (path, category) in sorted(builtin_by_name.items())
+        ]
     if args.suite:
-        unknown = [name for name in args.suite if name not in builtin]
+        unknown = [name for name in args.suite if name not in builtin_by_name]
         if unknown:
-            sys.exit(f"未知 {args.engine} suite: {unknown}，可选: {sorted(builtin)}")
-        return [_Target(builtin[name], True) for name in args.suite]
-    return [_Target(path, False) for path in args.spec]
+            sys.exit(
+                f"未知 {args.engine} suite: {unknown}，可选: {sorted(builtin_by_name)}"
+            )
+        return [
+            _SuiteSource(builtin_by_name[name][0], True, builtin_by_name[name][1])
+            for name in args.suite
+        ]
+    return [_SuiteSource(path, False, "ablation") for path in args.spec]
 
 
 def _load_suite_specs(
     engine: SuiteEngine,
-    targets: Sequence[_Target],
+    sources: Sequence[_SuiteSource],
     overrides: dict[str, object],
 ) -> list[LoadedSuiteSpec]:
-    """加载全部目标（任何一个非法都在运行前暴露）；suite 名称必须唯一，否则结果文件会互相
-    覆盖。"""
+    """加载全部 suite 来源（任何一个非法都在运行前暴露）；suite 名称必须唯一，
+    否则结果文件会互相覆盖。"""
     loaded_specs: list[LoadedSuiteSpec] = []
-    for target in targets:
-        loaded = load_suite_spec(target.path, overrides)
+    for source in sources:
+        loaded = load_suite_spec(source.path, overrides)
         if loaded.spec.engine != engine:
             raise ValueError(
-                f"{target.path}: engine 必须是 {engine}，实际为 {loaded.spec.engine}"
+                f"{source.path}: engine 必须是 {engine}，实际为 {loaded.spec.engine}"
             )
         loaded_specs.append(loaded)
     names = [loaded.spec.name for loaded in loaded_specs]
@@ -200,10 +259,10 @@ def _handle_sweep(args: argparse.Namespace) -> int:
     if args.draft_revision is not None and args.draft_model is None:
         sys.exit("指定 --draft-revision 时必须同时指定 --draft-model")
     overrides = parse_set_args(args.overrides)
-    targets = _resolve_targets(args)
-    if args.output is not None and len(targets) > 1:
+    sources = _resolve_suite_sources(args)
+    if args.output is not None and len(sources) > 1:
         sys.exit("--output 仅支持单个 suite，多个 suite 请使用 --output-dir")
-    loaded_specs = _load_suite_specs(args.engine, targets, overrides)
+    loaded_specs = _load_suite_specs(args.engine, sources, overrides)
     suites = [BenchmarkSuite.from_spec(loaded) for loaded in loaded_specs]
     if args.draft_model is not None:
         suites = [
@@ -233,9 +292,7 @@ def _handle_sweep(args: argparse.Namespace) -> int:
             "请通过 --draft-model 指定草稿模型或在 YAML 中声明 speculative_spec.draft_model"
         )
 
-    experimental_by_suite = {
-        id(s): (not t.builtin or bool(overrides)) for s, t in zip(suites, targets)
-    }
+    source_by_suite = {id(s): src for s, src in zip(suites, sources)}
 
     with BenchmarkExecutionContext.from_args(args) as ctx:
         commit = ctx.commit
@@ -248,6 +305,7 @@ def _handle_sweep(args: argparse.Namespace) -> int:
             return execute_lockstep_suite(ctx, args, suite, output)
 
         def execute(suite: BenchmarkSuite) -> SuiteRunSummary:
+            source = source_by_suite[id(suite)]
             if args.output is not None:
                 output = args.output
             elif args.output_dir is not None:
@@ -263,7 +321,8 @@ def _handle_sweep(args: argparse.Namespace) -> int:
                     args.engine,
                     suite.name,
                     commit,
-                    experimental=experimental_by_suite[id(suite)],
+                    experimental=(not source.is_builtin or bool(overrides)),
+                    category=source.category,
                 )
             return run_one(suite, output)
 

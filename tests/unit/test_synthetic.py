@@ -201,7 +201,23 @@ def test_canonical_workloads_and_build_payload():
 
 
 def test_release_benchmark_script_dry_run(capsys):
+    from pathlib import Path
+
+    from mini_infra.bench.spec import load_suite_spec, parse_set_args
     from mini_infra.cli import main
+    from mini_infra.cli.commands.bench.release import engine_config_to_suite_set_args
+    from mini_infra.config import (
+        BatchingMethod,
+        ChunkedPrefillConfig,
+        CudaGraphMode,
+        DenseCacheConfig,
+        EngineConfig,
+        PagedCacheConfig,
+        PrefillFirstConfig,
+        RaggedBatchConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+    )
 
     # Test lockstep dry-run
     rc_lockstep = main(
@@ -225,11 +241,20 @@ def test_release_benchmark_script_dry_run(capsys):
     assert out_lockstep.count("--profiling-mode dedicated-pass") == 1
     assert "--scale small --seed 42 --profiling-mode dedicated-pass" in out_lockstep
     assert (
-        "-> 目标产物: benchmarks/results/history/lockstep/<commit>_v0.3.0.json"
+        "-> 目标产物: benchmarks/results/release/v0.3.0/evolution/lockstep.json"
+        in out_lockstep
+    )
+    assert "-> 目标产物: benchmarks/reports/release/v0.3.0/SUMMARY.md" in out_lockstep
+    assert (
+        "-> 目标产物: benchmarks/reports/release/v0.3.0/evolution/lockstep/evolution_and_scaling.png"
+        in out_lockstep
+    )
+    assert (
+        "-> 目标产物: benchmarks/reports/release/v0.3.0/profiling/lockstep/profiling_and_optimization.png"
         in out_lockstep
     )
 
-    # Test scheduler dry-run
+    # Test scheduler dry-run（含默认串联的 2 套 Release Serving sweep + plot）
     rc_scheduler = main(
         [
             "bench",
@@ -245,13 +270,58 @@ def test_release_benchmark_script_dry_run(capsys):
     )
     assert rc_scheduler == 0
     out_scheduler = capsys.readouterr().out
-    assert "[1/5] 开始执行: 运行 Scheduler 基准 [small]" in out_scheduler
-    assert "[2/5] 开始执行: 运行 Scheduler 基准 [medium]" in out_scheduler
-    assert "[3/5] 开始执行: 运行 Scheduler 基准 [large]" in out_scheduler
+    assert "[1/9] 开始执行: 运行 Scheduler 基准 [small]" in out_scheduler
+    assert "[2/9] 开始执行: 运行 Scheduler 基准 [medium]" in out_scheduler
+    assert "[3/9] 开始执行: 运行 Scheduler 基准 [large]" in out_scheduler
     assert (
-        "-> 目标产物: benchmarks/results/history/scheduler/<commit>_v0.4.0.json"
+        "-> 目标产物: benchmarks/results/release/v0.4.0/evolution/scheduler.json"
         in out_scheduler
     )
+    assert "-> 目标产物: benchmarks/reports/release/v0.4.0/SUMMARY.md" in out_scheduler
+    assert (
+        "-> 目标产物: benchmarks/reports/release/v0.4.0/evolution/scheduler/evolution_and_scaling.png"
+        in out_scheduler
+    )
+    assert (
+        "-> 目标产物: benchmarks/reports/release/v0.4.0/profiling/scheduler/profiling_and_optimization.png"
+        in out_scheduler
+    )
+    assert (
+        "-> 目标产物: benchmarks/results/release/v0.4.0/serving/concurrency-pareto-serving.json"
+        in out_scheduler
+    )
+    assert (
+        "-> 目标产物: benchmarks/results/release/v0.4.0/serving/arrival-rate-slo-sweep.json"
+        in out_scheduler
+    )
+    assert (
+        "bench plot serving concurrency --release v0.4.0 --suite concurrency-pareto-serving"
+        in out_scheduler
+    )
+    assert (
+        "bench plot serving qps --release v0.4.0 --suite arrival-rate-slo-sweep"
+        in out_scheduler
+    )
+
+    # Test --skip-serving
+    rc_skip = main(
+        [
+            "bench",
+            "release",
+            "--engine",
+            "scheduler",
+            "--tag",
+            "v0.4.0",
+            "--release-feature",
+            "continuous batching",
+            "--skip-serving",
+            "--dry-run",
+        ]
+    )
+    assert rc_skip == 0
+    out_skip = capsys.readouterr().out
+    assert "[1/5] 开始执行: 运行 Scheduler 基准 [small]" in out_skip
+    assert "Release Serving" not in out_skip
 
     # Test scheduler token-budget dry-run
     rc_token_budget = main(
@@ -280,11 +350,15 @@ def test_release_benchmark_script_dry_run(capsys):
         out_token_budget.count("--batching-policy token-budget --token-budget 512") == 3
     )
     assert (
-        "-> 目标产物: benchmarks/results/history/scheduler/<commit>_v0.6.0.json"
+        '--set system.scheduler_spec.batching_policy={"kind":"token-budget","token_budget":512}'
+        in out_token_budget
+    )
+    assert (
+        "-> 目标产物: benchmarks/results/release/v0.6.0/evolution/scheduler.json"
         in out_token_budget
     )
 
-    # Test scheduler prefix-caching dry-run (v0.8.0)
+    # Test scheduler prefix-caching + block-size + speculative 透传覆写
     rc_prefix_caching = main(
         [
             "bench",
@@ -292,28 +366,116 @@ def test_release_benchmark_script_dry_run(capsys):
             "--engine",
             "scheduler",
             "--tag",
-            "v0.8.0",
+            "v0.16.0",
             "--release-feature",
-            "prefix caching",
+            "full stack",
+            "--model",
+            "Qwen/Qwen3-4B",
+            "--dtype",
+            "float16",
             "--caching-method",
             "paged-kv-cache",
+            "--block-size",
+            "32",
             "--prefix-caching",
             "enabled",
             "--batching-policy",
-            "chunked-prefill",
+            "ragged-batch",
             "--token-budget",
             "512",
+            "--attention-backend",
+            "flash",
+            "--cudagraph-mode",
+            "full-and-piecewise",
+            "--num-speculative-tokens",
+            "4",
+            "--draft-model",
+            "Qwen/Qwen3-0.6B",
             "--dry-run",
         ]
     )
     assert rc_prefix_caching == 0
-    out_prefix_caching = capsys.readouterr().out
-    assert out_prefix_caching.count("--prefix-caching enabled") == 3
+    out_full = capsys.readouterr().out
+    assert out_full.count("--prefix-caching enabled") == 3
     assert (
-        out_prefix_caching.count("--batching-policy chunked-prefill --token-budget 512")
-        == 3
+        '--set system.caching_spec={"kind":"paged-kv-cache","block_size":32,"prefix_caching":true}'
+        in out_full
     )
-    assert (
-        "-> 目标产物: benchmarks/results/history/scheduler/<commit>_v0.8.0.json"
-        in out_prefix_caching
-    )
+    assert "--set system.attention_backend=flash" in out_full
+    assert "--set system.cudagraph_mode=full-and-piecewise" in out_full
+    assert '"draft_model":"Qwen/Qwen3-0.6B"' in out_full
+
+    # 端到端校验：将 engine_config_to_suite_set_args 产出的 --set 喂给真实 Serving YAML
+    test_configs = [
+        EngineConfig(
+            DenseCacheConfig(),
+            batching_method=BatchingMethod.FIXED,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=8, batching_policy=PrefillFirstConfig()
+            ),
+        ),
+        EngineConfig(
+            PagedCacheConfig(block_size=32, is_prefix_caching_enabled=True),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=8, batching_policy=ChunkedPrefillConfig(512)
+            ),
+            attention_backend="flash",
+            cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
+        ),
+        EngineConfig(
+            PagedCacheConfig(block_size=16, is_prefix_caching_enabled=False),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=8, batching_policy=RaggedBatchConfig(256)
+            ),
+            attention_backend="flash",
+            cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
+            speculative_config=SpeculativeConfig(4, model="Qwen/Qwen3-0.6B"),
+        ),
+    ]
+    conc_yaml = Path("benchmarks/specs/release/serving/concurrency-pareto-serving.yaml")
+    qps_yaml = Path("benchmarks/specs/release/serving/arrival-rate-slo-sweep.yaml")
+    for cfg in test_configs:
+        set_args = engine_config_to_suite_set_args(cfg)
+        raw_pairs = [set_args[i + 1] for i in range(0, len(set_args), 2)]
+        overrides = parse_set_args(raw_pairs)
+
+        loaded_conc = load_suite_spec(conc_yaml, overrides)
+        assert [c.scheduler_spec.max_running_requests for c in loaded_conc.cases] == [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+        ]
+        for c in loaded_conc.cases:
+            assert c.batching_method == cfg.batching_method
+            assert c.caching_spec.kv_cache_config == cfg.kv_cache_config
+            assert (
+                c.scheduler_spec.batching_policy.batching_policy
+                == cfg.scheduler_config.batching_policy
+            )
+            assert c.attention_backend == cfg.attention_backend
+            assert c.cudagraph_mode == cfg.cudagraph_mode
+            expected_spec = cfg.speculative_config
+            actual_spec = (
+                c.speculative_spec.speculative_config
+                if c.speculative_spec is not None
+                else None
+            )
+            assert actual_spec == expected_spec
+
+        loaded_qps = load_suite_spec(qps_yaml, overrides)
+        assert len(loaded_qps.cases) == 5
+        for c in loaded_qps.cases:
+            assert c.scheduler_spec.max_running_requests == 16
+            assert c.batching_method == cfg.batching_method
+            assert c.caching_spec.kv_cache_config == cfg.kv_cache_config
+            assert (
+                c.scheduler_spec.batching_policy.batching_policy
+                == cfg.scheduler_config.batching_policy
+            )
+            assert c.attention_backend == cfg.attention_backend
+            assert c.cudagraph_mode == cfg.cudagraph_mode

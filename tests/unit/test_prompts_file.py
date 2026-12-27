@@ -343,9 +343,16 @@ def test_release_cli_speculative_model_args_and_prompts_file_forwarding(tmp_path
         ]
     )
     steps = _plan_release_steps(rel_args)
-    assert len(steps) == 4  # 3 scales + plot history
+    assert len(steps) == 8  # 3 scales + plot history + 2 serving sweep + 2 plot serving
     assert "--num-speculative-tokens" in steps[0].cmd
     assert "Qwen/Qwen3-4B" in steps[0].cmd
+    # Serving sweep 同步透传模型、精度与完整 speculative_spec 覆写
+    serving_sweep_steps = [s for s in steps if "sweep" in s.cmd]
+    assert len(serving_sweep_steps) == 2
+    for step in serving_sweep_steps:
+        assert "--model" in step.cmd and "Qwen/Qwen3-4B" in step.cmd
+        assert "--dtype" in step.cmd and "float16" in step.cmd
+        assert any('"draft_model":"Qwen/Qwen3-0.6B"' in tok for tok in step.cmd)
 
     bad_lockstep = parser.parse_args(
         [

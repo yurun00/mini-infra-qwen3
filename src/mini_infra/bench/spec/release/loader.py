@@ -65,9 +65,12 @@ def load_release_spec(path: Path) -> LoadedReleaseSpec:
 def get_release_spec(
     engine: SuiteEngine, specs_dir: Path | None = None
 ) -> LoadedReleaseSpec:
-    """按引擎加载内置 release 标准负载 `<specs_dir>/release/<engine>.yaml`。"""
+    """按引擎加载内置演进标准负载 `<specs_dir>/release/evolution/<engine>.yaml`。"""
     path = (
-        (specs_dir if specs_dir is not None else SPECS_DIR) / "release" / f"{engine}.yaml"
+        (specs_dir if specs_dir is not None else SPECS_DIR)
+        / "release"
+        / "evolution"
+        / f"{engine}.yaml"
     )
     if not path.exists():
         raise ValueError(f"未找到 {engine} 的 release 负载声明: {path}")

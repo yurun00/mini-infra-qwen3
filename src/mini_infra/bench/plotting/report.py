@@ -175,13 +175,17 @@ def markdown_table(records: Sequence[RecordInput], base: RecordInput) -> str:
     return "\n".join(lines)
 
 
-def generate_optimization_guidance(target_rec: RecordInput) -> str:
+def generate_optimization_guidance(
+    target_rec: RecordInput,
+    *,
+    profiling_figure_ref: str = "./profiling_and_optimization.png",
+) -> str:
     """根据当前版本代表性 Case 的测量数据提炼瓶颈诊断与下一步演进建议。"""
     validated_target = validate_benchmark_record(target_rec, require_single_case=True)
     header_lines = [
         "## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)",
         "",
-        "![Profiling](./profiling_and_optimization.png)",
+        f"![Profiling]({profiling_figure_ref})",
         "",
     ]
     if isinstance(validated_target, SchedulerBenchmarkRecord):

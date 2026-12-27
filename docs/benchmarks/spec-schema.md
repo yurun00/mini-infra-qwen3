@@ -239,15 +239,15 @@ sweep.workload（外层场景）
 
 ---
 
-## 四、Release 标准负载规范（`benchmarks/specs/release/`）
+## 四、Release 演进标准负载规范（`benchmarks/specs/release/evolution/`）
 
-版本发布使用的 `small` / `medium` / `large` 三档标准负载声明在 [`benchmarks/specs/release/{lockstep,scheduler}.yaml`](../../benchmarks/specs/release/)，由 `mini-infra bench release` 经 `mini_infra.bench.spec.release` 加载：
+版本发布使用的 `small` / `medium` / `large` 三档标准负载声明在 [`benchmarks/specs/release/evolution/{lockstep,scheduler}.yaml`](../../benchmarks/specs/release/evolution/)，由 `mini-infra bench release` 经 `mini_infra.bench.spec.release` 加载：
 - 顶层声明 `default_seed`、`system`、`execution`、`checks` 与 `scales`（必须恰好包含 `small`、`medium`、`large` 三档）。
 - 每档 `ScaleSpec` 声明独立的 `seed_salt`（避免三档抽样序列同构）与 `workload`。
 - 运行 `mini-infra bench release --seed N` 时仅替换顶层 `default_seed`。
 
 > [!WARNING]
-> 修改 `benchmarks/specs/release/*.yaml` 会改变跨版本历史基准的可比性，仅允许在受控基准演进流程中变更（详见 [RELEASE.md](../../RELEASE.md)），并受 `tests/unit/test_release_workloads.py` 快照测试守门。
+> 修改 `benchmarks/specs/release/evolution/*.yaml` 会改变跨版本历史基准的可比性，仅允许在受控基准演进流程中变更（详见 [RELEASE.md](../../RELEASE.md)），并受 `tests/unit/test_release_workloads.py` 快照测试守门。
 
 ---
 
@@ -262,7 +262,7 @@ mini-infra bench suites show dense-vs-paged-block-size
 mini-infra bench suites schema --kind suite --output benchmarks/specs/suite.schema.json
 mini-infra bench suites schema --kind release --output benchmarks/specs/release.schema.json
 
-# 3. 使用 --set KEY=VALUE 覆盖任意点分路径字段（VALUE 按 YAML 语法解析；结果自动隔离至 tmp/results/suites/）
+# 3. 使用 --set KEY=VALUE 覆盖任意点分路径字段（VALUE 按 YAML 语法解析；结果自动隔离至 tmp/results/）
 mini-infra bench sweep --engine scheduler --tag dev \
   --suite dense-vs-paged-length-ratio \
   --set 'sweep.workload.long_prompt_len=[256, 1024]' \

@@ -15,7 +15,7 @@ from mini_infra.bench.env import git_info, gpu_info, require_cuda
 from mini_infra.bench.format import format_lengths
 from mini_infra.bench.lockstep.format import format_table
 from mini_infra.bench.lockstep.run_case import broadcast_case_lengths, run_case
-from mini_infra.bench.paths import LOCKSTEP_RESULT_HISTORY_DIR
+from mini_infra.bench.paths import CASE_DIR
 from mini_infra.bench.result import (
     build_benchmark_record,
     save_benchmark_record,
@@ -219,9 +219,7 @@ def _handle_case(args: argparse.Namespace) -> int:
             repeats=args.repeats,
         )
 
-    output = (
-        args.output or LOCKSTEP_RESULT_HISTORY_DIR / f"{git['commit']}_{args.tag}.json"
-    )
+    output = args.output or CASE_DIR / f"{git['commit']}_{args.tag}.json"
     save_benchmark_record(output, record, is_dirty=bool(git["dirty"]))
     print()
     print(format_table([result]))

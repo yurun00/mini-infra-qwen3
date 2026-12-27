@@ -1,4 +1,4 @@
-# Scheduler 队列调度基准演进与性能剖析报告
+# v0.15.0 — Scheduler 队列调度基准演进与性能剖析报告
 
 ## 实验环境与评测口径 (Experiment Environment & Methodology)
 
@@ -51,11 +51,11 @@
 
 ## 一、跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)
 
-![Evolution & Scaling](./evolution_and_scaling.png)
+![Evolution & Scaling](./evolution/scheduler/evolution_and_scaling.png)
 
 ## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)
 
-![Profiling](./profiling_and_optimization.png)
+![Profiling](./profiling/scheduler/profiling_and_optimization.png)
 
 基于当前调度器版本 `v0.15.0 (speculative decoding)*`（`requests=32, max_running=8`）下的基准测量与轨迹剖析，诊断如下：
 
@@ -75,5 +75,4 @@
 ### 3. 显存足迹与 KV Cache 管理诊断
 - 🔹 **峰值活跃 KV Cache 为 424.0 MiB**，动态显存峰值增量为 **595.0 MiB**，Allocator 预留碎片为 **107.6 MiB**，Cache 搬移开销占比为 **1.14%**。
 - 👉 **下一步核心演进方向**：引入 **CUDA Graph（捕获 Draft 单步提议与 Target 分桶验证步以压低每轮 Launch 墙）**、**异步调度流水线（消除每步验证后的 D2H 同步）** 与 **轻量级 Draft Head（如 EAGLE / Medusa）或动态调整 Draft Length**，进一步降低验证轮开销并提升有效加速比。
-
 

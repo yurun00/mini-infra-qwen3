@@ -8,14 +8,14 @@
 
 | 一级分类 | 子命令 | 核心执行函数 / 模块 | 核心用途 | 默认输出路径 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Lockstep 齐步** | `mini-infra bench lockstep case` | `lockstep/run_case.py` | 运行单用例无调度器推理（单请求 Baseline/KV Cache 或固定批处理） | `benchmarks/results/history/lockstep/` 或 `--output` |
-| **scheduler 调度器** | `mini-infra bench scheduler case` | `scheduler/run_case.py` | 运行单用例动态调度服务化推理（Fixed vs Continuous、Dense vs Paged，支持并发与错峰到达） | 控制台输出或 `--output` |
+| **Lockstep 齐步** | `mini-infra bench lockstep case` | `lockstep/run_case.py` | 运行单用例无调度器推理（单请求 Baseline/KV Cache 或固定批处理） | `benchmarks/case/` 或 `--output` |
+| **scheduler 调度器** | `mini-infra bench scheduler case` | `scheduler/run_case.py` | 运行单用例动态调度服务化推理（Fixed vs Continuous、Dense vs Paged，支持并发与错峰到达） | `benchmarks/case/` 或 `--output` |
 | **Suite 检视** | `mini-infra bench suites list \| show \| schema` | `spec/` | 浏览内置 suite、查看合并后的 YAML 与展开用例、导出 JSON Schema（无需 GPU） | 标准输出 |
-| **Suite 运行 / 扫描** | `mini-infra bench sweep` | `sweep.py` | 运行单个或批量 suite（`--suite A [B...]` / `--spec P...` / `--all`），共享模型加载与正确性检查，支持 `--set` 覆盖并汇总产物与对比；单 suite 支持 `--output` | `--output`、`--output-dir` 或各 suite 默认目录 |
-| **Release 固化** | `mini-infra bench release` | `cli/commands/bench/release.py` | 按标准多规模负载（small/medium/large）一键生成版本基准、报告与回归基线 | `benchmarks/results/history/{lockstep,scheduler}/` |
-| **Plot 绘图** | `mini-infra bench plot history` | `plotting/history.py` | 读取所有历史发版数据，生成跨版本演进时间线图与深度 Profiling 报告 | `benchmarks/reports/{lockstep,scheduler}/` |
+| **Suite 运行 / 扫描** | `mini-infra bench sweep` | `sweep.py` | 运行单个或批量 suite（`--suite A [B...]` / `--spec P...` / `--all`），共享模型加载与正确性检查，支持 `--set` 覆盖并汇总产物与对比；单 suite 支持 `--output` | 按 `specs/` 镜像至 `results/{ablation,release}/` 或 `--output` |
+| **Release 固化** | `mini-infra bench release` | `cli/commands/bench/release.py` | 按标准多规模负载与 Serving 套件一键生成版本基准、报告与回归基线（透传覆写完整 `EngineConfig`） | `benchmarks/results/release/<tag>/` 与 `benchmarks/reports/release/` |
+| **Plot 绘图** | `mini-infra bench plot history` | `plotting/history.py` | 读取 `results/release/*/evolution/` 发版数据，生成截至目标版本的演进图、单版本深度 Profiling 图与聚合 `SUMMARY.md` | `benchmarks/reports/release/<tag>/` |
 | | `mini-infra bench plot compare` | `plotting/compare.py` | 对比任意两个独立 JSON 实验结果，绘制柱状对比图与 Markdown 差异表 | `./benchmark_comparison.png` |
-| | `mini-infra bench plot serving` | `plotting/serving/` | 按 `concurrency` / `qps` / `compare-concurrency` / `compare-qps` 分别绘制单配置或对比 Serving 报告与 `REPORT.md` | 输入 JSON 同目录或 `-o` |
+| | `mini-infra bench plot serving` | `plotting/serving/` | 按 `concurrency` / `qps` / `compare-concurrency` / `compare-qps` 从 `results/release/<ver>/serving/` 或显式路径绘制报告与 `REPORT.md` | 自动镜像至 `benchmarks/reports/` 或 `-o` |
 | **Regression 守门** | `mini-infra bench check-regression` | `check_regression.py` | 1 分钟轻量级冒烟比对，拦截 TTFT/TPOT 劣化超过 5% 的代码变更 | `benchmarks/candidate.local.json` |
 
 ---
@@ -289,16 +289,16 @@ mini-infra bench sweep --engine scheduler \
 ## 五、性能图表绘制与对比分析 (`bench plot`)
 
 ### 1. 跨版本演化全景图 (`plot history`)
-读取 `benchmarks/results/history/{lockstep,scheduler}/*.json` 下积累的所有历史版本数据，重新绘制时间线演进大图与 Markdown 汇总报表。
+读取 `benchmarks/results/release/*/evolution/{lockstep,scheduler}.json` 下积累的历史版本数据，截取截至目标版本的演进序列，并在 `benchmarks/reports/release/<target>/` 下生成版本自包含报告与图表。
 
 ```bash
-# 读取历史数据并生成汇总报表与两大演进图
+# 读取历史发版数据并生成目标版本的自包含汇总报表与演化/剖析图
 mini-infra bench plot history
 
-# 产出文件（按 lockstep 与 scheduler 分域生成）：
-# 1. benchmarks/reports/{lockstep,scheduler}/SUMMARY.md (Markdown 全景汇总表)
-# 2. benchmarks/reports/{lockstep,scheduler}/evolution_and_scaling.png (跨版本加速比与长度扩展曲线)
-# 3. benchmarks/reports/{lockstep,scheduler}/profiling_and_optimization.png (当前最新版本的 MBU/MFU 与算子剖析)
+# 产出文件（按 specs/release/ 镜像布局输出）：
+# 1. benchmarks/reports/release/<target>/SUMMARY.md (聚合汇总表、诊断、Serving 摘要与全部图片)
+# 2. benchmarks/reports/release/<target>/evolution/{lockstep,scheduler}/evolution_and_scaling.png
+# 3. benchmarks/reports/release/<target>/profiling/{lockstep,scheduler}/profiling_and_optimization.png
 ```
 
 ---
@@ -309,7 +309,7 @@ mini-infra bench plot history
 ```bash
 # 对比当前实验结果与 Baseline
 mini-infra bench plot compare \
-  benchmarks/results/history/lockstep/915b0d9_v0.1.0.json \
+  benchmarks/results/release/v0.1.0/evolution/lockstep.json \
   tmp/profile.json \
   --output-figure tmp/comparison.png \
   --output-markdown tmp/comparison.md \
@@ -317,29 +317,24 @@ mini-infra bench plot compare \
 ```
 
 ### 3. Serving 压力扫描报告 (`plot serving`)
-按单/多系列与 Concurrency/QPS 显式拆分为 4 条子命令，各自输出贴合物理语义的图表组合与 `REPORT.md`（含 `Max Load @ >=90%/99% SLO` 摘要 KPI）：
+按单/多系列与 Concurrency/QPS 显式拆分为 4 条子命令，默认面向 `benchmarks/results/release/<version>/serving/` 读写，并自动将位于 `benchmarks/results/` 下的任意 JSON 镜像输出至对应 `benchmarks/reports/` 子目录（含 `Max Load @ >=90%/99% SLO` 摘要 KPI）：
 
 ```bash
-# 1. 单配置并发扫描（全分位 Pareto + 硬件效率 + 并发扩展）
-mini-infra bench plot serving concurrency \
-  benchmarks/results/suites/scheduler/concurrency-pareto-serving/<commit>_<tag>.json \
-  -o tmp/serving_concurrency
+# 1. 单配置并发扫描（按 --release 读取 results/release/v0.16.0/serving/ 并镜像写至 reports/release/v0.16.0/serving/）
+mini-infra bench plot serving concurrency --release v0.16.0
+# （省略 --release 与路径时，自动选取 results/release/ 下含对应 serving JSON 的最新版本）
 
 # 2. 单配置 QPS 压力扫描（2x2 QPS 临界拐点与 Goodput + 1x2 Interactivity 与硬件效率）
-mini-infra bench plot serving qps \
-  benchmarks/results/suites/scheduler/arrival-rate-slo-sweep/<commit>_<tag>.json \
-  -o tmp/serving_qps
+mini-infra bench plot serving qps --release v0.16.0
 
-# 3. 多策略 / 多文件并发前沿对比（Pareto 散点保留每条曲线的 mrr 标记）
+# 3. 多策略单文件（ablation）自动镜像输出至 reports/ablation/scheduler/chunked-prefill-vs-ragged-batch-pareto/
 mini-infra bench plot serving compare-concurrency \
-  benchmarks/results/suites/scheduler/chunked-prefill-vs-ragged-batch-pareto/<commit>_<tag>.json \
-  --percentile p95 -o tmp/serving_compare_concurrency
+  benchmarks/results/ablation/scheduler/chunked-prefill-vs-ragged-batch-pareto/<commit>_<tag>.json \
+  --percentile p95
 
-# 4. 多配置 / 多文件 QPS 临界拐点对比（保留 mrr 语义）
+# 4. 跨 Release 版本 QPS 临界拐点对比（自动写至 reports/release/comparisons/）
 mini-infra bench plot serving compare-qps \
-  tmp/v016_qps.json tmp/v017_qps.json \
-  --labels "v0.16" "v0.17" --percentile p95 \
-  -o tmp/serving_compare_qps
+  --release v0.15.0 v0.16.0 --percentile p95
 ```
 
 ---
@@ -387,10 +382,10 @@ mini-infra bench suites list                          # 列出全部内置 suite
 mini-infra bench suites show dense-vs-paged-block-size   # 合并后的 YAML + 展开后的用例列表
 mini-infra bench suites schema --output benchmarks/specs/suite.schema.json   # 重新导出 JSON Schema（IDE 补全）
 
-# 运行任意 YAML（临时实验；结果默认写入被 .gitignore 忽略的 tmp/results/suites/，不污染 benchmarks/；单 suite 支持 --output）
+# 运行任意 YAML（临时实验；结果默认写入被 .gitignore 忽略的 tmp/results/，不污染 benchmarks/；单 suite 支持 --output）
 mini-infra bench sweep --engine scheduler --tag dev --spec tmp/my-suite.yaml --dry-run
 
-# 命令行覆盖声明字段（KEY 为点分路径，VALUE 按 YAML 解析；带覆盖的运行视为实验，结果同样写入 tmp/results/suites/）
+# 命令行覆盖声明字段（KEY 为点分路径，VALUE 按 YAML 解析；带覆盖的运行视为实验，结果同样写入 tmp/results/）
 mini-infra bench sweep --engine scheduler --tag dev --suite dense-vs-paged-length-ratio \
   --set 'sweep.workload.long_prompt_len=[256, 1024]' --set execution.repeats=5
 ```
@@ -425,20 +420,21 @@ mini-infra bench sweep --engine scheduler --tag dev --all --set execution.repeat
 ```text
 benchmarks/
 ├── golden/                        # 权威黄金数据（git 追踪：golden_output_tokens.json, reference.json）
-├── specs/                         # 声明式评测规范 YAML 根目录
+├── specs/                         # 声明式评测规范 YAML 根目录（权威目录骨架）
 │   ├── ablation/                  # 受控消融对照套件（lockstep/、scheduler/ 与 scheduler/_bases/）
-│   └── release/                   # 发版级标准规范（lockstep.yaml, scheduler.yaml, corpora/, serving/）
-├── results/                       # 评测输出与历史沉淀根目录（消除 suites 与 specs 命名倒置）
-│   ├── suites/                    # 预设套件执行产物（按 {lockstep,scheduler}/<name>/ 分域）
-│   └── history/                   # 正式发版多规模基准历史（按 {lockstep,scheduler}/<commit>_<tag>.json 归档）
-├── reports/                       # 演进报告与分析图表（SUMMARY.md, *.png）
-└── tmp/results/suites/            # 临时/实验性套件运行产物（已被 .gitignore 忽略，防污染）
+│   └── release/                   # 发版级标准规范（evolution/{lockstep,scheduler}.yaml, serving/, corpora/）
+├── results/                       # 与 specs/ 严格镜像的评测 JSON 输出目录
+│   ├── ablation/                  # 消融套件执行产物（{lockstep,scheduler}/<name>/<commit>_<tag>.json，.gitignore）
+│   └── release/                   # 发版级基准沉淀（<version>/evolution/{lockstep,scheduler}.json 与 <version>/serving/<suite>.json）
+├── reports/                       # 与 specs/ 严格镜像的报告与图表目录
+│   ├── ablation/                  # 消融套件绘图产物（{lockstep,scheduler}/<name>/，.gitignore）
+│   └── release/                   # 发版级自包含报告（<version>/{SUMMARY.md,evolution,profiling,serving}/ 与 comparisons/）
+└── tmp/results/                   # 临时/实验性套件运行产物（已被 .gitignore 忽略，防污染）
 ```
 
-1. **`benchmarks/results/history/`**：
-   - 仅存放发版时固化的正式基准文件（格式为 `<commit>_<tag>.json`），由 `mini-infra bench plot history` 消费。
-2. **`benchmarks/results/suites/`**：
-   - 各预设套件（Suite）执行结果自动落盘目录，按引擎分域：`benchmarks/results/suites/lockstep/<name>/` 与 `benchmarks/results/suites/scheduler/<name>/`。
-   - 以 `--spec` 运行的临时 YAML 套件默认写入 `tmp/results/suites/<engine>/<name>/`。
+1. **`benchmarks/results/release/` 与 `benchmarks/reports/release/`（Git 追踪）**：
+   - 存放发版固化的标准多规模演进结果（`<version>/evolution/{lockstep,scheduler}.json`）与 Serving 扫描结果（`<version>/serving/<suite>.json`），分别由 `bench plot history` 与 `bench plot serving --release <version>` 消费，并在 `<version>/SUMMARY.md` 自动聚合全部摘要与图片。
+2. **`benchmarks/results/ablation/` 与 `benchmarks/reports/ablation/`（`.gitignore` 忽略）**：
+   - 镜像 `specs/ablation/{lockstep,scheduler}/<name>.yaml` 的运行结果与报告输出目录；带 `--set` 覆盖或外部 `--spec` 的临时实验自动隔离至 `tmp/results/`。
 3. **`tmp/`（推荐临时输出目录）**：
    - 日常单次测试、调优对比或 Profiling 产物建议输出到 `tmp/`（如 `--output tmp/test.json`）。该目录已纳入 `.gitignore`，不会污染版本控制。

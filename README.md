@@ -158,7 +158,8 @@ mini-infra-qwen3/
 │           └── plotting/              # 绘图与报告工具包
 │               ├── tidy.py            # Pandas 宽表/长表转换与跨边界声明式绘图配置
 │               ├── report.py          # 跨版本演进 Markdown 汇总表与瓶颈诊断报告生成
-│               ├── history.py         # 读取 results/history/ 生成演进趋势图与深度剖析图
+│               ├── release_summary.py # 版本自包含 SUMMARY.md 汇总渲染（聚合 evolution / profiling / serving）
+│               ├── history.py         # 读取 results/release/*/evolution/ 生成跨版本演进图与深度剖析图
 │               ├── compare.py         # 对比独立单用例 JSON 结果绘制多维对比图
 │               └── serving/           # Serving 扫描可视化子包（concurrency / qps / compare-concurrency / compare-qps）
 ├── tests/
@@ -167,11 +168,11 @@ mini-infra-qwen3/
 │       └── parity/                    # GPU 精度与等价性对齐测试（pytest tests/gpu/parity/）
 ├── benchmarks/
 │   ├── golden/                        # golden_output_tokens.json、reference.json（需提交）
-│   ├── specs/                         # 声明式 suite（YAML）：ablation/{lockstep,scheduler}/*.yaml、release/{lockstep,scheduler,serving/*}.yaml 与 {suite,release}.schema.json
-│   ├── results/                       # 评测输出与历史沉淀（{suites,history}/）
-│   │   ├── suites/                    # 预设多用例基准测试套件结果（{lockstep,scheduler}/<name>/）
-│   │   └── history/                   # 按 {lockstep,scheduler}/ 分域存储每个版本一份 <commit>_<tag>.json
-│   └── reports/                       # 按 {lockstep,scheduler}/ 分域存储 SUMMARY.md 与演进/剖析图表（生成物）
+│   ├── specs/                         # 声明式 suite（YAML）：ablation/{lockstep,scheduler}/*.yaml、release/{evolution,serving}/*.yaml 与 {suite,release}.schema.json
+│   ├── results/                       # 与 specs/ 镜像的评测产物（ablation/ 与 release/<ver>/）
+│   │   ├── ablation/                  # 受控消融对照套件结果（{lockstep,scheduler}/<name>/，.gitignore）
+│   │   └── release/                   # 发版级基准沉淀（<ver>/evolution/{lockstep,scheduler}.json 与 <ver>/serving/<suite>.json）
+│   └── reports/                       # 与 specs/ 镜像的报告与图表（ablation/ 与 release/<ver>/{SUMMARY.md,evolution,profiling,serving}/）
 ├── docs/                              # 技术文档中心
 │   ├── index.md                       # 文档导航主页
 │   ├── architecture/                  # 系统架构原理（KV Cache、Fixed Batching、Continuous Batching、迭代级调度策略、Paged KV Cache、FlashAttention）
@@ -340,21 +341,21 @@ mini-infra run \
 
 ## 性能评估与基准演进 (Benchmarks)
 
-本项目采用严格的数据驱动与时间线演进追踪，按 **齐步推理（Lockstep）** 与 **服务化队列调度（scheduler）** 两大阶段分别建立声明式标准 Traffic 工作负载（[`benchmarks/specs/release/{lockstep,scheduler}.yaml`](./benchmarks/specs/release/)）并维护演进报告：
+本项目采用严格的数据驱动与时间线演进追踪，按 **齐步推理（Lockstep）** 与 **服务化队列调度（scheduler）** 两大阶段分别建立声明式标准 Traffic 工作负载（[`benchmarks/specs/release/evolution/{lockstep,scheduler}.yaml`](./benchmarks/specs/release/evolution/)）并维护版本自包含演进报告：
 
 ### 1. 服务化队列调度基准演进 (scheduler benchmarks: Fixed vs Continuous Batching)
-完整的调度器多版本评测数据表、加速比对比与轨迹剖析详见 [Scheduler SUMMARY.md](./benchmarks/reports/scheduler/SUMMARY.md)。
+完整的调度器多版本评测数据表、加速比对比与轨迹剖析详见 [v0.15.0 Scheduler SUMMARY.md](./benchmarks/reports/release/v0.15.0/SUMMARY.md)。
 
-![Scheduler Evolution & Scaling](./benchmarks/reports/scheduler/evolution_and_scaling.png)
+![Scheduler Evolution & Scaling](./benchmarks/reports/release/v0.15.0/evolution/scheduler/evolution_and_scaling.png)
 
-![Scheduler Profiling](./benchmarks/reports/scheduler/profiling_and_optimization.png)
+![Scheduler Profiling](./benchmarks/reports/release/v0.15.0/profiling/scheduler/profiling_and_optimization.png)
 
 ### 2. 齐步推理基准演进 (Lockstep Benchmarks: Baseline $\rightarrow$ KV Cache $\rightarrow$ Fixed Batching)
-完整的齐步推理多版本评测数据表与算子 Profiling 诊断详见 [Lockstep SUMMARY.md](./benchmarks/reports/lockstep/SUMMARY.md)。
+完整的齐步推理多版本评测数据表与算子 Profiling 诊断详见 [v0.3.0 Lockstep SUMMARY.md](./benchmarks/reports/release/v0.3.0/SUMMARY.md)。
 
-![Lockstep Evolution & Scaling](./benchmarks/reports/lockstep/evolution_and_scaling.png)
+![Lockstep Evolution & Scaling](./benchmarks/reports/release/v0.3.0/evolution/lockstep/evolution_and_scaling.png)
 
-![Lockstep Profiling](./benchmarks/reports/lockstep/profiling_and_optimization.png)
+![Lockstep Profiling](./benchmarks/reports/release/v0.3.0/profiling/lockstep/profiling_and_optimization.png)
 
 ---
 

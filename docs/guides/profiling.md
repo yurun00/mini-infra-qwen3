@@ -7,7 +7,7 @@
 > [!IMPORTANT]
 > **剖析铁律**：任何 Profiler（尤其是 PyTorch Profiler 与 `ncu`）都会显著扰动真实延迟。
 > 1. **吞吐、延迟与加速比结论**必须以不开启 Profiler 的正式基准评测为准（见 [基准测试全景指南](../benchmarks/overview.md)）；
-> 2. **剖析产物统一写入 `tmp/` 或 `*.local.json`**，严禁污染 `benchmarks/results/history/` 与 `benchmarks/golden/`。
+> 2. **剖析产物统一写入 `tmp/` 或 `*.local.json`**，严禁污染 `benchmarks/results/release/` 与 `benchmarks/golden/`。
 
 ---
 

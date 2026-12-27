@@ -721,8 +721,9 @@ def test_load_release_spec_requires_filename_to_match_engine(tmp_path):
 def test_get_release_spec_unknown_engine_dir(tmp_path):
     with pytest.raises(ValueError, match="未找到"):
         get_release_spec("scheduler", specs_dir=tmp_path)
-    (tmp_path / "release").mkdir()
-    _write_release(tmp_path / "release", "scheduler")
+    evo_dir = tmp_path / "release" / "evolution"
+    evo_dir.mkdir(parents=True)
+    _write_release(evo_dir, "scheduler")
     assert get_release_spec("scheduler", specs_dir=tmp_path).spec.engine == "scheduler"
 
 

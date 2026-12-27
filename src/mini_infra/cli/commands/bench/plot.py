@@ -1,9 +1,14 @@
 """CLI 子命令：mini-infra bench plot (history / compare / serving)
 
-性能可视化与对比图表绘制入口。
-支持按 lockstep / scheduler 子目录读取 benchmarks/results/history/{lockstep,scheduler}
-并生成 benchmarks/reports/{lockstep,scheduler}/ 报告与演进剖析图表，以及消费多 Case
-Serving 扫描结果生成 Pareto / Interactivity / Load Sweep / SLO Goodput 正式报告。
+性能可视化与对比图表绘制入口：
+- `history`：读取 `benchmarks/results/release/*/evolution/{lockstep,scheduler}.json`，
+  在 `benchmarks/reports/release/<version>/` 下生成版本自包含产物：
+  `evolution/<engine>/evolution_and_scaling.png`、`profiling/<engine>/profiling_and_optimization.png`
+  与聚合 `SUMMARY.md`；
+- `compare`：对比两份单用例基准 JSON；
+- `serving`：以 `benchmarks/results/release/<version>/serving/` 为主路径（也支持显式传入
+  `ablation` / 实验 JSON 并自动镜像至 `benchmarks/reports/`），绘制 Concurrency / QPS
+  单系列与多系列对比报告，并在属于 Release 版本时自动刷新该版本的 `SUMMARY.md`。
 """
 
 import argparse
@@ -11,11 +16,18 @@ from pathlib import Path
 from typing import Any
 
 from mini_infra.bench.paths import (
-    LOCKSTEP_REPORTS_DIR,
-    LOCKSTEP_RESULT_HISTORY_DIR,
-    RESULT_HISTORY_DIR,
-    SCHEDULER_REPORTS_DIR,
-    SCHEDULER_RESULT_HISTORY_DIR,
+    RELEASE_REPORTS_DIR,
+    RELEASE_RESULTS_DIR,
+    REPORTS_DIR,
+    RESULTS_DIR,
+    EngineDomain,
+    mirror_result_to_report_dir,
+    release_evolution_figure_path,
+    release_profiling_figure_path,
+    release_serving_compare_report_dir,
+    release_serving_report_dir,
+    release_serving_result_path,
+    release_summary_path,
 )
 from mini_infra.bench.plotting.compare import (
     generate_comparison_table,
@@ -26,11 +38,11 @@ from mini_infra.bench.plotting.history import (
     plot_evolution_and_scaling,
     plot_profiling_and_optimization,
 )
-from mini_infra.bench.plotting.report import (
-    format_environment_header,
-    generate_optimization_guidance,
-    markdown_table,
+from mini_infra.bench.plotting.release_summary import (
+    render_release_summary,
+    slice_records_up_to_tag,
 )
+from mini_infra.bench.plotting.report import markdown_table
 from mini_infra.bench.plotting.serving import (
     generate_compare_concurrency_report,
     generate_compare_qps_report,
@@ -48,6 +60,9 @@ from mini_infra.bench.plotting.serving import (
 from mini_infra.bench.plotting.tidy import resolve_record_label
 from mini_infra.bench.result import load_benchmark_record
 
+_DEFAULT_CONCURRENCY_SUITE = "concurrency-pareto-serving"
+_DEFAULT_QPS_SUITE = "arrival-rate-slo-sweep"
+
 
 def _add_history_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     p.add_argument(
@@ -64,19 +79,25 @@ def _add_history_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--evolution-figure",
         type=Path,
         default=None,
-        help="自定义演进趋势图输出路径",
+        help=(
+            "自定义演进趋势图输出路径"
+            "（默认写入 reports/release/<target>/evolution/<engine>/）"
+        ),
     )
     p.add_argument(
         "--profiling-figure",
         type=Path,
         default=None,
-        help="自定义剖析与优化图输出路径",
+        help=(
+            "自定义剖析与优化图输出路径"
+            "（默认写入 reports/release/<target>/profiling/<engine>/）"
+        ),
     )
     p.add_argument(
         "--summary-path",
         type=Path,
         default=None,
-        help="自定义汇总报告 SUMMARY.md 输出路径",
+        help="自定义汇总报告 SUMMARY.md 输出路径（默认写入 reports/release/<target>/）",
     )
     return p
 
@@ -130,14 +151,31 @@ def _add_single_serving_args(
     p: argparse.ArgumentParser,
     *,
     file_help: str,
+    default_suite: str,
 ) -> argparse.ArgumentParser:
-    p.add_argument("file", type=Path, help=file_help)
+    p.add_argument("file", type=Path, nargs="?", default=None, help=file_help)
+    p.add_argument(
+        "--release",
+        default=None,
+        help=(
+            f"从 benchmarks/results/release/<ver>/serving/{default_suite}.json 读取"
+            "（未传 file 与 --release 时默认自动选取最新 release 版本）"
+        ),
+    )
+    p.add_argument(
+        "--suite",
+        default=default_suite,
+        help=f"配合 --release 使用的 Serving 套件名（默认: {default_suite}）",
+    )
     p.add_argument(
         "-o",
         "--output-dir",
         type=Path,
         default=None,
-        help="输出目录（默认：输入 JSON 同目录）",
+        help=(
+            "输出目录（默认：位于 benchmarks/results/ 下的 JSON 自动镜像至对应"
+            " benchmarks/reports/ 子目录，外部/tmp JSON 写入输入同目录）"
+        ),
     )
     return p
 
@@ -146,21 +184,40 @@ def _add_compare_serving_args(
     p: argparse.ArgumentParser,
     *,
     files_help: str,
+    default_suite: str,
     default_dir_name: str,
 ) -> argparse.ArgumentParser:
-    p.add_argument("files", type=Path, nargs="+", help=files_help)
+    p.add_argument("files", type=Path, nargs="*", default=[], help=files_help)
+    p.add_argument(
+        "--release",
+        nargs="+",
+        default=None,
+        metavar="VERSION",
+        help=(
+            f"跨版本对比 benchmarks/results/release/<ver>/serving/{default_suite}.json"
+            "（至少指定 2 个版本号，与位置参数 files 互斥）"
+        ),
+    )
+    p.add_argument(
+        "--suite",
+        default=default_suite,
+        help=f"配合 --release 使用的 Serving 套件名（默认: {default_suite}）",
+    )
     p.add_argument(
         "-o",
         "--output-dir",
         type=Path,
         default=None,
-        help=f"输出目录（默认：单文件时为输入 JSON 同目录，多文件时为 ./{default_dir_name}）",
+        help=(
+            f"输出目录（默认：--release 写入 reports/release/comparisons/；"
+            f"单文件按 results/->reports/ 镜像；多文件写入 ./{default_dir_name}）"
+        ),
     )
     p.add_argument(
         "--labels",
         nargs="+",
         default=None,
-        help="各输入 JSON 的自定义图例标签（须与输入文件数一致）",
+        help="各输入 JSON 的自定义图例标签（须与输入文件/版本数一致；--release 默认取版本号）",
     )
     p.add_argument(
         "--percentile",
@@ -180,7 +237,8 @@ def _register_serving_subparsers(serving_parser: argparse.ArgumentParser) -> Non
     )
     _add_single_serving_args(
         conc_parser,
-        file_help="单配置并发扫描 JSON（如 concurrency-pareto-serving 结果）",
+        file_help="可选：显式指定并发扫描 JSON（省略时按 --release 或最新 release 读取）",
+        default_suite=_DEFAULT_CONCURRENCY_SUITE,
     )
     conc_parser.set_defaults(func=_handle_serving_concurrency)
 
@@ -190,28 +248,31 @@ def _register_serving_subparsers(serving_parser: argparse.ArgumentParser) -> Non
     )
     _add_single_serving_args(
         qps_parser,
-        file_help="单配置到达率扫描 JSON（如 arrival-rate-slo-sweep 结果）",
+        file_help="可选：显式指定到达率扫描 JSON（省略时按 --release 或最新 release 读取）",
+        default_suite=_DEFAULT_QPS_SUITE,
     )
     qps_parser.set_defaults(func=_handle_serving_qps)
 
     cmp_conc_parser = serving_subs.add_parser(
         "compare-concurrency",
-        help="多策略/多文件并发前沿对比（Pareto 散点保留每条曲线的 mrr 标记）",
+        help="多策略/多版本并发前沿对比（Pareto 散点保留每条曲线的 mrr 标记）",
     )
     _add_compare_serving_args(
         cmp_conc_parser,
         files_help="单文件多策略 JSON（如 chunked-prefill-vs-ragged-batch-pareto）或多份并发 JSON",
+        default_suite=_DEFAULT_CONCURRENCY_SUITE,
         default_dir_name="serving_compare_concurrency",
     )
     cmp_conc_parser.set_defaults(func=_handle_serving_compare_concurrency)
 
     cmp_qps_parser = serving_subs.add_parser(
         "compare-qps",
-        help="多配置/多文件 QPS 临界拐点与 SLO Goodput 叠加对比（保留 mrr 语义）",
+        help="多配置/多版本 QPS 临界拐点与 SLO Goodput 叠加对比（保留 mrr 语义）",
     )
     _add_compare_serving_args(
         cmp_qps_parser,
-        files_help="单文件多配置或多份 QPS 压力扫描 JSON（如不同版本的 arrival-rate-slo-sweep）",
+        files_help="单文件多配置或多份 QPS 压力扫描 JSON（或改用 --release v1 v2）",
+        default_suite=_DEFAULT_QPS_SUITE,
         default_dir_name="serving_compare_qps",
     )
     cmp_qps_parser.set_defaults(func=_handle_serving_compare_qps)
@@ -225,7 +286,7 @@ def register_parser(
     plot_subs = plot_parser.add_subparsers(dest="plot_subcommand", required=True)
 
     history_parser = plot_subs.add_parser(
-        "history", help="读取 results/history/ 生成跨版本演化与深度剖析图表"
+        "history", help="读取 results/release/ 生成跨版本演化与版本深度剖析图表"
     )
     _add_history_args(history_parser)
     history_parser.set_defaults(func=_handle_history)
@@ -246,110 +307,113 @@ def register_parser(
 
 def _render_single_history_report(
     records: list[Any],
+    domain_key: EngineDomain,
     domain_title: str,
-    summary_path: Path,
-    evolution_figure: Path,
-    profiling_figure: Path,
+    *,
+    summary_path_override: Path | None = None,
+    evolution_figure_override: Path | None = None,
+    profiling_figure_override: Path | None = None,
     baseline_tag: str | None = None,
     target_tag: str | None = None,
 ) -> None:
-    base = (
-        next((r for r in records if r.tag == baseline_tag), records[0])
-        if baseline_tag
-        else records[0]
-    )
-    target = (
-        next((r for r in records if r.tag == target_tag), records[-1])
-        if target_tag
-        else records[-1]
-    )
+    scoped_records = slice_records_up_to_tag(records, target_tag)
+    target = scoped_records[-1]
+    if baseline_tag is not None:
+        base = next((r for r in scoped_records if r.tag == baseline_tag), None)
+        if base is None:
+            available = [r.tag for r in scoped_records]
+            raise ValueError(
+                f"未找到 baseline tag={baseline_tag!r}，截至 {target.tag} 可用: {available}"
+            )
+    else:
+        base = scoped_records[0]
 
-    env_header = format_environment_header(target, base)
-    table = markdown_table(records, base)
-    guidance = generate_optimization_guidance(target)
-
-    content = [
-        f"# {domain_title}",
-        "",
-        env_header,
-        "",
-        table,
-        "",
-        "## 一、跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)",
-        "",
-        f"![Evolution & Scaling](./{evolution_figure.name})",
-        "",
-        guidance,
-        "",
-    ]
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text("\n".join(content) + "\n", encoding="utf-8")
-    print(f"=== {domain_title} ===")
-    print(table)
-    print(f"\n汇总报告已保存：{summary_path}")
+    evolution_figure = (
+        evolution_figure_override
+        if evolution_figure_override is not None
+        else release_evolution_figure_path(
+            target.tag, domain_key, release_reports_dir=RELEASE_REPORTS_DIR
+        )
+    )
+    profiling_figure = (
+        profiling_figure_override
+        if profiling_figure_override is not None
+        else release_profiling_figure_path(
+            target.tag, domain_key, release_reports_dir=RELEASE_REPORTS_DIR
+        )
+    )
+    summary_path = (
+        summary_path_override
+        if summary_path_override is not None
+        else release_summary_path(target.tag, release_reports_dir=RELEASE_REPORTS_DIR)
+    )
 
     try:
-        plot_evolution_and_scaling(records, base, evolution_figure)
+        evolution_figure.parent.mkdir(parents=True, exist_ok=True)
+        profiling_figure.parent.mkdir(parents=True, exist_ok=True)
+        plot_evolution_and_scaling(scoped_records, base, evolution_figure)
         plot_profiling_and_optimization(target, profiling_figure)
     except ImportError:
         print("未安装 matplotlib，跳过绘图（pip install -e '.[bench]'）")
 
+    written_summary = render_release_summary(
+        target.tag,
+        release_results_dir=RELEASE_RESULTS_DIR,
+        release_reports_dir=RELEASE_REPORTS_DIR,
+        baseline_tag=baseline_tag,
+        summary_path=summary_path,
+        evolution_figure_overrides={domain_key: evolution_figure},
+        profiling_figure_overrides={domain_key: profiling_figure},
+    )
+    table = markdown_table(scoped_records, base)
+    print(f"=== {domain_title} ({target.tag}) ===")
+    print(table)
+    print(f"\n汇总报告已保存：{written_summary}")
+
 
 def _handle_history(args: argparse.Namespace) -> int:
     engine = args.engine
-    targets: list[tuple[str, str, Path, Path]] = []
+    targets: list[tuple[EngineDomain, str]] = []
     if engine in ("all", "lockstep"):
-        targets.append(
-            (
-                "lockstep",
-                "Lockstep 齐步推理基准演进与性能剖析报告",
-                LOCKSTEP_RESULT_HISTORY_DIR,
-                LOCKSTEP_REPORTS_DIR,
-            )
-        )
+        targets.append(("lockstep", "Lockstep 齐步推理基准演进与性能剖析报告"))
     if engine in ("all", "scheduler"):
-        targets.append(
-            (
-                "scheduler",
-                "Scheduler 队列调度基准演进与性能剖析报告",
-                SCHEDULER_RESULT_HISTORY_DIR,
-                SCHEDULER_REPORTS_DIR,
-            )
-        )
+        targets.append(("scheduler", "Scheduler 队列调度基准演进与性能剖析报告"))
 
     rendered_any = False
-    for domain_key, domain_title, hist_dir, rep_dir in targets:
-        records = load_results(hist_dir)
+    for domain_key, domain_title in targets:
+        records = load_results(RELEASE_RESULTS_DIR, engine=domain_key)
         if not records:
             if engine != "all":
                 print(
-                    f"{hist_dir} 中没有结果，请先运行 mini-infra bench {domain_key} case"
+                    f"{RELEASE_RESULTS_DIR} 中没有 {domain_key} 发版结果，"
+                    f"请先运行 mini-infra bench release --engine {domain_key}"
                 )
                 return 1
             continue
+        if (
+            engine == "all"
+            and args.target is not None
+            and not any(r.tag == args.target for r in records)
+        ):
+            continue
 
         rendered_any = True
-        summary_path = args.summary_path or (rep_dir / "SUMMARY.md")
-        evolution_figure = args.evolution_figure or (
-            rep_dir / "evolution_and_scaling.png"
-        )
-        profiling_figure = args.profiling_figure or (
-            rep_dir / "profiling_and_optimization.png"
-        )
         _render_single_history_report(
             records=records,
+            domain_key=domain_key,
             domain_title=domain_title,
-            summary_path=summary_path,
-            evolution_figure=evolution_figure,
-            profiling_figure=profiling_figure,
+            summary_path_override=args.summary_path,
+            evolution_figure_override=args.evolution_figure,
+            profiling_figure_override=args.profiling_figure,
             baseline_tag=args.baseline,
             target_tag=args.target,
         )
 
     if not rendered_any:
-        print(
-            f"{RESULT_HISTORY_DIR} 中没有结果，请先运行 mini-infra bench lockstep case 或 scheduler case"
-        )
+        if args.target is not None:
+            print(f"{RELEASE_RESULTS_DIR} 中未找到 tag={args.target!r} 的发版结果")
+        else:
+            print(f"{RELEASE_RESULTS_DIR} 中没有结果，请先运行 mini-infra bench release")
         return 1
 
     return 0
@@ -379,19 +443,154 @@ def _handle_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_compare_out_dir(
+def _find_latest_serving_release(suite_name: str) -> tuple[str, Path]:
+    """在 `RELEASE_RESULTS_DIR` 中查找包含 `serving/<suite_name>.json` 的最新发版版本。"""
+    candidates = sorted(RELEASE_RESULTS_DIR.glob(f"*/serving/{suite_name}.json"))
+    if not candidates:
+        raise ValueError(
+            f"{RELEASE_RESULTS_DIR} 下未找到任何 serving/{suite_name}.json；"
+            "请先运行 mini-infra bench release / bench sweep，或显式传入 --release 或 JSON 路径"
+        )
+    scored: list[tuple[str, str, Path]] = []
+    for path in candidates:
+        rec = load_benchmark_record(path)
+        scored.append((rec.timestamp, path.parents[1].name, path))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    _, latest_ver, latest_path = scored[-1]
+    return latest_ver, latest_path
+
+
+def _resolve_single_serving_io(
+    file: Path | None,
+    release: str | None,
+    suite: str,
+    output_dir: Path | None,
+) -> tuple[Path, Path]:
+    """解析单配置 Serving 绘图的输入 JSON 路径与镜像输出目录。"""
+    if file is not None and release is not None:
+        raise ValueError("不能同时指定位置参数 file 与 --release")
+    if release is not None:
+        in_path = release_serving_result_path(
+            release, suite, release_results_dir=RELEASE_RESULTS_DIR
+        )
+        if not in_path.exists():
+            raise FileNotFoundError(
+                f"未找到 Release {release!r} 的 Serving 结果：{in_path}"
+            )
+        out_dir = (
+            output_dir
+            if output_dir is not None
+            else release_serving_report_dir(
+                release, suite, release_reports_dir=RELEASE_REPORTS_DIR
+            )
+        )
+        return in_path, out_dir
+    if file is not None:
+        mirrored = mirror_result_to_report_dir(
+            file, results_dir=RESULTS_DIR, reports_dir=REPORTS_DIR
+        )
+        out_dir = (
+            output_dir
+            if output_dir is not None
+            else (mirrored if mirrored is not None else file.parent)
+        )
+        return file, out_dir
+    latest_ver, in_path = _find_latest_serving_release(suite)
+    out_dir = (
+        output_dir
+        if output_dir is not None
+        else release_serving_report_dir(
+            latest_ver, suite, release_reports_dir=RELEASE_REPORTS_DIR
+        )
+    )
+    return in_path, out_dir
+
+
+def _resolve_compare_serving_io(
     files: list[Path],
+    releases: list[str] | None,
+    suite: str,
+    labels: list[str] | None,
     output_dir: Path | None,
     default_multi_dir: str,
-) -> Path:
+) -> tuple[list[Path], list[str] | None, Path]:
+    """解析多系列 Serving 对比绘图的输入 JSON 列表、图例标签与输出目录。"""
+    if files and releases is not None:
+        raise ValueError("不能同时指定位置参数 files 与 --release")
+    if releases is not None:
+        if len(releases) < 2:
+            raise ValueError(
+                "--release 对比至少需要指定 2 个版本号（例如 --release v0.15.0 v0.16.0）"
+            )
+        resolved_files: list[Path] = []
+        for ver in releases:
+            path = release_serving_result_path(
+                ver, suite, release_results_dir=RELEASE_RESULTS_DIR
+            )
+            if not path.exists():
+                raise FileNotFoundError(f"未找到 Release {ver!r} 的 Serving 结果：{path}")
+            resolved_files.append(path)
+        effective_labels = labels if labels is not None else list(releases)
+        out_dir = (
+            output_dir
+            if output_dir is not None
+            else release_serving_compare_report_dir(
+                suite, releases, release_reports_dir=RELEASE_REPORTS_DIR
+            )
+        )
+        return resolved_files, effective_labels, out_dir
+
+    if not files:
+        raise ValueError("请指定要对比的 JSON 文件路径，或传入 --release <v1> <v2> [...]")
+
     if output_dir is not None:
-        return output_dir
-    return files[0].parent if len(files) == 1 else Path(default_multi_dir)
+        out_dir = output_dir
+    elif len(files) == 1:
+        mirrored = mirror_result_to_report_dir(
+            files[0], results_dir=RESULTS_DIR, reports_dir=REPORTS_DIR
+        )
+        out_dir = mirrored if mirrored is not None else files[0].parent
+    else:
+        out_dir = Path(default_multi_dir)
+    return files, labels, out_dir
+
+
+def _detect_release_version_for_serving(in_path: Path, release: str | None) -> str | None:
+    """若输入 Serving JSON 归属于 `RELEASE_RESULTS_DIR/<ver>/serving/`，返回其版本号。"""
+    if release is not None:
+        return release
+    resolved_in = in_path.resolve()
+    resolved_rel = RELEASE_RESULTS_DIR.resolve()
+    if resolved_in.is_relative_to(resolved_rel):
+        rel = resolved_in.relative_to(resolved_rel)
+        if len(rel.parts) == 3 and rel.parts[1] == "serving":
+            return rel.parts[0]
+    return None
+
+
+def _refresh_release_summary_if_applicable(
+    in_path: Path,
+    release: str | None,
+    output_dir: Path | None,
+) -> None:
+    if output_dir is not None:
+        return
+    version = _detect_release_version_for_serving(in_path, release)
+    if version is None:
+        return
+    summary_path = render_release_summary(
+        version,
+        release_results_dir=RELEASE_RESULTS_DIR,
+        release_reports_dir=RELEASE_REPORTS_DIR,
+    )
+    print(f"Release 汇总报告已刷新：{summary_path}")
 
 
 def _handle_serving_concurrency(args: argparse.Namespace) -> int:
-    record = load_benchmark_record(args.file)
-    out_dir: Path = args.output_dir if args.output_dir is not None else args.file.parent
+    in_path, out_dir = _resolve_single_serving_io(
+        args.file, args.release, args.suite, args.output_dir
+    )
+    record = load_benchmark_record(in_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     pareto_path = out_dir / "pareto_and_interactivity.png"
     scaling_path = out_dir / "concurrency_scaling_and_slo.png"
@@ -410,12 +609,15 @@ def _handle_serving_concurrency(args: argparse.Namespace) -> int:
         plot_concurrency_scaling_and_slo(record, scaling_path)
     except ImportError:
         print("未安装 matplotlib，跳过绘图（请运行 pip install -e '.[bench]'）")
+    _refresh_release_summary_if_applicable(in_path, args.release, args.output_dir)
     return 0
 
 
 def _handle_serving_qps(args: argparse.Namespace) -> int:
-    record = load_benchmark_record(args.file)
-    out_dir: Path = args.output_dir if args.output_dir is not None else args.file.parent
+    in_path, out_dir = _resolve_single_serving_io(
+        args.file, args.release, args.suite, args.output_dir
+    )
+    record = load_benchmark_record(in_path)
     out_dir.mkdir(parents=True, exist_ok=True)
     load_path = out_dir / "qps_load_sweep_and_slo.png"
     eff_path = out_dir / "qps_interactivity_and_efficiency.png"
@@ -434,20 +636,25 @@ def _handle_serving_qps(args: argparse.Namespace) -> int:
         plot_qps_interactivity_and_efficiency(record, eff_path)
     except ImportError:
         print("未安装 matplotlib，跳过绘图（请运行 pip install -e '.[bench]'）")
+    _refresh_release_summary_if_applicable(in_path, args.release, args.output_dir)
     return 0
 
 
 def _handle_serving_compare_concurrency(args: argparse.Namespace) -> int:
-    records = [load_benchmark_record(path) for path in args.files]
-    labels: list[str] | None = args.labels
+    files, labels, out_dir = _resolve_compare_serving_io(
+        args.files,
+        args.release,
+        args.suite,
+        args.labels,
+        args.output_dir,
+        "serving_compare_concurrency",
+    )
+    records = [load_benchmark_record(path) for path in files]
     if labels is not None and len(labels) != len(records):
         raise ValueError(
             f"--labels 数量 ({len(labels)}) 必须与输入 JSON 文件数 ({len(records)}) 一致"
         )
 
-    out_dir = _resolve_compare_out_dir(
-        args.files, args.output_dir, "serving_compare_concurrency"
-    )
     out_dir.mkdir(parents=True, exist_ok=True)
     pareto_path = out_dir / "pareto_comparison.png"
     scaling_path = out_dir / "scaling_and_slo_comparison.png"
@@ -481,14 +688,20 @@ def _handle_serving_compare_concurrency(args: argparse.Namespace) -> int:
 
 
 def _handle_serving_compare_qps(args: argparse.Namespace) -> int:
-    records = [load_benchmark_record(path) for path in args.files]
-    labels: list[str] | None = args.labels
+    files, labels, out_dir = _resolve_compare_serving_io(
+        args.files,
+        args.release,
+        args.suite,
+        args.labels,
+        args.output_dir,
+        "serving_compare_qps",
+    )
+    records = [load_benchmark_record(path) for path in files]
     if labels is not None and len(labels) != len(records):
         raise ValueError(
             f"--labels 数量 ({len(labels)}) 必须与输入 JSON 文件数 ({len(records)}) 一致"
         )
 
-    out_dir = _resolve_compare_out_dir(args.files, args.output_dir, "serving_compare_qps")
     out_dir.mkdir(parents=True, exist_ok=True)
     load_path = out_dir / "qps_slo_comparison.png"
     eff_path = out_dir / "qps_interactivity_and_efficiency_comparison.png"

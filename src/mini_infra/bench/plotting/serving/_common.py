@@ -1562,7 +1562,7 @@ def _fmt_opt(val: float | None, fmt: str = "{:.1f}", default: str = "—") -> st
     return fmt.format(val) if val is not None else default
 
 
-def _format_slo_spec_text(slo: SloTargetRecord | None) -> str:
+def format_slo_spec_text(slo: SloTargetRecord | None) -> str:
     if slo is None:
         return "未配置"
     parts: list[str] = []
@@ -1575,6 +1575,46 @@ def _format_slo_spec_text(slo: SloTargetRecord | None) -> str:
     if slo.end_to_end_ms is not None:
         parts.append(f"E2E ≤ `{slo.end_to_end_ms:.0f} ms`")
     return " · ".join(parts) if parts else "未配置"
+
+
+def format_serving_kpi_cells(kpi: ServingHeadlineKpis) -> list[str]:
+    """将单条 `ServingHeadlineKpis` 格式化为统一口径的 Markdown 指标列单元格。"""
+    peak_out_cell = f"{kpi.peak_output_tok_s:.1f} (`{kpi.peak_output_load_label}`)"
+    best_inter_cell = (
+        f"{kpi.best_interactivity_p50:.1f} (`{kpi.best_interactivity_load_label}`)"
+        if kpi.best_interactivity_p50 is not None
+        else "—"
+    )
+    peak_gp_cell = (
+        f"{kpi.peak_goodput_tok_s:.1f} (`{kpi.peak_goodput_load_label}`)"
+        if kpi.peak_goodput_tok_s is not None
+        else "—"
+    )
+    slo90_cell = (
+        f"`{kpi.max_load_at_90_slo}` ({kpi.max_tok_s_at_90_slo:.1f} tok/s)"
+        if kpi.max_load_at_90_slo is not None and kpi.max_tok_s_at_90_slo is not None
+        else "—"
+    )
+    slo99_cell = (
+        f"`{kpi.max_load_at_99_slo}` ({kpi.max_tok_s_at_99_slo:.1f} tok/s)"
+        if kpi.max_load_at_99_slo is not None and kpi.max_tok_s_at_99_slo is not None
+        else "—"
+    )
+    vram_cell = (
+        f"{kpi.peak_vram_gib:.2f} GiB ({kpi.peak_vram_pct:.0f}%)"
+        if kpi.peak_vram_pct is not None
+        else f"{kpi.peak_vram_gib:.2f} GiB"
+    )
+    return [
+        peak_out_cell,
+        _fmt_opt(kpi.peak_total_tok_s),
+        best_inter_cell,
+        peak_gp_cell,
+        slo90_cell,
+        slo99_cell,
+        _fmt_opt(kpi.peak_decode_mbu_pct, "{:.1f}%"),
+        vram_cell,
+    ]
 
 
 def render_serving_report_markdown(
@@ -1605,7 +1645,7 @@ def render_serving_report_markdown(
         format_environment_header(records[0]),
         "",
         f"- **扫描维度**：{sweep_desc}",
-        f"- **SLO 约束口径**：{_format_slo_spec_text(slo)}",
+        f"- **SLO 约束口径**：{format_slo_spec_text(slo)}",
         *multi_gpu_bullets,
         *extra_meta_bullets,
         "",
@@ -1615,38 +1655,8 @@ def render_serving_report_markdown(
         "| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |",
     ]
     for kpi in kpis_list:
-        peak_out_cell = f"{kpi.peak_output_tok_s:.1f} (`{kpi.peak_output_load_label}`)"
-        best_inter_cell = (
-            f"{kpi.best_interactivity_p50:.1f} (`{kpi.best_interactivity_load_label}`)"
-            if kpi.best_interactivity_p50 is not None
-            else "—"
-        )
-        peak_gp_cell = (
-            f"{kpi.peak_goodput_tok_s:.1f} (`{kpi.peak_goodput_load_label}`)"
-            if kpi.peak_goodput_tok_s is not None
-            else "—"
-        )
-        slo90_cell = (
-            f"`{kpi.max_load_at_90_slo}` ({kpi.max_tok_s_at_90_slo:.1f} tok/s)"
-            if kpi.max_load_at_90_slo is not None and kpi.max_tok_s_at_90_slo is not None
-            else "—"
-        )
-        slo99_cell = (
-            f"`{kpi.max_load_at_99_slo}` ({kpi.max_tok_s_at_99_slo:.1f} tok/s)"
-            if kpi.max_load_at_99_slo is not None and kpi.max_tok_s_at_99_slo is not None
-            else "—"
-        )
-        vram_cell = (
-            f"{kpi.peak_vram_gib:.2f} GiB ({kpi.peak_vram_pct:.0f}%)"
-            if kpi.peak_vram_pct is not None
-            else f"{kpi.peak_vram_gib:.2f} GiB"
-        )
-        lines.append(
-            f"| `{kpi.series_label}` | {peak_out_cell} | "
-            f"{_fmt_opt(kpi.peak_total_tok_s)} | {best_inter_cell} | {peak_gp_cell} | "
-            f"{slo90_cell} | {slo99_cell} | "
-            f"{_fmt_opt(kpi.peak_decode_mbu_pct, '{:.1f}%')} | {vram_cell} |"
-        )
+        cells = " | ".join(format_serving_kpi_cells(kpi))
+        lines.append(f"| `{kpi.series_label}` | {cells} |")
 
     section_nums = ("二", "三", "四", "五", "六")
     for idx, (heading, alt_text, filename) in enumerate(figures):
@@ -1759,7 +1769,9 @@ __all__ = [
     "extract_grouped_series",
     "extract_suite_spec_sections",
     "extract_total_vram_mb",
+    "format_serving_kpi_cells",
     "format_serving_subtitle",
+    "format_slo_spec_text",
     "import_pyplot",
     "plot_compare_efficiency_and_memory",
     "plot_compare_goodput_and_slo",

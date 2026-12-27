@@ -74,11 +74,11 @@ Scheduler 与 Lockstep 两套执行引擎在评测体系中保持严格结构对
 
 ## 六、存储空间隔离与基准数据卫生红线
 
-1. **受控声明与基线空间（Git 追踪，禁手动篡改）**
-   - `benchmarks/specs/{lockstep,scheduler,release}/` 存放 YAML 规格声明；`benchmarks/reports/{lockstep,scheduler}/` 存放生成的图表与报告。
+1. **受控声明与基线空间（Git 追踪，禁手动篡改；`specs / results / reports` 三树镜像）**
+   - `benchmarks/specs/{ablation,release}/` 存放 YAML 规格声明（`release/{evolution,serving,corpora}/`）；`benchmarks/reports/release/` 存放按版本自包含的报告目录（`<version>/{SUMMARY.md, evolution/<engine>/, profiling/<engine>/, serving/<suite>/}`）与跨版本 Serving 对比（`comparisons/`）。
    - 以下受版本控制的权威基线资产**默认禁止手动编辑、伪造或用非标准参数覆盖**（仅在 Schema 迁移或固定随机种子 `seed=42` 的标准 Release SOP 中受控更新）：
-     - `benchmarks/results/history/{lockstep,scheduler}/*.json`
+     - `benchmarks/results/release/<version>/evolution/{lockstep,scheduler}.json` 与 `benchmarks/results/release/<version>/serving/*.json`
      - `benchmarks/golden/{reference,golden_output_tokens}.json`
 2. **本地与实验产物隔离（`.gitignore` 忽略）**
-   - 日常开发与调优实验的基准输出**必须**写入 `tmp/`（如 `tmp/results/`）或命名为 `*.local.json`；内置套件/单用例默认输出（`benchmarks/results/suites/`、`benchmarks/case/`）及带 `--set` 覆盖或外部 `--spec` 的实验产物（自动路由至 `tmp/results/suites/`）均不入库，绝不污染受控资产。
+   - 日常开发与调优实验的基准输出**必须**写入 `tmp/`（如 `tmp/results/`）或命名为 `*.local.json`；消融套件与单用例默认输出（`benchmarks/results/ablation/`、`benchmarks/reports/ablation/`、`benchmarks/case/`）及带 `--set` 覆盖或外部 `--spec` 的实验产物（自动路由至 `tmp/results/`）均不入库，绝不污染受控资产。
 3. **Schema 强类型契约同步**：评测 JSON 由 `src/mini_infra/bench/result/schema.py` 的三层 Pydantic v2 模型与判别式联合（`AnyBenchmarkRecord`）守护；严禁塞入未声明的裸字典字段，指标增删改端到端联动要求见 `AGENTS.md` §一.4。

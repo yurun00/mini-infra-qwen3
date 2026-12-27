@@ -84,25 +84,95 @@ def test_add_common_args_includes_warmup_and_repeats():
     assert args.repeats == 5
 
 
-def test_repo_root_anchored_to_project_root():
+def test_repo_root_anchored_to_project_root(tmp_path):
     from mini_infra.bench.paths import (
+        ABLATION_REPORTS_DIR,
+        ABLATION_RESULTS_DIR,
         BENCH_ARTIFACTS_DIR,
-        LOCKSTEP_RESULT_HISTORY_DIR,
+        RELEASE_REPORTS_DIR,
+        RELEASE_RESULTS_DIR,
         REPO_ROOT,
-        RESULT_HISTORY_DIR,
+        REPORTS_DIR,
         RESULTS_DIR,
-        SCHEDULER_RESULT_HISTORY_DIR,
-        SUITES_DIR,
+        mirror_result_to_report_dir,
+        release_evolution_figure_path,
+        release_evolution_result_path,
+        release_profiling_figure_path,
+        release_report_dir,
+        release_serving_compare_report_dir,
+        release_serving_report_dir,
+        release_serving_result_path,
+        release_summary_path,
     )
 
     assert REPO_ROOT.is_dir()
     assert (REPO_ROOT / "pyproject.toml").exists()
     assert BENCH_ARTIFACTS_DIR == (REPO_ROOT / "benchmarks").resolve()
     assert RESULTS_DIR == BENCH_ARTIFACTS_DIR / "results"
-    assert RESULT_HISTORY_DIR == RESULTS_DIR / "history"
-    assert SUITES_DIR == RESULTS_DIR / "suites"
-    assert LOCKSTEP_RESULT_HISTORY_DIR == RESULT_HISTORY_DIR / "lockstep"
-    assert SCHEDULER_RESULT_HISTORY_DIR == RESULT_HISTORY_DIR / "scheduler"
+    assert REPORTS_DIR == BENCH_ARTIFACTS_DIR / "reports"
+    assert ABLATION_RESULTS_DIR == RESULTS_DIR / "ablation"
+    assert RELEASE_RESULTS_DIR == RESULTS_DIR / "release"
+    assert ABLATION_REPORTS_DIR == REPORTS_DIR / "ablation"
+    assert RELEASE_REPORTS_DIR == REPORTS_DIR / "release"
+    assert (
+        release_evolution_result_path("v0.16.0", "scheduler")
+        == RELEASE_RESULTS_DIR / "v0.16.0" / "evolution" / "scheduler.json"
+    )
+    assert (
+        release_serving_result_path("v0.16.0", "concurrency-pareto-serving")
+        == RELEASE_RESULTS_DIR / "v0.16.0" / "serving" / "concurrency-pareto-serving.json"
+    )
+    assert release_report_dir("v0.16.0") == RELEASE_REPORTS_DIR / "v0.16.0"
+    assert (
+        release_summary_path("v0.16.0") == RELEASE_REPORTS_DIR / "v0.16.0" / "SUMMARY.md"
+    )
+    assert (
+        release_evolution_figure_path("v0.16.0", "scheduler")
+        == RELEASE_REPORTS_DIR
+        / "v0.16.0"
+        / "evolution"
+        / "scheduler"
+        / "evolution_and_scaling.png"
+    )
+    assert (
+        release_profiling_figure_path("v0.16.0", "scheduler")
+        == RELEASE_REPORTS_DIR
+        / "v0.16.0"
+        / "profiling"
+        / "scheduler"
+        / "profiling_and_optimization.png"
+    )
+    assert (
+        release_serving_report_dir("v0.16.0", "arrival-rate-slo-sweep")
+        == RELEASE_REPORTS_DIR / "v0.16.0" / "serving" / "arrival-rate-slo-sweep"
+    )
+    assert (
+        release_serving_compare_report_dir(
+            "concurrency-pareto-serving", ["v0.15.0", "v0.16.0"]
+        )
+        == RELEASE_REPORTS_DIR
+        / "comparisons"
+        / "concurrency-pareto-serving_v0.15.0_vs_v0.16.0"
+    )
+    assert (
+        mirror_result_to_report_dir(
+            RELEASE_RESULTS_DIR
+            / "v0.16.0"
+            / "serving"
+            / "concurrency-pareto-serving.json"
+        )
+        == RELEASE_REPORTS_DIR / "v0.16.0" / "serving" / "concurrency-pareto-serving"
+    )
+    assert (
+        mirror_result_to_report_dir(
+            ABLATION_RESULTS_DIR
+            / "scheduler"
+            / "chunked-prefill-vs-ragged-batch-pareto"
+            / "abc_dev.json"
+        )
+        == ABLATION_REPORTS_DIR / "scheduler" / "chunked-prefill-vs-ragged-batch-pareto"
+    )
+    assert mirror_result_to_report_dir(tmp_path / "external.json") is None
 
 
 def test_dataclasses_attributes_and_to_dict():

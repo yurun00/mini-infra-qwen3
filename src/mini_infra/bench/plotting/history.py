@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
     from matplotlib.gridspec import SubplotSpec
 
-from mini_infra.bench.paths import LOCKSTEP_RESULT_HISTORY_DIR
+from mini_infra.bench.paths import RELEASE_RESULTS_DIR, EngineDomain
 from mini_infra.bench.plotting._style import (
     PHASE_COLORS,
     SCALE_MARKERS,
@@ -84,10 +84,27 @@ def _format_figure_subtitle(rec: BenchmarkRecord) -> str:
     return "  |  ".join(parts)
 
 
-def load_results(history_dir: Path | None = None) -> list[BenchmarkRecord]:
-    """加载指定历史目录中的 `*.json` 并强制校验每个文件只包含 1 个标杆 Case。"""
-    target_dir = history_dir or LOCKSTEP_RESULT_HISTORY_DIR
-    json_files = list(target_dir.glob("*.json")) if target_dir.exists() else []
+def load_results(
+    results_dir: Path | None = None,
+    *,
+    engine: EngineDomain | None = None,
+) -> list[BenchmarkRecord]:
+    """加载发版历史记录并强制校验每个文件只包含 1 个标杆 Case。
+
+    - 指定 `engine` 时，扫描 `<results_dir>/<version>/evolution/{engine}.json`（自动隔离
+      `archive_v0_synthetic/<version>/scheduler.json` 等冻结归档目录）；
+    - 未指定 `engine` 且传入自定义目录时，按扁平 `*.json` 加载；
+    - 均未指定时默认加载 `RELEASE_RESULTS_DIR/*/evolution/lockstep.json`。
+    """
+    target_dir = results_dir if results_dir is not None else RELEASE_RESULTS_DIR
+    if not target_dir.exists():
+        return []
+    if engine is not None:
+        json_files = sorted(target_dir.glob(f"*/evolution/{engine}.json"))
+    elif results_dir is None:
+        json_files = sorted(target_dir.glob("*/evolution/lockstep.json"))
+    else:
+        json_files = sorted(target_dir.glob("*.json"))
     records = [load_benchmark_record(p, require_single_case=True) for p in json_files]
     records.sort(key=lambda r: r.timestamp)
     return records

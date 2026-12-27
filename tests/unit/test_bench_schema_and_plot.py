@@ -160,10 +160,10 @@ def _make_single_case_scheduler_dict(
 
 
 def test_existing_benchmark_json_files_validate():
-    """验证仓库内所有基准 JSON 文件均通过 Pydantic Schema 校验，且 history 满足单 Case 约
-    束。"""
-    lockstep_history_dir = Path("benchmarks/results/history/lockstep")
-    lockstep_files = sorted(lockstep_history_dir.glob("*.json"))
+    """验证仓库内所有基准 JSON 文件均通过 Pydantic Schema 校验，且 release 满足单 Case 约
+    束，且 v1 与 archive_v0_synthetic 隔离加载。"""
+    release_dir = Path("benchmarks/results/release")
+    lockstep_files = sorted(release_dir.glob("*/evolution/lockstep.json"))
     assert len(lockstep_files) >= 4
     for p in lockstep_files:
         rec = load_benchmark_record(p, require_single_case=True)
@@ -173,38 +173,43 @@ def test_existing_benchmark_json_files_validate():
             assert case.lockstep.ttft_ms.median > 0
             assert case.lockstep.tpot_ms.median > 0
 
-    scheduler_history_dir = Path("benchmarks/results/history/scheduler")
-    for p in sorted(scheduler_history_dir.glob("*.json")):
+    scheduler_files = sorted(release_dir.glob("*/evolution/scheduler.json"))
+    assert len(scheduler_files) >= 11
+    for p in scheduler_files:
         rec = load_benchmark_record(p, require_single_case=True)
         assert isinstance(rec, SchedulerBenchmarkRecord)
         assert 1 <= len(rec.cases) <= 3
+
+    # 冻结历史归档 archive_v0_synthetic 保持原目录布局且不被 load_results 混入
+    archive_files = sorted(
+        (release_dir / "archive_v0_synthetic").glob("*/scheduler.json")
+    )
+    assert len(archive_files) >= 12
+    for p in archive_files:
+        rec = load_benchmark_record(p, require_single_case=True)
+        assert isinstance(rec, SchedulerBenchmarkRecord)
+    assert len(load_results(release_dir, engine="scheduler")) == len(scheduler_files)
 
     ref = load_benchmark_record(
         Path("benchmarks/golden/reference.json"), require_single_case=True
     )
     assert isinstance(ref, LockstepBenchmarkRecord | SchedulerBenchmarkRecord)
 
-    eval_rec = load_benchmark_record(
-        Path(
-            "benchmarks/results/suites/lockstep/serial-vs-fixed-batch-throughput/eval.json"
-        )
+    eval_path = Path(
+        "benchmarks/results/ablation/lockstep/serial-vs-fixed-batch-throughput/eval.json"
     )
+    eval_rec = load_benchmark_record(eval_path)
     assert isinstance(eval_rec, LockstepBenchmarkRecord)
     assert len(eval_rec.cases) > 1
     with pytest.raises(ValueError, match="single-case"):
-        load_benchmark_record(
-            Path(
-                "benchmarks/results/suites/lockstep/serial-vs-fixed-batch-throughput/eval.json"
-            ),
-            require_single_case=True,
-        )
+        load_benchmark_record(eval_path, require_single_case=True)
 
 
 def test_resolve_plot_specs_and_tidy_df_boundary_awareness():
     """验证 resolve_plot_specs 在纯 Lockstep、纯 Scheduler 与跨越边界时的动态图表规格解析
     与字段对齐。"""
     lockstep_rec = load_benchmark_record(
-        Path("benchmarks/results/history/lockstep/1c21386_v0.3.0.json"),
+        Path("benchmarks/results/release/v0.3.0/evolution/lockstep.json"),
         require_single_case=True,
     )
     sched_rec_1 = validate_benchmark_record(
@@ -343,7 +348,7 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     assert out_compare_png.exists()
 
     # 2. 跨边界 (Lockstep vs Scheduler) 双文件单 Case 对比
-    lockstep_path = Path("benchmarks/results/history/lockstep/1c21386_v0.3.0.json")
+    lockstep_path = Path("benchmarks/results/release/v0.3.0/evolution/lockstep.json")
     rec_lock = load_benchmark_record(lockstep_path, require_single_case=True)
     lbl_lock = resolve_record_label(rec_lock)
     cross_md = generate_comparison_table(rec_lock, rec_cont, lbl_lock, lbl_cont)
@@ -357,8 +362,10 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
     # 3. History 跨边界演进图与表格
     hist_dir = tmp_path / "history_input"
     hist_dir.mkdir()
-    for p in sorted(Path("benchmarks/results/history/lockstep").glob("*.json")):
-        (hist_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+    for p in sorted(Path("benchmarks/results/release").glob("*/evolution/lockstep.json")):
+        (hist_dir / f"{p.parents[1].name}_lockstep.json").write_text(
+            p.read_text(encoding="utf-8"), encoding="utf-8"
+        )
     (hist_dir / "zzzz_v0.4.0-cont.json").write_text(
         sched_cont_path.read_text(encoding="utf-8"), encoding="utf-8"
     )
@@ -380,7 +387,7 @@ def test_plot_compare_and_history_end_to_end(tmp_path: Path):
 
     # 4. 纯 Scheduler 历史剖析图（验证 memory.weights_mb 为空时自动回退
     #    baseline_allocated_mb）
-    sched_records = load_results(Path("benchmarks/results/history/scheduler"))
+    sched_records = load_results(Path("benchmarks/results/release"), engine="scheduler")
     sched_prof_png = tmp_path / "scheduler_profiling.png"
     plot_profiling_and_optimization(sched_records[-1], sched_prof_png)
     assert sched_prof_png.exists()
@@ -403,7 +410,7 @@ def test_history_figure_suptitles_use_model_name_without_category_or_baseline(
         return orig_save_figure(fig, out_path, suptitle, **kwargs)
 
     monkeypatch.setattr(history_mod, "save_figure", _capture_save)
-    sched_records = load_results(Path("benchmarks/results/history/scheduler"))
+    sched_records = load_results(Path("benchmarks/results/release"), engine="scheduler")
     plot_evolution_and_scaling(sched_records, sched_records[0], tmp_path / "evo.png")
     plot_profiling_and_optimization(sched_records[-1], tmp_path / "prof.png")
 
@@ -981,13 +988,13 @@ def test_profiling_conditional_feature_panels_and_dual_latency_axes(
 
 def test_real_history_records_render_profiling_cleanly(tmp_path: Path):
     """验证仓库内全部历史 Scheduler / Lockstep 归档记录均可无报错生成新剖析图。"""
-    sched_records = load_results(Path("benchmarks/results/history/scheduler"))
+    sched_records = load_results(Path("benchmarks/results/release"), engine="scheduler")
     for rec in sched_records:
         out_png = tmp_path / f"sched_{rec.tag}.png"
         plot_profiling_and_optimization(rec, out_png)
         assert out_png.exists()
 
-    lockstep_records = load_results(Path("benchmarks/results/history/lockstep"))
+    lockstep_records = load_results(Path("benchmarks/results/release"), engine="lockstep")
     out_lock_png = tmp_path / f"lock_{lockstep_records[-1].tag}.png"
     plot_profiling_and_optimization(lockstep_records[-1], out_lock_png)
     assert out_lock_png.exists()

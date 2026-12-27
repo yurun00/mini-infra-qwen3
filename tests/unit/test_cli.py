@@ -232,8 +232,8 @@ def test_cli_plot_history_no_records(tmp_path, monkeypatch, capsys):
     """测试 mini-infra bench plot history 在无历史记录时的优雅提示退出。"""
     from mini_infra.cli.commands.bench import plot
 
-    monkeypatch.setattr(plot, "RESULT_HISTORY_DIR", tmp_path)
-    monkeypatch.setattr(plot, "load_results", lambda _dir=None: [])
+    monkeypatch.setattr(plot, "RELEASE_RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(plot, "load_results", lambda _dir=None, *, engine=None: [])
 
     with pytest.raises(SystemExit) as exc_info:
         main(["bench", "plot", "history"])

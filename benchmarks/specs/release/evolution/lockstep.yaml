@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../release.schema.json
+# yaml-language-server: $schema=../../release.schema.json
 # Lockstep 版本发布标准负载（small / medium / large）。
 # 每档随机分布共用 random.Random(seed * 1000 + seed_salt)；`mini-infra bench release --seed N` 只覆盖 seed。
 # 修改本文件会改变所有版本归档的可比性，仅在受控基准更新流程中变更（见 RELEASE.md）。

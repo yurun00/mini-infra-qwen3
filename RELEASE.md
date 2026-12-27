@@ -52,9 +52,9 @@ mini-infra verify scheduler-batch
 ---
 
 ### 步骤 3：全量基准测量与演进图表生成
-在固定的 GPU 测试机（如 GCP L4 实例）上通过 [`src/mini_infra/cli/commands/bench/release.py`](src/mini_infra/cli/commands/bench/release.py)（即 `mini-infra bench release`）执行，该子命令读取 [`benchmarks/specs/release/`](benchmarks/specs/release/) 中声明的多规模标准负载（`lockstep.yaml` 为合成伪随机负载；`scheduler.yaml` 自 v1 基线代际起采用三档受控自然语言 JSONL 语料库 `benchmarks/specs/release/corpora/scheduler_{small,medium,large}.jsonl` 按 `default_seed: 42` 无放回抽样，并统一在 `Qwen/Qwen3-4B` `float16` + `mrr=8` 上评测；由 [`bench.spec.release`](src/mini_infra/bench/spec/release/) 加载与展开），一键完成多规模基准测量、演进报告生成与回归基线更新：
+在固定的 GPU 测试机（如 GCP L4 实例）上通过 [`src/mini_infra/cli/commands/bench/release.py`](src/mini_infra/cli/commands/bench/release.py)（即 `mini-infra bench release`）执行，该子命令读取 [`benchmarks/specs/release/evolution/`](benchmarks/specs/release/evolution/) 中声明的多规模标准负载（`lockstep.yaml` 为合成伪随机负载；`scheduler.yaml` 自 v1 基线代际起采用三档受控自然语言 JSONL 语料库 `benchmarks/specs/release/corpora/scheduler_{small,medium,large}.jsonl` 按 `default_seed: 42` 无放回抽样，并统一在 `Qwen/Qwen3-4B` `float16` + `mrr=8` 上评测；由 [`bench.spec.release`](src/mini_infra/bench/spec/release/) 加载与展开），一键完成多规模基准测量、演进报告生成与回归基线更新：
 
-> 📦 **Scheduler 基线代际说明**：旧版基于合成随机 Token ID 与 `Qwen/Qwen3-0.6B`（`mrr=16`）的 v0 历史归档与报告完整保留在 `benchmarks/results/history/scheduler/archive_v0_synthetic/` 与 `benchmarks/reports/scheduler/archive_v0_synthetic/`，不与 v1 自然语言 `Qwen/Qwen3-4B` 历史混图。
+> 📦 **Scheduler 基线代际说明**：旧版基于合成随机 Token ID 与 `Qwen/Qwen3-0.6B`（`mrr=16`）的 v0 历史归档与报告完整保留在 `benchmarks/results/release/archive_v0_synthetic/` 与 `benchmarks/reports/release/archive_v0_synthetic/scheduler/`，不与 v1 自然语言 `Qwen/Qwen3-4B` 历史混图。
 
 ```bash
 # 安装绘图与基准依赖
@@ -162,9 +162,10 @@ mini-infra bench release \
 
 > 💡 **支持 `--dry-run` 预览**：在无 GPU 环境或执行前可附加 `--dry-run` 参数查看完整的子命令展开与预期生成的全部产物清单。
 
-> ⚠️ **数据流与绘图约定**：
-> * **`benchmarks/results/history/{lockstep,scheduler}/*.json` 按版本与 Scale 归档**：每个版本归档文件记录该版本在 `small`、`medium`、`large` 三档标准伪随机负载（`benchmarks/specs/release/{lockstep,scheduler}.yaml`）下的评测结果，由统一 Pydantic Schema（`LockstepBenchmarkRecord | SchedulerBenchmarkRecord`）校验；多模式对照套件评测结果统一存放在 `benchmarks/results/suites/` 下。
-> * **`mini-infra bench plot history` 按域独立生成报告**：自动分别读取 `results/history/lockstep/` 与 `results/history/scheduler/`，将对应的 `SUMMARY.md`、`evolution_and_scaling.png` 与 `profiling_and_optimization.png` 输出至 `benchmarks/reports/lockstep/` 与 `benchmarks/reports/scheduler/`（亦可通过 `--engine lockstep` 或 `--engine scheduler` 单独生成）；
+> ⚠️ **数据流与绘图约定（`specs / results / reports` 三树镜像）**：
+> * **`benchmarks/results/release/<tag>/evolution/{lockstep,scheduler}.json` 按版本与 Scale 归档**：每个版本归档文件记录该版本在 `small`、`medium`、`large` 三档标准负载（`benchmarks/specs/release/evolution/{lockstep,scheduler}.yaml`）下的评测结果，由统一 Pydantic Schema 校验；消融套件结果镜像落盘至 `benchmarks/results/ablation/{lockstep,scheduler}/<suite>/`（`.gitignore` 忽略）。
+> * **Scheduler 发版同步串联 Serving 套件**：`mini-infra bench release --engine scheduler` 默认将当前版本的完整 `EngineConfig` 参数透传并覆写 `benchmarks/specs/release/serving/*.yaml` 的 `system:` 配置，结果写入 `benchmarks/results/release/<tag>/serving/<suite>.json` 并自动调用 `mini-infra bench plot serving {concurrency|qps} --release <tag>` 输出报告与图表至 `benchmarks/reports/release/<tag>/serving/<suite>/` 并自动刷新 `benchmarks/reports/release/<tag>/SUMMARY.md`（可传 `--skip-serving` 跳过）。
+> * **`mini-infra bench plot history` 生成版本自包含报告**：自动读取 `results/release/*/evolution/{lockstep,scheduler}.json`，截取截至目标版本的历史序列，在 `benchmarks/reports/release/<tag>/` 下输出 `evolution/<engine>/evolution_and_scaling.png`、`profiling/<engine>/profiling_and_optimization.png` 与聚合 `SUMMARY.md`（包含汇总表与全部图片）；
 > * **`mini-infra bench check-regression` 仅用于 CI 拦截守门**：其生成的 `candidate.local.json` 为临时比对文件，不进入版本库亦不参与画图。
 
 > 🏷️ **版本号与特性（Feature）标注约定**：
@@ -203,9 +204,11 @@ git push origin main --tags
 
 每次发布版本后，版本库中的以下文件将得到更新或沉淀：
 
-* **`benchmarks/results/history/{lockstep,scheduler}/<commit>_<tag>.json`**：该版本单标杆用例的标准评测记录（遵循 `require_single_case=True` 与统一 Pydantic Schema，按 `lockstep` 与 `scheduler` 分域持久化存储）。
+* **`benchmarks/results/release/<tag>/evolution/{lockstep,scheduler}.json`**：该版本三档标准负载的评测记录（遵循 `require_single_case=True` 与统一 Pydantic Schema）。
+* **`benchmarks/results/release/<tag>/serving/<suite>.json`**：Scheduler 发版同步产出的并发 Pareto 与 QPS 临界拐点 Serving 扫描结果（已覆写当前版本的完整 `EngineConfig`）。
 * **`benchmarks/golden/reference.json`**：当前特性的轻量基准参考数据（作为日常 pre-push 零退化守门底线）。
 * **`benchmarks/golden/golden_output_tokens.json`**：固定 Prompt 下的 Golden 输出 Token 序列（用于版本发布与日常的正确性 0/1 门禁校验）。
-* **`benchmarks/reports/{lockstep,scheduler}/SUMMARY.md`**：分别记录齐步（Lockstep）与调度器（scheduler）各历史版本的详细数据、相对 Baseline 加速比以及深度 Profiling 诊断报告。
-* **`benchmarks/reports/{lockstep,scheduler}/evolution_and_scaling.png`**：各域跨版本演化趋势大图（自动绘制延迟、吞吐、显存、排队分位数与 `slot_utilization` 演进曲线）。
-* **`benchmarks/reports/{lockstep,scheduler}/profiling_and_optimization.png`**：各域当前版本深度剖析与优化指引大图（涵盖 MBU/MFU、算子归因、迭代步轨迹、P50/P95 分位数与显存碎片剖析）。
+* **`benchmarks/reports/release/<tag>/SUMMARY.md`**：该版本的自包含汇总报告（含跨版本演化汇总表、Profiling 诊断、Serving KPI 摘要与全部图表链接）。
+* **`benchmarks/reports/release/<tag>/evolution/{lockstep,scheduler}/evolution_and_scaling.png`**：截至该版本的跨版本演化趋势大图。
+* **`benchmarks/reports/release/<tag>/profiling/{lockstep,scheduler}/profiling_and_optimization.png`**：该版本的单点深度剖析与优化指引大图。
+* **`benchmarks/reports/release/<tag>/serving/<suite>/{REPORT.md, *.png}`**：该版本的 Serving Pareto / Interactivity 与 QPS 拐点 / SLO Goodput 详细报告与图表。

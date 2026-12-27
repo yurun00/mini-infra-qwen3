@@ -9,6 +9,10 @@ from mini_infra.bench.plotting.history import (
     plot_evolution_and_scaling,
     plot_profiling_and_optimization,
 )
+from mini_infra.bench.plotting.release_summary import (
+    render_release_summary,
+    slice_records_up_to_tag,
+)
 from mini_infra.bench.plotting.report import (
     format_environment_header,
     generate_optimization_guidance,
@@ -91,7 +95,9 @@ __all__ = [
     "plot_qps_interactivity_and_efficiency",
     "plot_qps_load_sweep_and_slo",
     "records_to_wide_df",
+    "render_release_summary",
     "resolve_plot_specs",
     "resolve_record_label",
+    "slice_records_up_to_tag",
     "wide_to_tidy_df",
 ]

@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../release.schema.json
+# yaml-language-server: $schema=../../release.schema.json
 # Scheduler 版本发布标准负载（v1：受控自然语言 Prompt 语料 + 对数均匀输出预算 + 泊松到达）。
 # 每档共用 random.Random(seed * 1000 + seed_salt)：先从对应长度分桶 JSONL 语料无放回抽样 Prompt，
 # 再抽 output_len，最后抽 arrival_ms；`mini-infra bench release --seed N` 只覆盖 seed。
@@ -18,7 +18,7 @@ scales:
   small:
     seed_salt: 601
     workload:
-      prompts_file: corpora/scheduler_small.jsonl
+      prompts_file: ../corpora/scheduler_small.jsonl
       count: 16
       sampling: random_without_replacement
       output_len: {log_uniform: {min: 8, max: 32}}
@@ -26,7 +26,7 @@ scales:
   medium:
     seed_salt: 702
     workload:
-      prompts_file: corpora/scheduler_medium.jsonl
+      prompts_file: ../corpora/scheduler_medium.jsonl
       count: 32
       sampling: random_without_replacement
       output_len: {log_uniform: {min: 32, max: 96}}
@@ -34,7 +34,7 @@ scales:
   large:
     seed_salt: 803
     workload:
-      prompts_file: corpora/scheduler_large.jsonl
+      prompts_file: ../corpora/scheduler_large.jsonl
       count: 64
       sampling: random_without_replacement
       output_len: {log_uniform: {min: 64, max: 192}}

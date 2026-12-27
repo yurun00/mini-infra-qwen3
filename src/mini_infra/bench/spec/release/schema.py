@@ -1,5 +1,5 @@
-"""Release 标准负载的 YAML 声明（`benchmarks/specs/release/<engine>.yaml`）：三档确定性伪
-随机负载。
+"""Release 演进标准负载 YAML 声明（`benchmarks/specs/release/evolution/<engine>.yaml`）：
+三档确定性伪随机 / 语料负载。
 
 与 suite 不同，release 负载不通过 sweep 扫描，只声明：
     default_seed / system / execution（warmup、repeats）/ scales（每档的 workload 与

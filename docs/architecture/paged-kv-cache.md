@@ -129,7 +129,7 @@ mini-infra bench sweep --engine scheduler --tag dev \
 - Prefix caching 的 block hash 采用 Python 内建 `hash`（进程内确定，cache 生命周期为单次 `run_scheduler`），不含 LoRA / 多模态 extra keys；同一步重复计算的块不去重（同一 block hash 只保留首个登记的 physical block）。
 - 当前仅支持 `continuous-batching` 与 `fixed-batching`；None 批处理与 `paged-kv-cache` 组合会被拒绝。
 - 默认 `attention_backend="eager"` 为纯 PyTorch 的「按 block table gather 后做稠密 Attention」（供 CPU 单测与 Golden Reference）；开启 `--attention-backend flash` 后切换为直接寻址 physical block pool 的 Triton Paged Attention Kernel（Prefill / Chunked Prefill 走 Varlen Kernel，Decode 走 GQA 头折叠 + Split-KV Kernel）。
-- 历史发版基准数据（`benchmarks/results/history/`）对齐受控发版计划维护，`bench scheduler` 已完整集成 Paged KV Cache 单用例与对比套件（含 prefix caching 受控对比套件 `prefix-caching-disabled-vs-enabled-shared-prefix`；cached block 与活跃请求共享同一 physical block pool）。
+- 历史发版基准数据（`benchmarks/results/release/`）对齐受控发版计划维护，`bench scheduler` 已完整集成 Paged KV Cache 单用例与对比套件（含 prefix caching 受控对比套件 `prefix-caching-disabled-vs-enabled-shared-prefix`；cached block 与活跃请求共享同一 physical block pool）。
 
 ## 六、验证
 

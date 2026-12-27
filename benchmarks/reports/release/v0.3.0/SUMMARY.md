@@ -1,4 +1,4 @@
-# Lockstep 齐步推理基准演进与性能剖析报告
+# v0.3.0 — Lockstep 齐步推理基准演进与性能剖析报告
 
 ## 实验环境与评测口径 (Experiment Environment & Methodology)
 
@@ -30,11 +30,11 @@
 
 ## 一、跨版本演化与扩展趋势 (Evolution & Scaling Across Releases)
 
-![Evolution & Scaling](./evolution_and_scaling.png)
+![Evolution & Scaling](./evolution/lockstep/evolution_and_scaling.png)
 
 ## 二、当前版本深度剖析与优化指引 (Profiling & Next Steps)
 
-![Profiling](./profiling_and_optimization.png)
+![Profiling](./profiling/lockstep/profiling_and_optimization.png)
 
 基于当前版本 `v0.3.0 (fixed batching)`（`prompt=[40, 58, 19, 27]`）下的基准测量与 profiling 结果，诊断如下：
 
@@ -64,5 +64,4 @@
 | 6 | `aten::cat` | other | 12.57 | 2.3% | 3393 |
 | 7 | `aten::add` | elementwise | 10.56 | 1.9% | 7619 |
 | 8 | `void at::native::unrolled_elementwise_ke` | memory | 10.39 | 1.9% | 4260 |
-
 

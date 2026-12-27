@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from mini_infra.bench.paths import BENCH_ARTIFACTS_DIR, REPO_ROOT, SUITES_DIR
+from mini_infra.bench.paths import (
+    ABLATION_RESULTS_DIR,
+    BENCH_ARTIFACTS_DIR,
+    RELEASE_RESULTS_DIR,
+    REPO_ROOT,
+)
 from mini_infra.bench.spec import suite_json_schema
 from mini_infra.cli import main
 from mini_infra.cli.commands.bench.sweep import suite_output_path
@@ -191,19 +196,48 @@ def test_suite_output_path_routing(tmp_path):
     kw = {"experimental": False}
     assert (
         suite_output_path(ns(), "lockstep", "s", "abc", **kw)
-        == SUITES_DIR / "lockstep" / "s" / "abc_dev.json"
+        == ABLATION_RESULTS_DIR / "lockstep" / "s" / "abc_dev.json"
     )
     assert (
         suite_output_path(ns(), "scheduler", "s", "abc", **kw)
-        == SUITES_DIR / "scheduler" / "s" / "abc_dev.json"
+        == ABLATION_RESULTS_DIR / "scheduler" / "s" / "abc_dev.json"
     )
-    # --spec 的实验结果默认进入被 .gitignore 忽略的 tmp/，不污染受控的 benchmarks/
+    assert (
+        suite_output_path(
+            ns(tag="v0.16.0"),
+            "scheduler",
+            "concurrency-pareto-serving",
+            "abc",
+            experimental=False,
+            category="serving",
+        )
+        == RELEASE_RESULTS_DIR / "v0.16.0" / "serving" / "concurrency-pareto-serving.json"
+    )
+    # --spec / --set 实验结果默认进入被 .gitignore 忽略的 tmp/，不污染受控 benchmarks/
     experimental = suite_output_path(
         ns(spec=Path("x.yaml")), "scheduler", "s", "abc", experimental=True
     )
     assert (
         experimental
-        == REPO_ROOT / "tmp" / "results" / "suites" / "scheduler" / "s" / "abc_dev.json"
+        == REPO_ROOT / "tmp" / "results" / "ablation" / "scheduler" / "s" / "abc_dev.json"
+    )
+    exp_serving = suite_output_path(
+        ns(tag="v0.16.0"),
+        "scheduler",
+        "arrival-rate-slo-sweep",
+        "abc",
+        experimental=True,
+        category="serving",
+    )
+    assert (
+        exp_serving
+        == REPO_ROOT
+        / "tmp"
+        / "results"
+        / "release"
+        / "v0.16.0"
+        / "serving"
+        / "arrival-rate-slo-sweep.json"
     )
     explicit = tmp_path / "o.json"
     assert (

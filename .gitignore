@@ -30,7 +30,8 @@ uv.lock
 *.prof
 *.nsys-rep
 *.sqlite
-benchmarks/results/suites/
+benchmarks/results/ablation/
+benchmarks/reports/ablation/
 benchmarks/case/
 snapshots_*/
 *.pickle
