@@ -1127,7 +1127,7 @@ def test_slo_spec_validation_lockstep_rejection_and_builtin_pareto_suites(tmp_pa
 
 def test_discover_suite_specs_by_category(tmp_path):
     """验证 discover_suite_specs 按 category（ablation/serving）发现并跳过 `_bases/` 与
-    `release/`。"""
+    `release/{lockstep,scheduler}.yaml`。"""
     sched_ablation = discover_suite_specs("scheduler", category="ablation")
     sched_serving = discover_suite_specs("scheduler", category="serving")
     sched_all = discover_suite_specs("scheduler")
@@ -1143,11 +1143,10 @@ def test_discover_suite_specs_by_category(tmp_path):
     )
     assert discover_suite_specs("lockstep", category="serving") == {}
 
-    (tmp_path / "release").mkdir()
+    (tmp_path / "release" / "serving").mkdir(parents=True)
     (tmp_path / "release" / "scheduler.yaml").write_text("x: 1\n", encoding="utf-8")
     (tmp_path / "ablation" / "lockstep").mkdir(parents=True)
     (tmp_path / "ablation" / "scheduler" / "_bases").mkdir(parents=True)
-    (tmp_path / "serving").mkdir()
     (tmp_path / "ablation" / "scheduler" / "_bases" / "ignored.yaml").write_text(
         "x: 1\n", encoding="utf-8"
     )
@@ -1157,7 +1156,7 @@ def test_discover_suite_specs_by_category(tmp_path):
     (tmp_path / "ablation" / "scheduler" / "a-suite.yaml").write_text(
         "name: a-suite\n", encoding="utf-8"
     )
-    (tmp_path / "serving" / "s-suite.yaml").write_text(
+    (tmp_path / "release" / "serving" / "s-suite.yaml").write_text(
         "name: s-suite\n", encoding="utf-8"
     )
     assert set(discover_suite_specs("lockstep", tmp_path)) == {"l-suite"}

@@ -1,7 +1,7 @@
 """CLI 子命令：mini-infra bench suites (list / show / schema)
 
-浏览与检视声明式 suite（benchmarks/specs/{ablation,serving}/.../*.yaml），无需加载模型、
-无需 GPU。
+浏览与检视声明式 suite（benchmarks/specs/{ablation,release/serving}/），
+无需加载模型、无需 GPU。
 """
 
 import argparse
@@ -97,7 +97,9 @@ def _handle_list(args: argparse.Namespace) -> int:
                 summary = (loaded.spec.description.strip().splitlines() or [""])[0]
                 rows.append((category, engine, name, str(len(loaded.cases)), summary))
     if not rows:
-        print("未发现任何 suite（benchmarks/specs/{ablation,serving}/.../*.yaml）")
+        print(
+            "未发现任何 suite（benchmarks/specs/{ablation,release/serving}/.../*.yaml）"
+        )
         return 0
 
     rows.sort()

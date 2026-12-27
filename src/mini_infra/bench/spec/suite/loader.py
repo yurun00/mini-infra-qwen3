@@ -66,7 +66,7 @@ SUITE_CATEGORIES: tuple[SuiteCategory, ...] = ("ablation", "serving")
 _SUITE_DIRS: dict[tuple[SuiteCategory, SuiteEngine], str] = {
     ("ablation", "lockstep"): "ablation/lockstep",
     ("ablation", "scheduler"): "ablation/scheduler",
-    ("serving", "scheduler"): "serving",
+    ("serving", "scheduler"): "release/serving",
 }
 
 

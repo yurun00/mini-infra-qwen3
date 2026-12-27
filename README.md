@@ -159,14 +159,15 @@ mini-infra-qwen3/
 │               ├── tidy.py            # Pandas 宽表/长表转换与跨边界声明式绘图配置
 │               ├── report.py          # 跨版本演进 Markdown 汇总表与瓶颈诊断报告生成
 │               ├── history.py         # 读取 results/history/ 生成演进趋势图与深度剖析图
-│               └── compare.py         # 对比独立单用例 JSON 结果绘制多维对比图
+│               ├── compare.py         # 对比独立单用例 JSON 结果绘制多维对比图
+│               └── serving/           # Serving 扫描可视化子包（concurrency / qps / compare-concurrency / compare-qps）
 ├── tests/
 │   ├── unit/                          # CPU 单元测试（pytest）
 │   └── gpu/
 │       └── parity/                    # GPU 精度与等价性对齐测试（pytest tests/gpu/parity/）
 ├── benchmarks/
 │   ├── golden/                        # golden_output_tokens.json、reference.json（需提交）
-│   ├── specs/                         # 声明式 suite（YAML）：ablation/{lockstep,scheduler}/*.yaml、serving/*.yaml、release/ 与 {suite,release}.schema.json
+│   ├── specs/                         # 声明式 suite（YAML）：ablation/{lockstep,scheduler}/*.yaml、release/{lockstep,scheduler,serving/*}.yaml 与 {suite,release}.schema.json
 │   ├── results/                       # 评测输出与历史沉淀（{suites,history}/）
 │   │   ├── suites/                    # 预设多用例基准测试套件结果（{lockstep,scheduler}/<name>/）
 │   │   └── history/                   # 按 {lockstep,scheduler}/ 分域存储每个版本一份 <commit>_<tag>.json

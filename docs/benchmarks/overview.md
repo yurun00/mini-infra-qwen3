@@ -15,6 +15,7 @@
 | **Release 固化** | `mini-infra bench release` | `cli/commands/bench/release.py` | 按标准多规模负载（small/medium/large）一键生成版本基准、报告与回归基线 | `benchmarks/results/history/{lockstep,scheduler}/` |
 | **Plot 绘图** | `mini-infra bench plot history` | `plotting/history.py` | 读取所有历史发版数据，生成跨版本演进时间线图与深度 Profiling 报告 | `benchmarks/reports/{lockstep,scheduler}/` |
 | | `mini-infra bench plot compare` | `plotting/compare.py` | 对比任意两个独立 JSON 实验结果，绘制柱状对比图与 Markdown 差异表 | `./benchmark_comparison.png` |
+| | `mini-infra bench plot serving` | `plotting/serving/` | 按 `concurrency` / `qps` / `compare-concurrency` / `compare-qps` 分别绘制单配置或对比 Serving 报告与 `REPORT.md` | 输入 JSON 同目录或 `-o` |
 | **Regression 守门** | `mini-infra bench check-regression` | `check_regression.py` | 1 分钟轻量级冒烟比对，拦截 TTFT/TPOT 劣化超过 5% 的代码变更 | `benchmarks/candidate.local.json` |
 
 ---
@@ -315,6 +316,32 @@ mini-infra bench plot compare \
   --title "KV Cache vs Baseline 性能对比"
 ```
 
+### 3. Serving 压力扫描报告 (`plot serving`)
+按单/多系列与 Concurrency/QPS 显式拆分为 4 条子命令，各自输出贴合物理语义的图表组合与 `REPORT.md`（含 `Max Load @ >=90%/99% SLO` 摘要 KPI）：
+
+```bash
+# 1. 单配置并发扫描（全分位 Pareto + 硬件效率 + 并发扩展）
+mini-infra bench plot serving concurrency \
+  benchmarks/results/suites/scheduler/concurrency-pareto-serving/<commit>_<tag>.json \
+  -o tmp/serving_concurrency
+
+# 2. 单配置 QPS 压力扫描（2x2 QPS 临界拐点与 Goodput + 1x2 Interactivity 与硬件效率）
+mini-infra bench plot serving qps \
+  benchmarks/results/suites/scheduler/arrival-rate-slo-sweep/<commit>_<tag>.json \
+  -o tmp/serving_qps
+
+# 3. 多策略 / 多文件并发前沿对比（Pareto 散点保留每条曲线的 mrr 标记）
+mini-infra bench plot serving compare-concurrency \
+  benchmarks/results/suites/scheduler/chunked-prefill-vs-ragged-batch-pareto/<commit>_<tag>.json \
+  --percentile p95 -o tmp/serving_compare_concurrency
+
+# 4. 多配置 / 多文件 QPS 临界拐点对比（保留 mrr 语义）
+mini-infra bench plot serving compare-qps \
+  tmp/v016_qps.json tmp/v017_qps.json \
+  --labels "v0.16" "v0.17" --percentile p95 \
+  -o tmp/serving_compare_qps
+```
+
 ---
 
 ## 六、轻量性能回归守门 (`bench check-regression`)
@@ -400,8 +427,7 @@ benchmarks/
 ├── golden/                        # 权威黄金数据（git 追踪：golden_output_tokens.json, reference.json）
 ├── specs/                         # 声明式评测规范 YAML 根目录
 │   ├── ablation/                  # 受控消融对照套件（lockstep/、scheduler/ 与 scheduler/_bases/）
-│   ├── serving/                   # 服务化全栈能力套件（Pareto / SLO / QPS 扫描）
-│   └── release/                   # 发版标准负载声明（lockstep.yaml, scheduler.yaml, corpora/）
+│   └── release/                   # 发版级标准规范（lockstep.yaml, scheduler.yaml, corpora/, serving/）
 ├── results/                       # 评测输出与历史沉淀根目录（消除 suites 与 specs 命名倒置）
 │   ├── suites/                    # 预设套件执行产物（按 {lockstep,scheduler}/<name>/ 分域）
 │   └── history/                   # 正式发版多规模基准历史（按 {lockstep,scheduler}/<commit>_<tag>.json 归档）

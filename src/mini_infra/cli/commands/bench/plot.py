@@ -1,8 +1,9 @@
-"""CLI 子命令：mini-infra bench plot (history / compare)
+"""CLI 子命令：mini-infra bench plot (history / compare / serving)
 
 性能可视化与对比图表绘制入口。
-支持按 lockstep / scheduler 子目录分别读取 benchmarks/results/history/{lockstep,scheduler}
-并生成对应的 benchmarks/reports/{lockstep,scheduler}/ 下的报告与演进剖析图表。
+支持按 lockstep / scheduler 子目录读取 benchmarks/results/history/{lockstep,scheduler}
+并生成 benchmarks/reports/{lockstep,scheduler}/ 报告与演进剖析图表，以及消费多 Case
+Serving 扫描结果生成 Pareto / Interactivity / Load Sweep / SLO Goodput 正式报告。
 """
 
 import argparse
@@ -29,6 +30,20 @@ from mini_infra.bench.plotting.report import (
     format_environment_header,
     generate_optimization_guidance,
     markdown_table,
+)
+from mini_infra.bench.plotting.serving import (
+    generate_compare_concurrency_report,
+    generate_compare_qps_report,
+    generate_concurrency_report,
+    generate_qps_report,
+    plot_compare_concurrency_pareto,
+    plot_compare_concurrency_scaling_and_slo,
+    plot_compare_qps_interactivity_and_efficiency,
+    plot_compare_qps_load_sweep_and_slo,
+    plot_concurrency_pareto,
+    plot_concurrency_scaling_and_slo,
+    plot_qps_interactivity_and_efficiency,
+    plot_qps_load_sweep_and_slo,
 )
 from mini_infra.bench.plotting.tidy import resolve_record_label
 from mini_infra.bench.result import load_benchmark_record
@@ -111,10 +126,101 @@ def _add_compare_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
     return p
 
 
+def _add_single_serving_args(
+    p: argparse.ArgumentParser,
+    *,
+    file_help: str,
+) -> argparse.ArgumentParser:
+    p.add_argument("file", type=Path, help=file_help)
+    p.add_argument(
+        "-o",
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="输出目录（默认：输入 JSON 同目录）",
+    )
+    return p
+
+
+def _add_compare_serving_args(
+    p: argparse.ArgumentParser,
+    *,
+    files_help: str,
+    default_dir_name: str,
+) -> argparse.ArgumentParser:
+    p.add_argument("files", type=Path, nargs="+", help=files_help)
+    p.add_argument(
+        "-o",
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=f"输出目录（默认：单文件时为输入 JSON 同目录，多文件时为 ./{default_dir_name}）",
+    )
+    p.add_argument(
+        "--labels",
+        nargs="+",
+        default=None,
+        help="各输入 JSON 的自定义图例标签（须与输入文件数一致）",
+    )
+    p.add_argument(
+        "--percentile",
+        choices=["p50", "p95", "p99"],
+        default="p95",
+        help="多系列对比主线分位数（默认: p95，附淡色 P50–P99 尾带）",
+    )
+    return p
+
+
+def _register_serving_subparsers(serving_parser: argparse.ArgumentParser) -> None:
+    serving_subs = serving_parser.add_subparsers(dest="serving_subcommand", required=True)
+
+    conc_parser = serving_subs.add_parser(
+        "concurrency",
+        help="单配置并发扫描（mrr）报告：全分位 Pareto + 硬件效率 + 并发扩展",
+    )
+    _add_single_serving_args(
+        conc_parser,
+        file_help="单配置并发扫描 JSON（如 concurrency-pareto-serving 结果）",
+    )
+    conc_parser.set_defaults(func=_handle_serving_concurrency)
+
+    qps_parser = serving_subs.add_parser(
+        "qps",
+        help="单配置 QPS 压测报告：QPS 临界拐点 / Goodput + Interactivity / 硬件效率",
+    )
+    _add_single_serving_args(
+        qps_parser,
+        file_help="单配置到达率扫描 JSON（如 arrival-rate-slo-sweep 结果）",
+    )
+    qps_parser.set_defaults(func=_handle_serving_qps)
+
+    cmp_conc_parser = serving_subs.add_parser(
+        "compare-concurrency",
+        help="多策略/多文件并发前沿对比（Pareto 散点保留每条曲线的 mrr 标记）",
+    )
+    _add_compare_serving_args(
+        cmp_conc_parser,
+        files_help="单文件多策略 JSON（如 chunked-prefill-vs-ragged-batch-pareto）或多份并发 JSON",
+        default_dir_name="serving_compare_concurrency",
+    )
+    cmp_conc_parser.set_defaults(func=_handle_serving_compare_concurrency)
+
+    cmp_qps_parser = serving_subs.add_parser(
+        "compare-qps",
+        help="多配置/多文件 QPS 临界拐点与 SLO Goodput 叠加对比（保留 mrr 语义）",
+    )
+    _add_compare_serving_args(
+        cmp_qps_parser,
+        files_help="单文件多配置或多份 QPS 压力扫描 JSON（如不同版本的 arrival-rate-slo-sweep）",
+        default_dir_name="serving_compare_qps",
+    )
+    cmp_qps_parser.set_defaults(func=_handle_serving_compare_qps)
+
+
 def register_parser(
     subparsers: argparse._SubParsersAction,
 ) -> argparse.ArgumentParser:
-    """在 bench 下注册 plot 组及 history/compare 子命令。"""
+    """在 bench 下注册 plot 组及 history/compare/serving 子命令。"""
     plot_parser = subparsers.add_parser("plot", help="性能图表绘制与对比分析")
     plot_subs = plot_parser.add_subparsers(dest="plot_subcommand", required=True)
 
@@ -129,6 +235,12 @@ def register_parser(
     )
     _add_compare_args(compare_parser)
     compare_parser.set_defaults(func=_handle_compare)
+
+    serving_parser = plot_subs.add_parser(
+        "serving",
+        help="绘制 Serving 压力扫描报告（concurrency / qps / compare-concurrency / compare-qps）",
+    )
+    _register_serving_subparsers(serving_parser)
     return plot_parser
 
 
@@ -264,6 +376,148 @@ def _handle_compare(args: argparse.Namespace) -> int:
         plot_mode_comparison(rec1, rec2, label1, label2, args.output_figure, args.title)
     except ImportError:
         print("未安装 matplotlib，跳过生成对比图（请运行 pip install -e '.[bench]'）")
+    return 0
+
+
+def _resolve_compare_out_dir(
+    files: list[Path],
+    output_dir: Path | None,
+    default_multi_dir: str,
+) -> Path:
+    if output_dir is not None:
+        return output_dir
+    return files[0].parent if len(files) == 1 else Path(default_multi_dir)
+
+
+def _handle_serving_concurrency(args: argparse.Namespace) -> int:
+    record = load_benchmark_record(args.file)
+    out_dir: Path = args.output_dir if args.output_dir is not None else args.file.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pareto_path = out_dir / "pareto_and_interactivity.png"
+    scaling_path = out_dir / "concurrency_scaling_and_slo.png"
+    report_path = out_dir / "REPORT.md"
+
+    report_md = generate_concurrency_report(
+        record,
+        pareto_figure_name=pareto_path.name,
+        scaling_figure_name=scaling_path.name,
+    )
+    report_path.write_text(report_md, encoding="utf-8")
+    print(f"Serving 并发扫描评测报告已保存：{report_path}")
+
+    try:
+        plot_concurrency_pareto(record, pareto_path)
+        plot_concurrency_scaling_and_slo(record, scaling_path)
+    except ImportError:
+        print("未安装 matplotlib，跳过绘图（请运行 pip install -e '.[bench]'）")
+    return 0
+
+
+def _handle_serving_qps(args: argparse.Namespace) -> int:
+    record = load_benchmark_record(args.file)
+    out_dir: Path = args.output_dir if args.output_dir is not None else args.file.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    load_path = out_dir / "qps_load_sweep_and_slo.png"
+    eff_path = out_dir / "qps_interactivity_and_efficiency.png"
+    report_path = out_dir / "REPORT.md"
+
+    report_md = generate_qps_report(
+        record,
+        load_sweep_figure_name=load_path.name,
+        efficiency_figure_name=eff_path.name,
+    )
+    report_path.write_text(report_md, encoding="utf-8")
+    print(f"Serving QPS 压测评测报告已保存：{report_path}")
+
+    try:
+        plot_qps_load_sweep_and_slo(record, load_path)
+        plot_qps_interactivity_and_efficiency(record, eff_path)
+    except ImportError:
+        print("未安装 matplotlib，跳过绘图（请运行 pip install -e '.[bench]'）")
+    return 0
+
+
+def _handle_serving_compare_concurrency(args: argparse.Namespace) -> int:
+    records = [load_benchmark_record(path) for path in args.files]
+    labels: list[str] | None = args.labels
+    if labels is not None and len(labels) != len(records):
+        raise ValueError(
+            f"--labels 数量 ({len(labels)}) 必须与输入 JSON 文件数 ({len(records)}) 一致"
+        )
+
+    out_dir = _resolve_compare_out_dir(
+        args.files, args.output_dir, "serving_compare_concurrency"
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pareto_path = out_dir / "pareto_comparison.png"
+    scaling_path = out_dir / "scaling_and_slo_comparison.png"
+    report_path = out_dir / "REPORT.md"
+
+    report_md = generate_compare_concurrency_report(
+        records,
+        labels=labels,
+        pareto_figure_name=pareto_path.name,
+        scaling_figure_name=scaling_path.name,
+    )
+    report_path.write_text(report_md, encoding="utf-8")
+    print(f"Serving 多系列并发对比报告已保存：{report_path}")
+
+    try:
+        plot_compare_concurrency_pareto(
+            records,
+            pareto_path,
+            labels=labels,
+            percentile=args.percentile,
+        )
+        plot_compare_concurrency_scaling_and_slo(
+            records,
+            scaling_path,
+            labels=labels,
+            percentile=args.percentile,
+        )
+    except ImportError:
+        print("未安装 matplotlib，跳过绘图（请运行 pip install -e '.[bench]'）")
+    return 0
+
+
+def _handle_serving_compare_qps(args: argparse.Namespace) -> int:
+    records = [load_benchmark_record(path) for path in args.files]
+    labels: list[str] | None = args.labels
+    if labels is not None and len(labels) != len(records):
+        raise ValueError(
+            f"--labels 数量 ({len(labels)}) 必须与输入 JSON 文件数 ({len(records)}) 一致"
+        )
+
+    out_dir = _resolve_compare_out_dir(args.files, args.output_dir, "serving_compare_qps")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    load_path = out_dir / "qps_slo_comparison.png"
+    eff_path = out_dir / "qps_interactivity_and_efficiency_comparison.png"
+    report_path = out_dir / "REPORT.md"
+
+    report_md = generate_compare_qps_report(
+        records,
+        labels=labels,
+        load_sweep_figure_name=load_path.name,
+        efficiency_figure_name=eff_path.name,
+    )
+    report_path.write_text(report_md, encoding="utf-8")
+    print(f"Serving 多系列 QPS 对比报告已保存：{report_path}")
+
+    try:
+        plot_compare_qps_load_sweep_and_slo(
+            records,
+            load_path,
+            labels=labels,
+            percentile=args.percentile,
+        )
+        plot_compare_qps_interactivity_and_efficiency(
+            records,
+            eff_path,
+            labels=labels,
+            percentile=args.percentile,
+        )
+    except ImportError:
+        print("未安装 matplotlib，跳过绘图（请运行 pip install -e '.[bench]'）")
     return 0
 
 

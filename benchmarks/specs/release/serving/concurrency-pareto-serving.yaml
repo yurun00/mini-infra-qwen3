@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: concurrency-pareto-serving
 description: >-
   现代全栈推理引擎的并发扩展与 Throughput–Latency Pareto 前沿基准：固定完整现代主干配置
@@ -32,7 +32,7 @@ workload:
   id: pareto_medium_saturated
   seed: 42
   seed_salt: 901
-  prompts_file: ../release/corpora/scheduler_medium.jsonl
+  prompts_file: ../corpora/scheduler_medium.jsonl
   count: 32
   sampling: random_without_replacement
   output_len: {log_uniform: {min: 32, max: 96}}

@@ -34,8 +34,9 @@ def format_environment_header(
     target_rec: RecordInput,
     base_rec: RecordInput | None = None,
 ) -> str:
-    """渲染正式实验环境与评测方法学元信息块（供 SUMMARY.md 顶部展示）。"""
-    target = validate_benchmark_record(target_rec, require_single_case=True)
+    """渲染正式实验环境与评测方法学元信息块（支持单 Case 历史记录与多 Case Serving
+    套件记录）。"""
+    target = validate_benchmark_record(target_rec)
     primary_case = extract_primary_case(target)
 
     dtype_name = target.model.dtype.removeprefix("torch.")
@@ -83,13 +84,26 @@ def format_environment_header(
     protocol_text = f"`warmup={warmup}`, `repeats={repeats}`, 聚合口径：`median ± std`"
 
     corr = target.correctness
-    corr_passed = corr.get("passed")
-    corr_ratio = corr.get("match_ratio")
+    if "passed" in corr:
+        corr_passed: bool | None = corr.get("passed")
+        corr_ratio: float | None = (
+            float(corr["match_ratio"])
+            if isinstance(corr.get("match_ratio"), int | float)
+            else None
+        )
+    else:
+        sub_entries = [v for v in corr.values() if isinstance(v, dict)]
+        sub_passes = [v.get("passed") for v in sub_entries if v.get("passed") is not None]
+        sub_ratios = [
+            float(v["match_ratio"])
+            for v in sub_entries
+            if isinstance(v.get("match_ratio"), int | float)
+        ]
+        corr_passed = all(bool(p) for p in sub_passes) if sub_passes else None
+        corr_ratio = min(sub_ratios) if sub_ratios else None
     if corr_passed is True:
         ratio_suffix = (
-            f" (match `{float(corr_ratio) * 100:.1f}%`)"
-            if isinstance(corr_ratio, int | float)
-            else ""
+            f" (match `{corr_ratio * 100:.1f}%`)" if corr_ratio is not None else ""
         )
         corr_text = f"✅ Passed{ratio_suffix}（golden 逐 token / 首 token logits 门禁）"
     elif corr_passed is False:
@@ -101,7 +115,7 @@ def format_environment_header(
     is_dirty = bool(target.git.get("dirty", False))
     git_text = f"`{commit}` ({'dirty working tree' if is_dirty else 'clean'})"
     if base_rec is not None:
-        base = validate_benchmark_record(base_rec, require_single_case=True)
+        base = validate_benchmark_record(base_rec)
         base_commit = str(base.git.get("commit", "n/a"))
         git_text += f" · Baseline: `{resolve_record_label(base)}` (`{base_commit}`)"
 

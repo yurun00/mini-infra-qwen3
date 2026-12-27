@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../suite.schema.json
+# yaml-language-server: $schema=../../suite.schema.json
 name: arrival-rate-slo-sweep
 description: >-
   到达率（QPS）压力扫描与 Goodput 拐点定位基准：固定现代主干服务引擎配置（paged-kv-cache(block_size=16) +
@@ -27,7 +27,7 @@ workload:
   id: "poisson_interval_${mean_interval_ms}ms"
   seed: 42
   seed_salt: 902
-  prompts_file: ../release/corpora/scheduler_medium.jsonl
+  prompts_file: ../corpora/scheduler_medium.jsonl
   count: 32
   sampling: random_without_replacement
   output_len: {log_uniform: {min: 32, max: 96}}
