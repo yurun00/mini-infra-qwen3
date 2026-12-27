@@ -357,7 +357,7 @@ def plot_qps_load_sweep_and_slo(record: RecordInput, out_path: Path) -> None:
         ax_tpot,
         title="2. Token Streaming Latency (TPOT & ITL)",
         xlabel=_QPS_XLABEL,
-        ylabel="Latency (ms/tok)",
+        ylabel="TPOT (ms/tok)",
         title_size=10.5,
     )
     plot_single_goodput_and_slo(ax_gp, series, xlabel=_QPS_XLABEL)

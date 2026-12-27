@@ -805,12 +805,13 @@ def plot_single_latency_panel(
     itl_overlay: bool = False,
     annotate_load: bool = False,
 ) -> None:
-    """单系列全分位（P50 / P95 / P99 + 尾带）延迟子图。"""
+    """单系列全分位（P50 / P95 / P99 + 尾带）延迟子图；开启 ITL 叠加时启用独立右轴。"""
     pts = series.points
     xs = [float(getattr(p, x_getter)) for p in pts]
     p50_vals = [getattr(p, f"{metric_prefix}_p50") for p in pts]
     p95_vals = [getattr(p, f"{metric_prefix}_p95") for p in pts]
     p99_vals = [getattr(p, f"{metric_prefix}_p99") for p in pts]
+    metric_label = metric_prefix.upper()
 
     upper_band = [p99 if p99 is not None else p95 for p95, p99 in zip(p95_vals, p99_vals)]
     band = [
@@ -852,7 +853,7 @@ def plot_single_latency_panel(
             markersize=5.2 if pct_key == "p50" else 4.6,
             linewidth=2.0 if pct_key == "p50" else 1.6,
             color=color,
-            label=pct_name,
+            label=f"{metric_label} {pct_name}",
         )
         if annotate_load and pct_key == "p50":
             annotate_pareto_points_single(
@@ -879,27 +880,6 @@ def plot_single_latency_panel(
                 label="Queue P95",
             )
 
-    itl_max_val: float | None = None
-    if itl_overlay:
-        itl_valid = [
-            (x, p.itl_p99 if p.itl_p99 is not None else p.itl_p95)
-            for x, p in zip(xs, pts)
-        ]
-        itl_lbl = "ITL P99" if any(p.itl_p99 is not None for p in pts) else "ITL P95"
-        ax.plot(
-            [t[0] for t in itl_valid],
-            [t[1] for t in itl_valid],
-            color="#8e44ad",
-            linestyle="-.",
-            marker="d",
-            markersize=4.4,
-            linewidth=1.4,
-            alpha=0.85,
-            label=itl_lbl,
-        )
-        if itl_valid:
-            itl_max_val = max(t[1] for t in itl_valid)
-
     if slo_threshold is not None:
         ax.axhline(
             slo_threshold,
@@ -911,10 +891,51 @@ def plot_single_latency_panel(
         )
         ax.axhspan(0.0, slo_threshold, color="#2ecc71", alpha=0.04, zorder=0)
 
+    if itl_overlay:
+        ax_itl = ax.twinx()
+        itl_valid = [
+            (x, p.itl_p99 if p.itl_p99 is not None else p.itl_p95)
+            for x, p in zip(xs, pts)
+        ]
+        itl_lbl = (
+            "ITL P99 (ms)" if any(p.itl_p99 is not None for p in pts) else "ITL P95 (ms)"
+        )
+        ax_itl.plot(
+            [t[0] for t in itl_valid],
+            [t[1] for t in itl_valid],
+            color="#8e44ad",
+            linestyle="-.",
+            marker="d",
+            markersize=4.5,
+            linewidth=1.5,
+            alpha=0.88,
+            label=itl_lbl,
+        )
+        left_vals = [
+            v for vals in (p50_vals, p95_vals, p99_vals) for v in vals if v is not None
+        ]
+        if slo_threshold is not None:
+            left_vals.append(slo_threshold)
+        ax.margins(x=0.14)
+        ax.set_ylim(0.0, max(max(left_vals, default=0.0) * 1.52, 1.0))
+        itl_max_val = max((t[1] for t in itl_valid), default=0.0)
+        ax_itl.set_ylim(0.0, max(itl_max_val * 1.36, 1.0))
+        ax_itl.set_ylabel("ITL (ms)", color="#8e44ad")
+        ax_itl.tick_params(axis="y", labelcolor="#8e44ad")
+        h1, l1 = ax.get_legend_handles_labels()
+        h2, l2 = ax_itl.get_legend_handles_labels()
+        ax.legend(
+            h1 + h2,
+            l1 + l2,
+            fontsize=7.4,
+            loc="upper left",
+            ncol=2,
+            framealpha=0.90,
+        )
+        return
+
     ax.margins(x=0.14, y=0.22)
     _, y_top = ax.get_ylim()
-    if itl_max_val is not None:
-        y_top = max(y_top, itl_max_val * 1.32)
     if annotate_load and y_top > 0.0:
         ax.set_ylim(bottom=-0.06 * y_top, top=y_top)
         ax.set_yticks([t for t in ax.get_yticks() if 0.0 <= t <= y_top])

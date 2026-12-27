@@ -363,7 +363,7 @@ def plot_concurrency_scaling_and_slo(record: RecordInput, out_path: Path) -> Non
         ax_tpot,
         title="2. Token Streaming Latency (TPOT & ITL)",
         xlabel=_CONCURRENCY_XLABEL,
-        ylabel="Latency (ms/tok)",
+        ylabel="TPOT (ms/tok)",
         title_size=10.5,
     )
     plot_single_goodput_and_slo(ax_gp, series, xlabel=_CONCURRENCY_XLABEL)

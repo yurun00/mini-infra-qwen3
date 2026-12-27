@@ -1060,3 +1060,88 @@ def test_release_self_contained_summary_aggregates_evolution_profiling_and_servi
     assert conc_heading_pos < qps_heading_pos
     assert "套件规范：`concurrency-pareto-serving`" in summary_md
     assert "套件规范：`arrival-rate-slo-sweep`" in summary_md
+
+
+def test_single_latency_panel_prefixes_legend_and_splits_itl_to_secondary_axis():
+    """验证单系列延迟子图图例显式携带指标前缀，且 ITL 叠加使用独立右轴不压缩 TPOT
+    刻度。"""
+    from dataclasses import replace
+
+    from mini_infra.bench.plotting._style import import_pyplot
+    from mini_infra.bench.plotting.serving._common import plot_single_latency_panel
+
+    plt = import_pyplot()
+    series = extract_qps_series(_make_qps_sweep_record())
+    # 构造远高于 TPOT（<= 72 ms）的 ITL P99（300 ms），检验左右双轴独立缩放
+    stretched_series = replace(
+        series,
+        points=tuple(replace(p, itl_p99=300.0) for p in series.points),
+    )
+
+    fig, (ax_ttft, ax_tpot) = plt.subplots(1, 2)
+    try:
+        plot_single_latency_panel(
+            ax_ttft,
+            stretched_series,
+            x_getter="load_value",
+            metric_prefix="ttft",
+            slo_threshold=1000.0,
+            slo_label="SLO TTFT <= 1000 ms",
+            queue_overlay=True,
+        )
+        ttft_labels = [t.get_text() for t in ax_ttft.get_legend().get_texts()]
+        assert ttft_labels == [
+            "TTFT P50",
+            "TTFT P95",
+            "TTFT P99",
+            "Queue P95",
+            "SLO TTFT <= 1000 ms",
+        ]
+
+        plot_single_latency_panel(
+            ax_tpot,
+            stretched_series,
+            x_getter="load_value",
+            metric_prefix="tpot",
+            slo_threshold=50.0,
+            slo_label="SLO TPOT <= 50 ms",
+            itl_overlay=True,
+        )
+        tpot_labels = [t.get_text() for t in ax_tpot.get_legend().get_texts()]
+        assert tpot_labels == [
+            "TPOT P50",
+            "TPOT P95",
+            "TPOT P99",
+            "SLO TPOT <= 50 ms",
+            "ITL P99 (ms)",
+        ]
+        # 应创建独立的右轴承载 ITL（ms），且左轴 TPOT 上限不被 300 ms ITL 拉伸
+        assert len(fig.axes) == 3
+        ax_itl = fig.axes[-1]
+        assert ax_itl.get_ylabel() == "ITL (ms)"
+        _, tpot_top = ax_tpot.get_ylim()
+        _, itl_top = ax_itl.get_ylim()
+        assert tpot_top < 140.0
+        assert itl_top > 350.0
+    finally:
+        plt.close(fig)
+
+    # itl_p99 缺失时右轴回退为 ITL P95 (ms)
+    no_p99_series = replace(
+        series,
+        points=tuple(replace(p, itl_p99=None) for p in series.points),
+    )
+    fig2, ax2 = plt.subplots(1, 1)
+    try:
+        plot_single_latency_panel(
+            ax2,
+            no_p99_series,
+            x_getter="load_value",
+            metric_prefix="tpot",
+            itl_overlay=True,
+        )
+        labels2 = [t.get_text() for t in ax2.get_legend().get_texts()]
+        assert "ITL P95 (ms)" in labels2
+        assert "TPOT P50" in labels2
+    finally:
+        plt.close(fig2)
