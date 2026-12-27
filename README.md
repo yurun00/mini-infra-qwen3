@@ -341,16 +341,25 @@ mini-infra run \
 
 ## 性能评估与基准演进 (Benchmarks)
 
-本项目采用严格的数据驱动与时间线演进追踪，按 **齐步推理（Lockstep）** 与 **服务化队列调度（scheduler）** 两大阶段分别建立声明式标准 Traffic 工作负载（[`benchmarks/specs/release/evolution/{lockstep,scheduler}.yaml`](./benchmarks/specs/release/evolution/)）并维护版本自包含演进报告：
+本项目采用严格的数据驱动与时间线演进追踪，按 **齐步推理（Lockstep）**、**服务化队列调度（scheduler）** 与 **在线服务压力扫描（Serving Pareto & SLO）** 三层体系建立声明式标准工作负载（[`benchmarks/specs/release/{evolution,serving}/`](./benchmarks/specs/release/)）并维护版本自包含报告：
 
 ### 1. 服务化队列调度基准演进 (scheduler benchmarks: Fixed vs Continuous Batching)
-完整的调度器多版本评测数据表、加速比对比与轨迹剖析详见 [v0.15.0 Scheduler SUMMARY.md](./benchmarks/reports/release/v0.15.0/SUMMARY.md)。
+完整的调度器多版本评测数据表、加速比对比、硬件屋顶线剖析与 Serving 摘要详见 [v0.15.0 Release SUMMARY.md](./benchmarks/reports/release/v0.15.0/SUMMARY.md)（Target-only 全栈对照见 [v0.14.0 Release SUMMARY.md](./benchmarks/reports/release/v0.14.0/SUMMARY.md)）。
 
 ![Scheduler Evolution & Scaling](./benchmarks/reports/release/v0.15.0/evolution/scheduler/evolution_and_scaling.png)
 
 ![Scheduler Profiling](./benchmarks/reports/release/v0.15.0/profiling/scheduler/profiling_and_optimization.png)
 
-### 2. 齐步推理基准演进 (Lockstep Benchmarks: Baseline $\rightarrow$ KV Cache $\rightarrow$ Fixed Batching)
+### 2. 在线服务压力扫描与跨版本对比 (Serving Pareto & SLO Goodput)
+基于受控自然语言语料与统一请求级 SLO（TTFT ≤ 1000 ms、TPOT ≤ 50 ms/tok），在 NVIDIA L4 上分别执行并发扫描（`mrr=1..32`）与泊松 QPS 压力扫描，完整明细见：
+- 单版本报告：`v0.15.0` [Concurrency Pareto](./benchmarks/reports/release/v0.15.0/serving/concurrency-pareto-serving/REPORT.md) · [QPS Load Sweep](./benchmarks/reports/release/v0.15.0/serving/arrival-rate-slo-sweep/REPORT.md) | `v0.14.0` [Concurrency Pareto](./benchmarks/reports/release/v0.14.0/serving/concurrency-pareto-serving/REPORT.md) · [QPS Load Sweep](./benchmarks/reports/release/v0.14.0/serving/arrival-rate-slo-sweep/REPORT.md)
+- 跨版本对比（`v0.14.0` Target-only vs `v0.15.0` Speculative Decoding）：[Concurrency Pareto Comparison](./benchmarks/reports/release/comparisons/concurrency-pareto-serving_v0.14.0_vs_v0.15.0/REPORT.md) · [QPS & SLO Comparison](./benchmarks/reports/release/comparisons/arrival-rate-slo-sweep_v0.14.0_vs_v0.15.0/REPORT.md)
+
+![Serving Concurrency Pareto Comparison](./benchmarks/reports/release/comparisons/concurrency-pareto-serving_v0.14.0_vs_v0.15.0/pareto_comparison.png)
+
+![Serving QPS & SLO Comparison](./benchmarks/reports/release/comparisons/arrival-rate-slo-sweep_v0.14.0_vs_v0.15.0/qps_slo_comparison.png)
+
+### 3. 齐步推理基准演进 (Lockstep Benchmarks: Baseline $\rightarrow$ KV Cache $\rightarrow$ Fixed Batching)
 完整的齐步推理多版本评测数据表与算子 Profiling 诊断详见 [v0.3.0 Lockstep SUMMARY.md](./benchmarks/reports/release/v0.3.0/SUMMARY.md)。
 
 ![Lockstep Evolution & Scaling](./benchmarks/reports/release/v0.3.0/evolution/lockstep/evolution_and_scaling.png)
@@ -371,7 +380,7 @@ mini-infra run \
 * 📊 **[基准测试与性能评测指南 (docs/benchmarks/overview.md)](docs/benchmarks/overview.md)**
   * Lockstep 齐步基准（单用例与批处理吞吐/Padding/batch slot 扩展套件）
   * scheduler 调度器基准（Continuous vs Fixed 动态准入与长短请求压测套件）
-  * 跨版本演进时间线图（`bench plot history`）与独立对比分析（`bench plot compare`）
+  * 跨版本演进时间线图（`bench plot history`）、独立对比（`bench plot compare`）与 Serving Pareto/QPS 报告（`bench plot serving`）
 * 🔍 **[算子性能剖析与 Trace 指南 (docs/guides/profiling.md)](docs/guides/profiling.md)**
   * 使用 `mini-infra bench lockstep case` 采样生成详细性能诊断数据
   * 导出 Chrome / TensorBoard Trace（`*.pt.trace.json`）
