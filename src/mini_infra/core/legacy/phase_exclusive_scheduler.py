@@ -142,7 +142,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
             )
             assert computed_allocated is not None
             if state.num_preemptions == 0:
-                state.prefix_cache_hit_tokens = computed.num_tokens
+                state.initial_prefix_cache_hit_tokens = computed.num_tokens
                 self.kv_cache_manager.record_prefix_cache_lookup(
                     state.request.request_idx,
                     state.request.prompt_len,

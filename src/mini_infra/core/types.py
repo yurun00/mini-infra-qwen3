@@ -22,7 +22,7 @@ class SequenceOutput:
         str  # 结束原因: "stop"（命中 EOS）或 "max_tokens"（达到 Token 预算上限）
     )
     completion_step: int | None = None
-    prefix_cache_hit_tokens: int = (
+    initial_prefix_cache_hit_tokens: int = (
         0  # prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
     )
 

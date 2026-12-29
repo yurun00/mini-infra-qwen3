@@ -922,7 +922,7 @@ def check_prefix_caching(model_config: ModelConfig):
                 disabled.first_token_logits, enabled.first_token_logits
             ):
                 assert torch.allclose(ref_logits, cand_logits, atol=1e-4)
-            assert [s.prefix_cache_hit_tokens for s in enabled.sequences] == [
+            assert [s.initial_prefix_cache_hit_tokens for s in enabled.sequences] == [
                 0,
                 4,
                 0,
@@ -934,7 +934,7 @@ def check_prefix_caching(model_config: ModelConfig):
             profile = enabled.memory.kv_cache.paged_cache
             assert (
                 profile is not None
-                and profile.prefix_cache_hit_tokens == 8
+                and profile.initial_prefix_cache_hit_tokens == 8
                 and profile.prefix_cache_block_eviction_count == 2
             )
 

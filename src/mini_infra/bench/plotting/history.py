@@ -1142,7 +1142,7 @@ def _plot_paged_kv_feature_panel(
     items: list[tuple[str, float, str]] = []
     if is_prefix_active:
         prompt_toks = paged.prefix_cache_prompt_tokens
-        hit_toks = paged.prefix_cache_hit_tokens
+        hit_toks = paged.initial_prefix_cache_hit_tokens
         hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
         items.append(
             ("Prefix\nHit", hit_rate_pct, "#27ae60" if hit_rate_pct > 0 else "#95a5a6")
@@ -1165,7 +1165,7 @@ def _plot_paged_kv_feature_panel(
 
     if is_prefix_active:
         prompt_toks = paged.prefix_cache_prompt_tokens
-        hit_toks = paged.prefix_cache_hit_tokens
+        hit_toks = paged.initial_prefix_cache_hit_tokens
         hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
         hit_desc = (
             f"Hit: 0/{prompt_toks} tok (independent)"

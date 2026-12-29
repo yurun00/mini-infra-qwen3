@@ -873,7 +873,7 @@ def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
             "block_release_count": 100,
             "prefix_cache_block_eviction_count": 0,
             "prefix_cache_prompt_tokens": 0,
-            "prefix_cache_hit_tokens": 0,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.91,
         }
         plot_profiling_and_optimization(paged_only_dict, tmp_path / "prof_paged.png")
@@ -894,7 +894,9 @@ def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
             "prefix_cache_block_eviction_count"
         ] = 5
         pc_case["memory"]["kv_cache"]["paged_cache"]["prefix_cache_prompt_tokens"] = 1000
-        pc_case["memory"]["kv_cache"]["paged_cache"]["prefix_cache_hit_tokens"] = 600
+        pc_case["memory"]["kv_cache"]["paged_cache"][
+            "initial_prefix_cache_hit_tokens"
+        ] = 600
         plot_profiling_and_optimization(pc_dict, tmp_path / "prof_pc.png")
         pc_titles = [ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()]
         assert "4. Feature: Paged KV & Prefix Caching" in pc_titles
@@ -1046,7 +1048,7 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
         "block_release_count": 100,
         "prefix_cache_block_eviction_count": 2,
         "prefix_cache_prompt_tokens": 1000,
-        "prefix_cache_hit_tokens": 500,
+        "initial_prefix_cache_hit_tokens": 500,
         "mean_block_utilization": 0.875,
     }
     sched = case_d["schedule"]

@@ -358,7 +358,7 @@ class EngineCore:
             block_release_count=stats.block_release_count,
             prefix_cache_block_eviction_count=stats.prefix_cache_block_eviction_count,
             prefix_cache_prompt_tokens=stats.prefix_cache_prompt_tokens,
-            prefix_cache_hit_tokens=stats.prefix_cache_hit_tokens,
+            initial_prefix_cache_hit_tokens=stats.initial_prefix_cache_hit_tokens,
             mean_block_utilization=stats.mean_block_utilization,
         )
 

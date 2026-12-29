@@ -213,10 +213,12 @@ class EfficiencyMetrics:
         for run in runs:
             if peak_flops is not None:
                 sum_prefill_flops = sum(
-                    2 * cost.n_params * (seq.prompt_len - seq.prefix_cache_hit_tokens)
+                    2
+                    * cost.n_params
+                    * (seq.prompt_len - seq.initial_prefix_cache_hit_tokens)
                     + 2
                     * cost.attn_flop_coeff
-                    * (seq.prompt_len**2 - seq.prefix_cache_hit_tokens**2)
+                    * (seq.prompt_len**2 - seq.initial_prefix_cache_hit_tokens**2)
                     for seq in run.sequences
                 )
                 prefill_target_ms = 0.0

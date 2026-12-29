@@ -84,7 +84,7 @@ class PagedCacheProfileRecord(_RecordModel):
     block_release_count: int = 0
     prefix_cache_block_eviction_count: int = 0
     prefix_cache_prompt_tokens: int = 0
-    prefix_cache_hit_tokens: int = 0
+    initial_prefix_cache_hit_tokens: int = 0
     # 步级已分配 physical block 平均内部槽位利用率：早于阶段二的历史记录缺省为 None
     mean_block_utilization: float | None = None
 
@@ -170,8 +170,8 @@ class RequestAggregatedMetricsRecord(_RecordModel):
     itl_ms_p95: DistributionStatsRecord
     itl_ms_p99: DistributionStatsRecord | None = None
     itl_ms_max: DistributionStatsRecord
-    # 扣除 prefix_cache_hit_tokens 后实际送入前向的 Prompt Token 数：早于 prefix-caching
-    # 评测套件的历史记录缺省为 None
+    # 扣除 initial_prefix_cache_hit_tokens 后实际送入前向的 Prompt Token 数：
+    # 早于 prefix-caching 评测套件的历史记录缺省为 None
     num_computed_prompt_tokens: DistributionStatsRecord | None = None
 
 

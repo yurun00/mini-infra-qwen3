@@ -65,14 +65,14 @@ mini-infra bench sweep --engine scheduler --tag dev --suite dense-vs-paged-block
 | block hash | `BlockHash(hash_value, token_ids)` / `hash_block_tokens` | 满块的链式哈希：`hash((parent.hash_value, token_ids))`，覆盖从 Prompt 开头到本块的整段前缀；`token_ids` 参与字典等值比较，末块内容不同的 hash 碰撞不会误命中 |
 | cached block | `KVCacheBlock.block_hash` / `BlockPool._cached_block_id_by_hash` | K/V 已写满并登记 block hash 的 physical block，可被多个请求共享（`KVCacheBlock.ref_cnt` > 1） |
 | computed blocks | `KVCacheManager._get_computed_blocks` | 新请求 Prompt 沿 block hash 链匹配到的最长 cached block 前缀；最多 `(prompt_len - 1) // block_size` 块，保证至少 1 个 Prompt Token 前向以产出首 Token logits |
-| prefix_cache_hit_tokens | `RequestState.prefix_cache_hit_tokens` / `SequenceOutput.prefix_cache_hit_tokens` | 入场时 prefix cache 命中、跳过 Prefill 计算的 Token 数（恒为 `block_size` 整数倍） |
+| initial_prefix_cache_hit_tokens | `RequestState.initial_prefix_cache_hit_tokens` / `SequenceOutput.initial_prefix_cache_hit_tokens` | 入场时 prefix cache 命中、跳过 Prefill 计算的 Token 数（恒为 `block_size` 整数倍） |
 
 ### 2. 生命周期
 
 ```mermaid
 flowchart LR
     A["WAITING 请求"] -->|"num_admissible：新块 + 被引用的空闲 cached block 计费"| B["入场 allocate_computed_blocks：touch 命中块 ref_cnt+1"]
-    B --> C["allocate_slots：为 [prefix_cache_hit_tokens, end) 追加新块"]
+    B --> C["allocate_slots：为 [initial_prefix_cache_hit_tokens, end) 追加新块"]
     C --> D["Prefill / Decode 前向 + K/V 落盘"]
     D -->|"commit_step：cache_blocks 登记新写满块"| E["cached block"]
     E -->|"请求结束 free：逆序 ref_cnt-1，归零入 free block queue 尾部（保留 block hash）"| F["空闲 cached block（可命中、可淘汰）"]
@@ -84,12 +84,12 @@ flowchart LR
 - **Decode 块也会登记**：Decode 写满一个块时以「Prompt + 已写 K/V 的生成 Token」计算 block hash，多轮对话下一轮 Prompt（= 上一轮 Prompt + 输出 + 新问题）可命中上一轮 Decode 产生的块。
 - **惰性 LRU 淘汰**：cached block 只占用空闲块，不额外扩大 physical block pool（同等显存下与 Baseline 公平对照）；free block queue 次序即 LRU 次序，请求结束时逆序释放使尾块先被淘汰、公共前缀根块存活更久。需要更大的缓存容量时显式调大 `num_blocks`。
 - **原子入场**：同一步新入场请求先全部 `allocate_computed_blocks`（引用命中块）再统一 `allocate_slots`，避免前一请求的新块分配从队首淘汰后一请求已规划命中的空闲 cached block。
-- **调度联动**：所有 batching policy 下新请求的 Prefill 区间都从命中长度起算（`PrefillChunk.start == prefix_cache_hit_tokens`），命中部分不计入 token budget / padded token 计费；Worker 侧沿用 chunked prefill 的「历史 K/V 经 block table 读回」路径，零改动。
-- **请求隔离**：命中长度块对齐，新 K/V 只写入位置 `≥ prefix_cache_hit_tokens` 的私有块；cached block 只读共享，不存在跨请求写污染。
+- **调度联动**：所有 batching policy 下新请求的 Prefill 区间都从命中长度起算（`PrefillChunk.start == initial_prefix_cache_hit_tokens`），命中部分不计入 token budget / padded token 计费；Worker 侧沿用 chunked prefill 的「历史 K/V 经 block table 读回」路径，零改动。
+- **请求隔离**：命中长度块对齐，新 K/V 只写入位置 `≥ initial_prefix_cache_hit_tokens` 的私有块；cached block 只读共享，不存在跨请求写污染。
 
 ### 3. 指标
 
-`PagedCacheProfile`（落盘为 `memory.kv_cache.paged_cache`）新增 `prefix_cache_prompt_tokens` / `prefix_cache_hit_tokens` 与 `prefix_cache_block_eviction_count`；`padding_efficiency` 的分子改为实际参与前向的 Prompt Token 数（扣除命中部分，未启用时不变）。`ScheduleMetrics`（继承自请求级聚合基类 `RequestAggregatedMetrics`）新增通用的 `num_computed_prompt_tokens`（实际送入前向的 Prompt Token 数）；评测套件中的冷/热等子集指标直接复用 `RequestAggregatedMetrics` 输出 `group_metrics.<name>.*`（如 `cold` / `warm` 的 `prefill_ms_{p50,p95}` 与 `num_computed_prompt_tokens`）。
+`PagedCacheProfile`（落盘为 `memory.kv_cache.paged_cache`）新增 `prefix_cache_prompt_tokens` / `initial_prefix_cache_hit_tokens` 与 `prefix_cache_block_eviction_count`；`padding_efficiency` 的分子改为实际参与前向的 Prompt Token 数（扣除命中部分，未启用时不变）。`ScheduleMetrics`（继承自请求级聚合基类 `RequestAggregatedMetrics`）新增通用的 `num_computed_prompt_tokens`（实际送入前向的 Prompt Token 数）；评测套件中的冷/热等子集指标直接复用 `RequestAggregatedMetrics` 输出 `group_metrics.<name>.*`（如 `cold` / `warm` 的 `prefill_ms_{p50,p95}` 与 `num_computed_prompt_tokens`）。
 
 ### 4. 使用
 

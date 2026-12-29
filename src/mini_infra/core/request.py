@@ -68,10 +68,10 @@ class RequestState:
     max_computed_tokens: int = (
         0  # 历史已写入 KV Cache 的最高水位（抢占时不归零，用于精确界定重算重叠区间）
     )
-    prefix_cache_hit_tokens: int = (
+    initial_prefix_cache_hit_tokens: int = (
         0  # 首次入场时 GPU L1 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
     )
-    external_cache_hit_tokens: int = (
+    initial_external_cache_hit_tokens: int = (
         0  # 首次入场时 L2 外部缓存命中、跳过 Prefill 计算的 Prompt Token 数
     )
     pending_external_load_tokens: int = (
@@ -182,7 +182,7 @@ class RequestState:
             output_len=self.num_output_tokens,
             finish_reason=self.finish_reason,
             completion_step=completion_step,
-            prefix_cache_hit_tokens=self.prefix_cache_hit_tokens,
+            initial_prefix_cache_hit_tokens=self.initial_prefix_cache_hit_tokens,
         )
 
     def to_request_metrics(self) -> RequestMetrics:

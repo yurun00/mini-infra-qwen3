@@ -124,8 +124,8 @@ def test_resident_engine_core_multi_run_stats_prefix_cache_and_close(
     pw = res_warm.memory.kv_cache.paged_cache
     p2 = res_cold_2.memory.kv_cache.paged_cache
     assert p1 is not None and pw is not None and p2 is not None
-    assert pw.prefix_cache_hit_tokens > p1.prefix_cache_hit_tokens
-    assert p2.prefix_cache_hit_tokens == p1.prefix_cache_hit_tokens
+    assert pw.initial_prefix_cache_hit_tokens > p1.initial_prefix_cache_hit_tokens
+    assert p2.initial_prefix_cache_hit_tokens == p1.initial_prefix_cache_hit_tokens
     assert p2.block_cold_allocation_count == p1.block_cold_allocation_count
     assert p2.block_release_count == p1.block_release_count
     assert p2.peak_used_blocks == p1.peak_used_blocks
@@ -236,5 +236,5 @@ def test_run_case_paged_reuses_single_resident_engine_core(
     paged = res.memory.kv_cache.paged_cache
     assert paged is not None
     # 3 轮 repeat 均重置了 prefix cache，每轮首请求冷启动、次请求命中 4 个前缀 Token
-    assert paged.prefix_cache_hit_tokens == 3 * 4
+    assert paged.initial_prefix_cache_hit_tokens == 3 * 4
     assert paged.block_cold_allocation_count > 0

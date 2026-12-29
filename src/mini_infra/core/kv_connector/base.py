@@ -42,12 +42,12 @@ class KVConnectorStats:
     """KVConnectorScheduler 运行期控制面统计。
 
     TODO(pd-disaggregation): 接入 PD 分离等非 CPU Offloading 后端时，将
-    `offload_prompt_tokens` / `offload_hit_tokens` 泛化为后端无关的外部传输统计字段
-    （同步更新 bench/result/schema.py 与 plotting）。
+    `offload_prompt_tokens` / `initial_offload_hit_tokens` 泛化为后端无关的外部传输
+    统计字段（同步更新 bench/result/schema.py 与 plotting）。
     """
 
     offload_prompt_tokens: int = 0
-    offload_hit_tokens: int = 0
+    initial_offload_hit_tokens: int = 0
     num_sync_load_jobs: int = 0
     num_async_load_jobs: int = 0
     num_async_store_jobs: int = 0
@@ -55,7 +55,7 @@ class KVConnectorStats:
     def reset(self) -> None:
         """原地清零本轮控制面统计计数。"""
         self.offload_prompt_tokens = 0
-        self.offload_hit_tokens = 0
+        self.initial_offload_hit_tokens = 0
         self.num_sync_load_jobs = 0
         self.num_async_load_jobs = 0
         self.num_async_store_jobs = 0

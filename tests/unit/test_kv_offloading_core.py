@@ -414,8 +414,8 @@ def test_scheduler_sync_load_fast_path_on_idle_gpu_and_threshold() -> None:
     assert len(out2.scheduled_items) == 1
     assert out2.scheduled_items[0].start == 8
     assert out2.scheduled_items[0].num_scheduled_tokens == 1
-    assert probe.prefix_cache_hit_tokens == 0
-    assert probe.external_cache_hit_tokens == 8
+    assert probe.initial_prefix_cache_hit_tokens == 0
+    assert probe.initial_external_cache_hit_tokens == 8
     assert out2.kv_connector_metadata is not None
     assert len(out2.kv_connector_metadata.load_jobs) == 1
     load_job = out2.kv_connector_metadata.load_jobs[0]
@@ -550,7 +550,7 @@ def test_scheduler_async_load_overlap_no_dirty_hit_and_no_double_stats() -> None
     assert req2.batch_slot_idx is None
     assert len(scheduler.kv_cache_manager.block_table(2)) == 2
     assert req2.pending_external_load_tokens == 8
-    assert req2.external_cache_hit_tokens == 8
+    assert req2.initial_external_cache_hit_tokens == 8
     assert out2.phase is SchedulePhase.MIXED
     assert {item.state.request.request_idx for item in out2.scheduled_items} == {1, 3}
     assert len(out2.kv_connector_metadata.load_jobs) == 1
@@ -594,7 +594,7 @@ def test_scheduler_async_load_overlap_no_dirty_hit_and_no_double_stats() -> None
     # 校验单请求至多计入一次统计（req1: 3 + req2: 9 + req3: 3 = 15）
     assert scheduler.kv_cache_manager.stats.prefix_cache_prompt_tokens == 15
     assert scheduler.kv_connector.stats.offload_prompt_tokens == 15
-    assert scheduler.kv_connector.stats.offload_hit_tokens == 8
+    assert scheduler.kv_connector.stats.initial_offload_hit_tokens == 8
 
 
 # ---------------------------------------------------------------------------

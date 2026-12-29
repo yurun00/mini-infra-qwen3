@@ -55,9 +55,8 @@ class PagedCacheProfile:
 
     prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次
     数；
-    prefix_cache_prompt_tokens / prefix_cache_hit_tokens：参与 prefix cache 匹配的 Prompt
-    Token 总数与命中 Token 数
-    （未启用 prefix caching 时恒为 0）。
+    prefix_cache_prompt_tokens / initial_prefix_cache_hit_tokens：参与 prefix cache
+    匹配的首次入场 Prompt Token 总数与命中 Token 数（未启用 prefix caching 时恒为 0）。
     """
 
     block_size: int = 0
@@ -69,14 +68,14 @@ class PagedCacheProfile:
     block_release_count: int = 0
     prefix_cache_block_eviction_count: int = 0
     prefix_cache_prompt_tokens: int = 0
-    prefix_cache_hit_tokens: int = 0
+    initial_prefix_cache_hit_tokens: int = 0
     mean_block_utilization: float = 0.0
 
     @property
     def prefix_cache_hit_rate(self) -> float:
         """prefix cache Token 命中率（命中 Token 数 / 查询 Prompt Token 数）。"""
         return (
-            self.prefix_cache_hit_tokens / self.prefix_cache_prompt_tokens
+            self.initial_prefix_cache_hit_tokens / self.prefix_cache_prompt_tokens
             if self.prefix_cache_prompt_tokens
             else 0.0
         )
@@ -92,7 +91,7 @@ class PagedCacheProfile:
             "block_release_count": self.block_release_count,
             "prefix_cache_block_eviction_count": self.prefix_cache_block_eviction_count,
             "prefix_cache_prompt_tokens": self.prefix_cache_prompt_tokens,
-            "prefix_cache_hit_tokens": self.prefix_cache_hit_tokens,
+            "initial_prefix_cache_hit_tokens": self.initial_prefix_cache_hit_tokens,
             "mean_block_utilization": self.mean_block_utilization,
         }
 
@@ -201,7 +200,9 @@ def summarize_repeated_paged_cache_profiles(
             p.prefix_cache_block_eviction_count for p in paged
         ),
         prefix_cache_prompt_tokens=sum(p.prefix_cache_prompt_tokens for p in paged),
-        prefix_cache_hit_tokens=sum(p.prefix_cache_hit_tokens for p in paged),
+        initial_prefix_cache_hit_tokens=sum(
+            p.initial_prefix_cache_hit_tokens for p in paged
+        ),
         mean_block_utilization=sum(p.mean_block_utilization for p in paged) / len(paged),
     )
 
@@ -607,7 +608,7 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
     itl_ms_p99: _MetricT
     itl_ms_max: _MetricT
     num_computed_prompt_tokens: (
-        _MetricT  # 实际送入前向的 Prompt Token 数（扣除 prefix_cache_hit_tokens）
+        _MetricT  # 实际送入前向的 Prompt Token 数（扣除 initial_prefix_cache_hit_tokens）
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -648,7 +649,7 @@ def compute_request_aggregated_metrics(
     # 跳过单 Token 请求（无 Decode 阶段）避免 0.0 ms 污染分位数。
     decode_tpots = [r.decode_tpot_ms for r in requests if r.num_output_tokens > 1]
     num_computed_prompt_tokens = sum(
-        s.prompt_len - s.prefix_cache_hit_tokens for s in sequences
+        s.prompt_len - s.initial_prefix_cache_hit_tokens for s in sequences
     )
     queue_vals = [r.queue_ms for r in requests]
     prefill_vals = [r.prefill_ms for r in requests]

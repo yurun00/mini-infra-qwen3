@@ -414,7 +414,7 @@ def test_compare_feature_prefix_caching_disabled_vs_enabled(diverse_model_config
     assert [s.token_ids for s in enabled.sequences] == [
         s.token_ids for s in disabled.sequences
     ]
-    assert [s.prefix_cache_hit_tokens for s in enabled.sequences] == [0, 8]
+    assert [s.initial_prefix_cache_hit_tokens for s in enabled.sequences] == [0, 8]
 
     print_result(enabled_cfg, enabled, FakeTokenizer())
     out = capsys.readouterr().out

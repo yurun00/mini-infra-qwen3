@@ -121,7 +121,7 @@ class OffloadingConnectorScheduler(KVConnectorScheduler):
             return
         self._counted_offload_hit_request_ids.add(request_idx)
         self._stats.offload_prompt_tokens += prompt_len
-        self._stats.offload_hit_tokens += external_hit_tokens
+        self._stats.initial_offload_hit_tokens += external_hit_tokens
 
     def update_state_after_alloc(
         self,

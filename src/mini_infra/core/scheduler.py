@@ -879,12 +879,12 @@ class IterationScheduler(BaseIterationScheduler):
         """首次入场（非抢占重算）时记录 L1/L2 prefix cache 命中统计。"""
         if state.num_preemptions != 0:
             return
-        state.prefix_cache_hit_tokens = gpu_hit_tokens
+        state.initial_prefix_cache_hit_tokens = gpu_hit_tokens
         self.kv_cache_manager.record_prefix_cache_lookup(
             state.request.request_idx, state.request.prompt_len, gpu_hit_tokens
         )
         if self.kv_connector is not None:
-            state.external_cache_hit_tokens = ext_hit_tokens
+            state.initial_external_cache_hit_tokens = ext_hit_tokens
             self.kv_connector.record_prompt_lookup(
                 state.request.request_idx, state.request.prompt_len, ext_hit_tokens
             )

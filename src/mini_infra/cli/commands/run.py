@@ -455,12 +455,12 @@ def print_result(
         if is_prefix_caching_enabled:
             print(
                 "请求 %d prefix cache 命中 Token 数: %d / %d"
-                % (seq.request_idx, seq.prefix_cache_hit_tokens, seq.prompt_len)
+                % (seq.request_idx, seq.initial_prefix_cache_hit_tokens, seq.prompt_len)
             )
     if isinstance(result, ScheduleResult):
         num_prompt_tokens = sum(seq.prompt_len for seq in result.sequences)
         num_computed_prompt_tokens = num_prompt_tokens - sum(
-            seq.prefix_cache_hit_tokens for seq in result.sequences
+            seq.initial_prefix_cache_hit_tokens for seq in result.sequences
         )
         print(
             "实际 Prefill 计算的 Prompt Token 数: %d / %d"
@@ -500,7 +500,7 @@ def print_result(
             print(
                 "Prefix cache: 命中 Token %d / Prompt Token %d（命中率 %.2f%%），淘汰块数=%d"
                 % (
-                    pc.prefix_cache_hit_tokens,
+                    pc.initial_prefix_cache_hit_tokens,
                     pc.prefix_cache_prompt_tokens,
                     pc.prefix_cache_hit_rate * 100,
                     pc.prefix_cache_block_eviction_count,

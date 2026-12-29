@@ -406,9 +406,9 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
                 assert [s.token_ids for s in result.sequences] == golden_tokens, (
                     f"prefix caching divergence: {label}"
                 )
-                assert sum(s.prefix_cache_hit_tokens for s in result.sequences) > 0, (
-                    f"no prefix cache hit: {label}"
-                )
+                assert (
+                    sum(s.initial_prefix_cache_hit_tokens for s in result.sequences) > 0
+                ), f"no prefix cache hit: {label}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")

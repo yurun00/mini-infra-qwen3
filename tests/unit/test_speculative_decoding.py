@@ -513,7 +513,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
             max_running_requests=2,
             is_prefix_caching_enabled=True,
         )
-        assert manager.stats.prefix_cache_hit_tokens > 0
+        assert manager.stats.initial_prefix_cache_hit_tokens > 0
         for req in requests:
             expected = _greedy_reference_tokens(
                 diverse_model_config, req.token_ids, req.max_new_tokens

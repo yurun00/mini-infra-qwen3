@@ -92,13 +92,13 @@ def _summarize_run(run: ScheduleResult) -> dict[str, Any]:
     assert profile is not None
     num_prompt_tokens = sum(s.prompt_len for s in run.sequences)
     return {
-        "per_request_prefix_cache_hit_tokens": [
-            s.prefix_cache_hit_tokens for s in run.sequences
+        "per_request_initial_prefix_cache_hit_tokens": [
+            s.initial_prefix_cache_hit_tokens for s in run.sequences
         ],
         "num_computed_prompt_tokens": num_prompt_tokens
-        - sum(s.prefix_cache_hit_tokens for s in run.sequences),
+        - sum(s.initial_prefix_cache_hit_tokens for s in run.sequences),
         "num_prompt_tokens": num_prompt_tokens,
-        "prefix_cache_hit_tokens": profile.prefix_cache_hit_tokens,
+        "initial_prefix_cache_hit_tokens": profile.initial_prefix_cache_hit_tokens,
         "prefix_cache_prompt_tokens": profile.prefix_cache_prompt_tokens,
         "prefix_cache_block_eviction_count": profile.prefix_cache_block_eviction_count,
         "peak_used_blocks": profile.peak_used_blocks,
@@ -188,7 +188,7 @@ def run_compare_prefix_caching(
     print("首 Token Logits 最大误差: %.8f" % result["max_first_token_logit_error"])
     print(
         "逐请求 prefix cache 命中 Token 数:",
-        enabled_metrics["per_request_prefix_cache_hit_tokens"],
+        enabled_metrics["per_request_initial_prefix_cache_hit_tokens"],
     )
     print(
         "实际 Prefill 计算的 Prompt Token 数: %d -> %d（共 %d）"
@@ -269,11 +269,11 @@ def execute_compare_prefix_caching(
         max_running_requests=max_running_requests,
     )
 
-    actual_hits = result["enabled_metrics"]["per_request_prefix_cache_hit_tokens"]
+    actual_hits = result["enabled_metrics"]["per_request_initial_prefix_cache_hit_tokens"]
     is_expected_hits_ok = True
     if prompts is None and max_running_requests == 1:
         expected_hits = _expected_sequential_hits(sequences, block_size)
-        result["expected_prefix_cache_hit_tokens"] = expected_hits
+        result["expected_initial_prefix_cache_hit_tokens"] = expected_hits
         is_expected_hits_ok = actual_hits == expected_hits
 
     if output:
