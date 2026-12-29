@@ -22,7 +22,7 @@ from enum import Enum
 from mini_infra.core.block_manager import BlockHash
 
 
-class _CPUBlockStatus(Enum):
+class _CpuBlockStatus(Enum):
     FREE = "free"
     STORING = "storing"
     READY = "ready"
@@ -30,9 +30,9 @@ class _CPUBlockStatus(Enum):
 
 
 @dataclass
-class _CPUBlockMeta:
+class _CpuBlockMeta:
     block_id: int
-    status: _CPUBlockStatus = _CPUBlockStatus.FREE
+    status: _CpuBlockStatus = _CpuBlockStatus.FREE
     ref_cnt: int = 0
     block_hash: BlockHash | None = None
 
@@ -139,7 +139,7 @@ class LRUOffloadingManager(OffloadingManager):
         if num_cpu_blocks < 1:
             raise ValueError("num_cpu_blocks 必须大于 0")
         self._num_cpu_blocks = num_cpu_blocks
-        self._blocks = [_CPUBlockMeta(block_id) for block_id in range(num_cpu_blocks)]
+        self._blocks = [_CpuBlockMeta(block_id) for block_id in range(num_cpu_blocks)]
         self._free_block_ids: deque[int] = deque(range(num_cpu_blocks))
         self._evictable_lru_block_ids: OrderedDict[int, None] = OrderedDict()
         self._ready_block_id_by_hash: dict[BlockHash, int] = {}
@@ -182,7 +182,7 @@ class LRUOffloadingManager(OffloadingManager):
             meta = self._blocks[block_id]
             if meta.ref_cnt == 0:
                 del self._evictable_lru_block_ids[block_id]
-                meta.status = _CPUBlockStatus.LOADING
+                meta.status = _CpuBlockStatus.LOADING
                 self._num_loading_blocks += 1
             meta.ref_cnt += 1
             cpu_block_ids.append(block_id)
@@ -191,10 +191,10 @@ class LRUOffloadingManager(OffloadingManager):
     def complete_load(self, cpu_block_ids: Sequence[int]) -> None:
         for block_id in cpu_block_ids:
             meta = self._blocks[block_id]
-            assert meta.status is _CPUBlockStatus.LOADING and meta.ref_cnt >= 1
+            assert meta.status is _CpuBlockStatus.LOADING and meta.ref_cnt >= 1
             meta.ref_cnt -= 1
             if meta.ref_cnt == 0:
-                meta.status = _CPUBlockStatus.READY
+                meta.status = _CpuBlockStatus.READY
                 self._num_loading_blocks -= 1
                 self._evictable_lru_block_ids[block_id] = None
         self._stats.num_loaded_blocks += len(cpu_block_ids)
@@ -218,7 +218,7 @@ class LRUOffloadingManager(OffloadingManager):
                 block_id, _ = self._evictable_lru_block_ids.popitem(last=False)
                 evicted_meta = self._blocks[block_id]
                 assert (
-                    evicted_meta.status is _CPUBlockStatus.READY
+                    evicted_meta.status is _CpuBlockStatus.READY
                     and evicted_meta.ref_cnt == 0
                     and evicted_meta.block_hash is not None
                 )
@@ -230,7 +230,7 @@ class LRUOffloadingManager(OffloadingManager):
                 continue
 
             meta = self._blocks[block_id]
-            meta.status = _CPUBlockStatus.STORING
+            meta.status = _CpuBlockStatus.STORING
             meta.ref_cnt = 1
             meta.block_hash = block_hash
             self._storing_block_id_by_hash[block_hash] = block_id
@@ -247,12 +247,12 @@ class LRUOffloadingManager(OffloadingManager):
         for block_hash, block_id in zip(block_hashes, cpu_block_ids):
             meta = self._blocks[block_id]
             assert (
-                meta.status is _CPUBlockStatus.STORING
+                meta.status is _CpuBlockStatus.STORING
                 and meta.ref_cnt == 1
                 and meta.block_hash == block_hash
             )
             del self._storing_block_id_by_hash[block_hash]
-            meta.status = _CPUBlockStatus.READY
+            meta.status = _CpuBlockStatus.READY
             meta.ref_cnt = 0
             self._ready_block_id_by_hash[block_hash] = block_id
             self._evictable_lru_block_ids[block_id] = None
@@ -276,7 +276,7 @@ class LRUOffloadingManager(OffloadingManager):
         self._evictable_lru_block_ids.clear()
         self._free_block_ids = deque(range(self._num_cpu_blocks))
         for meta in self._blocks:
-            meta.status = _CPUBlockStatus.FREE
+            meta.status = _CpuBlockStatus.FREE
             meta.ref_cnt = 0
             meta.block_hash = None
 

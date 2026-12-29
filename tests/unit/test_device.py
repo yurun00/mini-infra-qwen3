@@ -79,12 +79,14 @@ def test_staged_step_timer_cuda_mock():
     prep_start.elapsed_time.side_effect = [0.25, 0.15]
     model_start.elapsed_time.side_effect = [7.5, 8.0]
 
-    def fake_sync(_device):
-        # 模拟步尾同步等待，验证 host_submit_ms 严格在 synchronize() 之前结算。
+    def fake_event_sync():
+        # 模拟步尾计算流事件同步等待，验证 host_submit_ms 严格在 synchronize() 之前结算。
         time.sleep(0.015)
 
+    model_end.synchronize.side_effect = fake_event_sync
+
     with (
-        patch("torch.cuda.synchronize", side_effect=fake_sync) as mock_sync,
+        patch("torch.cuda.synchronize") as mock_device_sync,
         patch(
             "torch.cuda.Event", side_effect=[prep_start, model_start, model_end]
         ) as mock_event,
@@ -92,15 +94,16 @@ def test_staged_step_timer_cuda_mock():
         timer = StagedStepTimer(cuda_device)
         assert mock_event.call_count == 3
 
-        # 连续跑 2 步：复用同一组 3 个 Event，且每步仅步尾同步 1 次
+        # 连续跑 2 步：复用同一组 3 个 Event，每步仅同步 model_end（不阻塞其他流）
         for expected_prepare_ms, expected_model_ms in ((0.25, 7.5), (0.15, 8.0)):
-            sync_before = mock_sync.call_count
+            sync_before = model_end.synchronize.call_count
             timer.start_prepare()
             timer.start_model()
-            assert mock_sync.call_count == sync_before
+            assert model_end.synchronize.call_count == sync_before
             time.sleep(0.002)
             timings = timer.finish()
-            assert mock_sync.call_count == sync_before + 1
+            assert model_end.synchronize.call_count == sync_before + 1
+            assert mock_device_sync.call_count == 0
             assert timings.prepare_ms == expected_prepare_ms
             assert timings.model_ms == expected_model_ms
             assert 1.0 <= timings.host_submit_ms < 12.0

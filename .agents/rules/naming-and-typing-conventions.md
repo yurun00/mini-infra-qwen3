@@ -38,6 +38,7 @@ description: "标识符命名与类型标注纪律：概念唯一名、索引/�
 
 - 仅被本模块内部调用的函数/方法必须加 `_` 前缀（`_validate_past_key_values`、`_compute_batch_metrics`）；加前缀前须先全仓 grep 确认无跨模块调用，并**先从 `__init__.py` 的 re-export / `__all__` 摘除再私有化**。
 - 公共 API 类（出现在 `__all__` 中）面向使用者的方法保持公开，不因「当前仅测试调用」而私有化。
+- **测试桩与白盒访问**：生产语义不存在的纯测试桩/模拟钩子，标识符必须显式含 `test_only`（或 `_for_testing`，如 `set_test_only_*`）；真实观测计数（如 `InputBatch.num_block_table_syncs`）保留领域原名；白盒只读检视优先访问私有成员（如 `ModelRunner._require_block_cache`）而非新增公有 getter（详见 `AGENTS.md` §一.3）。
 
 ## 六、同名 API 严禁方法 / 属性异质
 

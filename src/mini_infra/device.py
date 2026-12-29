@@ -107,7 +107,8 @@ class StagedStepTimer:
         start_prepare(): prepare_start_event.record()
         start_model():   model_start_event.record() + 记录 CPU 发射起点（不阻塞 CPU）
         finish():        结算 host_submit_ms -> model_end_event.record() ->
-        synchronize(device)
+                         model_end_event.synchronize()（仅同步当前计算流，不阻塞后台
+                         KV 异步传输流）
                          -> prepare_ms = elapsed(prepare_start, model_start)
                          -> model_ms   = elapsed(model_start, model_end)
     非 CUDA 下退化为两段 perf_counter 墙钟耗时，host_submit_ms == model_ms。
@@ -147,7 +148,8 @@ class StagedStepTimer:
             self._host_submit_start_s = now
 
     def finish(self) -> StepTimings:
-        """结算 host_submit_ms 后在步尾同步 1 次并读取正交的 prepare_ms 与 model_ms。"""
+        """结算 host_submit_ms 后在步尾同步当前计算流 1 次并读取正交的 prepare_ms 与
+        model_ms。"""
         host_submit_ms = (time.perf_counter() - self._host_submit_start_s) * 1000.0
         if self._is_cuda:
             assert (
@@ -156,7 +158,7 @@ class StagedStepTimer:
                 and self._model_end_event is not None
             )
             self._model_end_event.record()
-            synchronize(self.device)
+            self._model_end_event.synchronize()
             return StepTimings(
                 prepare_ms=self._prepare_start_event.elapsed_time(
                     self._model_start_event

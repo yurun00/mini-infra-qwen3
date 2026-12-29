@@ -336,18 +336,38 @@ def test_legacy_subpackages_respect_five_layer_stack():
 
 
 def test_worker_modules_form_strict_acyclic_dag():
-    """worker 内部模块必须形成严格无环 DAG：model_runner 不得依赖 draft_proposer 或
-    worker，draft_proposer 不得依赖 worker。"""
-    forbidden_edges = (
+    """worker 内部模块必须形成严格无环 DAG：model_runner / draft_proposer 不得依赖
+    worker 或 kv_connector，kv_connector 不得依赖 worker / model_runner /
+    draft_proposer。"""
+    forbidden_edges: list[tuple[Path, tuple[str, ...]]] = [
         (
             Path("worker/model_runner.py"),
-            ("mini_infra.worker.draft_proposer", "mini_infra.worker.worker"),
+            (
+                "mini_infra.worker.draft_proposer",
+                "mini_infra.worker.kv_connector",
+                "mini_infra.worker.worker",
+            ),
         ),
         (
             Path("worker/draft_proposer.py"),
-            ("mini_infra.worker.worker",),
+            (
+                "mini_infra.worker.kv_connector",
+                "mini_infra.worker.worker",
+            ),
         ),
-    )
+    ]
+    for kv_conn_path in sorted((SRC_ROOT / "worker" / "kv_connector").rglob("*.py")):
+        forbidden_edges.append(
+            (
+                kv_conn_path.relative_to(SRC_ROOT),
+                (
+                    "mini_infra.worker.draft_proposer",
+                    "mini_infra.worker.model_runner",
+                    "mini_infra.worker.worker",
+                ),
+            )
+        )
+
     violations: list[str] = []
     for rel_path, forbidden_prefixes in forbidden_edges:
         imported = _extract_imported_modules(SRC_ROOT / rel_path)
