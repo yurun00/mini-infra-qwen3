@@ -948,86 +948,69 @@ class IterationScheduler(BaseIterationScheduler):
                             gpu_hit_blocks : gpu_hit_blocks + ext_hit_blocks
                         ]
 
-            # async_load 重叠路径：预留 L1 命中与 L2 目标 GPU 块并延迟登记，进入
-            # WAITING_FOR_REMOTE_KVS
-            if ext_tokens > 0 and should_load_async:
-                assert self.kv_connector is not None
+            assert state.cache_length == 0 or (gpu_hit_tokens == 0 and ext_tokens == 0)
+            start = state.cache_length + gpu_hit_tokens + ext_tokens
+            is_async_load = ext_tokens > 0 and should_load_async
+
+            # 决定本步是否参与前向计算（async_load 仅预留 L2 目标块，不消耗预算）
+            if is_async_load:
                 if (
                     len(self.running_queue) + len(self._waiting_for_remote_kvs)
                     >= self.running_queue.capacity
                 ):
                     break
-                allocated_block_ids = self.kv_cache_manager.allocate_slots(
-                    state.request.request_idx,
-                    0,
-                    local_computed_blocks=computed,
-                    num_external_computed_tokens=ext_tokens,
-                    should_delay_cache_blocks=True,
-                )
-                if allocated_block_ids is None:
-                    raise RuntimeError(
-                        "异步外部加载目标块分配失败（容量估算不一致），请增大 num_blocks"
+                num_scheduled_tokens = 0
+                should_sample = False
+                num_lookahead_tokens = 0
+            else:
+                num_scheduled_tokens = min(state.num_tokens - start, remaining_budget)
+                should_sample = start + num_scheduled_tokens == state.num_tokens
+                num_lookahead_tokens = (
+                    clamped_lookahead_tokens(
+                        state,
+                        start + num_scheduled_tokens,
+                        self._num_speculative_tokens,
                     )
-                self.waiting_queue.pop_head()
-                self._record_first_admission_hits(state, gpu_hit_tokens, ext_tokens)
-                self.kv_connector.update_state_after_alloc(
-                    state,
-                    dst_gpu_block_ids=allocated_block_ids,
-                    load_block_hashes=ext_block_hashes,
-                    is_async=True,
+                    if should_sample
+                    else 0
                 )
-                state.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-                state.cache_length = gpu_hit_tokens
-                state.pending_external_load_tokens = ext_tokens
-                self._waiting_for_remote_kvs[state.request.request_idx] = state
-                continue
 
-            # 常规 / sync_load / 已完成异步加载恢复：当步直接入场进入 RunningQueue
-            assert state.cache_length == 0 or (gpu_hit_tokens == 0 and ext_tokens == 0)
-            start = (
-                state.cache_length
-                if is_resuming_remote_load
-                else gpu_hit_tokens + ext_tokens
-            )
-            num_scheduled_tokens = min(state.num_tokens - start, remaining_budget)
-            should_sample = start + num_scheduled_tokens == state.num_tokens
-            num_lookahead_tokens = (
-                clamped_lookahead_tokens(
-                    state,
-                    start + num_scheduled_tokens,
-                    self._num_speculative_tokens,
-                )
-                if should_sample
-                else 0
-            )
             allocated_block_ids = self.kv_cache_manager.allocate_slots(
                 state.request.request_idx,
                 num_scheduled_tokens,
                 local_computed_blocks=computed,
                 num_external_computed_tokens=ext_tokens,
                 num_lookahead_tokens=num_lookahead_tokens,
-                should_delay_cache_blocks=False,
+                should_delay_cache_blocks=is_async_load,
             )
             if allocated_block_ids is None:
                 raise RuntimeError(
                     "入场请求物理块分配失败（num_admissible 容量估算不一致），请增大 num_blocks"
                 )
             self.waiting_queue.pop_head()
+            if not is_resuming_remote_load:
+                self._record_first_admission_hits(state, gpu_hit_tokens, ext_tokens)
+            if ext_tokens > 0:
+                assert self.kv_connector is not None
+                self.kv_connector.update_state_after_alloc(
+                    state,
+                    dst_gpu_block_ids=allocated_block_ids[: len(ext_block_hashes)],
+                    load_block_hashes=ext_block_hashes,
+                    is_async=is_async_load,
+                )
+
+            # 状态流转（async_load 挂起等待 H2D；其余直接入场进入 RunningQueue）
+            if is_async_load:
+                state.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                state.cache_length = gpu_hit_tokens
+                state.pending_external_load_tokens = ext_tokens
+                self._waiting_for_remote_kvs[state.request.request_idx] = state
+                continue
+
             if state.admitted_ms is None:
                 admitted_request_ids.append(state.request.request_idx)
             self.running_queue.admit([state], clock_ms)
-            if not is_resuming_remote_load:
-                self._record_first_admission_hits(state, gpu_hit_tokens, ext_tokens)
-                state.cache_length = start
-            if ext_tokens > 0:
-                assert self.kv_connector is not None
-                ext_hit_blocks = ext_tokens // block_size
-                self.kv_connector.update_state_after_alloc(
-                    state,
-                    dst_gpu_block_ids=allocated_block_ids[:ext_hit_blocks],
-                    load_block_hashes=ext_block_hashes,
-                    is_async=False,
-                )
+            state.cache_length = start
             assert state.batch_slot_idx is not None
             delta_blocks = tuple(
                 self.kv_cache_manager.block_table(state.request.request_idx)
