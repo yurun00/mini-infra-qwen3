@@ -40,7 +40,6 @@ from dataclasses import dataclass
 from enum import Enum
 
 from mini_infra.config import (
-    BatchingMethod,
     EngineConfig,
     PagedCacheConfig,
     RaggedBatchConfig,
@@ -794,106 +793,6 @@ class BaseIterationScheduler(abc.ABC):
             should_sample=should_sample,
             scheduled_spec_token_ids=scheduled_spec_token_ids,
         )
-
-    def _admit_and_allocate(
-        self,
-        admissions: Sequence[tuple[RequestState, int]],
-        clock_ms: float,
-        new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]],
-    ) -> tuple[list[ScheduledRequest], tuple[int, ...]]:
-        """原子接纳 WaitingQueue 前缀候选、引用 prefix cache 命中块并分配首步物理块。
-
-        admissions：按 FCFS 次序排列的 (state, num_scheduled_tokens) 序列；
-        先为全部新入场请求引用 computed blocks，再统一 allocate_slots，保证已规划的命中不
-        被同批淘汰。
-        返回 (items, admitted_request_ids)，其中 admitted_request_ids 仅含首次入场（原状态
-        为 WAITING）的请求。
-        """
-        popped = self.waiting_queue.pop_batch(len(admissions))
-        admitted_request_ids = tuple(
-            state.request.request_idx
-            for state in popped
-            if state.status is RequestStatus.WAITING
-        )
-        admitted = self.running_queue.admit(popped, clock_ms)
-        computed_by_batch_slot: dict[int, tuple[int, ...]] = {}
-        starts: list[int] = []
-        for state in admitted:
-            computed = self.kv_cache_manager.get_computed_blocks(state)
-            self.kv_cache_manager.allocate_slots(
-                state.request.request_idx,
-                0,
-                local_computed_blocks=computed,
-            )
-            if state.num_preemptions == 0:
-                state.prefix_cache_hit_tokens = computed.num_tokens
-                self.kv_cache_manager.record_prefix_cache_lookup(
-                    state.request.request_idx,
-                    state.request.prompt_len,
-                    computed.num_tokens,
-                )
-            state.cache_length = computed.num_tokens
-            starts.append(computed.num_tokens)
-            if computed.block_ids:
-                assert state.batch_slot_idx is not None
-                computed_by_batch_slot[state.batch_slot_idx] = computed.block_ids
-
-        items: list[ScheduledRequest] = []
-        for (state, num_scheduled_tokens), start in zip(admissions, starts):
-            should_sample = start + num_scheduled_tokens == state.num_tokens
-            num_lookahead_tokens = (
-                self._num_lookahead_tokens(state, num_scheduled_tokens)
-                if should_sample
-                else 0
-            )
-            allocated_block_ids = self.kv_cache_manager.allocate_slots(
-                state.request.request_idx,
-                num_scheduled_tokens,
-                num_lookahead_tokens=num_lookahead_tokens,
-            )
-            if allocated_block_ids is None:
-                raise RuntimeError(
-                    "入场请求物理块分配失败（num_admissible 容量估算不一致），请增大 num_blocks"
-                )
-            assert state.batch_slot_idx is not None
-            batch_slot_idx = state.batch_slot_idx
-            delta_blocks = (
-                *computed_by_batch_slot.pop(batch_slot_idx, ()),
-                *allocated_block_ids,
-            )
-            if delta_blocks:
-                new_blocks_by_batch_slot.append((batch_slot_idx, delta_blocks))
-            items.append(
-                ScheduledRequest(
-                    state=state,
-                    start=start,
-                    num_scheduled_tokens=num_scheduled_tokens,
-                    should_sample=should_sample,
-                )
-            )
-        return items, admitted_request_ids
-
-    def _admission_candidates(
-        self,
-        *,
-        reserved_states: Sequence[RequestState] = (),
-    ) -> tuple[RequestState, ...]:
-        """batching、batch slot 与 KV 显存约束下可入场的 WaitingQueue FCFS 前缀。"""
-        is_continuous = self.batching_method is BatchingMethod.CONTINUOUS
-        can_admit = (
-            self.running_queue.can_admit() if is_continuous else not self.running_queue
-        )
-        if not can_admit:
-            return ()
-        candidates = self.waiting_queue.requests[
-            : self.running_queue.num_free_batch_slots
-        ]
-        num_admissible = self.kv_cache_manager.num_admissible(
-            candidates,
-            reserved_states=reserved_states,
-            num_lookahead_tokens=self._num_speculative_tokens,
-        )
-        return candidates[:num_admissible]
 
     def _build_output(
         self,
