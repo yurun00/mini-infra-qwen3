@@ -231,7 +231,7 @@ def test_kv_cache_manager_lookahead_allocate_rollback_and_admissible() -> None:
     manager.free(0)
     assert manager.num_used_blocks == 0
 
-    # 4. num_admissible 同时计入 prefilling_states 与 candidate_states 的 lookahead
+    # 4. num_admissible 同时计入 reserved_states 与 candidate_states 的 lookahead
     # num_blocks=5（4 个可用块），block_size=4
     tight = KVCacheManager(block_size=4, num_blocks=5)
     c0 = RequestState(Request(10, (1, 2, 3, 4), max_new_tokens=10))  # 需 4+4=8 -> 2 块

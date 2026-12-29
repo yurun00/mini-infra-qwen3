@@ -15,9 +15,11 @@ def _require(value: float | None, name: str, request_idx: int) -> float:
 
 
 class RequestStatus(str, Enum):
-    """请求生命周期状态（WAITING / PREEMPTED / RUNNING / FINISHED）。"""
+    """请求生命周期状态（WAITING / WAITING_FOR_REMOTE_KVS / PREEMPTED / RUNNING /
+    FINISHED）。"""
 
     WAITING = "waiting"
+    WAITING_FOR_REMOTE_KVS = "waiting_for_remote_kvs"
     PREEMPTED = "preempted"
     RUNNING = "running"
     FINISHED = "finished"
@@ -67,7 +69,13 @@ class RequestState:
         0  # 历史已写入 KV Cache 的最高水位（抢占时不归零，用于精确界定重算重叠区间）
     )
     prefix_cache_hit_tokens: int = (
-        0  # 首次入场时 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
+        0  # 首次入场时 GPU L1 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
+    )
+    external_cache_hit_tokens: int = (
+        0  # 首次入场时 L2 外部缓存命中、跳过 Prefill 计算的 Prompt Token 数
+    )
+    pending_external_load_tokens: int = (
+        0  # WAITING_FOR_REMOTE_KVS 在途异步 H2D 加载的满块 Token 数
     )
     num_preemptions: int = 0
     num_recomputed_tokens: int = 0
@@ -113,6 +121,7 @@ class RequestState:
         self.status = RequestStatus.PREEMPTED
         self.batch_slot_idx = None
         self.cache_length = 0
+        self.pending_external_load_tokens = 0
         self.spec_token_ids.clear()
         self.num_preemptions += 1
 

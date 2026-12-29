@@ -57,8 +57,8 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
             return NULL_KV_CACHE_MANAGER
         return super()._create_kv_cache_manager(num_blocks)
 
-    def reset(self) -> None:
-        super().reset()
+    def reset_run_state(self) -> None:
+        super().reset_run_state()
         self._last_phase = None
 
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
@@ -99,15 +99,15 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
         protected: set[int] = set()
         for state in decoding:
-            item = self._try_schedule_running(
+            result = self._try_schedule_running(
                 state,
                 1,
                 protected=protected,
                 preempted_ids=preempted,
                 new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             )
-            if item is not None:
-                items.append(item)
+            if isinstance(result, ScheduledRequest):
+                items.append(result)
         return self._build_output(
             SchedulePhase.DECODE,
             items,
@@ -126,7 +126,11 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
     ) -> SchedulerOutput:
         """非分块策略（prefill-first / token-budget）的整段 Prefill / 重算入场与分配。"""
         admissions = [
-            (state, state.num_tokens - self.kv_cache_manager.num_computed_tokens(state))
+            (
+                state,
+                state.num_tokens
+                - self.kv_cache_manager.get_computed_blocks(state).num_tokens,
+            )
             for state in candidates
         ]
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
@@ -170,7 +174,10 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
             num_selected = 0
             max_chunk_len = 0
             for state in candidates:
-                rem = state.num_tokens - self.kv_cache_manager.num_computed_tokens(state)
+                rem = (
+                    state.num_tokens
+                    - self.kv_cache_manager.get_computed_blocks(state).num_tokens
+                )
                 next_max_chunk_len = max(max_chunk_len, rem)
                 if (num_selected + 1) * next_max_chunk_len > token_budget:
                     break
@@ -202,7 +209,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         ):
             return self._schedule_decode()
         prefilling = self.running_queue.prefilling_requests
-        new_candidates = self._admission_candidates(prefilling_states=prefilling)
+        new_candidates = self._admission_candidates(reserved_states=prefilling)
         total_candidates = len(prefilling) + len(new_candidates)
         preempted_ids: list[int] = []
         if total_candidates > 0:
@@ -215,15 +222,15 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
                 num_scheduled_tokens = min(
                     state.num_tokens - state.cache_length, chunk_cap
                 )
-                item = self._try_schedule_running(
+                result = self._try_schedule_running(
                     state,
                     num_scheduled_tokens,
                     protected=protected,
                     preempted_ids=preempted_ids,
                     new_blocks_by_batch_slot=new_blocks_by_batch_slot,
                 )
-                if item is not None:
-                    items.append(item)
+                if isinstance(result, ScheduledRequest):
+                    items.append(result)
 
             admitted_request_ids: tuple[int, ...] = ()
             if not preempted_ids and new_candidates:
@@ -232,7 +239,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
                         state,
                         min(
                             state.num_tokens
-                            - self.kv_cache_manager.num_computed_tokens(state),
+                            - self.kv_cache_manager.get_computed_blocks(state).num_tokens,
                             chunk_cap,
                         ),
                     )

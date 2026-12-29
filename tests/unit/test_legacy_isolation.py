@@ -31,7 +31,7 @@ RUNTIME_DIRS = (
     "entrypoints",
     "profiling",
 )
-RUNTIME_TOP_FILES = ("__init__.py", "device.py", "utils.py")
+RUNTIME_TOP_FILES = ("__init__.py", "device.py", "kv_transfer.py", "utils.py")
 
 # 唯一允许按 EngineConfig 将请求分派至 legacy 实现的薄路由边界文件（相对 SRC_ROOT）
 ALLOWED_LEGACY_ROUTERS = frozenset(
@@ -173,13 +173,26 @@ def test_config_package_is_pure_cpu_and_below_stack():
         violations
     )
 
-    # 独立子进程验证：导入 mini_infra.config 与 mini_infra.core 均不会间接加载 torch
+    # 独立子进程验证：导入 mini_infra.config、mini_infra.kv_transfer 与
+    # mini_infra.core（含 core.kv_connector）均不会间接加载 torch
+    kv_transfer_path = SRC_ROOT / "kv_transfer.py"
+    for target in sorted(_extract_imported_modules(kv_transfer_path)):
+        parts = target.split(".")
+        if parts[0] == "torch":
+            violations.append(f"kv_transfer.py -> {target} (kv_transfer 严禁依赖 torch)")
+        if parts[0] == "mini_infra" and len(parts) > 1 and parts[1] in forbidden_domains:
+            violations.append(f"kv_transfer.py -> {target}")
+    assert not violations, (
+        "mini_infra/kv_transfer.py 违反栈下纯 CPU 红线:\n  " + "\n  ".join(violations)
+    )
+
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys, mini_infra.config, mini_infra.core; "
+                "import sys, mini_infra.config, mini_infra.kv_transfer, "
+                "mini_infra.core, mini_infra.core.kv_connector; "
                 "assert 'torch' not in sys.modules, 'torch leaked into sys.modules'"
             ),
         ],

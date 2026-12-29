@@ -53,8 +53,9 @@ def test_kv_cache_manager_reset_stats_and_prefix_cache():
     from mini_infra.core.request import RequestState
 
     state = RequestState(req)
-    mgr.allocate_computed_blocks(state)
-    new_blocks = mgr.allocate_slots(0, 5)
+    new_blocks = mgr.allocate_slots(
+        0, 5, local_computed_blocks=mgr.get_computed_blocks(state)
+    )
     assert new_blocks is not None and len(new_blocks) == 2
     state.cache_length = 4
     mgr.cache_blocks(state)

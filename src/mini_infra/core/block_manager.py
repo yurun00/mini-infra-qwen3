@@ -202,7 +202,7 @@ class FreeKVCacheBlockQueue:
             raise RuntimeError(
                 f"空闲块不足：需要 {num_blocks}，剩余 {len(self._free_block_ids)}"
             )
-        allocated = []
+        allocated_block_ids: list[int] = []
         for _ in range(num_blocks):
             block_id, _ = self._free_block_ids.popitem(last=False)
             if block_id in self.stats._ever_allocated_block_ids:
@@ -210,11 +210,11 @@ class FreeKVCacheBlockQueue:
             else:
                 self.stats._ever_allocated_block_ids.add(block_id)
                 self.stats.block_cold_allocation_count += 1
-            allocated.append(block_id)
+            allocated_block_ids.append(block_id)
         self.stats.peak_used_blocks = max(
             self.stats.peak_used_blocks, self.num_used_blocks
         )
-        return allocated
+        return allocated_block_ids
 
     def free(self, block_ids: Sequence[int]) -> None:
         """按给定次序追加到队尾。"""
@@ -338,26 +338,30 @@ class BaseKVCacheManager(abc.ABC):
     def num_admissible(
         self,
         candidate_states: Sequence[RequestState],
-        prefilling_states: Sequence[RequestState],
+        reserved_states: Sequence[RequestState],
         *,
         num_lookahead_tokens: int = 0,
     ) -> int:
         """按 FCFS 次序返回 states 中逻辑块容量可接纳的最长前缀长度。
 
-        prefilling_states 为需预留后续未计算块的在途请求；num_lookahead_tokens 为
+        reserved_states 为已持有部分 block table、须预留剩余尾块的请求（含在途
+        chunked prefill / 重算与 WAITING_FOR_REMOTE_KVS）；num_lookahead_tokens 为
         Speculative Decoding 模式下为 Draft 额外预留的 lookahead Token 上限。
         """
         ...
 
     @abc.abstractmethod
-    def num_computed_tokens(self, state: RequestState) -> int:
-        """请求入场（含抢占重算）前可复用的已缓存 Token 数。"""
+    def get_computed_blocks(self, state: RequestState) -> ComputedBlocks:
+        """只读查找请求入场（含抢占重算）可复用的最长已缓存前缀块与 Token 数（无副作
+        用，不改引用计数）。"""
         ...
 
     @abc.abstractmethod
-    def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
-        """请求入场（含抢占重算）时引用已缓存块并建立初始映射，返回命中的块元组与命中
-        Token 数。"""
+    def record_prefix_cache_lookup(
+        self, request_idx: int, prompt_len: int, hit_tokens: int
+    ) -> None:
+        """记录首次入场请求的 Prompt 与 L1 prefix cache 命中 Token 数（单请求至多计一
+        次）。"""
         ...
 
     @abc.abstractmethod
@@ -366,10 +370,19 @@ class BaseKVCacheManager(abc.ABC):
         request_idx: int,
         num_new_tokens: int,
         *,
+        local_computed_blocks: ComputedBlocks | None = None,
+        num_external_computed_tokens: int = 0,
         num_lookahead_tokens: int = 0,
+        should_delay_cache_blocks: bool = False,
     ) -> tuple[int, ...] | None:
-        """为请求追加 num_new_tokens 个 Token 的缓存位（并按需覆盖 num_lookahead_tokens
-        草稿预留位），返回本次新分配的块号元组（未跨块为 ()）；容量不足返回 None。"""
+        """为请求分配或追加缓存位（按需覆盖 num_lookahead_tokens 草稿预留位）。
+
+        - local_computed_blocks 非 None（首次/重算入场，与已有 block table 互斥）：
+          原子引用新命中 L1 块并追加外部已计算与新计算 Token 的缓存位；
+        - local_computed_blocks 为 None（在途续配 / 异步加载恢复）：在已有 block table 后
+          追加新计算 Token 缓存位。
+        返回本次新分配的块号元组（未跨块为 ()）；容量不足返回 None（零副作用）。
+        """
         ...
 
     @abc.abstractmethod
@@ -404,9 +417,8 @@ class BaseKVCacheManager(abc.ABC):
 class KVCacheManager(BaseKVCacheManager):
     """请求级 block table 管理：按 Token 数按需追加物理块，请求结束时整体释放引用。
 
-    启用 prefix caching 时，额外负责 computed blocks 查找与入场引用（num_computed_tokens /
-    allocate_computed_blocks）
-    与 K/V 落盘后的满块登记（cache_blocks）。
+    启用 prefix caching 时，额外负责只读前缀命中查询（get_computed_blocks）、入场原子
+    引用与分配（allocate_slots）及 K/V 落盘后的满块登记（cache_blocks）。
     """
 
     def __init__(
@@ -427,12 +439,17 @@ class KVCacheManager(BaseKVCacheManager):
         self._block_tables: dict[int, list[int]] = {}
         # 请求已分配缓存的有效 Token 总数（request_idx -> total_tokens），用于判断追加
         # Token 时是否跨越块边界
-        self._num_tokens_by_request_idx: dict[int, int] = {}
+        self._num_allocated_tokens_by_request_idx: dict[int, int] = {}
         # 请求满块的 block hash 缓存（request_idx -> 逐逻辑块 block hash），按需增量计算
         self._block_hashes_by_request_idx: dict[int, list[BlockHash]] = {}
         # 请求 block table 前缀中已登记（或命中）为 cached block 的块数，cache_blocks 只处
         # 理其后新写满的块
         self._num_cached_blocks_by_request_idx: dict[int, int] = {}
+        # 处于 WAITING_FOR_REMOTE_KVS 延迟登记态的外部满块 Token 数：H2D 尚未完成前不推
+        # 进 _num_allocated_tokens_by_request_idx，也不登记为 GPU cached block
+        self._pending_external_tokens_by_request_idx: dict[int, int] = {}
+        # 本轮已记入 prefix cache Prompt 统计的 request_idx（保证极端小池重入不重复计数）
+        self._counted_prefix_hit_request_ids: set[int] = set()
 
         # 运行期纯统计指标（与上方控制态解耦，与 BlockPool / FreeKVCacheBlockQueue 共享同
         # 一实例）
@@ -454,6 +471,7 @@ class KVCacheManager(BaseKVCacheManager):
             raise RuntimeError(
                 f"存在活跃引用块时不可复位统计：num_used_blocks={self.num_used_blocks}"
             )
+        self._counted_prefix_hit_request_ids.clear()
         self.stats.reset()
 
     def reset_prefix_cache(self) -> None:
@@ -465,11 +483,36 @@ class KVCacheManager(BaseKVCacheManager):
             )
         self.block_pool.reset_prefix_cache()
         self._block_hashes_by_request_idx.clear()
+        self._pending_external_tokens_by_request_idx.clear()
+        self._counted_prefix_hit_request_ids.clear()
 
     def block_table(self, request_idx: int) -> list[int]:
-        """Test-only：返回请求当前的 Block Table（逻辑块号 -> 物理块号），仅供单测与等价性
-        核验只读使用。"""
+        """返回请求当前的 block table（逻辑块号 -> physical_block_id，调用方只读）。"""
         return self._block_tables[request_idx]
+
+    def block_hashes(
+        self, state: RequestState, num_full_blocks: int
+    ) -> tuple[BlockHash, ...]:
+        """返回请求前 num_full_blocks 个满块的只读 block hash 快照（增量复用缓存）。"""
+        if num_full_blocks <= 0:
+            return ()
+        return tuple(
+            self._block_hashes(
+                state.request.request_idx, state.all_token_ids, num_full_blocks
+            )
+        )
+
+    def pin_blocks(self, block_ids: Sequence[int]) -> None:
+        """增加物理块引用计数以保护在途异步 D2H 源块不被抢占或并发回收覆写。"""
+        if not block_ids:
+            return
+        self.block_pool.touch(block_ids)
+
+    def unpin_blocks(self, block_ids: Sequence[int]) -> None:
+        """解除在途异步 D2H 源块的引用计数保护（逆序归还至 free block queue）。"""
+        if not block_ids:
+            return
+        self.block_pool.free(reversed(block_ids))
 
     def _get_computed_blocks(self, state: RequestState) -> list[int]:
         """prefix cache 对请求逻辑序列（all_token_ids）的最长前缀命中（只读，不改引用计
@@ -491,23 +534,41 @@ class KVCacheManager(BaseKVCacheManager):
             computed_block_ids.append(block_id)
         return computed_block_ids
 
-    def num_computed_tokens(self, state: RequestState) -> int:
-        """请求入场（含抢占重算）时 prefix cache 可命中的 Token 数（恒为 block_size 的整数
-        倍）。"""
-        return len(self._get_computed_blocks(state)) * self.block_size
+    def get_computed_blocks(self, state: RequestState) -> ComputedBlocks:
+        """只读查找请求入场（含抢占重算）可复用的最长已缓存前缀块与 Token 数（恒为
+        block_size 的整数倍，不改引用计数）。"""
+        computed_block_ids = self._get_computed_blocks(state)
+        return ComputedBlocks(
+            tuple(computed_block_ids),
+            len(computed_block_ids) * self.block_size,
+        )
+
+    def record_prefix_cache_lookup(
+        self, request_idx: int, prompt_len: int, hit_tokens: int
+    ) -> None:
+        """记录首次入场请求的 Prompt 与 L1 prefix cache 命中 Token 数（单请求至多计一
+        次；未启用 prefix caching 时无操作）。"""
+        if (
+            not self.is_prefix_caching_enabled
+            or request_idx in self._counted_prefix_hit_request_ids
+        ):
+            return
+        self._counted_prefix_hit_request_ids.add(request_idx)
+        self.stats.prefix_cache_prompt_tokens += prompt_len
+        self.stats.prefix_cache_hit_tokens += hit_tokens
 
     def num_admissible(
         self,
         candidate_states: Sequence[RequestState],
-        prefilling_states: Sequence[RequestState],
+        reserved_states: Sequence[RequestState],
         *,
         num_lookahead_tokens: int = 0,
     ) -> int:
-        """按 FCFS 次序，扣除在途未写满请求预留块后的空闲块最多能容纳前多少个请求。
+        """按 FCFS 次序，扣除已持部分块请求的预留尾块后，空闲块最多容纳前多少个请求。
 
-        prefilling_states：已入场但尚有未写满区间的在途请求（含 chunked prefill 与重算），
-        先行预留其尚需追加的块数，
-        保证后续 chunk 的块分配不会被新入场请求抢占而卡死。
+        reserved_states：已持有部分 block table、尚有未写满区间的请求（含在途
+        chunked prefill / 重算与 WAITING_FOR_REMOTE_KVS），先行预留其尚需追加的块数，
+        保证后续尾块分配不会被新入场请求抢占而卡死。
         num_lookahead_tokens：Speculative Decoding 模式下为 Draft 额外预留的 lookahead
         Token 上限（受单请求 Draft KV 上界 prompt_len + max_new_tokens - 2 夹紧）。
         prefix cache 命中的块无需新分配；但其中引用计数为 0 的空闲 cached block 被引用后会
@@ -526,21 +587,34 @@ class KVCacheManager(BaseKVCacheManager):
                 )
                 - len(self._block_tables[s.request.request_idx]),
             )
-            for s in prefilling_states
+            for s in reserved_states
         )
         budget = self.num_free_blocks - num_reserved_blocks
         touched_block_ids: set[int] = set()
         admissible = 0
         for state in candidate_states:
+            lookahead = clamped_lookahead_tokens(
+                state, state.num_tokens, num_lookahead_tokens
+            )
+            # 仅当等待请求已完成异步 L2 加载（由 WAITING_FOR_REMOTE_KVS 回到队首）时
+            # cache_length > 0：前缀已在 block table 持有，直接扣除已有块核算后缀缺口
+            if state.cache_length > 0:
+                need = max(
+                    0,
+                    num_blocks_for_tokens(state.num_tokens + lookahead, self.block_size)
+                    - len(self._block_tables[state.request.request_idx]),
+                )
+                if need > budget:
+                    break
+                budget -= need
+                admissible += 1
+                continue
             computed_block_ids = self._get_computed_blocks(state)
             num_evictable_computed_blocks = sum(
                 1
                 for block_id in computed_block_ids
                 if self.block_pool.blocks[block_id].ref_cnt == 0
                 and block_id not in touched_block_ids
-            )
-            lookahead = clamped_lookahead_tokens(
-                state, state.num_tokens, num_lookahead_tokens
             )
             need = (
                 num_blocks_for_tokens(state.num_tokens + lookahead, self.block_size)
@@ -554,57 +628,88 @@ class KVCacheManager(BaseKVCacheManager):
             admissible += 1
         return admissible
 
-    def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
-        """请求入场（含抢占重算）：以 prefix cache 命中的 computed blocks 作为 block table
-        前缀并引用之。
-
-        同一步的多个新请求须先全部调用本方法、再统一 allocate_slots：新块分配可能从队首淘
-        汰空闲 cached block，
-        先引用可保证同批后续请求已规划的命中不被淘汰；仅首次入场（num_preemptions == 0）计
-        入 Prompt 命中统计。
-        """
-        computed_block_ids = self._get_computed_blocks(state)
-        self.block_pool.touch(computed_block_ids)
-        request_idx = state.request.request_idx
-        num_computed_tokens = len(computed_block_ids) * self.block_size
-        self._block_tables[request_idx] = computed_block_ids
-        self._num_tokens_by_request_idx[request_idx] = num_computed_tokens
-        self._num_cached_blocks_by_request_idx[request_idx] = len(computed_block_ids)
-        if self.is_prefix_caching_enabled and state.num_preemptions == 0:
-            self.stats.prefix_cache_prompt_tokens += state.request.prompt_len
-            self.stats.prefix_cache_hit_tokens += num_computed_tokens
-        return ComputedBlocks(tuple(computed_block_ids), num_computed_tokens)
-
     def allocate_slots(
         self,
         request_idx: int,
         num_new_tokens: int,
         *,
+        local_computed_blocks: ComputedBlocks | None = None,
+        num_external_computed_tokens: int = 0,
         num_lookahead_tokens: int = 0,
+        should_delay_cache_blocks: bool = False,
     ) -> tuple[int, ...] | None:
-        """为请求新增 num_new_tokens 个 Token 的缓存位，并按需额外覆盖
-        num_lookahead_tokens 草稿预留位。
+        """原子分配或追加缓存位，按需覆盖 num_lookahead_tokens 草稿预留位。
 
-        _num_tokens_by_request_idx 仅记录 Target 的有效已调度 Token 数（不含 lookahead），
-        物理块数量按 total_tokens + num_lookahead_tokens 向上取整。返回本次新追加的块号元
-        组（未跨块或已被前序 lookahead 覆盖时为 ()）；块不足时返回 None。
+        - local_computed_blocks 非 None（首次/重算入场，要求 request_idx 尚未建立 block
+          table）：先校验空闲 cached block 激活额度 + 新增冷块数，通过后先 touch 再
+          allocate，防止同次分配淘汰刚命中的空闲 cached block；
+        - local_computed_blocks 为 None（在途续配 / 异步加载恢复）：在已有 block table 后
+          按增量追加新块；
+        - should_delay_cache_blocks=False（常规与 sync_load 路径）：即时将
+          _num_allocated_tokens_by_request_idx 推进至
+          base_tokens + num_external_computed_tokens + num_new_tokens；
+        - should_delay_cache_blocks=True（async_load 路径，仅预留外部整块目标位）：
+          分配所需 GPU 目标块，但暂不推进 _num_allocated_tokens_by_request_idx、不登记
+          GPU cached block（防他请求误命中未写完的块），待 H2D 完成后由 cache_blocks
+          统一提交并登记。
+        返回本次新追加的块号元组（未跨块或已被前序 lookahead 覆盖时为 ()）；块不足时零
+        副作用返回 None。
         """
+        if num_new_tokens < 0:
+            raise ValueError("num_new_tokens 不能为负数")
+        if num_external_computed_tokens < 0:
+            raise ValueError("num_external_computed_tokens 不能为负数")
+        if num_external_computed_tokens % self.block_size != 0:
+            raise ValueError("num_external_computed_tokens 必须为 block_size 的整数倍")
         if num_lookahead_tokens < 0:
             raise ValueError("num_lookahead_tokens 不能为负数")
-        block_table = self._block_tables.get(request_idx, [])
-        total_tokens = (
-            self._num_tokens_by_request_idx.get(request_idx, 0) + num_new_tokens
-        )
+        if should_delay_cache_blocks and (
+            num_new_tokens != 0
+            or num_lookahead_tokens != 0
+            or num_external_computed_tokens == 0
+        ):
+            raise ValueError(
+                "should_delay_cache_blocks=True 仅用于纯外部满块预留"
+                "（num_external_computed_tokens > 0 且 num_new_tokens == 0）"
+            )
+        if local_computed_blocks is not None:
+            assert request_idx not in self._block_tables, (
+                "local_computed_blocks 仅允许用于尚未建立 block table 的首次/重算入场"
+            )
+            computed_block_ids = local_computed_blocks.block_ids
+            num_existing_blocks = len(computed_block_ids)
+            base_tokens = local_computed_blocks.num_tokens
+        else:
+            computed_block_ids = ()
+            num_existing_blocks = len(self._block_tables.get(request_idx, ()))
+            base_tokens = self._num_allocated_tokens_by_request_idx.get(request_idx, 0)
+        total_tokens = base_tokens + num_external_computed_tokens + num_new_tokens
         required_blocks = num_blocks_for_tokens(
             total_tokens + num_lookahead_tokens, self.block_size
         )
-        extra_blocks = max(0, required_blocks - len(block_table))
-        if extra_blocks > self.num_free_blocks:
+        extra_blocks = max(0, required_blocks - num_existing_blocks)
+        num_evictable_computed_blocks = sum(
+            1
+            for block_id in computed_block_ids
+            if self.block_pool.blocks[block_id].ref_cnt == 0
+        )
+        if extra_blocks > self.num_free_blocks - num_evictable_computed_blocks:
             return None
+        if computed_block_ids:
+            self.block_pool.touch(computed_block_ids)
+            self._num_cached_blocks_by_request_idx[request_idx] = len(computed_block_ids)
         new_block_ids = tuple(self.block_pool.allocate(extra_blocks))
-        block_table.extend(new_block_ids)
-        self._block_tables[request_idx] = block_table
-        self._num_tokens_by_request_idx[request_idx] = total_tokens
+        if local_computed_blocks is not None:
+            self._block_tables[request_idx] = [*computed_block_ids, *new_block_ids]
+        else:
+            self._block_tables.setdefault(request_idx, []).extend(new_block_ids)
+        if should_delay_cache_blocks:
+            self._num_allocated_tokens_by_request_idx[request_idx] = base_tokens
+            self._pending_external_tokens_by_request_idx[request_idx] = (
+                num_external_computed_tokens
+            )
+        else:
+            self._num_allocated_tokens_by_request_idx[request_idx] = total_tokens
         return new_block_ids
 
     def rollback_slots(
@@ -623,7 +728,7 @@ class KVCacheManager(BaseKVCacheManager):
         """
         if num_lookahead_tokens < 0:
             raise ValueError("num_lookahead_tokens 不能为负数")
-        old_num_tokens = self._num_tokens_by_request_idx[request_idx]
+        old_num_tokens = self._num_allocated_tokens_by_request_idx[request_idx]
         if not 0 <= new_num_tokens <= old_num_tokens:
             raise ValueError(
                 f"rollback_slots 目标长度 {new_num_tokens} 必须落在 [0, {old_num_tokens}] 内"
@@ -634,7 +739,7 @@ class KVCacheManager(BaseKVCacheManager):
                 f"禁止回滚已登记为 cached block 的前缀：new_num_tokens={new_num_tokens}, "
                 f"cached_tokens={num_cached_blocks * self.block_size}"
             )
-        self._num_tokens_by_request_idx[request_idx] = new_num_tokens
+        self._num_allocated_tokens_by_request_idx[request_idx] = new_num_tokens
         block_table = self._block_tables[request_idx]
         new_num_blocks = num_blocks_for_tokens(
             new_num_tokens + num_lookahead_tokens, self.block_size
@@ -647,18 +752,25 @@ class KVCacheManager(BaseKVCacheManager):
         return new_num_blocks
 
     def cache_blocks(self, state: RequestState) -> None:
-        """本步 K/V 落盘后把请求前 state.cache_length 个 Token 中新写满的块登记为 cached
-        block。
+        """本步 K/V 落盘或异步外部 H2D 完成后，提交延迟外部长度并把前 state.cache_length
+        个 Token 中新写满的块登记为 cached block。
 
         直接切片 state.all_token_ids 增量哈希 [num_cached_blocks, cache_length //
-        block_size)，
-        无需整序列拼接，且跨块跳步推进时也能完整登记全部满块。
+        block_size)，无需整序列拼接，且跨块跳步推进时也能完整登记全部满块。
         必须在本步前向与 K/V 落盘完成后调用；未启用 prefix caching 时无操作。
         """
+        request_idx = state.request.request_idx
+        pending_external_tokens = self._pending_external_tokens_by_request_idx.pop(
+            request_idx, 0
+        )
+        if pending_external_tokens > 0:
+            self._num_allocated_tokens_by_request_idx[request_idx] = (
+                self._num_allocated_tokens_by_request_idx.get(request_idx, 0)
+                + pending_external_tokens
+            )
         if not self.is_prefix_caching_enabled:
             return
         num_full_blocks = state.cache_length // self.block_size
-        request_idx = state.request.request_idx
         num_cached_blocks = self._num_cached_blocks_by_request_idx.get(request_idx, 0)
         if num_full_blocks <= num_cached_blocks:
             return
@@ -672,21 +784,37 @@ class KVCacheManager(BaseKVCacheManager):
 
     @override
     def record_block_utilization(self) -> None:
-        """采样当前已分配 physical block 的内部槽位利用率（恒落在 [0.0, 1.0]）。
+        """采样当前已就绪活跃 physical block 的内部槽位利用率（恒落在 [0.0, 1.0]）。
 
         prefix caching 共享的 cached block 必为满块（0 空槽），所有未满尾块与未写入
-        lookahead 块均由单一请求独占（ref_cnt == 1），故各请求未用槽位之和即全部活跃
-        physical block 的精确内部碎片槽位数。
+        lookahead 块均由单一请求独占（ref_cnt == 1），故各请求未用槽位之和即全部已就绪
+        活跃 physical block 的精确内部碎片槽位数；对于 WAITING_FOR_REMOTE_KVS 请求，
+        仅切去末尾尚未完成 H2D 的目标块，保留其已在 GPU 命中的前半段 physical block。
         """
-        num_used_blocks = self.num_used_blocks
-        if num_used_blocks <= 0:
+        active_block_ids: set[int] = set()
+        wasted_slots = 0
+        for request_idx, block_table in self._block_tables.items():
+            pending_external_tokens = self._pending_external_tokens_by_request_idx.get(
+                request_idx, 0
+            )
+            if pending_external_tokens > 0:
+                num_ready_blocks = (
+                    len(block_table) - pending_external_tokens // self.block_size
+                )
+                if num_ready_blocks == 0:
+                    continue
+                ready_blocks = block_table[:num_ready_blocks]
+            else:
+                ready_blocks = block_table
+                num_ready_blocks = len(block_table)
+            active_block_ids.update(ready_blocks)
+            wasted_slots += (
+                num_ready_blocks * self.block_size
+                - self._num_allocated_tokens_by_request_idx[request_idx]
+            )
+        if not active_block_ids:
             return
-        total_slots = num_used_blocks * self.block_size
-        wasted_slots = sum(
-            len(block_table) * self.block_size
-            - self._num_tokens_by_request_idx[request_idx]
-            for request_idx, block_table in self._block_tables.items()
-        )
+        total_slots = len(active_block_ids) * self.block_size
         occupied_slots = total_slots - wasted_slots
         self.stats.block_utilization_sum += occupied_slots / total_slots
         self.stats.block_utilization_samples += 1
@@ -697,8 +825,9 @@ class KVCacheManager(BaseKVCacheManager):
         逆序释放：尾部块（被共享的概率最低）先进入 free block queue，从而先被淘汰。
         """
         block_table = self._block_tables.pop(request_idx)
-        del self._num_tokens_by_request_idx[request_idx]
+        del self._num_allocated_tokens_by_request_idx[request_idx]
         self._num_cached_blocks_by_request_idx.pop(request_idx, None)
+        self._pending_external_tokens_by_request_idx.pop(request_idx, None)
         self._block_hashes_by_request_idx.pop(request_idx, None)
         self.block_pool.free(reversed(block_table))
 

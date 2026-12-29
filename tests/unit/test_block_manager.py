@@ -200,9 +200,9 @@ def test_null_kv_cache_manager_contract():
         RequestState(_request(99, 64), status=RequestStatus.RUNNING, cache_length=8)
     ]
     assert null_mgr.num_admissible(states, in_flight) == 2
-    assert null_mgr.num_computed_tokens(states[0]) == 0
-    assert null_mgr.allocate_computed_blocks(states[0]) == EMPTY_COMPUTED_BLOCKS
-    assert null_mgr.allocate_computed_blocks(states[0]) == ComputedBlocks((), 0)
+    assert null_mgr.get_computed_blocks(states[0]) == EMPTY_COMPUTED_BLOCKS
+    assert null_mgr.get_computed_blocks(states[0]) == ComputedBlocks((), 0)
+    assert null_mgr.record_prefix_cache_lookup(0, 100, 0) is None
     assert null_mgr.allocate_slots(0, 1000) == ()
     assert not hasattr(null_mgr, "block_table")
     assert (
@@ -235,17 +235,21 @@ def test_record_block_utilization_handles_partial_shared_and_lookahead_blocks():
     assert mgr.stats.mean_block_utilization == 0.0
 
     s0 = RequestState(Request(request_idx=0, token_ids=(1, 2, 3, 4, 5), max_new_tokens=4))
-    mgr.allocate_computed_blocks(s0)
-    assert mgr.allocate_slots(0, 5) == (1, 2)
+    assert mgr.allocate_slots(
+        0, 5, local_computed_blocks=mgr.get_computed_blocks(s0)
+    ) == (
+        1,
+        2,
+    )
     s0.cache_length = 5
     mgr.cache_blocks(s0)  # block 1 (tokens 1,2,3,4) 登记为 cached block
 
     # req1 命中 block 1（共享 4 Token），私有尾块放 1 Token => 总物理块 3 (12 槽)，
     # 空槽 = (8 - 5) + (8 - 5) = 6，有效物理槽 = 12 - 6 = 6 => 0.5（绝不因共享 > 1.0）
     s1 = RequestState(Request(request_idx=1, token_ids=(1, 2, 3, 4, 9), max_new_tokens=4))
-    computed = mgr.allocate_computed_blocks(s1)
+    computed = mgr.get_computed_blocks(s1)
     assert computed.num_tokens == 4
-    assert mgr.allocate_slots(1, 1) == (3,)
+    assert mgr.allocate_slots(1, 1, local_computed_blocks=computed) == (3,)
     assert mgr.num_used_blocks == 3
     mgr.record_block_utilization()
     assert mgr.stats.mean_block_utilization == pytest.approx(6 / 12)

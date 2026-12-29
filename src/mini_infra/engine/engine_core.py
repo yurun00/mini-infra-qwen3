@@ -404,9 +404,9 @@ class EngineCore:
         states, arrival_queue, clock_ms = prepare_schedule(
             requests, self.layout.max_running_requests
         )
-        self.scheduler.reset()
         if should_reset_prefix_cache:
             self.scheduler.reset_prefix_cache()
+        self.scheduler.reset_run_state()
         self.worker.clear_batch()
         synchronize(self.device)
         reset_peak_memory(self.device)
