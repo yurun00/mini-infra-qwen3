@@ -281,6 +281,14 @@ class SpeculativeConfigRecord(_RecordModel):
     draft_revision: str | None = None
 
 
+class KVOffloadingConfigRecord(_RecordModel):
+    """KV Cache Offloading 用例级配置记录。"""
+
+    num_cpu_blocks: int
+    sync_load_max_blocks: int = 0
+    eviction_policy: Literal["lru"] = "lru"
+
+
 class PiecewiseCaptureRecord(_RecordModel):
     """Piecewise 分段 CUDA Graph 录制专属元数据 Schema（对应
     `worker.cuda_graph.PiecewiseCaptureProfile.to_dict()`）。"""
@@ -332,6 +340,34 @@ class SpeculativeMetricsRecord(_RecordModel):
     draft_kv_cache_pool_bytes: int = 0
 
 
+class OffloadingMetricsRecord(_RecordModel):
+    """KV Cache Offloading 多轮聚合统计 Schema（对应
+    `engine.metrics.OffloadingMetrics[DistributionStats].to_dict()`）。"""
+
+    num_cpu_blocks: int
+    cpu_pool_bytes: int
+    is_cpu_pinned: bool
+    transfer_backend: Literal["cu_memcpy_batch", "triton_batch", "torch_copy"]
+    peak_used_cpu_blocks: DistributionStatsRecord
+    initial_offload_hit_tokens: DistributionStatsRecord
+    offload_hit_rate: DistributionStatsRecord
+    num_stored_blocks: DistributionStatsRecord
+    num_loaded_blocks: DistributionStatsRecord
+    num_sync_load_jobs: DistributionStatsRecord
+    num_async_load_jobs: DistributionStatsRecord
+    num_async_store_jobs: DistributionStatsRecord
+    num_evicted_cpu_blocks: DistributionStatsRecord
+    num_skipped_store_blocks: DistributionStatsRecord
+    store_bytes: DistributionStatsRecord
+    load_bytes: DistributionStatsRecord
+    store_transfer_ms: DistributionStatsRecord
+    load_transfer_ms: DistributionStatsRecord
+    store_gb_per_s: DistributionStatsRecord
+    load_gb_per_s: DistributionStatsRecord
+    transfer_wait_ms: DistributionStatsRecord
+    num_overlapped_steps: DistributionStatsRecord
+
+
 class SloTargetRecord(_RecordModel):
     """请求级服务延迟 SLO 目标阈值 Schema（对应 `bench.slo.SloTarget.to_dict()`）。"""
 
@@ -367,6 +403,8 @@ class CaseKeyRecord(_RecordModel):
     num_speculative_tokens: int | None = None  # 缺省即关闭 speculative decoding
     draft_model: str | None = None
     draft_revision: str | None = None
+    kv_offload_cpu_blocks: int | None = None  # 缺省即关闭 kv offloading
+    kv_offload_sync_load_max_blocks: int | None = None
     canonical_id: str | None = None
 
 
@@ -383,8 +421,10 @@ class SchedulerCaseRecord(BaseCaseRecord):
     sample_event_trace: list[dict[str, Any]] = Field(default_factory=list)
     paged_cache_config: PagedCacheConfigRecord | None = None
     speculative_config: SpeculativeConfigRecord | None = None
+    kv_offloading_config: KVOffloadingConfigRecord | None = None
     cudagraph_capture_profile: CudaGraphCaptureRecord | None = None
     speculative_metrics: SpeculativeMetricsRecord | None = None
+    offloading_metrics: OffloadingMetricsRecord | None = None
     slo_metrics: SloMetricsRecord | None = None
     group_metrics: dict[str, RequestAggregatedMetricsRecord] | None = None
 
@@ -476,11 +516,13 @@ __all__ = [
     "DistributionStatsRecord",
     "EfficiencyMetricsRecord",
     "KVCacheProfileRecord",
+    "KVOffloadingConfigRecord",
     "LockstepBenchmarkRecord",
     "LockstepCaseRecord",
     "LockstepMetricsRecord",
     "MemoryProfileRecord",
     "ModelMetadataRecord",
+    "OffloadingMetricsRecord",
     "PackingInfoRecord",
     "PagedCacheConfigRecord",
     "PagedCacheProfileRecord",

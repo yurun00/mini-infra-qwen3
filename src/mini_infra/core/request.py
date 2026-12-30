@@ -183,6 +183,7 @@ class RequestState:
             finish_reason=self.finish_reason,
             completion_step=completion_step,
             initial_prefix_cache_hit_tokens=self.initial_prefix_cache_hit_tokens,
+            initial_external_cache_hit_tokens=self.initial_external_cache_hit_tokens,
         )
 
     def to_request_metrics(self) -> RequestMetrics:

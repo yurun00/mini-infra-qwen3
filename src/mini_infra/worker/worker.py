@@ -318,6 +318,10 @@ class Worker:
             if has_kv_connector_metadata:
                 self.kv_connector.clear_connector_metadata()
 
+        # TODO(kv-offloading): 0-token 步同步等待最早在途传输在慢介质（NVMe / RDMA）
+        # 或在线 Serving 下会造成队头阻塞（期间新到达请求无法在空闲 GPU 上与 DMA 重叠）；
+        # 后续改为 get_finished() 恒非阻塞，由 EngineCore 事件循环按新请求到达与传输完成
+        # 双事件唤醒（离线时钟下按 next_arrival_ms 做有界等待）。
         kv_connector_output = self.kv_connector.get_finished(
             should_wait_if_idle=(not seq_inputs)
         )

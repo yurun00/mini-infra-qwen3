@@ -173,7 +173,7 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
             requests,
             eos_token_id=-1,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
 
         full_replays: list[int] = []
@@ -211,7 +211,7 @@ def test_tiny_heterogeneous_speculative_cudagraph_gpu_parity(
             requests,
             eos_token_id=-1,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
 
     assert [s.token_ids for s in spec_res.sequences] == [

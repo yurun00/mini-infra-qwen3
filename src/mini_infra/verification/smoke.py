@@ -809,7 +809,7 @@ def check_ragged_batch_scheduling(model_config: ModelConfig):
             requests,
             -1,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         ragged = run_scheduler(
             dataclasses.replace(
@@ -824,7 +824,7 @@ def check_ragged_batch_scheduling(model_config: ModelConfig):
             requests,
             -1,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
 
     assert [s.token_ids for s in ragged.sequences] == [
@@ -896,7 +896,7 @@ def check_prefix_caching(model_config: ModelConfig):
                 requests,
                 -1,
                 stop_on_eos=False,
-                should_capture_first_token_logits=True,
+                logits_capture="first-token",
             )
             enabled = run_scheduler(
                 dataclasses.replace(
@@ -910,7 +910,7 @@ def check_prefix_caching(model_config: ModelConfig):
                 requests,
                 -1,
                 stop_on_eos=False,
-                should_capture_first_token_logits=True,
+                logits_capture="first-token",
             )
 
             assert [s.token_ids for s in enabled.sequences] == [
@@ -992,7 +992,7 @@ def check_speculative_decoding(model_config: ModelConfig):
             requests,
             -1,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
 
         for draft_cfg, expect_full_accept in (
@@ -1014,7 +1014,7 @@ def check_speculative_decoding(model_config: ModelConfig):
                 requests,
                 -1,
                 stop_on_eos=False,
-                should_capture_first_token_logits=True,
+                logits_capture="first-token",
             )
             assert [s.token_ids for s in spec.sequences] == [
                 s.token_ids for s in baseline.sequences

@@ -457,7 +457,7 @@ def test_recompute_preemption_gpu_parity() -> None:
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         assert roomy_ref.schedule_metrics.num_preemptions == 0
         assert roomy_ref.first_token_logits is not None
@@ -487,7 +487,7 @@ def test_recompute_preemption_gpu_parity() -> None:
                 requests,
                 eos_token_id=eos_token_id,
                 stop_on_eos=False,
-                should_capture_first_token_logits=True,
+                logits_capture="first-token",
             )
             label = (
                 f"prefix_caching={is_prefix_caching_enabled}, "

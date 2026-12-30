@@ -19,6 +19,7 @@ from mini_infra.config import (
 )
 from mini_infra.core import (
     BaseIterationScheduler,
+    LogitsCaptureMode,
     Request,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
@@ -131,7 +132,7 @@ def run_scheduler(
     *,
     pad_token_id: int = 0,
     stop_on_eos: bool = True,
-    should_capture_first_token_logits: bool = False,
+    logits_capture: LogitsCaptureMode = "none",
     profiler_config: ProfilerConfig | None = None,
 ) -> ScheduleResult:
     """校验批处理策略并按 EngineConfig 分派至主干 EngineCore 或 legacy Dense 调度循环。"""
@@ -155,7 +156,7 @@ def run_scheduler(
                 requests,
                 eos_token_id=eos_token_id,
                 stop_on_eos=stop_on_eos,
-                should_capture_first_token_logits=should_capture_first_token_logits,
+                logits_capture=logits_capture,
             )
 
     raw_mrr = config.scheduler_config.max_running_requests
@@ -180,6 +181,6 @@ def run_scheduler(
             eos_token_id=eos_token_id,
             pad_token_id=pad_token_id,
             stop_on_eos=stop_on_eos,
-            should_capture_first_token_logits=should_capture_first_token_logits,
+            logits_capture=logits_capture,
             profiler_config=profiler_config,
         )

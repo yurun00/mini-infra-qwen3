@@ -24,6 +24,7 @@ from mini_infra.engine.metrics import (
     CudaGraphCaptureProfile,
     ExecutionMetrics,
     MemoryProfile,
+    OffloadingMetrics,
     RequestAggregatedMetrics,
     ScheduleEvent,
     ScheduleMetrics,
@@ -152,6 +153,80 @@ def _aggregate_speculative_metrics(
     )
 
 
+def _aggregate_offloading_metrics(
+    samples: Sequence[OffloadingMetrics[float]],
+) -> OffloadingMetrics[DistributionStats]:
+    """将多轮运行的 OffloadingMetrics[float] 样本聚合为
+    OffloadingMetrics[DistributionStats]。"""
+    first = samples[0]
+    first_static = (
+        first.num_cpu_blocks,
+        first.cpu_pool_bytes,
+        first.is_cpu_pinned,
+        first.transfer_backend,
+    )
+    if any(
+        (s.num_cpu_blocks, s.cpu_pool_bytes, s.is_cpu_pinned, s.transfer_backend)
+        != first_static
+        for s in samples[1:]
+    ):
+        raise ValueError("所有 repeat 的 cpu offload pool 静态配置与传输后端必须一致")
+    return OffloadingMetrics(
+        num_cpu_blocks=first.num_cpu_blocks,
+        cpu_pool_bytes=first.cpu_pool_bytes,
+        is_cpu_pinned=first.is_cpu_pinned,
+        transfer_backend=first.transfer_backend,
+        peak_used_cpu_blocks=DistributionStats.from_samples(
+            [s.peak_used_cpu_blocks for s in samples]
+        ),
+        initial_offload_hit_tokens=DistributionStats.from_samples(
+            [s.initial_offload_hit_tokens for s in samples]
+        ),
+        offload_hit_rate=DistributionStats.from_samples(
+            [s.offload_hit_rate for s in samples]
+        ),
+        num_stored_blocks=DistributionStats.from_samples(
+            [s.num_stored_blocks for s in samples]
+        ),
+        num_loaded_blocks=DistributionStats.from_samples(
+            [s.num_loaded_blocks for s in samples]
+        ),
+        num_sync_load_jobs=DistributionStats.from_samples(
+            [s.num_sync_load_jobs for s in samples]
+        ),
+        num_async_load_jobs=DistributionStats.from_samples(
+            [s.num_async_load_jobs for s in samples]
+        ),
+        num_async_store_jobs=DistributionStats.from_samples(
+            [s.num_async_store_jobs for s in samples]
+        ),
+        num_evicted_cpu_blocks=DistributionStats.from_samples(
+            [s.num_evicted_cpu_blocks for s in samples]
+        ),
+        num_skipped_store_blocks=DistributionStats.from_samples(
+            [s.num_skipped_store_blocks for s in samples]
+        ),
+        store_bytes=DistributionStats.from_samples([s.store_bytes for s in samples]),
+        load_bytes=DistributionStats.from_samples([s.load_bytes for s in samples]),
+        store_transfer_ms=DistributionStats.from_samples(
+            [s.store_transfer_ms for s in samples]
+        ),
+        load_transfer_ms=DistributionStats.from_samples(
+            [s.load_transfer_ms for s in samples]
+        ),
+        store_gb_per_s=DistributionStats.from_samples(
+            [s.store_gb_per_s for s in samples]
+        ),
+        load_gb_per_s=DistributionStats.from_samples([s.load_gb_per_s for s in samples]),
+        transfer_wait_ms=DistributionStats.from_samples(
+            [s.transfer_wait_ms for s in samples]
+        ),
+        num_overlapped_steps=DistributionStats.from_samples(
+            [s.num_overlapped_steps for s in samples]
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class SchedulerCaseResult:
     """单个 Scheduler 用例在多轮 repeat 测量下的汇总结果。
@@ -176,6 +251,7 @@ class SchedulerCaseResult:
     )
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
     speculative_metrics: SpeculativeMetrics[DistributionStats] | None = None
+    offloading_metrics: OffloadingMetrics[DistributionStats] | None = None
     slo_metrics: SloMetrics | None = None
     scale: str | None = None
     seed: int | None = None
@@ -219,8 +295,19 @@ class SchedulerCaseResult:
             f"itl_p95 {self.schedule_metrics.itl_ms_p95.mean:.2f} ms"
             f"{cache_info}{pool_info}{self._format_token_budget_info()}"
             f"{self._format_prefix_caching_info()}{self._format_cudagraph_info()}"
-            f"{self._format_speculative_info()}{self._format_slo_info()}"
-            f"{self._format_group_info()}"
+            f"{self._format_speculative_info()}{self._format_offloading_info()}"
+            f"{self._format_slo_info()}{self._format_group_info()}"
+        )
+
+    def _format_offloading_info(self) -> str:
+        """启用 KV Cache Offloading 的用例追加 L2 命中率、回载块数与重叠步数摘要。"""
+        om = self.offloading_metrics
+        if om is None:
+            return ""
+        return (
+            f" | l2_hit {om.offload_hit_rate.mean * 100:.1f}%"
+            f" | loaded {om.num_loaded_blocks.mean:.0f} blk"
+            f" | overlap {om.num_overlapped_steps.mean:.0f}"
         )
 
     def _format_slo_info(self) -> str:
@@ -349,6 +436,15 @@ class SchedulerCaseResult:
             rec["cudagraph_capture_profile"] = self.cudagraph_capture_profile.to_dict()
         if self.speculative_metrics is not None:
             rec["speculative_metrics"] = self.speculative_metrics.to_dict()
+        offloading_cfg = self.key.engine_config.kv_offloading_config
+        if offloading_cfg is not None:
+            rec["kv_offloading_config"] = {
+                "num_cpu_blocks": offloading_cfg.num_cpu_blocks,
+                "sync_load_max_blocks": offloading_cfg.sync_load_max_blocks,
+                "eviction_policy": offloading_cfg.eviction_policy,
+            }
+        if self.offloading_metrics is not None:
+            rec["offloading_metrics"] = self.offloading_metrics.to_dict()
         if self.slo_metrics is not None:
             rec["slo_metrics"] = self.slo_metrics.to_dict()
         if self.group_metrics:
@@ -600,6 +696,17 @@ class SchedulerCaseResult:
             _aggregate_speculative_metrics(spec_samples) if spec_samples else None
         )
 
+        offload_samples = [
+            r.offloading_metrics for r in runs if r.offloading_metrics is not None
+        ]
+        if offload_samples and len(offload_samples) != len(runs):
+            raise ValueError(
+                "SchedulerCaseResult.from_runs 中的 offloading_metrics 必须全部存在或全部为 None"
+            )
+        offloading_metrics = (
+            _aggregate_offloading_metrics(offload_samples) if offload_samples else None
+        )
+
         eff = (
             EfficiencyMetrics.compute_for_schedule(cost, peaks, runs)
             if cost is not None and peaks is not None
@@ -623,6 +730,7 @@ class SchedulerCaseResult:
             group_metrics=group_metrics,
             cudagraph_capture_profile=cudagraph_capture_profile,
             speculative_metrics=speculative_metrics,
+            offloading_metrics=offloading_metrics,
             slo_metrics=slo_metrics,
             scale=scale,
             seed=seed,

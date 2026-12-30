@@ -130,7 +130,7 @@ def run_compare_chunked_prefill(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         chunked = run_scheduler(
             replace(
@@ -145,7 +145,7 @@ def run_compare_chunked_prefill(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
 
     full_token_ids = [s.token_ids for s in full.sequences]

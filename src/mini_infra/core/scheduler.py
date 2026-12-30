@@ -886,7 +886,7 @@ class IterationScheduler(BaseIterationScheduler):
         if self.kv_connector is not None:
             state.initial_external_cache_hit_tokens = ext_hit_tokens
             self.kv_connector.record_prompt_lookup(
-                state.request.request_idx, state.request.prompt_len, ext_hit_tokens
+                state.request.request_idx, ext_hit_tokens
             )
 
     def _admit_waiting(

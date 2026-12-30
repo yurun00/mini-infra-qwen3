@@ -167,8 +167,6 @@ def _dispatch_continuous(
     opts: GenerationOptions,
 ) -> ScheduleResult:
     """以 Continuous Batching 执行（支持自定义并发上限），直接返回 ScheduleResult。"""
-    if opts.logits_capture == "all-steps":
-        raise ValueError('continuous-batching 暂不支持 logits_capture="all-steps"')
     requests = make_requests(token_sequences, budgets)
     return run_scheduler(
         config,
@@ -178,7 +176,7 @@ def _dispatch_continuous(
         opts.eos_token_id,
         pad_token_id=opts.pad_token_id,
         stop_on_eos=opts.stop_on_eos,
-        should_capture_first_token_logits=(opts.logits_capture == "first-token"),
+        logits_capture=opts.logits_capture,
         profiler_config=opts.profiler_config,
     )
 

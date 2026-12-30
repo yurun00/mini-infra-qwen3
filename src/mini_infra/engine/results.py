@@ -20,6 +20,7 @@ from mini_infra.engine.metrics import (
     ExecutionMetrics,
     GenerationTrace,
     MemoryProfile,
+    OffloadingMetrics,
     ScheduleEvent,
     ScheduleMetrics,
     SpeculativeMetrics,
@@ -81,9 +82,7 @@ class GenerationResult:
     """所有文本生成模式的公共结果基类契约（仅承载跨引擎共享字段与 ExecutionMetrics）。
 
     first_token_logits: 按 sequences 次序排列的逐请求首 Token Logits（[vocab_size],
-    float32, cpu），
-    仅在 logits_capture 为 "first-token" / "all-steps"（或 run_scheduler 开启
-    should_capture_first_token_logits）时非空。
+    float32, cpu），仅在 logits_capture 为 "first-token" / "all-steps" 时非空。
     """
 
     sequences: list[SequenceOutput]
@@ -127,6 +126,18 @@ class ScheduleResult(GenerationResult):
     kv_cache_config: KVCacheConfig = DenseCacheConfig()
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
     speculative_metrics: SpeculativeMetrics[float] | None = None
+    offloading_metrics: OffloadingMetrics[float] | None = None
+    all_step_logits: tuple[torch.Tensor, ...] | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.all_step_logits is not None:
+            for request_idx, t in enumerate(self.all_step_logits):
+                if t.device.type != "cpu":
+                    raise ValueError(
+                        "all_step_logits 元素必须驻留在 CPU 设备上，"
+                        f"但在索引 {request_idx} 处检测到 device='{t.device}'"
+                    )
 
 
 __all__ = [

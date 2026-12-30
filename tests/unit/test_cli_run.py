@@ -21,6 +21,7 @@ from mini_infra.config import (
     CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
+    KVOffloadingConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
@@ -964,3 +965,157 @@ def test_handle_run_compare_feature_shares_worker_resource_pool(
     assert kv_cache_calls == 1
     mixed_stdout = capsys.readouterr().out
     assert "逐请求 Token 一致: True" in mixed_stdout
+
+
+def test_run_args_kv_offloading_flags_compare_feature_and_print_result(
+    diverse_model_config, tmp_path, monkeypatch, capsys
+):
+    """验证 --kv-offload-cpu-blocks / --kv-offload-sync-load-max-blocks 参数解析、
+    --compare-feature 对比、非法组合校验与 OffloadingMetrics 打印。"""
+    defaults = parse_run_args()
+    assert defaults.kv_offload_cpu_blocks is None
+    assert defaults.kv_offload_sync_load_max_blocks == 0
+
+    args = parse_run_args(
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--num-kv-blocks",
+        "7",
+        "--prefix-caching",
+        "enabled",
+        "--batching-method",
+        "continuous-batching",
+        "--max-running-requests",
+        "1",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "32",
+        "--kv-offload-cpu-blocks",
+        "16",
+        "--kv-offload-sync-load-max-blocks",
+        "2",
+    )
+    cfg = build_engine_config(args)
+    assert cfg.kv_offloading_config == KVOffloadingConfig(
+        num_cpu_blocks=16, sync_load_max_blocks=2
+    )
+
+    # --compare-feature kv-offload-cpu-blocks none 16 自动合成无卸载 vs 卸载对照
+    cmp_args = parse_run_args(
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--num-kv-blocks",
+        "7",
+        "--prefix-caching",
+        "enabled",
+        "--batching-method",
+        "continuous-batching",
+        "--max-running-requests",
+        "1",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "32",
+        "--compare-feature",
+        "kv-offload-cpu-blocks",
+        "none",
+        "16",
+    )
+    (base_cfg, offload_cfg), label = resolve_compare_feature(cmp_args)
+    assert label == "kv-offload-cpu-blocks: none vs 16"
+    assert base_cfg.kv_offloading_config is None
+    assert offload_cfg.kv_offloading_config == KVOffloadingConfig(num_cpu_blocks=16)
+
+    # 未启用 prefix caching 时立即被 EngineConfig 拒绝
+    with pytest.raises(ValueError, match="prefix caching"):
+        build_engine_config(
+            parse_run_args(
+                "--caching-method",
+                "paged-kv-cache",
+                "--batching-method",
+                "continuous-batching",
+                "--batching-policy",
+                "ragged-batch",
+                "--token-budget",
+                "16",
+                "--kv-offload-cpu-blocks",
+                "8",
+            )
+        )
+
+    # 未启用 --kv-offload-cpu-blocks 但指定非零 sync-load-max-blocks 时在 _handle_run 报错
+    cli_run_mod, target_dir, _ = _setup_cli_run_cpu_env(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="--kv-offload-cpu-blocks"):
+        cli_run_mod._handle_run(
+            parse_run_args(
+                "--model",
+                str(target_dir),
+                "--kv-offload-sync-load-max-blocks",
+                "2",
+            )
+        )
+
+    # 端到端运行并检查 OffloadingMetrics 打印
+    shared_prefix = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    seqs = [
+        [*shared_prefix, 18, 19],
+        [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 14, 15, 16, 17],
+        [*shared_prefix, 22, 24],
+    ]
+    base_res = run_config(
+        base_cfg, diverse_model_config, "cpu", seqs, seqs, 3, make_opts(), True
+    )
+    offload_res = run_config(
+        offload_cfg, diverse_model_config, "cpu", seqs, seqs, 3, make_opts(), True
+    )
+    assert [s.token_ids for s in offload_res.sequences] == [
+        s.token_ids for s in base_res.sequences
+    ]
+    print_result(offload_cfg, offload_res, FakeTokenizer())
+    out = capsys.readouterr().out
+    for key in (
+        "L2 offload 命中 Token 数:",
+        "KV Offloading cpu offload pool:",
+        "KV Offloading L2 命中:",
+        "KV Offloading 作业与重叠:",
+        "KV Offloading 传输性能:",
+    ):
+        assert key in out
+
+    # --compare-feature kv-offload-cpu-blocks 经 _handle_run 端到端打通
+    cmp_run_args = parse_run_args(
+        "--model",
+        str(target_dir),
+        "--dtype",
+        "float32",
+        "--caching-method",
+        "paged-kv-cache",
+        "--kv-block-size",
+        "4",
+        "--prefix-caching",
+        "enabled",
+        "--batching-method",
+        "continuous-batching",
+        "--batching-policy",
+        "ragged-batch",
+        "--token-budget",
+        "16",
+        "--compare-feature",
+        "kv-offload-cpu-blocks",
+        "none",
+        "8",
+        "--warmup",
+        "1",
+        "--max-new-tokens",
+        "3",
+        "--no-stop-on-eos",
+    )
+    assert cli_run_mod._handle_run(cmp_run_args) == 0
+    cmp_out = capsys.readouterr().out
+    assert "逐请求 Token 一致: True" in cmp_out
+    assert "KV Offloading L2 命中率:" in cmp_out

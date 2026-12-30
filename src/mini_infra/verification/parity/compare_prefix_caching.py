@@ -154,7 +154,7 @@ def run_compare_prefix_caching(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         enabled = run_scheduler(
             enabled_config,
@@ -163,7 +163,7 @@ def run_compare_prefix_caching(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
 
     disabled_token_ids = [s.token_ids for s in disabled.sequences]

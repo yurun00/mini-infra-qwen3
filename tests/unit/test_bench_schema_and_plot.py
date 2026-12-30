@@ -30,8 +30,11 @@ from mini_infra.bench.plotting.tidy import (
     wide_to_tidy_df,
 )
 from mini_infra.bench.result import (
+    CaseKeyRecord,
+    KVOffloadingConfigRecord,
     LockstepBenchmarkRecord,
     LockstepCaseRecord,
+    OffloadingMetricsRecord,
     SchedulerBenchmarkRecord,
     SchedulerCaseRecord,
     load_benchmark_record,
@@ -1217,6 +1220,108 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
         assert any(
             "1. Step Phase Breakdown & Wall-Time Attribution" in t for t in legacy_titles
         )
+    finally:
+        for fig in captured_figs:
+            orig_close(fig)
+
+
+def test_kv_offloading_schema_and_plotting_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """验证 KVOffloadingConfigRecord / OffloadingMetricsRecord / CaseKeyRecord 扩展字段
+    通过 Pydantic 校验并与 wide_df / report / plotting 100% 兼容。"""
+    import warnings
+
+    import matplotlib.pyplot as plt
+
+    def stat(v: float) -> dict[str, float]:
+        return {"median": v, "mean": v, "std": 0.1, "min": v, "max": v}
+
+    offload_dict = _make_single_case_scheduler_dict(
+        "v0.17.0",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching"
+        "+ragged-batch(256)+kv-offload(cpu_blocks=64)",
+        1200.0,
+        18.0,
+    )
+    case_d = offload_dict["cases"][0]
+    case_d["paged_cache_config"] = {
+        "block_size": 16,
+        "num_blocks": 32,
+        "prefix_caching": True,
+    }
+    case_d["kv_offloading_config"] = {
+        "num_cpu_blocks": 64,
+        "sync_load_max_blocks": 2,
+        "eviction_policy": "lru",
+    }
+    case_d["offloading_metrics"] = {
+        "num_cpu_blocks": 64,
+        "cpu_pool_bytes": 134217728,
+        "is_cpu_pinned": True,
+        "transfer_backend": "cu_memcpy_batch",
+        "peak_used_cpu_blocks": stat(24.0),
+        "initial_offload_hit_tokens": stat(512.0),
+        "offload_hit_rate": stat(0.5),
+        "num_stored_blocks": stat(32.0),
+        "num_loaded_blocks": stat(16.0),
+        "num_sync_load_jobs": stat(2.0),
+        "num_async_load_jobs": stat(4.0),
+        "num_async_store_jobs": stat(8.0),
+        "num_evicted_cpu_blocks": stat(0.0),
+        "num_skipped_store_blocks": stat(0.0),
+        "store_bytes": stat(67108864.0),
+        "load_bytes": stat(33554432.0),
+        "store_transfer_ms": stat(6.0),
+        "load_transfer_ms": stat(3.0),
+        "store_gb_per_s": stat(11.18),
+        "load_gb_per_s": stat(11.18),
+        "transfer_wait_ms": stat(0.5),
+        "num_overlapped_steps": stat(5.0),
+    }
+
+    validated = validate_benchmark_record(offload_dict, require_single_case=True)
+    assert isinstance(validated, SchedulerBenchmarkRecord)
+    v_case = validated.cases[0]
+    assert isinstance(v_case.kv_offloading_config, KVOffloadingConfigRecord)
+    assert v_case.kv_offloading_config.num_cpu_blocks == 64
+    assert v_case.kv_offloading_config.sync_load_max_blocks == 2
+    assert isinstance(v_case.offloading_metrics, OffloadingMetricsRecord)
+    assert v_case.offloading_metrics.transfer_backend == "cu_memcpy_batch"
+    assert v_case.offloading_metrics.offload_hit_rate.median == pytest.approx(0.5)
+
+    key_rec = CaseKeyRecord(
+        workload_id="w",
+        caching_method="paged-kv-cache",
+        batching_method="continuous-batching",
+        max_running_requests=4,
+        kv_offload_cpu_blocks=64,
+        kv_offload_sync_load_max_blocks=2,
+    )
+    assert key_rec.kv_offload_cpu_blocks == 64
+    assert key_rec.kv_offload_sync_load_max_blocks == 2
+    legacy_key_rec = CaseKeyRecord(
+        workload_id="w",
+        caching_method="paged-kv-cache",
+        batching_method="continuous-batching",
+        max_running_requests=4,
+    )
+    assert legacy_key_rec.kv_offload_cpu_blocks is None
+    assert legacy_key_rec.kv_offload_sync_load_max_blocks is None
+
+    wide_df = records_to_wide_df([validated])
+    assert len(wide_df) == 1
+    assert "makespan_ms.median" in wide_df.columns
+    assert "v0.17.0" in markdown_table([validated], validated)
+    assert generate_profiling_summary(validated)
+
+    captured_figs: list = []
+    orig_close = plt.close
+    monkeypatch.setattr(plt, "close", lambda fig=None: captured_figs.append(fig))
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            plot_profiling_and_optimization(validated, tmp_path / "prof_offload.png")
     finally:
         for fig in captured_figs:
             orig_close(fig)

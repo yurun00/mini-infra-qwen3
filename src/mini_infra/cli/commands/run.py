@@ -19,6 +19,7 @@ from mini_infra.config import (
     CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
+    KVOffloadingConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SpeculativeConfig,
@@ -123,6 +124,19 @@ _ENGINE_CONFIG_ARGS: dict[str, dict[str, Any]] = {
         "default": None,
         "help": "草稿模型版本（默认按 MODEL_REVISIONS 自动解析）",
     },
+    "--kv-offload-cpu-blocks": {
+        "type": int,
+        "default": None,
+        "help": "L2 Host CPU KV Cache Offloading 的 cpu offload pool 容量（>= 1）；"
+        "非空时仅支持开启 prefix caching 的 paged-kv-cache + continuous-batching + "
+        "ragged-batch，暂不支持与 speculative decoding 同时启用（默认: %(default)s，关闭）",
+    },
+    "--kv-offload-sync-load-max-blocks": {
+        "type": int,
+        "default": 0,
+        "help": "KV Cache Offloading 走 sync_load 快路径的最大命中块数阈值（>= 0，"
+        "需配合 --kv-offload-cpu-blocks 使用；默认: %(default)s）",
+    },
 }
 
 
@@ -216,6 +230,12 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
             model=args.draft_model,
             revision=args.draft_revision,
         )
+    kv_offloading_config: KVOffloadingConfig | None = None
+    if args.kv_offload_cpu_blocks is not None:
+        kv_offloading_config = KVOffloadingConfig(
+            num_cpu_blocks=args.kv_offload_cpu_blocks,
+            sync_load_max_blocks=args.kv_offload_sync_load_max_blocks,
+        )
     return EngineConfig(
         kv_cache_config_from_str(
             args.caching_method,
@@ -232,6 +252,7 @@ def build_engine_config(args: argparse.Namespace) -> EngineConfig:
         attention_backend=parse_attention_backend_kind(args.attention_backend),
         cudagraph_mode=CudaGraphMode.from_str(args.cudagraph_mode),
         speculative_config=speculative_config,
+        kv_offloading_config=kv_offloading_config,
     )
 
 
@@ -327,8 +348,6 @@ def run_config(
     """执行单个 EngineConfig：via_scheduler 为 True 时统一由 run_scheduler 产出；否则沿用
     generate。"""
     if via_scheduler:
-        if options.logits_capture == "all-steps":
-            raise ValueError('调度路径暂不支持 logits_capture="all-steps"')
         requests = make_requests(sequences, budgets)
         return run_scheduler(
             config,
@@ -338,7 +357,7 @@ def run_config(
             options.eos_token_id,
             pad_token_id=options.pad_token_id,
             stop_on_eos=options.stop_on_eos,
-            should_capture_first_token_logits=(options.logits_capture == "first-token"),
+            logits_capture=options.logits_capture,
             profiler_config=options.profiler_config,
         )
     return generate(
@@ -435,6 +454,61 @@ def _print_speculative_metrics(result: ScheduleResult) -> None:
     )
 
 
+def _print_offloading_metrics(result: ScheduleResult) -> None:
+    om = result.offloading_metrics
+    if om is None:
+        return
+    mib = 1024**2
+    print(
+        "KV Offloading cpu offload pool: 峰值使用块=%d/%d (%.2f MiB, pinned=%s, "
+        "backend=%s)"
+        % (
+            om.peak_used_cpu_blocks,
+            om.num_cpu_blocks,
+            om.cpu_pool_bytes / mib,
+            om.is_cpu_pinned,
+            om.transfer_backend,
+        )
+    )
+    total_prompt_tokens = sum(seq.prompt_len for seq in result.sequences)
+    print(
+        "KV Offloading L2 命中: 命中 Token %d / 总 Prompt Token %d（命中率 %.2f%%），"
+        "stored=%d 块 (%.2f MiB)，loaded=%d 块 (%.2f MiB)"
+        % (
+            om.initial_offload_hit_tokens,
+            total_prompt_tokens,
+            om.offload_hit_rate * 100.0,
+            om.num_stored_blocks,
+            om.store_bytes / mib,
+            om.num_loaded_blocks,
+            om.load_bytes / mib,
+        )
+    )
+    print(
+        "KV Offloading 作业与重叠: sync_load=%d, async_load=%d, async_store=%d, "
+        "重叠步数=%d, LRU 淘汰=%d 块, 背压跳过=%d 块"
+        % (
+            om.num_sync_load_jobs,
+            om.num_async_load_jobs,
+            om.num_async_store_jobs,
+            om.num_overlapped_steps,
+            om.num_evicted_cpu_blocks,
+            om.num_skipped_store_blocks,
+        )
+    )
+    print(
+        "KV Offloading 传输性能: store=%.2f ms (%.2f GB/s), load=%.2f ms (%.2f GB/s), "
+        "前台等待=%.2f ms"
+        % (
+            om.store_transfer_ms,
+            om.store_gb_per_s,
+            om.load_transfer_ms,
+            om.load_gb_per_s,
+            om.transfer_wait_ms,
+        )
+    )
+
+
 def print_result(
     config: EngineConfig,
     result,
@@ -457,10 +531,20 @@ def print_result(
                 "请求 %d prefix cache 命中 Token 数: %d / %d"
                 % (seq.request_idx, seq.initial_prefix_cache_hit_tokens, seq.prompt_len)
             )
+            if config.kv_offloading_config is not None:
+                print(
+                    "请求 %d L2 offload 命中 Token 数: %d / %d"
+                    % (
+                        seq.request_idx,
+                        seq.initial_external_cache_hit_tokens,
+                        seq.prompt_len,
+                    )
+                )
     if isinstance(result, ScheduleResult):
         num_prompt_tokens = sum(seq.prompt_len for seq in result.sequences)
         num_computed_prompt_tokens = num_prompt_tokens - sum(
-            seq.initial_prefix_cache_hit_tokens for seq in result.sequences
+            seq.initial_prefix_cache_hit_tokens + seq.initial_external_cache_hit_tokens
+            for seq in result.sequences
         )
         print(
             "实际 Prefill 计算的 Prompt Token 数: %d / %d"
@@ -485,6 +569,7 @@ def print_result(
     if isinstance(result, ScheduleResult):
         _print_schedule_metrics(result)
         _print_speculative_metrics(result)
+        _print_offloading_metrics(result)
     kv_profile = result.memory.kv_cache
     print("峰值显存: %.2f MiB" % result.memory.peak_allocated_mb)
     print("最终 KV Cache: %.2f MiB" % kv_profile.peak_live_kv_cache_mb)
@@ -604,6 +689,16 @@ def _handle_run(args: argparse.Namespace) -> int:
         raise ValueError(
             "指定 --draft-model / --draft-revision 时必须启用 --num-speculative-tokens"
             "（或通过 --compare-feature num-speculative-tokens 对比）"
+        )
+    offloading_configs = [
+        cfg.kv_offloading_config
+        for cfg in configs
+        if cfg.kv_offloading_config is not None
+    ]
+    if not offloading_configs and args.kv_offload_sync_load_max_blocks != 0:
+        raise ValueError(
+            "指定非零 --kv-offload-sync-load-max-blocks 时必须启用 --kv-offload-cpu-blocks"
+            "（或通过 --compare-feature kv-offload-cpu-blocks 对比）"
         )
     if not torch.cuda.is_available():
         raise RuntimeError("本实验需要可用的 NVIDIA GPU")
@@ -840,6 +935,20 @@ def _handle_run(args: argparse.Namespace) -> int:
             print(
                 "Speculative 接受率: %.2f%%, 平均接受长度: %.2f Token/轮"
                 % (spec.acceptance_rate * 100.0, spec.mean_acceptance_length)
+            )
+        if (
+            isinstance(optimized, ScheduleResult)
+            and optimized.offloading_metrics is not None
+        ):
+            om = optimized.offloading_metrics
+            print(
+                "KV Offloading L2 命中率: %.2f%%, loaded=%d 块, stored=%d 块, 重叠步数=%d"
+                % (
+                    om.offload_hit_rate * 100.0,
+                    om.num_loaded_blocks,
+                    om.num_stored_blocks,
+                    om.num_overlapped_steps,
+                )
             )
     return 0
 

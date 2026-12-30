@@ -114,13 +114,10 @@ class OffloadingConnectorScheduler(KVConnectorScheduler):
         )
         return matched_blocks * self.block_size, should_load_async
 
-    def record_prompt_lookup(
-        self, request_idx: int, prompt_len: int, external_hit_tokens: int
-    ) -> None:
+    def record_prompt_lookup(self, request_idx: int, external_hit_tokens: int) -> None:
         if request_idx in self._counted_offload_hit_request_ids:
             return
         self._counted_offload_hit_request_ids.add(request_idx)
-        self._stats.offload_prompt_tokens += prompt_len
         self._stats.initial_offload_hit_tokens += external_hit_tokens
 
     def update_state_after_alloc(

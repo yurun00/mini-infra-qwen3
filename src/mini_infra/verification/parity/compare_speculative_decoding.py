@@ -120,7 +120,7 @@ def run_compare_speculative_decoding(
                 single_req,
                 eos_token_id=eos_token_id,
                 stop_on_eos=stop_on_eos,
-                should_capture_first_token_logits=True,
+                logits_capture="first-token",
             )
             baseline_tokens = baseline.sequences[0].token_ids
 
@@ -140,7 +140,7 @@ def run_compare_speculative_decoding(
                     single_req,
                     eos_token_id=eos_token_id,
                     stop_on_eos=stop_on_eos,
-                    should_capture_first_token_logits=True,
+                    logits_capture="first-token",
                 )
                 spec_tokens = spec_res.sequences[0].token_ids
                 is_match = spec_tokens == baseline_tokens
@@ -197,7 +197,7 @@ def run_compare_speculative_decoding(
             concurrent_requests,
             eos_token_id=eos_token_id,
             stop_on_eos=stop_on_eos,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         concurrent_spec = run_scheduler(
             replace(
@@ -213,7 +213,7 @@ def run_compare_speculative_decoding(
             concurrent_requests,
             eos_token_id=eos_token_id,
             stop_on_eos=stop_on_eos,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
     concurrent_match = [s.token_ids for s in concurrent_spec.sequences] == [
         s.token_ids for s in concurrent_baseline.sequences

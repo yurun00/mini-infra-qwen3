@@ -23,7 +23,10 @@ class SequenceOutput:
     )
     completion_step: int | None = None
     initial_prefix_cache_hit_tokens: int = (
-        0  # prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
+        0  # GPU L1 prefix cache 命中、跳过 Prefill 计算的 Prompt Token 数
+    )
+    initial_external_cache_hit_tokens: int = (
+        0  # 外部 L2 缓存命中、跳过 Prefill 计算的 Prompt Token 数
     )
 
 

@@ -15,6 +15,7 @@ from mini_infra.config import (
     EngineConfig,
 )
 from mini_infra.core import (
+    LogitsCaptureMode,
     Request,
     SchedulePhase,
     prepare_schedule,
@@ -48,11 +49,14 @@ def run_dense_scheduler(
     *,
     pad_token_id: int = 0,
     stop_on_eos: bool = True,
-    should_capture_first_token_logits: bool = False,
+    logits_capture: LogitsCaptureMode = "none",
     profiler_config: ProfilerConfig | None = None,
 ) -> ScheduleResult:
     """驱动基于 DenseSlotCache + SlotRunner 的历史对照调度主循环。"""
     assert isinstance(engine_config.kv_cache_config, DenseCacheConfig)
+    if logits_capture == "all-steps":
+        raise ValueError('Dense legacy 调度路径暂不支持 logits_capture="all-steps"')
+    should_capture_first_token = logits_capture == "first-token"
     batching_method = engine_config.batching_method
     device = next(model.parameters()).device
     synchronize(device)
@@ -75,7 +79,7 @@ def run_dense_scheduler(
         )
         events: list[ScheduleEvent] = []
         first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
-            {} if should_capture_first_token_logits else None
+            {} if should_capture_first_token else None
         )
         pending_scheduler_ms = 0.0
 
@@ -99,7 +103,7 @@ def run_dense_scheduler(
                         scheduled_requests = [item.state for item in items]
                         prefill_out = runner.run_prefill_step(
                             [s.request.token_ids for s in scheduled_requests],
-                            should_capture_logits=should_capture_first_token_logits,
+                            should_capture_logits=should_capture_first_token,
                         )
                         snapshot_tracker.record_stage("02_dense_prefill_forward_done")
                         batch_slot_indices = [

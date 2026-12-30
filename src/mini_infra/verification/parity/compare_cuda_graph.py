@@ -377,7 +377,7 @@ def _compare_ragged_schedule_cudagraph_modes(
         requests,
         eos_token_id=eos_token_id,
         stop_on_eos=False,
-        should_capture_first_token_logits=True,
+        logits_capture="first-token",
     )
     cases: list[SchedulerParityCase] = []
     for mode in cudagraph_modes:
@@ -388,7 +388,7 @@ def _compare_ragged_schedule_cudagraph_modes(
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         decode_events = [e for e in cuda_graph.events if e.phase is SchedulePhase.DECODE]
         mixed_events = [e for e in cuda_graph.events if e.phase is SchedulePhase.MIXED]

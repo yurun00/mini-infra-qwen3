@@ -24,6 +24,7 @@ from mini_infra.worker.cuda_graph import (
     CudaGraphCaptureProfile,
     PiecewiseCaptureProfile,
 )
+from mini_infra.worker.kv_connector import TransferBackendKind
 
 _MetricT = TypeVar("_MetricT")
 
@@ -512,6 +513,125 @@ def build_speculative_metrics(
 
 
 @dataclass(frozen=True)
+class OffloadingMetrics(Generic[_MetricT]):
+    """KV Cache Offloading 旁路聚合统计（支持标量 float 或统计分布 DistributionStats；
+    未启用时为 None，严禁污染 ScheduleEvent.model_ms）。"""
+
+    num_cpu_blocks: int
+    cpu_pool_bytes: int
+    is_cpu_pinned: bool
+    transfer_backend: TransferBackendKind
+    peak_used_cpu_blocks: _MetricT
+    initial_offload_hit_tokens: _MetricT
+    offload_hit_rate: _MetricT
+    num_stored_blocks: _MetricT
+    num_loaded_blocks: _MetricT
+    num_sync_load_jobs: _MetricT
+    num_async_load_jobs: _MetricT
+    num_async_store_jobs: _MetricT
+    num_evicted_cpu_blocks: _MetricT
+    num_skipped_store_blocks: _MetricT
+    store_bytes: _MetricT
+    load_bytes: _MetricT
+    store_transfer_ms: _MetricT
+    load_transfer_ms: _MetricT
+    store_gb_per_s: _MetricT
+    load_gb_per_s: _MetricT
+    transfer_wait_ms: _MetricT
+    num_overlapped_steps: _MetricT
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为标准评测记录字典结构。"""
+        return {
+            "num_cpu_blocks": self.num_cpu_blocks,
+            "cpu_pool_bytes": self.cpu_pool_bytes,
+            "is_cpu_pinned": self.is_cpu_pinned,
+            "transfer_backend": self.transfer_backend,
+            "peak_used_cpu_blocks": _serialize_metric(self.peak_used_cpu_blocks),
+            "initial_offload_hit_tokens": _serialize_metric(
+                self.initial_offload_hit_tokens
+            ),
+            "offload_hit_rate": _serialize_metric(self.offload_hit_rate),
+            "num_stored_blocks": _serialize_metric(self.num_stored_blocks),
+            "num_loaded_blocks": _serialize_metric(self.num_loaded_blocks),
+            "num_sync_load_jobs": _serialize_metric(self.num_sync_load_jobs),
+            "num_async_load_jobs": _serialize_metric(self.num_async_load_jobs),
+            "num_async_store_jobs": _serialize_metric(self.num_async_store_jobs),
+            "num_evicted_cpu_blocks": _serialize_metric(self.num_evicted_cpu_blocks),
+            "num_skipped_store_blocks": _serialize_metric(self.num_skipped_store_blocks),
+            "store_bytes": _serialize_metric(self.store_bytes),
+            "load_bytes": _serialize_metric(self.load_bytes),
+            "store_transfer_ms": _serialize_metric(self.store_transfer_ms),
+            "load_transfer_ms": _serialize_metric(self.load_transfer_ms),
+            "store_gb_per_s": _serialize_metric(self.store_gb_per_s),
+            "load_gb_per_s": _serialize_metric(self.load_gb_per_s),
+            "transfer_wait_ms": _serialize_metric(self.transfer_wait_ms),
+            "num_overlapped_steps": _serialize_metric(self.num_overlapped_steps),
+        }
+
+
+def build_offloading_metrics(
+    *,
+    num_cpu_blocks: int,
+    cpu_pool_bytes: int,
+    bytes_per_block: int,
+    is_cpu_pinned: bool,
+    transfer_backend: TransferBackendKind,
+    peak_used_cpu_blocks: int,
+    total_prompt_tokens: int,
+    initial_offload_hit_tokens: int,
+    num_stored_blocks: int,
+    num_loaded_blocks: int,
+    num_sync_load_jobs: int,
+    num_async_load_jobs: int,
+    num_async_store_jobs: int,
+    num_evicted_cpu_blocks: int,
+    num_skipped_store_blocks: int,
+    store_transfer_ms: float,
+    load_transfer_ms: float,
+    transfer_wait_ms: float,
+    num_overlapped_steps: int,
+) -> OffloadingMetrics[float]:
+    """将控制面 L2 命中/淘汰统计与数据面 DMA 耗时汇总为 OffloadingMetrics。"""
+    offload_hit_rate = (
+        initial_offload_hit_tokens / total_prompt_tokens if total_prompt_tokens else 0.0
+    )
+    store_bytes = num_stored_blocks * bytes_per_block
+    load_bytes = num_loaded_blocks * bytes_per_block
+    # 带宽口径与 HardwarePeakSpecs.bandwidth_gbs 对齐（SI GB/s = bytes / (ms * 1e6)）
+    store_gb_per_s = (
+        store_bytes / (store_transfer_ms * 1e6) if store_transfer_ms > 0.0 else 0.0
+    )
+    load_gb_per_s = (
+        load_bytes / (load_transfer_ms * 1e6) if load_transfer_ms > 0.0 else 0.0
+    )
+    return OffloadingMetrics(
+        num_cpu_blocks=num_cpu_blocks,
+        cpu_pool_bytes=cpu_pool_bytes,
+        is_cpu_pinned=is_cpu_pinned,
+        transfer_backend=transfer_backend,
+        peak_used_cpu_blocks=peak_used_cpu_blocks,
+        initial_offload_hit_tokens=initial_offload_hit_tokens,
+        offload_hit_rate=offload_hit_rate,
+        num_stored_blocks=num_stored_blocks,
+        num_loaded_blocks=num_loaded_blocks,
+        num_sync_load_jobs=num_sync_load_jobs,
+        num_async_load_jobs=num_async_load_jobs,
+        num_async_store_jobs=num_async_store_jobs,
+        num_evicted_cpu_blocks=num_evicted_cpu_blocks,
+        num_skipped_store_blocks=num_skipped_store_blocks,
+        store_bytes=store_bytes,
+        load_bytes=load_bytes,
+        store_transfer_ms=store_transfer_ms,
+        load_transfer_ms=load_transfer_ms,
+        store_gb_per_s=store_gb_per_s,
+        load_gb_per_s=load_gb_per_s,
+        transfer_wait_ms=transfer_wait_ms,
+        num_overlapped_steps=num_overlapped_steps,
+    )
+
+
+@dataclass(frozen=True)
 class ScheduleEvent:
     """一次模型调用（Prefill 或 Decode）及其搬移开销的调度事件记录。"""
 
@@ -608,7 +728,7 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
     itl_ms_p99: _MetricT
     itl_ms_max: _MetricT
     num_computed_prompt_tokens: (
-        _MetricT  # 实际送入前向的 Prompt Token 数（扣除 initial_prefix_cache_hit_tokens）
+        _MetricT  # 实际送入前向的 Prompt Token 数（扣除 L1 与 L2 外部缓存首次命中）
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -649,7 +769,10 @@ def compute_request_aggregated_metrics(
     # 跳过单 Token 请求（无 Decode 阶段）避免 0.0 ms 污染分位数。
     decode_tpots = [r.decode_tpot_ms for r in requests if r.num_output_tokens > 1]
     num_computed_prompt_tokens = sum(
-        s.prompt_len - s.initial_prefix_cache_hit_tokens for s in sequences
+        s.prompt_len
+        - s.initial_prefix_cache_hit_tokens
+        - s.initial_external_cache_hit_tokens
+        for s in sequences
     )
     queue_vals = [r.queue_ms for r in requests]
     prefill_vals = [r.prefill_ms for r in requests]
@@ -840,7 +963,9 @@ def summarize_schedule(
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None,
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
+    all_step_logits: tuple[torch.Tensor, ...] | None = None,
     speculative_metrics: SpeculativeMetrics[float] | None = None,
+    offloading_metrics: OffloadingMetrics[float] | None = None,
 ) -> Any:
     """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous
     共用）。"""
@@ -1043,7 +1168,9 @@ def summarize_schedule(
         kv_cache_config=resolved_kv_config,
         cudagraph_capture_profile=cudagraph_capture_profile,
         first_token_logits=first_token_logits,
+        all_step_logits=all_step_logits,
         speculative_metrics=speculative_metrics,
+        offloading_metrics=offloading_metrics,
     )
 
 
@@ -1054,6 +1181,7 @@ __all__ = [
     "GenerationTrace",
     "KVCacheProfile",
     "MemoryProfile",
+    "OffloadingMetrics",
     "PagedCacheProfile",
     "PiecewiseCaptureProfile",
     "RequestAggregatedMetrics",
@@ -1062,6 +1190,7 @@ __all__ = [
     "ScheduleMetrics",
     "SpeculativeMetrics",
     "build_memory_profile",
+    "build_offloading_metrics",
     "build_speculative_metrics",
     "compute_execution_metrics",
     "compute_host_submit_reduction",
