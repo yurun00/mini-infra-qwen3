@@ -18,4 +18,6 @@
   Logits 误差与调度轨迹验证
 - compare_prefix_caching：prefix caching 关闭 / 开启的输出一致性、首 Token Logits 误差与
   Prefill 计算量对照
+- compare_offloading：KV Cache Offloading 的 L1 挤出后 L2 命中（sync_load / async_load）
+  与受限池抢占恢复的全步 Logits 数值等价性验证
 """

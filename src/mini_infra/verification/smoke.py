@@ -17,6 +17,7 @@ from mini_infra.config import (
     ChunkedPrefillConfig,
     DenseCacheConfig,
     EngineConfig,
+    KVOffloadingConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
@@ -40,6 +41,10 @@ from mini_infra.model.legacy import (
     PastKeyValue,
     RawDenseAttentionMetadata,
     ensure_dense_model,
+)
+from mini_infra.verification.numerics import (
+    FLOAT32_LOGITS_ATOL,
+    all_step_logit_errors,
 )
 from mini_infra.worker import (
     BlockTableUpdate,
@@ -1035,6 +1040,127 @@ def check_speculative_decoding(model_config: ModelConfig):
     print("speculative decoding：Draft 提议、块验证回滚、混批与输出一致性检查通过")
 
 
+def check_kv_offloading(model_config: ModelConfig):
+    """KV Cache Offloading 端到端快速自检：L1 挤出后 CPU L2 异步命中重叠与抢占后同步恢
+    复。"""
+    device = torch.device("cpu")
+    prefix = [3, 5, 7, 11, 13, 17, 19, 23]  # block_size=4 下恰为 2 个满块
+
+    with ensure_resource_pool():
+        # 1. GPU L1 挤出 -> 并发在途下 CPU L2 跨请求命中（async_load 重叠路径）
+        l2_requests = make_requests(
+            [
+                [*prefix, 29],
+                list(range(40, 69)),  # 29 Token 占满全部 8 个可分配块，挤出 GPU L1
+                [71, 72, 73],  # 先入场占位 running_queue，迫使后续请求走 async_load
+                [*prefix, 67],
+            ],
+            [2, 1, 4, 3],
+        )
+        l2_base_cfg = EngineConfig(
+            PagedCacheConfig(block_size=4, num_blocks=9, is_prefix_caching_enabled=True),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2,
+                batching_policy=RaggedBatchConfig(token_budget=16),
+            ),
+        )
+        l2_ref = run_scheduler(
+            l2_base_cfg,
+            model_config,
+            device,
+            l2_requests,
+            -1,
+            stop_on_eos=False,
+            logits_capture="all-steps",
+        )
+        l2_off = run_scheduler(
+            dataclasses.replace(
+                l2_base_cfg,
+                kv_offloading_config=KVOffloadingConfig(num_cpu_blocks=12),
+            ),
+            model_config,
+            device,
+            l2_requests,
+            -1,
+            stop_on_eos=False,
+            logits_capture="all-steps",
+        )
+        assert [s.token_ids for s in l2_off.sequences] == [
+            s.token_ids for s in l2_ref.sequences
+        ]
+        assert max(all_step_logit_errors(l2_ref, l2_off).values()) <= FLOAT32_LOGITS_ATOL
+        assert l2_off.sequences[3].initial_external_cache_hit_tokens == 8
+        l2_om = l2_off.offloading_metrics
+        assert (
+            l2_om is not None
+            and l2_om.initial_offload_hit_tokens == 8
+            and l2_om.num_async_load_jobs >= 1
+            and l2_om.num_overlapped_steps >= 1
+        )
+
+        # 2. 受限 physical block pool 真实 recompute 抢占 -> 空闲重入经 CPU L2 恢复
+        #    （sync_load 快路径）
+        preempt_requests = make_requests(
+            [
+                [3, 5, 7, 11, 13, 17, 19, 23, 29, 31],  # 10 Token = 3 块（2 满块）
+                [37, 41, 43, 47, 53, 59, 61, 67, 71, 73],  # 10 Token = 3 块（2 满块）
+            ],
+            [8, 4],  # Req 0 需 17 Token = 5 块，抢占 Req 1 并挤出其满块后由 CPU L2 恢复
+        )
+        preempt_ref_cfg = EngineConfig(
+            PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(
+                max_running_requests=2,
+                batching_policy=RaggedBatchConfig(token_budget=32),
+            ),
+        )
+        preempt_ref = run_scheduler(
+            preempt_ref_cfg,
+            model_config,
+            device,
+            preempt_requests,
+            -1,
+            stop_on_eos=False,
+            logits_capture="all-steps",
+        )
+        preempt_off = run_scheduler(
+            dataclasses.replace(
+                preempt_ref_cfg,
+                kv_cache_config=PagedCacheConfig(
+                    block_size=4, num_blocks=7, is_prefix_caching_enabled=True
+                ),
+                kv_offloading_config=KVOffloadingConfig(num_cpu_blocks=8),
+            ),
+            model_config,
+            device,
+            preempt_requests,
+            -1,
+            stop_on_eos=False,
+            logits_capture="all-steps",
+        )
+        assert [s.token_ids for s in preempt_off.sequences] == [
+            s.token_ids for s in preempt_ref.sequences
+        ]
+        assert (
+            max(all_step_logit_errors(preempt_ref, preempt_off).values())
+            <= FLOAT32_LOGITS_ATOL
+        )
+        assert preempt_off.schedule_metrics.num_preemptions >= 1
+        preempt_om = preempt_off.offloading_metrics
+        assert (
+            preempt_om is not None
+            and preempt_om.num_stored_blocks >= 4
+            and preempt_om.num_loaded_blocks >= 1
+            and preempt_om.num_sync_load_jobs >= 1
+        )
+
+    print(
+        "kv offloading：L2 异步命中重叠、recompute 抢占同步恢复与全步输出一致性检查通过"
+    )
+
+
 def run_smoke_test():
     with tempfile.TemporaryDirectory() as tmp_dir, open_resource_pool() as pool:
         model_config = save_model_dir(build_tiny_model(), Path(tmp_dir) / "tiny_model")
@@ -1050,6 +1176,7 @@ def run_smoke_test():
         check_ragged_batch_scheduling(model_config)
         check_prefix_caching(model_config)
         check_speculative_decoding(model_config)
+        check_kv_offloading(model_config)
 
 
 __all__ = [
@@ -1059,6 +1186,7 @@ __all__ = [
     "check_continuous_batching",
     "check_fixed_batching",
     "check_kv_cache_correctness",
+    "check_kv_offloading",
     "check_output_shape_and_tied_weights",
     "check_paged_kv_cache",
     "check_prefix_caching",

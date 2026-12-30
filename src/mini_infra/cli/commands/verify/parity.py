@@ -32,6 +32,9 @@ from mini_infra.verification.parity.compare_cuda_graph import (
 from mini_infra.verification.parity.compare_flash_attention import (
     execute_compare_flash_attention,
 )
+from mini_infra.verification.parity.compare_offloading import (
+    execute_compare_offloading,
+)
 from mini_infra.verification.parity.compare_paged_cache_logits import (
     execute_compare_paged_logits,
 )
@@ -128,6 +131,10 @@ _ARG_SPECS: Mapping[str, _ArgSpec] = {
         arg_type=int,
         nargs="+",
         help="Paged KV Cache physical block 大小列表（默认: %(default)s）",
+    ),
+    "num_cpu_blocks": _ArgSpec(
+        arg_type=int,
+        help="KV Cache Offloading 的 cpu offload pool 物理块容量（默认: %(default)s）",
     ),
     "max_running_requests": _ArgSpec(
         arg_type=int,
@@ -248,6 +255,17 @@ _COMMANDS: tuple[_ParityCommandSpec, ...] = (
             "token_budget": "ragged-batch 单步最大真实 Token 预算（默认: %(default)s）",
             "logits_atol": (
                 "首 Token Logits 最大绝对误差阈值（默认: float32 为 1e-4，float16/bfloat16 为 1.0）"
+            ),
+        },
+    ),
+    _ParityCommandSpec(
+        name="offloading",
+        help="KV Cache Offloading（L1 挤出后 sync/async L2 命中与抢占后 L2 恢复）的全步 Logits 数值等价性验证",
+        runner=execute_compare_offloading,
+        help_overrides={
+            "token_budget": "ragged-batch 单步最大真实 Token 预算（默认: %(default)s）",
+            "logits_atol": (
+                "全步 / 首 Token Logits 最大绝对误差阈值（默认: float32 为 1e-4，bfloat16 为 1.0）"
             ),
         },
     ),

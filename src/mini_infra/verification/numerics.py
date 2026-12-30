@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 import torch
 
-from mini_infra.engine import GenerationResult
+from mini_infra.engine import GenerationResult, ScheduleResult
 
 FLOAT32_LOGITS_ATOL = 1e-4
 LOW_PRECISION_FIRST_TOKEN_LOGITS_ATOL = 1.0
@@ -60,6 +60,28 @@ def first_token_logit_errors(
     }
 
 
+def all_step_logit_errors(
+    reference: ScheduleResult,
+    candidate: ScheduleResult,
+) -> dict[str, float]:
+    """逐请求计算两次调度运行全步 Logits 的最大绝对误差（须开启 all-steps 采集）。"""
+    if reference.all_step_logits is None or candidate.all_step_logits is None:
+        raise ValueError("all_step_logit_errors 要求两侧均已采集 all_step_logits")
+    errors: dict[str, float] = {}
+    for seq, ref_logits, cand_logits in zip(
+        reference.sequences,
+        reference.all_step_logits,
+        candidate.all_step_logits,
+    ):
+        common_steps = min(ref_logits.shape[0], cand_logits.shape[0])
+        errors[str(seq.request_idx)] = (
+            logits_abs_error(ref_logits[:common_steps], cand_logits[:common_steps])[0]
+            if common_steps > 0
+            else 0.0
+        )
+    return errors
+
+
 def is_model_parity_passed(
     *,
     dtype: torch.dtype | str,
@@ -93,6 +115,7 @@ def is_model_parity_passed(
 __all__ = [
     "FLOAT32_LOGITS_ATOL",
     "LOW_PRECISION_FIRST_TOKEN_LOGITS_ATOL",
+    "all_step_logit_errors",
     "are_tensors_finite",
     "first_token_logit_errors",
     "is_model_parity_passed",
