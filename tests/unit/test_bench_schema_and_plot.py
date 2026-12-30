@@ -875,7 +875,7 @@ def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
             "block_reuse_count": 70,
             "block_release_count": 100,
             "prefix_cache_block_eviction_count": 0,
-            "prefix_cache_prompt_tokens": 0,
+            "prefix_cache_queried_tokens": 0,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.91,
         }
@@ -896,7 +896,7 @@ def test_profiling_whitebox_anatomy_and_conditional_feature_panels(
         pc_case["memory"]["kv_cache"]["paged_cache"][
             "prefix_cache_block_eviction_count"
         ] = 5
-        pc_case["memory"]["kv_cache"]["paged_cache"]["prefix_cache_prompt_tokens"] = 1000
+        pc_case["memory"]["kv_cache"]["paged_cache"]["prefix_cache_queried_tokens"] = 1000
         pc_case["memory"]["kv_cache"]["paged_cache"][
             "initial_prefix_cache_hit_tokens"
         ] = 600
@@ -1050,7 +1050,7 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
         "block_reuse_count": 70,
         "block_release_count": 100,
         "prefix_cache_block_eviction_count": 2,
-        "prefix_cache_prompt_tokens": 1000,
+        "prefix_cache_queried_tokens": 1000,
         "initial_prefix_cache_hit_tokens": 500,
         "mean_block_utilization": 0.875,
     }

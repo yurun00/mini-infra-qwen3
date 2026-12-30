@@ -594,7 +594,7 @@ def test_scheduler_async_load_overlap_no_dirty_hit_and_no_double_stats() -> None
     assert list(slot2_deltas) == scheduler.kv_cache_manager.block_table(2)
 
     # 校验单请求至多计入一次统计（req1: 3 + req2: 9 + req3: 3 = 15）
-    assert scheduler.kv_cache_manager.stats.prefix_cache_prompt_tokens == 15
+    assert scheduler.kv_cache_manager.stats.prefix_cache_queried_tokens == 15
     assert scheduler.kv_connector.stats.initial_offload_hit_tokens == 8
 
 
@@ -1137,4 +1137,4 @@ def test_tiny_pool_reclaims_waiting_remote_blocks_without_oom_or_double_stats() 
     out_r2 = scheduler.schedule(6.0)
     assert out_r2 is not None
     assert scheduler.kv_connector.stats.initial_offload_hit_tokens == 8
-    assert scheduler.kv_cache_manager.stats.prefix_cache_prompt_tokens == 8 + 9
+    assert scheduler.kv_cache_manager.stats.prefix_cache_queried_tokens == 8 + 9

@@ -407,7 +407,7 @@
             "block_reuse_count": 1248,
             "block_release_count": 1311,
             "prefix_cache_block_eviction_count": 1158,
-            "prefix_cache_prompt_tokens": 14661,
+            "prefix_cache_queried_tokens": 14661,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9559236414519762
           }
@@ -49847,7 +49847,7 @@
             "block_reuse_count": 1188,
             "block_release_count": 1311,
             "prefix_cache_block_eviction_count": 1101,
-            "prefix_cache_prompt_tokens": 14661,
+            "prefix_cache_queried_tokens": 14661,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9592322468414348
           }
@@ -75523,7 +75523,7 @@
             "block_reuse_count": 1071,
             "block_release_count": 1311,
             "prefix_cache_block_eviction_count": 996,
-            "prefix_cache_prompt_tokens": 14661,
+            "prefix_cache_queried_tokens": 14661,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9605820972170059
           }
@@ -89056,7 +89056,7 @@
             "block_reuse_count": 855,
             "block_release_count": 1311,
             "prefix_cache_block_eviction_count": 792,
-            "prefix_cache_prompt_tokens": 14661,
+            "prefix_cache_queried_tokens": 14661,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9608056185030368
           }
@@ -96998,7 +96998,7 @@
             "block_reuse_count": 492,
             "block_release_count": 1311,
             "prefix_cache_block_eviction_count": 456,
-            "prefix_cache_prompt_tokens": 14661,
+            "prefix_cache_queried_tokens": 14661,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9620904610174699
           }
@@ -102464,7 +102464,7 @@
             "block_reuse_count": 0,
             "block_release_count": 1311,
             "prefix_cache_block_eviction_count": 0,
-            "prefix_cache_prompt_tokens": 14661,
+            "prefix_cache_queried_tokens": 14661,
             "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9619862239009723
           }

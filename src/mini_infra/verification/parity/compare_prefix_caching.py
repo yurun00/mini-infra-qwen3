@@ -99,7 +99,7 @@ def _summarize_run(run: ScheduleResult) -> dict[str, Any]:
         - sum(s.initial_prefix_cache_hit_tokens for s in run.sequences),
         "num_prompt_tokens": num_prompt_tokens,
         "initial_prefix_cache_hit_tokens": profile.initial_prefix_cache_hit_tokens,
-        "prefix_cache_prompt_tokens": profile.prefix_cache_prompt_tokens,
+        "prefix_cache_queried_tokens": profile.prefix_cache_queried_tokens,
         "prefix_cache_block_eviction_count": profile.prefix_cache_block_eviction_count,
         "peak_used_blocks": profile.peak_used_blocks,
         "num_blocks": profile.num_blocks,

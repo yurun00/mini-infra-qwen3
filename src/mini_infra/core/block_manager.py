@@ -139,7 +139,7 @@ class KVCacheStats:
     block_reuse_count: int = 0
     block_release_count: int = 0
     prefix_cache_block_eviction_count: int = 0
-    prefix_cache_prompt_tokens: int = 0
+    prefix_cache_queried_tokens: int = 0
     initial_prefix_cache_hit_tokens: int = 0
     block_utilization_sum: float = 0.0
     block_utilization_samples: int = 0
@@ -161,7 +161,7 @@ class KVCacheStats:
         self.block_reuse_count = 0
         self.block_release_count = 0
         self.prefix_cache_block_eviction_count = 0
-        self.prefix_cache_prompt_tokens = 0
+        self.prefix_cache_queried_tokens = 0
         self.initial_prefix_cache_hit_tokens = 0
         self.block_utilization_sum = 0.0
         self.block_utilization_samples = 0
@@ -554,7 +554,7 @@ class KVCacheManager(BaseKVCacheManager):
         ):
             return
         self._counted_prefix_hit_request_ids.add(request_idx)
-        self.stats.prefix_cache_prompt_tokens += prompt_len
+        self.stats.prefix_cache_queried_tokens += prompt_len
         self.stats.initial_prefix_cache_hit_tokens += hit_tokens
 
     def num_admissible(

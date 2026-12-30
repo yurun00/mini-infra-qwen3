@@ -124,7 +124,7 @@ def test_computed_blocks_are_shared_by_reference_count_and_survive_owner_release
     assert manager.block_table(1) == [1, 2, 4]
     assert manager.num_used_blocks == 4
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
+        manager.stats.prefix_cache_queried_tokens,
         manager.stats.initial_prefix_cache_hit_tokens,
     ) == (10 + 11, 8)
 
@@ -201,7 +201,7 @@ def test_disabled_manager_never_hits_or_caches():
         manager._get_computed_blocks(RequestState(Request(1, (1, 2, 3, 4, 5), 1))) == []
     )
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
+        manager.stats.prefix_cache_queried_tokens,
         manager.stats.initial_prefix_cache_hit_tokens,
     ) == (0, 0)
 
@@ -225,7 +225,7 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
     manager.cache_blocks(state)
     assert manager.block_pool.num_cached_blocks == 2
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
+        manager.stats.prefix_cache_queried_tokens,
         manager.stats.initial_prefix_cache_hit_tokens,
     ) == (3, 0)
 
@@ -240,7 +240,7 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
     assert computed_after == ComputedBlocks((1, 2), 8)
     assert manager.allocate_slots(0, 0, local_computed_blocks=computed_after) == ()
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
+        manager.stats.prefix_cache_queried_tokens,
         manager.stats.initial_prefix_cache_hit_tokens,
     ) == (3, 0)
 
@@ -374,7 +374,7 @@ def test_prefix_caching_outputs_match_serial_and_skip_cached_prefill(
     profile = enabled.memory.kv_cache.paged_cache
     assert profile is not None
     assert profile.initial_prefix_cache_hit_tokens == sum(cached)
-    assert profile.prefix_cache_prompt_tokens == sum(len(p) for p in prompts)
+    assert profile.prefix_cache_queried_tokens == sum(len(p) for p in prompts)
     # 每个请求恰入场一次（入场首 chunk 起点为命中长度而非 0）
     assert sorted(i for e in enabled.events for i in e.admitted_request_ids) == list(
         range(len(requests))

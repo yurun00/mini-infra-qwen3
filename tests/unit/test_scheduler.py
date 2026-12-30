@@ -642,5 +642,7 @@ def test_preemption_recompute_reuses_prefix_cache_without_double_counting_prompt
     assert third.num_recomputed_tokens == 0 and third.admitted_request_ids == ()
     assert states[1].num_recomputed_tokens == 0
     assert recompute_items[0].start == 4 and recompute_items[0].num_scheduled_tokens == 1
-    assert manager.stats.prefix_cache_prompt_tokens == 8  # 仅计入 Req 0 与 Req 1 首次入场
+    assert (
+        manager.stats.prefix_cache_queried_tokens == 8
+    )  # 仅计入 Req 0 与 Req 1 首次入场
     assert manager.stats.initial_prefix_cache_hit_tokens == 0  # 初始入场均无共享前缀

@@ -83,7 +83,7 @@ class PagedCacheProfileRecord(_RecordModel):
     block_reuse_count: int = 0
     block_release_count: int = 0
     prefix_cache_block_eviction_count: int = 0
-    prefix_cache_prompt_tokens: int = 0
+    prefix_cache_queried_tokens: int = 0
     initial_prefix_cache_hit_tokens: int = 0
     # 步级已分配 physical block 平均内部槽位利用率：早于阶段二的历史记录缺省为 None
     mean_block_utilization: float | None = None

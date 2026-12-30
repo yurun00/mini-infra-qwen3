@@ -586,7 +586,7 @@ def print_result(
                 "Prefix cache: 命中 Token %d / Prompt Token %d（命中率 %.2f%%），淘汰块数=%d"
                 % (
                     pc.initial_prefix_cache_hit_tokens,
-                    pc.prefix_cache_prompt_tokens,
+                    pc.prefix_cache_queried_tokens,
                     pc.prefix_cache_hit_rate * 100,
                     pc.prefix_cache_block_eviction_count,
                 )

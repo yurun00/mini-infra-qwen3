@@ -89,7 +89,7 @@ flowchart LR
 
 ### 3. 指标
 
-`PagedCacheProfile`（落盘为 `memory.kv_cache.paged_cache`）新增 `prefix_cache_prompt_tokens` / `initial_prefix_cache_hit_tokens` 与 `prefix_cache_block_eviction_count`；`padding_efficiency` 的分子改为实际参与前向的 Prompt Token 数（扣除命中部分，未启用时不变）。`ScheduleMetrics`（继承自请求级聚合基类 `RequestAggregatedMetrics`）新增通用的 `num_computed_prompt_tokens`（实际送入前向的 Prompt Token 数）；评测套件中的冷/热等子集指标直接复用 `RequestAggregatedMetrics` 输出 `group_metrics.<name>.*`（如 `cold` / `warm` 的 `prefill_ms_{p50,p95}` 与 `num_computed_prompt_tokens`）。
+`PagedCacheProfile`（落盘为 `memory.kv_cache.paged_cache`）新增 `prefix_cache_queried_tokens` / `initial_prefix_cache_hit_tokens` 与 `prefix_cache_block_eviction_count`；`padding_efficiency` 的分子改为实际参与前向的 Prompt Token 数（扣除命中部分，未启用时不变）。`ScheduleMetrics`（继承自请求级聚合基类 `RequestAggregatedMetrics`）新增通用的 `num_computed_prompt_tokens`（实际送入前向的 Prompt Token 数）；评测套件中的冷/热等子集指标直接复用 `RequestAggregatedMetrics` 输出 `group_metrics.<name>.*`（如 `cold` / `warm` 的 `prefill_ms_{p50,p95}` 与 `num_computed_prompt_tokens`）。
 
 ### 4. 使用
 

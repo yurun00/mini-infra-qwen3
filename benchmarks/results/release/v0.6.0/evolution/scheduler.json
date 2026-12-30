@@ -200,7 +200,7 @@
             "block_reuse_count": 81,
             "block_release_count": 204,
             "prefix_cache_block_eviction_count": 0,
-            "prefix_cache_prompt_tokens": 0,
+            "prefix_cache_queried_tokens": 0,
             "initial_prefix_cache_hit_tokens": 0
           }
         }
@@ -2175,7 +2175,7 @@
             "block_reuse_count": 774,
             "block_release_count": 1185,
             "prefix_cache_block_eviction_count": 0,
-            "prefix_cache_prompt_tokens": 0,
+            "prefix_cache_queried_tokens": 0,
             "initial_prefix_cache_hit_tokens": 0
           }
         }
@@ -9573,7 +9573,7 @@
             "block_reuse_count": 6786,
             "block_release_count": 8418,
             "prefix_cache_block_eviction_count": 0,
-            "prefix_cache_prompt_tokens": 0,
+            "prefix_cache_queried_tokens": 0,
             "initial_prefix_cache_hit_tokens": 0
           }
         }

@@ -62,7 +62,7 @@ class PagedCacheProfile:
 
     prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次
     数；
-    prefix_cache_prompt_tokens / initial_prefix_cache_hit_tokens：参与 prefix cache
+    prefix_cache_queried_tokens / initial_prefix_cache_hit_tokens：参与 prefix cache
     匹配的首次入场 Prompt Token 总数与命中 Token 数（未启用 prefix caching 时恒为 0）。
     """
 
@@ -74,7 +74,7 @@ class PagedCacheProfile:
     block_reuse_count: int = 0
     block_release_count: int = 0
     prefix_cache_block_eviction_count: int = 0
-    prefix_cache_prompt_tokens: int = 0
+    prefix_cache_queried_tokens: int = 0
     initial_prefix_cache_hit_tokens: int = 0
     mean_block_utilization: float = 0.0
 
@@ -94,7 +94,7 @@ class PagedCacheProfile:
             block_reuse_count=kv_stats.block_reuse_count,
             block_release_count=kv_stats.block_release_count,
             prefix_cache_block_eviction_count=kv_stats.prefix_cache_block_eviction_count,
-            prefix_cache_prompt_tokens=kv_stats.prefix_cache_prompt_tokens,
+            prefix_cache_queried_tokens=kv_stats.prefix_cache_queried_tokens,
             initial_prefix_cache_hit_tokens=kv_stats.initial_prefix_cache_hit_tokens,
             mean_block_utilization=kv_stats.mean_block_utilization,
         )
@@ -103,8 +103,8 @@ class PagedCacheProfile:
     def prefix_cache_hit_rate(self) -> float:
         """prefix cache Token 命中率（命中 Token 数 / 查询 Prompt Token 数）。"""
         return (
-            self.initial_prefix_cache_hit_tokens / self.prefix_cache_prompt_tokens
-            if self.prefix_cache_prompt_tokens
+            self.initial_prefix_cache_hit_tokens / self.prefix_cache_queried_tokens
+            if self.prefix_cache_queried_tokens
             else 0.0
         )
 
@@ -118,7 +118,7 @@ class PagedCacheProfile:
             "block_reuse_count": self.block_reuse_count,
             "block_release_count": self.block_release_count,
             "prefix_cache_block_eviction_count": self.prefix_cache_block_eviction_count,
-            "prefix_cache_prompt_tokens": self.prefix_cache_prompt_tokens,
+            "prefix_cache_queried_tokens": self.prefix_cache_queried_tokens,
             "initial_prefix_cache_hit_tokens": self.initial_prefix_cache_hit_tokens,
             "mean_block_utilization": self.mean_block_utilization,
         }
@@ -227,7 +227,7 @@ def summarize_repeated_paged_cache_profiles(
         prefix_cache_block_eviction_count=sum(
             p.prefix_cache_block_eviction_count for p in paged
         ),
-        prefix_cache_prompt_tokens=sum(p.prefix_cache_prompt_tokens for p in paged),
+        prefix_cache_queried_tokens=sum(p.prefix_cache_queried_tokens for p in paged),
         initial_prefix_cache_hit_tokens=sum(
             p.initial_prefix_cache_hit_tokens for p in paged
         ),

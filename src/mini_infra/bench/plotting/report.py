@@ -551,12 +551,12 @@ def _format_scheduler_profiling_summary(
         sched_case.paged_cache_config is not None
         and sched_case.paged_cache_config.prefix_caching
         and paged is not None
-        and paged.prefix_cache_prompt_tokens > 0
+        and paged.prefix_cache_queried_tokens > 0
     ):
         hit_rate_pct = (
             100.0
             * paged.initial_prefix_cache_hit_tokens
-            / paged.prefix_cache_prompt_tokens
+            / paged.prefix_cache_queried_tokens
         )
         total_allocs = paged.block_cold_allocation_count + paged.block_reuse_count
         reuse_pct = (
@@ -569,7 +569,7 @@ def _format_scheduler_profiling_summary(
         )
         lines.append(
             f"- 🔹 **Prefix Caching**：Token 命中率 `{hit_rate_pct:.1f}%`"
-            f"（`{paged.initial_prefix_cache_hit_tokens}/{paged.prefix_cache_prompt_tokens}`）"
+            f"（`{paged.initial_prefix_cache_hit_tokens}/{paged.prefix_cache_queried_tokens}`）"
             f"{zero_note}，physical block 复用率 `{reuse_pct:.1f}%`，"
             f"惰性淘汰 `{paged.prefix_cache_block_eviction_count}` 个 cached block。"
         )
