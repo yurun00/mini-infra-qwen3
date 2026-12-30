@@ -2,7 +2,7 @@
 trigger: glob
 alwaysApply: false
 globs: "src/mini_infra/**/*.py"
-description: "标识符命名与类型标注纪律：概念唯一名、索引/耗时/布尔后缀、私有前缀、property 与方法一致性、落盘契约名联动改名、命名简短与方法名不重复参数语义、类型标注从严（尽量不用 Any）及判空真值纪律"
+description: "标识符命名与类型标注纪律：概念唯一名、索引/耗时/布尔后缀、私有前缀、property 与方法一致性、落盘契约名联动改名、命名简短与工厂命名分工、类型标注从严（尽量不用 Any）及判空真值纪律"
 ---
 
 # 命名与类型标注纪律专项规则
@@ -57,6 +57,7 @@ description: "标识符命名与类型标注纪律：概念唯一名、索引/�
 
 - **宁短勿赘**：满足唯一名（§一）与索引前缀（§二）前提下，不携带上下文可推断的冗余词。
 - **方法名不重复参数语义**：正例 `dense_slot_cache.release(batch_slot_idx)`、`free_block_queue.allocate(num_blocks)`；反例 `release_slot(batch_slot_idx)`、`allocate_blocks(num_blocks)`。
+- **工厂与构造命名分工**：从明确上游对象转换/装配本类用 `@classmethod` `Cls.from_<source>`（如 `OffloadingMetrics.from_stats`，泛型类显式标具体返回类型）；多源零散编排用模块级 `build_<thing>`（如 `build_engine_config`）；偏公式/统计计算用模块级 `compute_<thing>`（如 `compute_execution_metrics`），禁止同类构造无依据混用。
 
 ## 九、类型标注从严：尽量不用 `Any`
 
