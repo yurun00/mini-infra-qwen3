@@ -55,13 +55,13 @@ from mini_infra.engine.metrics import (
     summarize_schedule,
 )
 from mini_infra.engine.results import ScheduleResult
-from mini_infra.kv_transfer import KVConnectorOutput
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import (
     MemorySnapshotTracker,
     ProfilerConfig,
 )
 from mini_infra.worker import (
+    ModelRunnerOutput,
     SeqInput,
     Worker,
 )
@@ -111,21 +111,12 @@ class EngineLayout:
 class _StepExecution(NamedTuple):
     """EngineCore 单步 Target 执行的内部度量与产出契约。"""
 
+    runner_output: ModelRunnerOutput
     seq_inputs: list[SeqInput]
     sampled_token_ids: tuple[tuple[int, ...], ...]
-    model_ms: float
-    cache_ms: float
-    host_submit_ms: float
-    physical_batch_size: int
     live_kv_cache_bytes: int
-    kv_cache_pool_bytes: int
     accessed_kv_cache_tokens: int
-    executed_cudagraph_mode: CudaGraphMode
     cudagraph_actual_tokens: int = 0
-    cudagraph_bucket_tokens: int = 0
-    decode_num_splits: int = 0
-    captured_logits: torch.Tensor | None = None
-    kv_connector_output: KVConnectorOutput | None = None
 
 
 class _LogitsRecorder:
@@ -315,34 +306,13 @@ class EngineCore:
         *,
         should_capture_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput 的统一 scheduled_items、增量 diff 与可选
+        """消费单步非空 SchedulerOutput 的统一 scheduled_items、增量 diff 与可选
         kv_connector_metadata，经 Worker 单趟执行。
 
-        支持纯 PREFILL、纯 DECODE、抢占重算、ragged-batch 混批（MIXED）及 0-token 纯
-        KV 传输等待步；前导 Decode 项在前、Prefill / Chunk / 重算项在后，与
-        SchedulerOutput.scheduled_items 及 commit_step 次序严格一致。
+        支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 混批（MIXED）；前导 Decode
+        项在前、Prefill / Chunk / 重算项在后，与 SchedulerOutput.scheduled_items 及
+        commit_step 次序严格一致。
         """
-        if not output.scheduled_items:
-            step_out = self.worker.execute_model(
-                (),
-                block_table_update=output.block_table_update,
-                kv_connector_metadata=output.kv_connector_metadata,
-            )
-            return _StepExecution(
-                seq_inputs=[],
-                sampled_token_ids=(),
-                model_ms=0.0,
-                cache_ms=0.0,
-                host_submit_ms=0.0,
-                physical_batch_size=0,
-                live_kv_cache_bytes=self._kv_cache_manager().num_used_blocks
-                * self.pool_specs.total_bytes_per_block,
-                kv_cache_pool_bytes=self.pool_specs.total_bytes,
-                accessed_kv_cache_tokens=0,
-                executed_cudagraph_mode=CudaGraphMode.NONE,
-                kv_connector_output=step_out.kv_connector_output,
-            )
-
         seq_inputs: list[SeqInput] = []
         draft_tokens_by_batch_slot: dict[int, tuple[int, ...]] = {}
         accessed_kv_cache_tokens = 0
@@ -396,22 +366,13 @@ class EngineCore:
             sum(len(seq.token_ids) for seq in seq_inputs) if is_cudagraph_step else 0
         )
         return _StepExecution(
+            runner_output=step_out,
             seq_inputs=seq_inputs,
             sampled_token_ids=sampled_token_ids,
-            model_ms=step_out.model_ms,
-            cache_ms=step_out.prepare_ms,
-            host_submit_ms=step_out.host_submit_ms,
-            physical_batch_size=len(seq_inputs),
             live_kv_cache_bytes=self._kv_cache_manager().num_used_blocks
             * self.pool_specs.total_bytes_per_block,
-            kv_cache_pool_bytes=self.pool_specs.total_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
-            captured_logits=step_out.captured_logits,
-            executed_cudagraph_mode=step_out.executed_cudagraph_mode,
             cudagraph_actual_tokens=cudagraph_actual_tokens,
-            cudagraph_bucket_tokens=step_out.cudagraph_bucket_tokens,
-            decode_num_splits=step_out.decode_num_splits,
-            kv_connector_output=step_out.kv_connector_output,
         )
 
     def _kv_cache_manager(self) -> KVCacheManager:
@@ -568,8 +529,12 @@ class EngineCore:
                 # 0-token 纯 KV 传输等待步：推进阻塞等待并消化完成事件，不写入
                 # ScheduleEvent（零污染 Decode/Eager 步数与 MFU/MBU）
                 if not output.scheduled_items:
-                    step_exec = self._execute_step(output)
-                    kv_out = step_exec.kv_connector_output
+                    step_out = self.worker.execute_model(
+                        (),
+                        block_table_update=output.block_table_update,
+                        kv_connector_metadata=output.kv_connector_metadata,
+                    )
+                    kv_out = step_out.kv_connector_output
                     if kv_out is not None:
                         total_load_transfer_ms += kv_out.load_transfer_ms
                         total_store_transfer_ms += kv_out.store_transfer_ms
@@ -612,7 +577,8 @@ class EngineCore:
                             output.scheduled_items
                         ),
                     )
-                kv_out = step_exec.kv_connector_output
+                runner_out = step_exec.runner_output
+                kv_out = runner_out.kv_connector_output
                 if kv_out is not None:
                     total_load_transfer_ms += kv_out.load_transfer_ms
                     total_store_transfer_ms += kv_out.store_transfer_ms
@@ -672,8 +638,8 @@ class EngineCore:
 
                 # 5. 统一推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、
                 #    草稿回填与块回收）
-                total_model_ms = step_exec.model_ms + draft_model_ms
-                total_cache_ms = step_exec.cache_ms + draft_prepare_ms
+                total_model_ms = runner_out.model_ms + draft_model_ms
+                total_cache_ms = runner_out.prepare_ms + draft_prepare_ms
                 total_step_ms = total_model_ms + total_cache_ms
                 clock_ms += total_step_ms
                 update_start = time.perf_counter()
@@ -692,7 +658,7 @@ class EngineCore:
                 pending_scheduler_ms = 0.0
 
                 logits_recorder.record_step(
-                    step_exec.captured_logits,
+                    runner_out.captured_logits,
                     sampled_items,
                     sampled_output_lens_before_commit,
                 )
@@ -734,7 +700,7 @@ class EngineCore:
                         finished_request_ids=tuple(
                             s.request.request_idx for s in finished
                         ),
-                        physical_batch_size=step_exec.physical_batch_size,
+                        physical_batch_size=len(step_exec.seq_inputs),
                         num_scheduled_requests=len(output.scheduled_items),
                         num_active_requests=num_active_requests,
                         num_generated_tokens=num_generated_tokens,
@@ -744,19 +710,19 @@ class EngineCore:
                         cache_management_ms=total_cache_ms,
                         scheduler_ms=scheduler_ms,
                         live_kv_cache_bytes=step_exec.live_kv_cache_bytes,
-                        kv_cache_pool_bytes=step_exec.kv_cache_pool_bytes,
+                        kv_cache_pool_bytes=self.pool_specs.total_bytes,
                         cache_realign_moved_bytes=0,
                         accessed_kv_cache_tokens=step_exec.accessed_kv_cache_tokens,
                         is_oversize_prefill=output.is_oversize_prefill,
                         num_prefill_chunks=output.num_prefill_chunks,
                         num_prefill_tokens=output.num_prefill_tokens,
-                        host_submit_ms=step_exec.host_submit_ms,
+                        host_submit_ms=runner_out.host_submit_ms,
                         preempted_request_ids=output.preempted_request_ids,
                         num_recomputed_tokens=output.num_recomputed_tokens,
-                        cudagraph_mode=step_exec.executed_cudagraph_mode,
+                        cudagraph_mode=runner_out.executed_cudagraph_mode,
                         cudagraph_actual_tokens=step_exec.cudagraph_actual_tokens,
-                        cudagraph_bucket_tokens=step_exec.cudagraph_bucket_tokens,
-                        decode_num_splits=step_exec.decode_num_splits,
+                        cudagraph_bucket_tokens=runner_out.cudagraph_bucket_tokens,
+                        decode_num_splits=runner_out.decode_num_splits,
                         draft_model_ms=draft_model_ms,
                     )
                 )
