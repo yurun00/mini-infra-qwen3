@@ -50,8 +50,7 @@ from mini_infra.engine.metrics import (
     PagedCacheProfile,
     RequestVerifyEvent,
     ScheduleEvent,
-    build_offloading_metrics,
-    build_speculative_metrics,
+    SpeculativeMetrics,
     summarize_schedule,
 )
 from mini_infra.engine.results import ScheduleResult
@@ -401,7 +400,7 @@ class EngineCore:
             return None
         connector = self.scheduler.kv_connector
         assert isinstance(connector, OffloadingConnectorScheduler)
-        return build_offloading_metrics(
+        return OffloadingMetrics.from_stats(
             self.pool_specs,
             connector.stats,
             connector.offloading_manager.stats,
@@ -715,7 +714,7 @@ class EngineCore:
         first_token_logits, all_step_logits = logits_recorder.finalize()
         speculative_config = self.engine_config.speculative_config
         speculative_metrics = (
-            build_speculative_metrics(
+            SpeculativeMetrics.from_verify_events(
                 num_speculative_tokens=speculative_config.num_speculative_tokens,
                 request_verify_events=request_verify_events,
                 num_draft_forward_steps=num_draft_forward_steps,

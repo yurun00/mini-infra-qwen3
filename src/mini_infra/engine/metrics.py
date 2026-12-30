@@ -480,63 +480,65 @@ class SpeculativeMetrics(Generic[_MetricT]):
             ]
         return data
 
-
-def build_speculative_metrics(
-    *,
-    num_speculative_tokens: int,
-    request_verify_events: Sequence[RequestVerifyEvent],
-    num_draft_forward_steps: int,
-    num_target_verify_steps: int,
-    draft_model_ms: float,
-    draft_prepare_ms: float,
-    draft_kv_cache_pool_bytes: int,
-) -> SpeculativeMetrics[float]:
-    """将全过程请求级验证事件明细与 Draft 耗时/显存统计聚合为 SpeculativeMetrics。"""
-    event_tuple = tuple(request_verify_events)
-    accepted_per_pos = [0] * num_speculative_tokens
-    proposed_per_pos = [0] * num_speculative_tokens
-    num_proposed_tokens = 0
-    num_accepted_tokens = 0
-    for event in event_tuple:
-        k = event.num_proposed_tokens
-        accepted = event.num_accepted_tokens
-        num_proposed_tokens += k
-        num_accepted_tokens += accepted
-        for pos in range(k):
-            proposed_per_pos[pos] += 1
-        for pos in range(accepted):
-            accepted_per_pos[pos] += 1
-    num_events = len(event_tuple)
-    acceptance_rate = (
-        num_accepted_tokens / num_proposed_tokens if num_proposed_tokens else 0.0
-    )
-    num_all_accepted_events = sum(1 for event in event_tuple if event.is_all_accepted)
-    all_accepted_rate = num_all_accepted_events / num_events if num_events else 0.0
-    mean_accepted_per_round = num_accepted_tokens / num_events if num_events else 0.0
-    mean_acceptance_length = 1.0 + mean_accepted_per_round if num_events else 0.0
-    acc_rate_per_pos = tuple(
-        acc / prop if prop else 0.0
-        for acc, prop in zip(accepted_per_pos, proposed_per_pos)
-    )
-    return SpeculativeMetrics(
-        num_speculative_tokens=num_speculative_tokens,
-        num_request_verify_events=num_events,
-        num_proposed_tokens=num_proposed_tokens,
-        num_accepted_tokens=num_accepted_tokens,
-        acceptance_rate=acceptance_rate,
-        all_accepted_rate=all_accepted_rate,
-        mean_accepted_tokens_per_round=mean_accepted_per_round,
-        mean_acceptance_length=mean_acceptance_length,
-        num_accepted_tokens_per_pos=tuple(accepted_per_pos),
-        num_proposed_tokens_per_pos=tuple(proposed_per_pos),
-        acceptance_rate_per_pos=acc_rate_per_pos,
-        num_draft_forward_steps=num_draft_forward_steps,
-        num_target_verify_steps=num_target_verify_steps,
-        draft_model_ms=draft_model_ms,
-        draft_prepare_ms=draft_prepare_ms,
-        draft_kv_cache_pool_bytes=draft_kv_cache_pool_bytes,
-        request_verify_events=event_tuple,
-    )
+    @classmethod
+    def from_verify_events(
+        cls,
+        *,
+        num_speculative_tokens: int,
+        request_verify_events: Sequence[RequestVerifyEvent],
+        num_draft_forward_steps: int,
+        num_target_verify_steps: int,
+        draft_model_ms: float,
+        draft_prepare_ms: float,
+        draft_kv_cache_pool_bytes: int,
+    ) -> SpeculativeMetrics[float]:
+        """将全过程请求级验证事件明细与 Draft 耗时/显存统计聚合为
+        SpeculativeMetrics。"""
+        event_tuple = tuple(request_verify_events)
+        accepted_per_pos = [0] * num_speculative_tokens
+        proposed_per_pos = [0] * num_speculative_tokens
+        num_proposed_tokens = 0
+        num_accepted_tokens = 0
+        for event in event_tuple:
+            k = event.num_proposed_tokens
+            accepted = event.num_accepted_tokens
+            num_proposed_tokens += k
+            num_accepted_tokens += accepted
+            for pos in range(k):
+                proposed_per_pos[pos] += 1
+            for pos in range(accepted):
+                accepted_per_pos[pos] += 1
+        num_events = len(event_tuple)
+        acceptance_rate = (
+            num_accepted_tokens / num_proposed_tokens if num_proposed_tokens else 0.0
+        )
+        num_all_accepted_events = sum(1 for event in event_tuple if event.is_all_accepted)
+        all_accepted_rate = num_all_accepted_events / num_events if num_events else 0.0
+        mean_accepted_per_round = num_accepted_tokens / num_events if num_events else 0.0
+        mean_acceptance_length = 1.0 + mean_accepted_per_round if num_events else 0.0
+        acc_rate_per_pos = tuple(
+            acc / prop if prop else 0.0
+            for acc, prop in zip(accepted_per_pos, proposed_per_pos)
+        )
+        return SpeculativeMetrics(
+            num_speculative_tokens=num_speculative_tokens,
+            num_request_verify_events=num_events,
+            num_proposed_tokens=num_proposed_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            acceptance_rate=acceptance_rate,
+            all_accepted_rate=all_accepted_rate,
+            mean_accepted_tokens_per_round=mean_accepted_per_round,
+            mean_acceptance_length=mean_acceptance_length,
+            num_accepted_tokens_per_pos=tuple(accepted_per_pos),
+            num_proposed_tokens_per_pos=tuple(proposed_per_pos),
+            acceptance_rate_per_pos=acc_rate_per_pos,
+            num_draft_forward_steps=num_draft_forward_steps,
+            num_target_verify_steps=num_target_verify_steps,
+            draft_model_ms=draft_model_ms,
+            draft_prepare_ms=draft_prepare_ms,
+            draft_kv_cache_pool_bytes=draft_kv_cache_pool_bytes,
+            request_verify_events=event_tuple,
+        )
 
 
 @dataclass(frozen=True)
@@ -596,60 +598,62 @@ class OffloadingMetrics(Generic[_MetricT]):
             "num_overlapped_steps": _serialize_metric(self.num_overlapped_steps),
         }
 
-
-def build_offloading_metrics(
-    pool_specs: KVCachePoolSpecs,
-    conn_stats: KVConnectorStats,
-    mgr_stats: OffloadingManagerStats,
-    *,
-    total_prompt_tokens: int,
-    store_transfer_ms: float,
-    load_transfer_ms: float,
-    transfer_wait_ms: float,
-    num_overlapped_steps: int,
-) -> OffloadingMetrics[float]:
-    """将池规格、控制面 L2 命中/淘汰统计与数据面 DMA 耗时汇总为 OffloadingMetrics。"""
-    cpu_pool_spec = pool_specs.cpu_offload
-    transfer_backend = pool_specs.offload_transfer_backend
-    assert cpu_pool_spec is not None and transfer_backend is not None
-    offload_hit_rate = (
-        conn_stats.initial_offload_hit_tokens / total_prompt_tokens
-        if total_prompt_tokens
-        else 0.0
-    )
-    store_bytes = mgr_stats.num_stored_blocks * cpu_pool_spec.bytes_per_block
-    load_bytes = mgr_stats.num_loaded_blocks * cpu_pool_spec.bytes_per_block
-    # 带宽口径与 HardwarePeakSpecs.bandwidth_gbs 对齐（SI GB/s = bytes / (ms * 1e6)）
-    store_gb_per_s = (
-        store_bytes / (store_transfer_ms * 1e6) if store_transfer_ms > 0.0 else 0.0
-    )
-    load_gb_per_s = (
-        load_bytes / (load_transfer_ms * 1e6) if load_transfer_ms > 0.0 else 0.0
-    )
-    return OffloadingMetrics(
-        num_cpu_blocks=cpu_pool_spec.num_blocks,
-        cpu_pool_bytes=pool_specs.cpu_offload_total_bytes,
-        is_cpu_pinned=pool_specs.is_cpu_pinned,
-        transfer_backend=transfer_backend,
-        peak_used_cpu_blocks=mgr_stats.peak_used_cpu_blocks,
-        initial_offload_hit_tokens=conn_stats.initial_offload_hit_tokens,
-        offload_hit_rate=offload_hit_rate,
-        num_stored_blocks=mgr_stats.num_stored_blocks,
-        num_loaded_blocks=mgr_stats.num_loaded_blocks,
-        num_sync_load_jobs=conn_stats.num_sync_load_jobs,
-        num_async_load_jobs=conn_stats.num_async_load_jobs,
-        num_async_store_jobs=conn_stats.num_async_store_jobs,
-        num_evicted_cpu_blocks=mgr_stats.num_evicted_cpu_blocks,
-        num_skipped_store_blocks=mgr_stats.num_skipped_store_blocks,
-        store_bytes=store_bytes,
-        load_bytes=load_bytes,
-        store_transfer_ms=store_transfer_ms,
-        load_transfer_ms=load_transfer_ms,
-        store_gb_per_s=store_gb_per_s,
-        load_gb_per_s=load_gb_per_s,
-        transfer_wait_ms=transfer_wait_ms,
-        num_overlapped_steps=num_overlapped_steps,
-    )
+    @classmethod
+    def from_stats(
+        cls,
+        pool_specs: KVCachePoolSpecs,
+        conn_stats: KVConnectorStats,
+        mgr_stats: OffloadingManagerStats,
+        *,
+        total_prompt_tokens: int,
+        store_transfer_ms: float,
+        load_transfer_ms: float,
+        transfer_wait_ms: float,
+        num_overlapped_steps: int,
+    ) -> OffloadingMetrics[float]:
+        """将池规格、控制面 L2 命中/淘汰统计与数据面 DMA 耗时汇总为
+        OffloadingMetrics。"""
+        cpu_pool_spec = pool_specs.cpu_offload
+        transfer_backend = pool_specs.offload_transfer_backend
+        assert cpu_pool_spec is not None and transfer_backend is not None
+        offload_hit_rate = (
+            conn_stats.initial_offload_hit_tokens / total_prompt_tokens
+            if total_prompt_tokens
+            else 0.0
+        )
+        store_bytes = mgr_stats.num_stored_blocks * cpu_pool_spec.bytes_per_block
+        load_bytes = mgr_stats.num_loaded_blocks * cpu_pool_spec.bytes_per_block
+        # 带宽口径与 HardwarePeakSpecs.bandwidth_gbs 对齐（SI GB/s = bytes / (ms * 1e6)）
+        store_gb_per_s = (
+            store_bytes / (store_transfer_ms * 1e6) if store_transfer_ms > 0.0 else 0.0
+        )
+        load_gb_per_s = (
+            load_bytes / (load_transfer_ms * 1e6) if load_transfer_ms > 0.0 else 0.0
+        )
+        return OffloadingMetrics(
+            num_cpu_blocks=cpu_pool_spec.num_blocks,
+            cpu_pool_bytes=pool_specs.cpu_offload_total_bytes,
+            is_cpu_pinned=pool_specs.is_cpu_pinned,
+            transfer_backend=transfer_backend,
+            peak_used_cpu_blocks=mgr_stats.peak_used_cpu_blocks,
+            initial_offload_hit_tokens=conn_stats.initial_offload_hit_tokens,
+            offload_hit_rate=offload_hit_rate,
+            num_stored_blocks=mgr_stats.num_stored_blocks,
+            num_loaded_blocks=mgr_stats.num_loaded_blocks,
+            num_sync_load_jobs=conn_stats.num_sync_load_jobs,
+            num_async_load_jobs=conn_stats.num_async_load_jobs,
+            num_async_store_jobs=conn_stats.num_async_store_jobs,
+            num_evicted_cpu_blocks=mgr_stats.num_evicted_cpu_blocks,
+            num_skipped_store_blocks=mgr_stats.num_skipped_store_blocks,
+            store_bytes=store_bytes,
+            load_bytes=load_bytes,
+            store_transfer_ms=store_transfer_ms,
+            load_transfer_ms=load_transfer_ms,
+            store_gb_per_s=store_gb_per_s,
+            load_gb_per_s=load_gb_per_s,
+            transfer_wait_ms=transfer_wait_ms,
+            num_overlapped_steps=num_overlapped_steps,
+        )
 
 
 @dataclass(frozen=True)
@@ -1211,8 +1215,6 @@ __all__ = [
     "ScheduleMetrics",
     "SpeculativeMetrics",
     "build_memory_profile",
-    "build_offloading_metrics",
-    "build_speculative_metrics",
     "compute_execution_metrics",
     "compute_host_submit_reduction",
     "compute_request_aggregated_metrics",
