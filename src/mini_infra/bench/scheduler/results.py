@@ -1,10 +1,14 @@
 """Continuous Batching 与固定批次 Scheduler 评测结果领域类型。"""
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
-from mini_infra.bench._metrics import build_execution_metrics
+from mini_infra.bench._metrics import (
+    aggregate_batch_schedule_info,
+    aggregate_distribution_fields,
+    aggregate_execution_metrics,
+)
 from mini_infra.bench.cases import (
     CaseKey,
     SyntheticPrompts,
@@ -43,47 +47,33 @@ def _aggregate_request_metrics(
     """将多轮运行的 RequestAggregatedMetrics[float] 样本聚合为 DistributionStats（全量与具
     名组共用）。"""
     return RequestAggregatedMetrics(
-        request_count=samples[0].request_count,
-        queue_ms_p50=DistributionStats.from_samples([s.queue_ms_p50 for s in samples]),
-        queue_ms_p95=DistributionStats.from_samples([s.queue_ms_p95 for s in samples]),
-        queue_ms_p99=DistributionStats.from_samples([s.queue_ms_p99 for s in samples]),
-        prefill_ms_p50=DistributionStats.from_samples(
-            [s.prefill_ms_p50 for s in samples]
-        ),
-        prefill_ms_p95=DistributionStats.from_samples(
-            [s.prefill_ms_p95 for s in samples]
-        ),
-        prefill_ms_p99=DistributionStats.from_samples(
-            [s.prefill_ms_p99 for s in samples]
-        ),
-        ttft_ms_p50=DistributionStats.from_samples([s.ttft_ms_p50 for s in samples]),
-        ttft_ms_p95=DistributionStats.from_samples([s.ttft_ms_p95 for s in samples]),
-        ttft_ms_p99=DistributionStats.from_samples([s.ttft_ms_p99 for s in samples]),
-        end_to_end_ms_p50=DistributionStats.from_samples(
-            [s.end_to_end_ms_p50 for s in samples]
-        ),
-        end_to_end_ms_p95=DistributionStats.from_samples(
-            [s.end_to_end_ms_p95 for s in samples]
-        ),
-        end_to_end_ms_p99=DistributionStats.from_samples(
-            [s.end_to_end_ms_p99 for s in samples]
-        ),
-        decode_tpot_ms_p50=DistributionStats.from_samples(
-            [s.decode_tpot_ms_p50 for s in samples]
-        ),
-        decode_tpot_ms_p95=DistributionStats.from_samples(
-            [s.decode_tpot_ms_p95 for s in samples]
-        ),
-        decode_tpot_ms_p99=DistributionStats.from_samples(
-            [s.decode_tpot_ms_p99 for s in samples]
-        ),
-        itl_ms_p50=DistributionStats.from_samples([s.itl_ms_p50 for s in samples]),
-        itl_ms_p95=DistributionStats.from_samples([s.itl_ms_p95 for s in samples]),
-        itl_ms_p99=DistributionStats.from_samples([s.itl_ms_p99 for s in samples]),
-        itl_ms_max=DistributionStats.from_samples([s.itl_ms_max for s in samples]),
-        num_computed_prompt_tokens=DistributionStats.from_samples(
-            [s.num_computed_prompt_tokens for s in samples]
-        ),
+        **aggregate_distribution_fields(
+            RequestAggregatedMetrics,
+            samples,
+            overrides={"request_count": samples[0].request_count},
+        )
+    )
+
+
+def _aggregate_schedule_metrics(
+    samples: Sequence[ScheduleMetrics[float]],
+) -> ScheduleMetrics[DistributionStats]:
+    """将多轮运行的 ScheduleMetrics[float] 样本聚合为
+    ScheduleMetrics[DistributionStats]。"""
+    first = samples[0]
+    return ScheduleMetrics(
+        **aggregate_distribution_fields(
+            ScheduleMetrics,
+            samples,
+            overrides={
+                "request_count": first.request_count,
+                "max_running_requests": first.max_running_requests,
+            },
+            optional_fields=(
+                "cudagraph_padding_efficiency",
+                "mean_decode_num_splits",
+            ),
+        )
     )
 
 
@@ -97,59 +87,35 @@ def _aggregate_speculative_metrics(
     if any(s.num_speculative_tokens != k for s in samples):
         raise ValueError("所有 repeat 的 num_speculative_tokens 必须一致")
     return SpeculativeMetrics(
-        num_speculative_tokens=k,
-        num_request_verify_events=DistributionStats.from_samples(
-            [s.num_request_verify_events for s in samples]
-        ),
-        num_proposed_tokens=DistributionStats.from_samples(
-            [s.num_proposed_tokens for s in samples]
-        ),
-        num_accepted_tokens=DistributionStats.from_samples(
-            [s.num_accepted_tokens for s in samples]
-        ),
-        acceptance_rate=DistributionStats.from_samples(
-            [s.acceptance_rate for s in samples]
-        ),
-        all_accepted_rate=DistributionStats.from_samples(
-            [s.all_accepted_rate for s in samples]
-        ),
-        mean_accepted_tokens_per_round=DistributionStats.from_samples(
-            [s.mean_accepted_tokens_per_round for s in samples]
-        ),
-        mean_acceptance_length=DistributionStats.from_samples(
-            [s.mean_acceptance_length for s in samples]
-        ),
-        num_accepted_tokens_per_pos=tuple(
-            DistributionStats.from_samples(
-                [s.num_accepted_tokens_per_pos[pos] for s in samples]
-            )
-            for pos in range(k)
-        ),
-        num_proposed_tokens_per_pos=tuple(
-            DistributionStats.from_samples(
-                [s.num_proposed_tokens_per_pos[pos] for s in samples]
-            )
-            for pos in range(k)
-        ),
-        acceptance_rate_per_pos=tuple(
-            DistributionStats.from_samples(
-                [s.acceptance_rate_per_pos[pos] for s in samples]
-            )
-            for pos in range(k)
-        ),
-        num_draft_forward_steps=DistributionStats.from_samples(
-            [s.num_draft_forward_steps for s in samples]
-        ),
-        num_target_verify_steps=DistributionStats.from_samples(
-            [s.num_target_verify_steps for s in samples]
-        ),
-        draft_model_ms=DistributionStats.from_samples(
-            [s.draft_model_ms for s in samples]
-        ),
-        draft_prepare_ms=DistributionStats.from_samples(
-            [s.draft_prepare_ms for s in samples]
-        ),
-        draft_kv_cache_pool_bytes=max(s.draft_kv_cache_pool_bytes for s in samples),
+        **aggregate_distribution_fields(
+            SpeculativeMetrics,
+            samples,
+            overrides={
+                "num_speculative_tokens": k,
+                "num_accepted_tokens_per_pos": tuple(
+                    DistributionStats.from_samples(
+                        [s.num_accepted_tokens_per_pos[pos] for s in samples]
+                    )
+                    for pos in range(k)
+                ),
+                "num_proposed_tokens_per_pos": tuple(
+                    DistributionStats.from_samples(
+                        [s.num_proposed_tokens_per_pos[pos] for s in samples]
+                    )
+                    for pos in range(k)
+                ),
+                "acceptance_rate_per_pos": tuple(
+                    DistributionStats.from_samples(
+                        [s.acceptance_rate_per_pos[pos] for s in samples]
+                    )
+                    for pos in range(k)
+                ),
+                "draft_kv_cache_pool_bytes": max(
+                    s.draft_kv_cache_pool_bytes for s in samples
+                ),
+            },
+            default_fields=("request_verify_events",),
+        )
     )
 
 
@@ -172,58 +138,16 @@ def _aggregate_offloading_metrics(
     ):
         raise ValueError("所有 repeat 的 cpu offload pool 静态配置与传输后端必须一致")
     return OffloadingMetrics(
-        num_cpu_blocks=first.num_cpu_blocks,
-        cpu_pool_bytes=first.cpu_pool_bytes,
-        is_cpu_pinned=first.is_cpu_pinned,
-        transfer_backend=first.transfer_backend,
-        peak_used_cpu_blocks=DistributionStats.from_samples(
-            [s.peak_used_cpu_blocks for s in samples]
-        ),
-        initial_offload_hit_tokens=DistributionStats.from_samples(
-            [s.initial_offload_hit_tokens for s in samples]
-        ),
-        offload_hit_rate=DistributionStats.from_samples(
-            [s.offload_hit_rate for s in samples]
-        ),
-        num_stored_blocks=DistributionStats.from_samples(
-            [s.num_stored_blocks for s in samples]
-        ),
-        num_loaded_blocks=DistributionStats.from_samples(
-            [s.num_loaded_blocks for s in samples]
-        ),
-        num_sync_load_jobs=DistributionStats.from_samples(
-            [s.num_sync_load_jobs for s in samples]
-        ),
-        num_async_load_jobs=DistributionStats.from_samples(
-            [s.num_async_load_jobs for s in samples]
-        ),
-        num_async_store_jobs=DistributionStats.from_samples(
-            [s.num_async_store_jobs for s in samples]
-        ),
-        num_evicted_cpu_blocks=DistributionStats.from_samples(
-            [s.num_evicted_cpu_blocks for s in samples]
-        ),
-        num_skipped_store_blocks=DistributionStats.from_samples(
-            [s.num_skipped_store_blocks for s in samples]
-        ),
-        store_bytes=DistributionStats.from_samples([s.store_bytes for s in samples]),
-        load_bytes=DistributionStats.from_samples([s.load_bytes for s in samples]),
-        store_transfer_ms=DistributionStats.from_samples(
-            [s.store_transfer_ms for s in samples]
-        ),
-        load_transfer_ms=DistributionStats.from_samples(
-            [s.load_transfer_ms for s in samples]
-        ),
-        store_gb_per_s=DistributionStats.from_samples(
-            [s.store_gb_per_s for s in samples]
-        ),
-        load_gb_per_s=DistributionStats.from_samples([s.load_gb_per_s for s in samples]),
-        transfer_wait_ms=DistributionStats.from_samples(
-            [s.transfer_wait_ms for s in samples]
-        ),
-        num_overlapped_steps=DistributionStats.from_samples(
-            [s.num_overlapped_steps for s in samples]
-        ),
+        **aggregate_distribution_fields(
+            OffloadingMetrics,
+            samples,
+            overrides={
+                "num_cpu_blocks": first.num_cpu_blocks,
+                "cpu_pool_bytes": first.cpu_pool_bytes,
+                "is_cpu_pinned": first.is_cpu_pinned,
+                "transfer_backend": first.transfer_backend,
+            },
+        )
     )
 
 
@@ -538,131 +462,11 @@ class SchedulerCaseResult:
             ),
         )
 
-        exec_dist = build_execution_metrics([r.metrics for r in runs])
-        req_agg_dist = _aggregate_request_metrics([r.schedule_metrics for r in runs])
-        req_agg_kwargs = {
-            f.name: getattr(req_agg_dist, f.name)
-            for f in fields(RequestAggregatedMetrics)
-        }
-        cg_pad_eff_samples = [
-            r.schedule_metrics.cudagraph_padding_efficiency
-            for r in runs
-            if r.schedule_metrics.cudagraph_padding_efficiency is not None
-        ]
-        decode_splits_samples = [
-            r.schedule_metrics.mean_decode_num_splits
-            for r in runs
-            if r.schedule_metrics.mean_decode_num_splits is not None
-        ]
-        sched_dist: ScheduleMetrics[DistributionStats] = ScheduleMetrics(
-            **req_agg_kwargs,
-            max_running_requests=first_run.schedule_metrics.max_running_requests,
-            makespan_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.makespan_ms for r in runs]
-            ),
-            busy_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.busy_ms for r in runs]
-            ),
-            cache_management_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.cache_management_ms for r in runs]
-            ),
-            cache_management_fraction=DistributionStats.from_samples(
-                [r.schedule_metrics.cache_management_fraction for r in runs]
-            ),
-            scheduler_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.scheduler_ms for r in runs]
-            ),
-            num_prefill_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_prefill_steps for r in runs]
-            ),
-            num_decode_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_decode_steps for r in runs]
-            ),
-            num_mixed_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_mixed_steps for r in runs]
-            ),
-            max_consecutive_prefill_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.max_consecutive_prefill_steps for r in runs]
-            ),
-            num_oversize_prefill_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_oversize_prefill_steps for r in runs]
-            ),
-            num_prefill_chunks=DistributionStats.from_samples(
-                [r.schedule_metrics.num_prefill_chunks for r in runs]
-            ),
-            max_prefill_step_tokens=DistributionStats.from_samples(
-                [r.schedule_metrics.max_prefill_step_tokens for r in runs]
-            ),
-            mean_prefill_step_tokens=DistributionStats.from_samples(
-                [r.schedule_metrics.mean_prefill_step_tokens for r in runs]
-            ),
-            max_prefill_step_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.max_prefill_step_ms for r in runs]
-            ),
-            mean_decode_step_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.mean_decode_step_ms for r in runs]
-            ),
-            mean_mixed_step_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.mean_mixed_step_ms for r in runs]
-            ),
-            host_submit_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.host_submit_ms for r in runs]
-            ),
-            mean_decode_host_submit_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.mean_decode_host_submit_ms for r in runs]
-            ),
-            mean_mixed_host_submit_ms=DistributionStats.from_samples(
-                [r.schedule_metrics.mean_mixed_host_submit_ms for r in runs]
-            ),
-            num_preemptions=DistributionStats.from_samples(
-                [r.schedule_metrics.num_preemptions for r in runs]
-            ),
-            num_recomputed_tokens=DistributionStats.from_samples(
-                [r.schedule_metrics.num_recomputed_tokens for r in runs]
-            ),
-            num_full_cudagraph_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_full_cudagraph_steps for r in runs]
-            ),
-            num_piecewise_cudagraph_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_piecewise_cudagraph_steps for r in runs]
-            ),
-            num_eager_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_eager_steps for r in runs]
-            ),
-            num_split_kv_decode_steps=DistributionStats.from_samples(
-                [r.schedule_metrics.num_split_kv_decode_steps for r in runs]
-            ),
-            cudagraph_padding_efficiency=(
-                DistributionStats.from_samples(cg_pad_eff_samples)
-                if cg_pad_eff_samples
-                else None
-            ),
-            mean_decode_num_splits=(
-                DistributionStats.from_samples(decode_splits_samples)
-                if decode_splits_samples
-                else None
-            ),
+        exec_dist = aggregate_execution_metrics([r.metrics for r in runs])
+        sched_dist = _aggregate_schedule_metrics([r.schedule_metrics for r in runs])
+        packing = aggregate_batch_schedule_info(
+            [r.batch_info for r in runs if r.batch_info is not None]
         )
-
-        batch_infos = [r.batch_info for r in runs if r.batch_info is not None]
-        packing: BatchScheduleInfo[DistributionStats] | None = None
-        if batch_infos:
-            cap_vals = [
-                b.running_capacity_utilization
-                for b in batch_infos
-                if b.running_capacity_utilization is not None
-            ]
-            packing = BatchScheduleInfo(
-                padding_efficiency=DistributionStats.from_samples(
-                    [b.padding_efficiency for b in batch_infos]
-                ),
-                slot_utilization=DistributionStats.from_samples(
-                    [b.slot_utilization for b in batch_infos]
-                ),
-                running_capacity_utilization=DistributionStats.from_samples(cap_vals)
-                if cap_vals
-                else None,
-            )
 
         group_metrics = {
             rg.name: _aggregate_request_metrics(

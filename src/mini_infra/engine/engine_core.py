@@ -54,6 +54,7 @@ from mini_infra.engine.metrics import (
     summarize_schedule,
 )
 from mini_infra.engine.results import ScheduleResult
+from mini_infra.kv_transfer import KVConnectorOutput
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import (
     MemorySnapshotTracker,
@@ -192,6 +193,32 @@ class _LogitsRecorder:
             for request_idx in self._request_ids
         )
         return tuple(t[0] for t in all_step_logits), all_step_logits
+
+
+@dataclass(slots=True)
+class _OffloadingRunTotals:
+    """EngineCore 单轮运行的 KV Offloading 步级计时与重叠计数累加器。"""
+
+    load_transfer_ms: float = 0.0
+    store_transfer_ms: float = 0.0
+    transfer_wait_ms: float = 0.0
+    num_overlapped_steps: int = 0
+
+    def record(
+        self,
+        kv_out: KVConnectorOutput | None,
+        *,
+        is_overlapped: bool = False,
+    ) -> float:
+        """累加单步/排空回报的传输耗时与重叠步数，返回本次 wait_ms。"""
+        if is_overlapped:
+            self.num_overlapped_steps += 1
+        if kv_out is None:
+            return 0.0
+        self.load_transfer_ms += kv_out.load_transfer_ms
+        self.store_transfer_ms += kv_out.store_transfer_ms
+        self.transfer_wait_ms += kv_out.wait_ms
+        return kv_out.wait_ms
 
 
 class EngineCore:
@@ -389,12 +416,8 @@ class EngineCore:
 
     def _collect_offloading_metrics(
         self,
-        *,
         total_prompt_tokens: int,
-        store_transfer_ms: float,
-        load_transfer_ms: float,
-        transfer_wait_ms: float,
-        num_overlapped_steps: int,
+        totals: _OffloadingRunTotals,
     ) -> OffloadingMetrics[float] | None:
         if self.engine_config.kv_offloading_config is None:
             return None
@@ -405,10 +428,10 @@ class EngineCore:
             connector.stats,
             connector.offloading_manager.stats,
             total_prompt_tokens=total_prompt_tokens,
-            store_transfer_ms=store_transfer_ms,
-            load_transfer_ms=load_transfer_ms,
-            transfer_wait_ms=transfer_wait_ms,
-            num_overlapped_steps=num_overlapped_steps,
+            store_transfer_ms=totals.store_transfer_ms,
+            load_transfer_ms=totals.load_transfer_ms,
+            transfer_wait_ms=totals.transfer_wait_ms,
+            num_overlapped_steps=totals.num_overlapped_steps,
         )
 
     @torch.inference_mode()
@@ -467,10 +490,7 @@ class EngineCore:
         num_target_verify_steps = 0
         total_draft_model_ms = 0.0
         total_draft_prepare_ms = 0.0
-        total_load_transfer_ms = 0.0
-        total_store_transfer_ms = 0.0
-        total_transfer_wait_ms = 0.0
-        num_overlapped_steps = 0
+        offloading_totals = _OffloadingRunTotals()
 
         if should_profile:
             self.worker.start_profile()
@@ -502,11 +522,7 @@ class EngineCore:
                         kv_connector_metadata=output.kv_connector_metadata,
                     )
                     kv_out = step_out.kv_connector_output
-                    if kv_out is not None:
-                        total_load_transfer_ms += kv_out.load_transfer_ms
-                        total_store_transfer_ms += kv_out.store_transfer_ms
-                        total_transfer_wait_ms += kv_out.wait_ms
-                        clock_ms += kv_out.wait_ms
+                    clock_ms += offloading_totals.record(kv_out)
                     update_start = time.perf_counter()
                     self.scheduler.commit_step(
                         output,
@@ -525,12 +541,6 @@ class EngineCore:
                             self._assert_idle_blocks_released()
                     continue
 
-                has_async_load_in_step = output.kv_connector_metadata is not None and any(
-                    job.is_async for job in output.kv_connector_metadata.load_jobs
-                )
-                if had_inflight_transfers_before_step or has_async_load_in_step:
-                    num_overlapped_steps += 1
-
                 # 3. 执行单步 Target 前向（活跃 CUDA/NVTX 剖析窗口内打步级 phase:* 标签）
                 num_active_requests = len(self.scheduler.running_queue)
                 with (
@@ -546,10 +556,15 @@ class EngineCore:
                     )
                 runner_out = step_exec.runner_output
                 kv_out = runner_out.kv_connector_output
-                if kv_out is not None:
-                    total_load_transfer_ms += kv_out.load_transfer_ms
-                    total_store_transfer_ms += kv_out.store_transfer_ms
-                    total_transfer_wait_ms += kv_out.wait_ms
+                has_async_load_in_step = output.kv_connector_metadata is not None and any(
+                    job.is_async for job in output.kv_connector_metadata.load_jobs
+                )
+                offloading_totals.record(
+                    kv_out,
+                    is_overlapped=(
+                        had_inflight_transfers_before_step or has_async_load_in_step
+                    ),
+                )
 
                 # 4. 启用 Speculative Decoding 时在 Worker 侧连续完成 Draft 提议，
                 #    随后统一推进本步逻辑时钟（Target + Draft 总耗时）
@@ -695,12 +710,9 @@ class EngineCore:
                 )
 
             drain_out = self.worker.drain_kv_transfers()
-            if drain_out is not None:
-                total_load_transfer_ms += drain_out.load_transfer_ms
-                total_store_transfer_ms += drain_out.store_transfer_ms
-                total_transfer_wait_ms += drain_out.wait_ms
-                if drain_out.has_finished_jobs:
-                    self.scheduler.apply_kv_transfer_completions(drain_out)
+            offloading_totals.record(drain_out)
+            if drain_out is not None and drain_out.has_finished_jobs:
+                self.scheduler.apply_kv_transfer_completions(drain_out)
             retired_batch_slots = self.scheduler.flush_retired_batch_slots()
             if retired_batch_slots:
                 self.worker.retire_batch_slots(retired_batch_slots)
@@ -727,11 +739,8 @@ class EngineCore:
             else None
         )
         offloading_metrics = self._collect_offloading_metrics(
-            total_prompt_tokens=sum(state.request.prompt_len for state in states),
-            store_transfer_ms=total_store_transfer_ms,
-            load_transfer_ms=total_load_transfer_ms,
-            transfer_wait_ms=total_transfer_wait_ms,
-            num_overlapped_steps=num_overlapped_steps,
+            sum(state.request.prompt_len for state in states),
+            offloading_totals,
         )
 
         return summarize_schedule(
