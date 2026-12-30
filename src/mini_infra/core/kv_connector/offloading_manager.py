@@ -57,7 +57,13 @@ class OffloadingManagerStats:
 
 
 class OffloadingManager(abc.ABC):
-    """L2 CPU Prefix Cache 元数据与淘汰管理器抽象契约。"""
+    """L2 CPU Prefix Cache 元数据与淘汰管理器抽象契约。
+
+    TODO(tiered-offloading): 当前仅有单层 CPU DRAM 的 `LRUOffloadingManager` 实现；
+    后续扩展 Host-Centric 多级存储（本地 NVMe / 对象存储 / 远端缓存）时，可新增
+    `TieringOffloadingManager` 组合包装 CPU Primary Tier 与异步 Secondary Tier，
+    保持 `cpu offload pool` 作为唯一 GPU 直连网关。
+    """
 
     __slots__ = ()
 
@@ -129,7 +135,12 @@ class OffloadingManager(abc.ABC):
 
 
 class LRUOffloadingManager(OffloadingManager):
-    """基于有界 LRU 的 L2 CPU Prefix Cache 元数据管理器。"""
+    """基于有界 LRU 的 L2 CPU Prefix Cache 元数据管理器。
+
+    TODO(cache-policy): 当前固定为 LRU 淘汰与 1:1 块粒度；后续可抽离可插拔
+    `CachePolicy`（ARC / S3-FIFO，抗扫描污染），并支持 `block_size_factor > 1`
+    以降低元数据与提交频次，并在 CPU / 下游存储（或连续 GPU 块）侧放大单笔 I/O 粒度。
+    """
 
     def __init__(self, num_cpu_blocks: int) -> None:
         if isinstance(num_cpu_blocks, bool) or not isinstance(num_cpu_blocks, int):

@@ -222,7 +222,15 @@ class _OffloadingRunTotals:
 
 
 class EngineCore:
-    """现代主干引擎核心：串联 IterationScheduler 与 Worker 的统一编排器。"""
+    """现代主干引擎核心：串联 IterationScheduler 与 Worker 的统一编排器。
+
+    TODO(multiprocess-ipc): 演进至多进程引擎架构：将前端（Entrypoints / Tokenizer /
+    Detokenizer）、独立 EngineCore 进程（Scheduler + KVCacheManager）与 GPU Worker
+    进程（含后台 KV I/O 线程）解耦为独立进程，经 ZeroMQ IPC 序列化传输纯 Python 线协
+    议（请求输入、BlockTableUpdate、KVConnectorMetadata ↓ 与采样结果、
+    KVConnectorOutput ↑），彻底隔离调度循环、文本处理与 Worker 执行/异步 I/O，消除
+    Python GIL 争抢。
+    """
 
     def __init__(
         self,

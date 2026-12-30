@@ -13,6 +13,12 @@ class KVConnectorWorker(abc.ABC):
     只消费栈下纯 CPU 线协议（KVConnectorMetadata）并产出 KVConnectorOutput，
     不感知 request_idx 或业务请求状态；生命周期由 Worker 托管并在
     Worker.execute_model() 内完成单趟闭环编排。
+
+    TODO(layerwise-pipelining): 当前仅实现步级重叠（步前 `start_load_kv` 批量
+    H2D、步尾 `start_save_kv` 批量 D2H）；后续可扩展逐层钩子
+    `wait_for_layer_load(layer_idx)` 与 `save_kv_layer(layer_idx)`，复用既有
+    LBNHC 逐层布局在每层 Attention 前后按层同步/发起 DMA，进一步压缩无并发重叠
+    时的单请求 TTFT 并提早释放 delay free blocks。
     """
 
     __slots__ = ()

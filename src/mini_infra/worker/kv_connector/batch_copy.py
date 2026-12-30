@@ -646,6 +646,10 @@ def create_batch_copy_backend(
     - 非 CUDA 设备：`torch_copy`；
     - CUDA 设备：`cu_memcpy_batch`（CUDA 12.8+/13.0）-> `triton_batch`（pinned）->
       `torch_copy`。
+
+    TODO(adaptive-batch-copy): 当前在初始化期静态固定单一后端；后续可同时持有
+    `cu_memcpy_batch` 与 `triton_batch`，在每次 `copy_blocks` 运行期按合并后切片
+    字节大小动态分流（离散小块走 Triton 快路径，大块/重叠期走硬件 DMA）。
     """
     if preferred_backend == "cu_memcpy_batch":
         return CuMemcpyBatchCopyBackend(gpu_cache, cpu_cache)

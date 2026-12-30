@@ -22,6 +22,10 @@ class CpuPinnedBlockCache:
         key_pool / value_pool: [num_cpu_blocks, block_size, num_kv_heads, head_dim],
                                dtype, device="cpu", contiguous,
                                pinned (is_pinned=True 时为页锁定主机内存)
+
+    TODO(numa-affinity): 当前仅以 `pin_memory=True` 按 Linux first-touch 分配页锁定
+    主机内存；多路多卡服务器部署时可按 GPU 所属 PCIe Root Complex NUMA 节点绑定内存
+    策略（`mbind` / `set_mempolicy`），避免跨 NUMA 流量导致 PCIe 有效带宽腰斩。
     """
 
     def __init__(
