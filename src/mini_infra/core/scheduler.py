@@ -39,6 +39,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
+from mini_infra.block_table import BlockTableUpdate
 from mini_infra.config import (
     EngineConfig,
     PagedCacheConfig,
@@ -338,14 +339,10 @@ class SchedulerOutput:
       部分）。
     is_oversize_prefill：token-budget 下队头请求单独已超预算、被单独放行的 PREFILL
       （oversize prefill）。
-    new_blocks_by_batch_slot：本步增量获取了 physical block 的
-      (batch_slot_idx, appended_block_ids) 稀疏列表（新入场/重算入场含 computed +
-      allocated 初始块；在途请求仅在跨越块边界时含新增块）。
-    retired_batch_slots：自上一次 schedule() 以来已完成或被抢占退场的 batch_slot_idx 列表
-      （Runner 须在应用截断与新入场块前先行清理）。
-    truncated_blocks_by_batch_slot：上一步 Speculative Verify 跨块回滚后 block table 缩容
-      的 (batch_slot_idx, new_num_blocks) 稀疏列表（Runner 须在应用新分配块前截断并清零
-      残留尾部列）。
+    block_table_update：本步面向持久化 InputBatch 的常驻 block table 增量 diff
+      （BlockTableUpdate：含 new_blocks_by_batch_slot / retired_batch_slots /
+      truncated_blocks_by_batch_slot，控制面产出侧全部为不可变 tuple，Runner 严格按
+      retire -> truncate -> append 顺序生效）。
     preempted_request_ids：本步因 physical block 耗尽而被驱逐（recompute）退回
       WaitingQueue 队首的 request_idx 列表。
     kv_connector_metadata：本步随调度结果单次下发给数据面的 KV 异步加载/卸载作业计划
@@ -359,9 +356,7 @@ class SchedulerOutput:
     admitted_request_ids: tuple[int, ...] = ()
     num_recomputed_tokens: int = 0
     is_oversize_prefill: bool = False
-    new_blocks_by_batch_slot: tuple[tuple[int, tuple[int, ...]], ...] = ()
-    retired_batch_slots: tuple[int, ...] = ()
-    truncated_blocks_by_batch_slot: tuple[tuple[int, int], ...] = ()
+    block_table_update: BlockTableUpdate = BlockTableUpdate()
     preempted_request_ids: tuple[int, ...] = ()
     kv_connector_metadata: KVConnectorMetadata | None = None
 
@@ -816,9 +811,11 @@ class BaseIterationScheduler(abc.ABC):
             admitted_request_ids=tuple(admitted_request_ids),
             num_recomputed_tokens=num_recomputed_tokens,
             is_oversize_prefill=is_oversize_prefill,
-            new_blocks_by_batch_slot=tuple(new_blocks_by_batch_slot),
-            retired_batch_slots=self.flush_retired_batch_slots(),
-            truncated_blocks_by_batch_slot=self.flush_truncated_blocks(),
+            block_table_update=BlockTableUpdate(
+                new_blocks_by_batch_slot=tuple(new_blocks_by_batch_slot),
+                retired_batch_slots=self.flush_retired_batch_slots(),
+                truncated_blocks_by_batch_slot=self.flush_truncated_blocks(),
+            ),
             preempted_request_ids=tuple(preempted_ids),
             kv_connector_metadata=kv_connector_metadata,
         )

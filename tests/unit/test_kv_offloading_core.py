@@ -587,7 +587,9 @@ def test_scheduler_async_load_overlap_no_dirty_hit_and_no_double_stats() -> None
     assert req2_items[0].start == 8
     assert req2_items[0].num_scheduled_tokens == 1
     # 确认增量块表推送包含了全部 2 个预分配块 + 1 个后缀块
-    slot2_deltas = dict(out3.new_blocks_by_batch_slot)[req2.batch_slot_idx]
+    slot2_deltas = dict(out3.block_table_update.new_blocks_by_batch_slot)[
+        req2.batch_slot_idx
+    ]
     assert len(slot2_deltas) == 3
     assert list(slot2_deltas) == scheduler.kv_cache_manager.block_table(2)
 
@@ -648,7 +650,7 @@ def test_delay_free_blocks_and_has_pending_block_frees_prevent_false_preemption_
     assert out2.preempted_request_ids == ()
     assert req1.status is RequestStatus.RUNNING
     assert req1.num_preemptions == 0
-    assert req0_slot in out2.retired_batch_slots
+    assert req0_slot in out2.block_table_update.retired_batch_slots
 
     # Step 2 提交回报 D2H 全部完成：unpin + 释放 req 0 延迟 GPU 块
     scheduler.commit_step(

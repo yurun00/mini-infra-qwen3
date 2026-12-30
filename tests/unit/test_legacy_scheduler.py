@@ -675,7 +675,7 @@ def test_preemption_evicts_tail_decode_victim_prepends_waiting_and_blocks_same_s
     assert second.phase is SchedulePhase.DECODE
     assert item_indices(second) == [0]
     assert second.preempted_request_ids == (1,)
-    assert second.retired_batch_slots == (1,)
+    assert second.block_table_update.retired_batch_slots == (1,)
     assert states[1].status is RequestStatus.PREEMPTED
     assert states[1].num_preemptions == 1 and states[1].cache_length == 0
     assert states[1].admitted_ms == 0.0 and states[1].first_token_ms == 0.0

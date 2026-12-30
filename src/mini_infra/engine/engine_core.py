@@ -60,7 +60,6 @@ from mini_infra.profiling import (
     ProfilerConfig,
 )
 from mini_infra.worker import (
-    BlockTableUpdate,
     SeqInput,
     Worker,
 )
@@ -111,7 +110,6 @@ class _StepExecution(NamedTuple):
     """EngineCore 单步 Target 执行的内部度量与产出契约。"""
 
     seq_inputs: list[SeqInput]
-    block_table_update: BlockTableUpdate
     sampled_token_ids: tuple[tuple[int, ...], ...]
     model_ms: float
     cache_ms: float
@@ -247,20 +245,14 @@ class EngineCore:
         KV 传输等待步；前导 Decode 项在前、Prefill / Chunk / 重算项在后，与
         SchedulerOutput.scheduled_items 及 commit_step 次序严格一致。
         """
-        block_table_update = BlockTableUpdate(
-            new_blocks_by_batch_slot=output.new_blocks_by_batch_slot,
-            retired_batch_slots=output.retired_batch_slots,
-            truncated_blocks_by_batch_slot=output.truncated_blocks_by_batch_slot,
-        )
         if not output.scheduled_items:
             step_out = self.worker.execute_model(
                 (),
-                block_table_update=block_table_update,
+                block_table_update=output.block_table_update,
                 kv_connector_metadata=output.kv_connector_metadata,
             )
             return _StepExecution(
                 seq_inputs=[],
-                block_table_update=block_table_update,
                 sampled_token_ids=(),
                 model_ms=0.0,
                 cache_ms=0.0,
@@ -312,7 +304,7 @@ class EngineCore:
 
         step_out = self.worker.execute_model(
             seq_inputs,
-            block_table_update=block_table_update,
+            block_table_update=output.block_table_update,
             draft_tokens_by_batch_slot=(
                 draft_tokens_by_batch_slot if self.worker.has_drafter else None
             ),
@@ -368,7 +360,6 @@ class EngineCore:
         )
         return _StepExecution(
             seq_inputs=seq_inputs,
-            block_table_update=block_table_update,
             sampled_token_ids=sampled_token_ids,
             model_ms=step_out.model_ms,
             cache_ms=step_out.prepare_ms,
@@ -639,7 +630,7 @@ class EngineCore:
                             max_draft_tokens_by_sampled_seq=(
                                 max_draft_tokens_by_sampled_seq
                             ),
-                            block_table_update=step_exec.block_table_update,
+                            block_table_update=output.block_table_update,
                             eos_token_id=eos_token_id if stop_on_eos else None,
                             should_populate_prefix_cache=(
                                 self._paged_cache_config.is_prefix_caching_enabled

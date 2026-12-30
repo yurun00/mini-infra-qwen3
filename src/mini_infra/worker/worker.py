@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import torch
 
+from mini_infra.block_table import BlockTableUpdate
 from mini_infra.config import (
     CudaGraphMode,
     EngineConfig,
@@ -38,7 +39,7 @@ from mini_infra.worker.draft_proposer import (
     DraftModelProposer,
     DraftProposalOutput,
 )
-from mini_infra.worker.input_batch import BlockTableUpdate, SeqInput
+from mini_infra.worker.input_batch import SeqInput
 from mini_infra.worker.kv_connector import (
     KVConnectorWorker,
     OffloadingConnectorWorker,
@@ -301,11 +302,7 @@ class Worker:
                 # 0-token 纯传输等待步仍可能随一次性 flush 的增量 diff 携带上步退场/抢占的
                 # retired_batch_slots（或截断 diff）；须即时应用，避免复用 batch slot 时
                 # 残留旧 block table。
-                if block_table_update is not None and (
-                    block_table_update.retired_batch_slots
-                    or block_table_update.truncated_blocks_by_batch_slot
-                    or block_table_update.new_blocks_by_batch_slot
-                ):
+                if block_table_update is not None and not block_table_update.is_empty:
                     self.model_runner.apply_block_table_updates(block_table_update)
                 runner_out = ModelRunnerOutput(
                     next_tokens=[],

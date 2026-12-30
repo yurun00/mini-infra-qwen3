@@ -356,11 +356,14 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     _, arrival_queue, clock_ms = prepare_schedule(requests, max_running_requests=2)
 
     # 步 0：接纳 Req 0 (slot 0) 与 Req 1 (slot 1)，全量下发初始块；无退场槽位
+    assert BlockTableUpdate().is_empty is True
     scheduler.add_requests(arrival_queue.pop_arrived(clock_ms))
     out_0 = scheduler.schedule(clock_ms)
     assert out_0 is not None
-    assert out_0.retired_batch_slots == ()
-    assert out_0.new_blocks_by_batch_slot == ((0, (1, 2)), (1, (3,)))
+    assert out_0.block_table_update.is_empty is False
+    assert out_0.block_table_update.retired_batch_slots == ()
+    assert out_0.block_table_update.new_blocks_by_batch_slot == ((0, (1, 2)), (1, (3,)))
+    assert isinstance(out_0.block_table_update.new_blocks_by_batch_slot, tuple)
     finished_0 = scheduler.commit_step(out_0, [(50,), (60,)], clock_ms=1.0)
     assert [s.request.request_idx for s in finished_0] == [1]
 
@@ -368,8 +371,9 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     # new_blocks_by_batch_slot 为空，上报 slot 1 退场！
     out_1 = scheduler.schedule(clock_ms=1.0)
     assert out_1 is not None
-    assert out_1.retired_batch_slots == (1,)
-    assert out_1.new_blocks_by_batch_slot == ()
+    assert out_1.block_table_update.is_empty is False
+    assert out_1.block_table_update.retired_batch_slots == (1,)
+    assert out_1.block_table_update.new_blocks_by_batch_slot == ()
     scheduler.commit_step(out_1, [(51,)], clock_ms=2.0)
 
     # 步 2（t=10.0，Req 2 到达并复用 slot 1，命中块 1 + FIFO 取冷块 4）：Req 0 仍未跨块，
@@ -377,8 +381,8 @@ def test_scheduler_emits_sparse_incremental_block_and_retirement_diffs():
     scheduler.add_requests(arrival_queue.pop_arrived(10.0))
     out_2 = scheduler.schedule(clock_ms=10.0)
     assert out_2 is not None
-    assert out_2.retired_batch_slots == ()
-    assert out_2.new_blocks_by_batch_slot == ((1, (1, 4)),)
+    assert out_2.block_table_update.retired_batch_slots == ()
+    assert out_2.block_table_update.new_blocks_by_batch_slot == ((1, (1, 4)),)
     finished_2 = scheduler.commit_step(out_2, [(52,), (70,)], clock_ms=11.0)
     assert [s.request.request_idx for s in finished_2] == [0, 2]
     assert scheduler.flush_retired_batch_slots() == (0, 1)

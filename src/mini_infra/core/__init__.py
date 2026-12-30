@@ -1,6 +1,7 @@
 """调度核心领域包（纯 CPU control plane）：请求模型、三级调度队列、Paged KV Cache 逻辑块管
 理（含 prefix caching）。"""
 
+from mini_infra.block_table import BlockTableUpdate
 from mini_infra.core.block_manager import (
     EMPTY_COMPUTED_BLOCKS,
     NULL_BLOCK_ID,
@@ -62,6 +63,7 @@ __all__ = [
     "BaseKVCacheManager",
     "BlockHash",
     "BlockPool",
+    "BlockTableUpdate",
     "ComputedBlocks",
     "FreeKVCacheBlockQueue",
     "IterationScheduler",
