@@ -1,5 +1,7 @@
 """生成性能度量、显存画像与批调度明细结构体及聚合函数。"""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from typing import Any, Generic, TypeVar
@@ -12,6 +14,8 @@ from mini_infra.config import (
     DenseCacheConfig,
     KVCacheConfig,
 )
+from mini_infra.core.block_manager import KVCacheStats
+from mini_infra.core.kv_connector import KVConnectorStats, OffloadingManagerStats
 from mini_infra.core.request import RequestState
 from mini_infra.core.scheduler import SchedulePhase
 from mini_infra.core.types import (
@@ -25,6 +29,8 @@ from mini_infra.worker.cuda_graph import (
     PiecewiseCaptureProfile,
 )
 from mini_infra.worker.kv_connector import TransferBackendKind
+from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
+from mini_infra.worker.worker import KVCachePoolSpecs
 
 _MetricT = TypeVar("_MetricT")
 
@@ -71,6 +77,27 @@ class PagedCacheProfile:
     prefix_cache_prompt_tokens: int = 0
     initial_prefix_cache_hit_tokens: int = 0
     mean_block_utilization: float = 0.0
+
+    @classmethod
+    def from_stats(
+        cls,
+        pool_spec: PagedBlockPoolSpec,
+        kv_stats: KVCacheStats,
+    ) -> PagedCacheProfile:
+        """从 physical block pool 规格与 KVCacheStats 组装运行期画像。"""
+        return cls(
+            block_size=pool_spec.block_size,
+            bytes_per_block=pool_spec.bytes_per_block,
+            num_blocks=pool_spec.num_blocks,
+            peak_used_blocks=kv_stats.peak_used_blocks,
+            block_cold_allocation_count=kv_stats.block_cold_allocation_count,
+            block_reuse_count=kv_stats.block_reuse_count,
+            block_release_count=kv_stats.block_release_count,
+            prefix_cache_block_eviction_count=kv_stats.prefix_cache_block_eviction_count,
+            prefix_cache_prompt_tokens=kv_stats.prefix_cache_prompt_tokens,
+            initial_prefix_cache_hit_tokens=kv_stats.initial_prefix_cache_hit_tokens,
+            mean_block_utilization=kv_stats.mean_block_utilization,
+        )
 
     @property
     def prefix_cache_hit_rate(self) -> float:
@@ -571,33 +598,27 @@ class OffloadingMetrics(Generic[_MetricT]):
 
 
 def build_offloading_metrics(
+    pool_specs: KVCachePoolSpecs,
+    conn_stats: KVConnectorStats,
+    mgr_stats: OffloadingManagerStats,
     *,
-    num_cpu_blocks: int,
-    cpu_pool_bytes: int,
-    bytes_per_block: int,
-    is_cpu_pinned: bool,
-    transfer_backend: TransferBackendKind,
-    peak_used_cpu_blocks: int,
     total_prompt_tokens: int,
-    initial_offload_hit_tokens: int,
-    num_stored_blocks: int,
-    num_loaded_blocks: int,
-    num_sync_load_jobs: int,
-    num_async_load_jobs: int,
-    num_async_store_jobs: int,
-    num_evicted_cpu_blocks: int,
-    num_skipped_store_blocks: int,
     store_transfer_ms: float,
     load_transfer_ms: float,
     transfer_wait_ms: float,
     num_overlapped_steps: int,
 ) -> OffloadingMetrics[float]:
-    """将控制面 L2 命中/淘汰统计与数据面 DMA 耗时汇总为 OffloadingMetrics。"""
+    """将池规格、控制面 L2 命中/淘汰统计与数据面 DMA 耗时汇总为 OffloadingMetrics。"""
+    cpu_pool_spec = pool_specs.cpu_offload
+    transfer_backend = pool_specs.offload_transfer_backend
+    assert cpu_pool_spec is not None and transfer_backend is not None
     offload_hit_rate = (
-        initial_offload_hit_tokens / total_prompt_tokens if total_prompt_tokens else 0.0
+        conn_stats.initial_offload_hit_tokens / total_prompt_tokens
+        if total_prompt_tokens
+        else 0.0
     )
-    store_bytes = num_stored_blocks * bytes_per_block
-    load_bytes = num_loaded_blocks * bytes_per_block
+    store_bytes = mgr_stats.num_stored_blocks * cpu_pool_spec.bytes_per_block
+    load_bytes = mgr_stats.num_loaded_blocks * cpu_pool_spec.bytes_per_block
     # 带宽口径与 HardwarePeakSpecs.bandwidth_gbs 对齐（SI GB/s = bytes / (ms * 1e6)）
     store_gb_per_s = (
         store_bytes / (store_transfer_ms * 1e6) if store_transfer_ms > 0.0 else 0.0
@@ -606,20 +627,20 @@ def build_offloading_metrics(
         load_bytes / (load_transfer_ms * 1e6) if load_transfer_ms > 0.0 else 0.0
     )
     return OffloadingMetrics(
-        num_cpu_blocks=num_cpu_blocks,
-        cpu_pool_bytes=cpu_pool_bytes,
-        is_cpu_pinned=is_cpu_pinned,
+        num_cpu_blocks=cpu_pool_spec.num_blocks,
+        cpu_pool_bytes=pool_specs.cpu_offload_total_bytes,
+        is_cpu_pinned=pool_specs.is_cpu_pinned,
         transfer_backend=transfer_backend,
-        peak_used_cpu_blocks=peak_used_cpu_blocks,
-        initial_offload_hit_tokens=initial_offload_hit_tokens,
+        peak_used_cpu_blocks=mgr_stats.peak_used_cpu_blocks,
+        initial_offload_hit_tokens=conn_stats.initial_offload_hit_tokens,
         offload_hit_rate=offload_hit_rate,
-        num_stored_blocks=num_stored_blocks,
-        num_loaded_blocks=num_loaded_blocks,
-        num_sync_load_jobs=num_sync_load_jobs,
-        num_async_load_jobs=num_async_load_jobs,
-        num_async_store_jobs=num_async_store_jobs,
-        num_evicted_cpu_blocks=num_evicted_cpu_blocks,
-        num_skipped_store_blocks=num_skipped_store_blocks,
+        num_stored_blocks=mgr_stats.num_stored_blocks,
+        num_loaded_blocks=mgr_stats.num_loaded_blocks,
+        num_sync_load_jobs=conn_stats.num_sync_load_jobs,
+        num_async_load_jobs=conn_stats.num_async_load_jobs,
+        num_async_store_jobs=conn_stats.num_async_store_jobs,
+        num_evicted_cpu_blocks=mgr_stats.num_evicted_cpu_blocks,
+        num_skipped_store_blocks=mgr_stats.num_skipped_store_blocks,
         store_bytes=store_bytes,
         load_bytes=load_bytes,
         store_transfer_ms=store_transfer_ms,

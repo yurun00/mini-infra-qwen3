@@ -388,22 +388,6 @@ class EngineCore:
             f"num_used_blocks={num_used_blocks}"
         )
 
-    def _collect_paged_cache_profile(self) -> PagedCacheProfile:
-        stats = self._kv_cache_manager().stats
-        return PagedCacheProfile(
-            block_size=self.pool_specs.target.block_size,
-            bytes_per_block=self.pool_specs.target.bytes_per_block,
-            num_blocks=self.pool_specs.target.num_blocks,
-            peak_used_blocks=stats.peak_used_blocks,
-            block_cold_allocation_count=stats.block_cold_allocation_count,
-            block_reuse_count=stats.block_reuse_count,
-            block_release_count=stats.block_release_count,
-            prefix_cache_block_eviction_count=stats.prefix_cache_block_eviction_count,
-            prefix_cache_prompt_tokens=stats.prefix_cache_prompt_tokens,
-            initial_prefix_cache_hit_tokens=stats.initial_prefix_cache_hit_tokens,
-            mean_block_utilization=stats.mean_block_utilization,
-        )
-
     def _collect_offloading_metrics(
         self,
         *,
@@ -417,27 +401,11 @@ class EngineCore:
             return None
         connector = self.scheduler.kv_connector
         assert isinstance(connector, OffloadingConnectorScheduler)
-        cpu_pool_spec = self.pool_specs.cpu_offload
-        transfer_backend = self.pool_specs.offload_transfer_backend
-        assert cpu_pool_spec is not None and transfer_backend is not None
-        conn_stats = connector.stats
-        mgr_stats = connector.offloading_manager.stats
         return build_offloading_metrics(
-            num_cpu_blocks=cpu_pool_spec.num_blocks,
-            cpu_pool_bytes=self.pool_specs.cpu_offload_total_bytes,
-            bytes_per_block=cpu_pool_spec.bytes_per_block,
-            is_cpu_pinned=self.pool_specs.is_cpu_pinned,
-            transfer_backend=transfer_backend,
-            peak_used_cpu_blocks=mgr_stats.peak_used_cpu_blocks,
+            self.pool_specs,
+            connector.stats,
+            connector.offloading_manager.stats,
             total_prompt_tokens=total_prompt_tokens,
-            initial_offload_hit_tokens=conn_stats.initial_offload_hit_tokens,
-            num_stored_blocks=mgr_stats.num_stored_blocks,
-            num_loaded_blocks=mgr_stats.num_loaded_blocks,
-            num_sync_load_jobs=conn_stats.num_sync_load_jobs,
-            num_async_load_jobs=conn_stats.num_async_load_jobs,
-            num_async_store_jobs=conn_stats.num_async_store_jobs,
-            num_evicted_cpu_blocks=mgr_stats.num_evicted_cpu_blocks,
-            num_skipped_store_blocks=mgr_stats.num_skipped_store_blocks,
             store_transfer_ms=store_transfer_ms,
             load_transfer_ms=load_transfer_ms,
             transfer_wait_ms=transfer_wait_ms,
@@ -777,7 +745,9 @@ class EngineCore:
             e2e_wall_ms=e2e_wall_ms,
             is_cuda=self.device.type == "cuda",
             kv_cache_config=self._paged_cache_config,
-            paged_cache_profile=self._collect_paged_cache_profile(),
+            paged_cache_profile=PagedCacheProfile.from_stats(
+                self.pool_specs.target, self._kv_cache_manager().stats
+            ),
             cudagraph_capture_profile=self.cudagraph_capture_profile,
             op_breakdown=(
                 self.worker.get_latency_breakdown() if should_profile else None
