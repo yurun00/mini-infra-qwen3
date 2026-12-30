@@ -31,6 +31,8 @@ from mini_infra.core import (
     LogitsCaptureMode,
     OffloadingConnectorScheduler,
     Request,
+    RequestState,
+    ScheduledRequest,
     SchedulePhase,
     SchedulerOutput,
     num_blocks_for_tokens,
@@ -122,9 +124,84 @@ class _StepExecution(NamedTuple):
     cudagraph_actual_tokens: int = 0
     cudagraph_bucket_tokens: int = 0
     decode_num_splits: int = 0
-    first_token_logits: list[tuple[int, torch.Tensor]] | None = None
-    step_logits: list[tuple[int, torch.Tensor]] | None = None
+    captured_logits: torch.Tensor | None = None
     kv_connector_output: KVConnectorOutput | None = None
+
+
+class _LogitsRecorder:
+    """EngineCore 单轮运行的 Logits 采集器（隔离首 Token / 全步切片与拼接状态）。"""
+
+    def __init__(self, mode: LogitsCaptureMode, states: Sequence[RequestState]) -> None:
+        self._mode = mode
+        self._request_ids = tuple(state.request.request_idx for state in states)
+        self._first_token_logits_by_request_idx: dict[int, torch.Tensor] = {}
+        self._step_logits_by_request_idx: dict[int, list[torch.Tensor]] = (
+            {request_idx: [] for request_idx in self._request_ids}
+            if mode == "all-steps"
+            else {}
+        )
+
+    def should_capture_step(self, items: Sequence[ScheduledRequest]) -> bool:
+        """判定本步是否需要向 Worker 请求 D2H 采集采样行 Logits。"""
+        if self._mode == "all-steps":
+            return any(item.should_sample for item in items)
+        if self._mode == "first-token":
+            return any(
+                item.should_sample and item.state.first_token_ms is None for item in items
+            )
+        return False
+
+    def record_step(
+        self,
+        captured_logits: torch.Tensor | None,
+        sampled_items: Sequence[ScheduledRequest],
+        output_lens_before_commit: Sequence[int],
+    ) -> None:
+        """在 commit_step 后按 logits_indices 行偏移切片记录本步实际提交的 Logits。
+
+        captured_logits 按 sampled_items 次序展平排列（Verify 项占 1 + k 行，Prefill
+        尾块与普通 Decode 占 1 行）；抢占重算完成时 output_len_before_commit > 0，
+        不覆写首 Token Logits。
+        """
+        if captured_logits is None:
+            return
+        row = 0
+        for item, output_len_before_commit in zip(
+            sampled_items, output_lens_before_commit
+        ):
+            request_idx = item.state.request.request_idx
+            if self._mode == "all-steps":
+                num_emitted = item.state.num_output_tokens - output_len_before_commit
+                self._step_logits_by_request_idx[request_idx].append(
+                    captured_logits[row : row + num_emitted]
+                )
+            elif output_len_before_commit == 0:
+                assert item.num_sampled_tokens == 1
+                self._first_token_logits_by_request_idx[request_idx] = captured_logits[
+                    row
+                ]
+            row += item.num_sampled_tokens
+        assert row == captured_logits.shape[0]
+
+    def finalize(
+        self,
+    ) -> tuple[tuple[torch.Tensor, ...] | None, tuple[torch.Tensor, ...] | None]:
+        """按请求提交次序导出 `(first_token_logits, all_step_logits)`。"""
+        if self._mode == "none":
+            return None, None
+        if self._mode == "first-token":
+            return (
+                tuple(
+                    self._first_token_logits_by_request_idx[request_idx]
+                    for request_idx in self._request_ids
+                ),
+                None,
+            )
+        all_step_logits = tuple(
+            torch.cat(self._step_logits_by_request_idx[request_idx], dim=0)
+            for request_idx in self._request_ids
+        )
+        return tuple(t[0] for t in all_step_logits), all_step_logits
 
 
 class EngineCore:
@@ -236,7 +313,7 @@ class EngineCore:
         self,
         output: SchedulerOutput,
         *,
-        logits_capture: LogitsCaptureMode = "none",
+        should_capture_logits: bool = False,
     ) -> _StepExecution:
         """消费单步 SchedulerOutput 的统一 scheduled_items、增量 diff 与可选
         kv_connector_metadata，经 Worker 单趟执行。
@@ -269,8 +346,6 @@ class EngineCore:
         seq_inputs: list[SeqInput] = []
         draft_tokens_by_batch_slot: dict[int, tuple[int, ...]] = {}
         accessed_kv_cache_tokens = 0
-        has_first_token_completion = False
-        has_sampled_item = False
         for item in output.scheduled_items:
             state = item.state
             assert state.batch_slot_idx is not None
@@ -294,13 +369,6 @@ class EngineCore:
                 )
             )
             accessed_kv_cache_tokens += item.start
-            if item.num_sampled_tokens > 0:
-                has_sampled_item = True
-            if item.should_sample and state.first_token_ms is None:
-                has_first_token_completion = True
-        should_capture = (logits_capture == "all-steps" and has_sampled_item) or (
-            logits_capture == "first-token" and has_first_token_completion
-        )
 
         step_out = self.worker.execute_model(
             seq_inputs,
@@ -308,7 +376,7 @@ class EngineCore:
             draft_tokens_by_batch_slot=(
                 draft_tokens_by_batch_slot if self.worker.has_drafter else None
             ),
-            should_capture_logits=should_capture,
+            should_capture_logits=should_capture_logits,
             kv_connector_metadata=output.kv_connector_metadata,
         )
         if output.phase is SchedulePhase.DECODE:
@@ -318,37 +386,6 @@ class EngineCore:
         else:
             stage_name = "02_paged_prefill_step"
         self.snapshot_tracker.record_stage(stage_name, dump=False)
-        # captured_logits 按 logits_indices 展平排列（Verify 项占 1 + k 行，Prefill
-        # 尾块占 1 行）：按 num_sampled_tokens 累加偏移定位首 Token 与全步 Logits，
-        # 重算完成不覆写首 Token Logits。
-        first_token_logits: list[tuple[int, torch.Tensor]] | None = None
-        step_logits: list[tuple[int, torch.Tensor]] | None = None
-        if step_out.captured_logits is not None:
-            first_token_logits = []
-            step_logits = [] if logits_capture == "all-steps" else None
-            logits_row_idx = 0
-            for item in output.scheduled_items:
-                num_sampled = item.num_sampled_tokens
-                if num_sampled == 0:
-                    continue
-                if item.state.first_token_ms is None:
-                    assert num_sampled == 1
-                    first_token_logits.append(
-                        (
-                            item.state.request.request_idx,
-                            step_out.captured_logits[logits_row_idx],
-                        )
-                    )
-                if step_logits is not None:
-                    step_logits.append(
-                        (
-                            item.state.request.request_idx,
-                            step_out.captured_logits[
-                                logits_row_idx : logits_row_idx + num_sampled
-                            ],
-                        )
-                    )
-                logits_row_idx += num_sampled
         if self.worker.has_drafter:
             assert step_out.sampled_token_ids is not None
             sampled_token_ids = step_out.sampled_token_ids
@@ -369,8 +406,7 @@ class EngineCore:
             * self.pool_specs.total_bytes_per_block,
             kv_cache_pool_bytes=self.pool_specs.total_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
-            first_token_logits=first_token_logits,
-            step_logits=step_logits,
+            captured_logits=step_out.captured_logits,
             executed_cudagraph_mode=step_out.executed_cudagraph_mode,
             cudagraph_actual_tokens=cudagraph_actual_tokens,
             cudagraph_bucket_tokens=step_out.cudagraph_bucket_tokens,
@@ -496,14 +532,7 @@ class EngineCore:
         synchronize(self.device)
         reset_peak_memory(self.device)
         events: list[ScheduleEvent] = []
-        first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
-            {} if logits_capture != "none" else None
-        )
-        all_step_logits_by_request_idx: dict[int, list[torch.Tensor]] | None = (
-            {state.request.request_idx: [] for state in states}
-            if logits_capture == "all-steps"
-            else None
-        )
+        logits_recorder = _LogitsRecorder(logits_capture, states)
         pending_scheduler_ms = 0.0
         request_verify_events: list[RequestVerifyEvent] = []
         num_draft_forward_steps = 0
@@ -579,19 +608,15 @@ class EngineCore:
                 ):
                     step_exec = self._execute_step(
                         output,
-                        logits_capture=logits_capture,
+                        should_capture_logits=logits_recorder.should_capture_step(
+                            output.scheduled_items
+                        ),
                     )
                 kv_out = step_exec.kv_connector_output
                 if kv_out is not None:
                     total_load_transfer_ms += kv_out.load_transfer_ms
                     total_store_transfer_ms += kv_out.store_transfer_ms
                     total_transfer_wait_ms += kv_out.wait_ms
-                if (
-                    first_token_logits_by_request_idx is not None
-                    and step_exec.first_token_logits is not None
-                ):
-                    for request_idx, req_logits in step_exec.first_token_logits:
-                        first_token_logits_by_request_idx[request_idx] = req_logits
 
                 # 4. 启用 Speculative Decoding 时在 Worker 侧连续完成 Draft 提议，
                 #    随后统一推进本步逻辑时钟（Target + Draft 总耗时）
@@ -666,13 +691,14 @@ class EngineCore:
                 )
                 pending_scheduler_ms = 0.0
 
+                logits_recorder.record_step(
+                    step_exec.captured_logits,
+                    sampled_items,
+                    sampled_output_lens_before_commit,
+                )
+
                 step_idx = len(events)
                 num_generated_tokens = 0
-                step_logits_iter = (
-                    iter(step_exec.step_logits)
-                    if step_exec.step_logits is not None
-                    else None
-                )
                 for item, output_len_before_commit, sampled_tokens in zip(
                     sampled_items,
                     sampled_output_lens_before_commit,
@@ -682,15 +708,6 @@ class EngineCore:
                         item.state.output_token_ids[output_len_before_commit:]
                     )
                     num_generated_tokens += len(emitted)
-                    if (
-                        all_step_logits_by_request_idx is not None
-                        and step_logits_iter is not None
-                    ):
-                        logits_request_idx, item_logits = next(step_logits_iter)
-                        assert logits_request_idx == item.state.request.request_idx
-                        all_step_logits_by_request_idx[logits_request_idx].append(
-                            item_logits[: len(emitted)]
-                        )
                     if self.worker.has_drafter and item.scheduled_spec_token_ids:
                         num_accepted = min(len(sampled_tokens) - 1, len(emitted))
                         request_verify_events.append(
@@ -761,24 +778,7 @@ class EngineCore:
             if should_profile:
                 self.worker.stop_profile()
 
-        first_token_logits = (
-            tuple(
-                first_token_logits_by_request_idx[state.request.request_idx]
-                for state in states
-            )
-            if first_token_logits_by_request_idx is not None
-            else None
-        )
-        all_step_logits = (
-            tuple(
-                torch.cat(
-                    all_step_logits_by_request_idx[state.request.request_idx], dim=0
-                )
-                for state in states
-            )
-            if all_step_logits_by_request_idx is not None
-            else None
-        )
+        first_token_logits, all_step_logits = logits_recorder.finalize()
         speculative_config = self.engine_config.speculative_config
         speculative_metrics = (
             build_speculative_metrics(
