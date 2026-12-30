@@ -2,7 +2,7 @@
 trigger: glob
 alwaysApply: false
 globs: "src/mini_infra/**/*.py"
-description: "标识符命名与类型标注纪律：概念唯一名、索引/耗时/布尔后缀、私有前缀、property 与方法一致性、落盘契约名联动改名、命名简短与方法名不重复参数语义、类型标注从严（尽量不用 Any）及判空真值纪律"
+description: "标识符命名与类型标注纪律：概念唯一名、索引/耗时/布尔后缀、私有前缀、property 与方法一致性、落盘契约名联动改名、命名简短与工厂命名分工、类型标注从严（尽量不用 Any）及判空真值纪律"
 ---
 
 # 命名与类型标注纪律专项规则
@@ -38,6 +38,7 @@ description: "标识符命名与类型标注纪律：概念唯一名、索引/�
 
 - 仅被本模块内部调用的函数/方法必须加 `_` 前缀（`_validate_past_key_values`、`_compute_batch_metrics`）；加前缀前须先全仓 grep 确认无跨模块调用，并**先从 `__init__.py` 的 re-export / `__all__` 摘除再私有化**。
 - 公共 API 类（出现在 `__all__` 中）面向使用者的方法保持公开，不因「当前仅测试调用」而私有化。
+- **测试桩与白盒访问**：生产语义不存在的纯测试桩/模拟钩子，标识符必须显式含 `test_only`（或 `_for_testing`，如 `set_test_only_*`）；真实观测计数（如 `InputBatch.num_block_table_syncs`）保留领域原名；白盒只读检视优先访问私有成员（如 `ModelRunner._require_block_cache`）而非新增公有 getter（详见 `AGENTS.md` §一.3）。
 
 ## 六、同名 API 严禁方法 / 属性异质
 
@@ -56,6 +57,7 @@ description: "标识符命名与类型标注纪律：概念唯一名、索引/�
 
 - **宁短勿赘**：满足唯一名（§一）与索引前缀（§二）前提下，不携带上下文可推断的冗余词。
 - **方法名不重复参数语义**：正例 `dense_slot_cache.release(batch_slot_idx)`、`free_block_queue.allocate(num_blocks)`；反例 `release_slot(batch_slot_idx)`、`allocate_blocks(num_blocks)`。
+- **工厂与构造命名分工**：从明确上游对象转换/装配本类用 `@classmethod` `Cls.from_<source>`（如 `OffloadingMetrics.from_stats`，泛型类显式标具体返回类型）；多源零散编排用模块级 `build_<thing>`（如 `build_engine_config`）；偏公式/统计计算用模块级 `compute_<thing>`（如 `compute_execution_metrics`），禁止同类构造无依据混用。
 
 ## 九、类型标注从严：尽量不用 `Any`
 

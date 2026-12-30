@@ -1,20 +1,24 @@
 """EngineConfig 与 KVCacheConfig / BatchingMethod / SchedulerConfig 的单元测试。"""
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
+import mini_infra
 from mini_infra.config import (
+    EVICTION_POLICIES,
     BatchingMethod,
     ChunkedPrefillConfig,
     CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
+    KVOffloadingConfig,
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     RaggedBatchConfig,
     SchedulerConfig,
+    SpeculativeConfig,
     TokenBudgetConfig,
     batching_policy_from_str,
     kv_cache_config_from_str,
@@ -59,6 +63,8 @@ def test_engine_config_default():
     assert cfg.batching_method == BatchingMethod.NONE
     assert cfg.scheduler_config == SchedulerConfig(batching_policy=PrefillFirstConfig())
     assert cfg.scheduler_config.max_running_requests is None
+    assert cfg.speculative_config is None
+    assert cfg.kv_offloading_config is None
     assert not cfg.has_kv_cache
     assert not cfg.is_batch
     assert str(cfg) == "no-cache"
@@ -429,3 +435,126 @@ def test_engine_config_ragged_batch_rules():
                 max_running_requests=9, batching_policy=policy
             ),
         )
+
+
+def test_kv_offloading_config_validation_and_str():
+    assert EVICTION_POLICIES == ("lru",)
+    assert mini_infra.KVOffloadingConfig is KVOffloadingConfig
+
+    cfg = KVOffloadingConfig(num_cpu_blocks=64)
+    assert cfg.num_cpu_blocks == 64
+    assert cfg.sync_load_max_blocks == 0
+    assert cfg.eviction_policy == "lru"
+    assert str(cfg) == "kv-offload(cpu_blocks=64)"
+
+    cfg_sync = KVOffloadingConfig(num_cpu_blocks=32, sync_load_max_blocks=4)
+    assert cfg_sync.sync_load_max_blocks == 4
+    assert str(cfg_sync) == "kv-offload(cpu_blocks=32,sync_load_max_blocks=4)"
+    assert replace(cfg, num_cpu_blocks=32, sync_load_max_blocks=4) == cfg_sync
+
+    with pytest.raises(FrozenInstanceError):
+        cfg.num_cpu_blocks = 128  # type: ignore[misc]
+
+    for bad_blocks in (0, -4):
+        with pytest.raises(ValueError, match="num_cpu_blocks 必须大于 0"):
+            KVOffloadingConfig(num_cpu_blocks=bad_blocks)
+    for bad_type_blocks in (True, False, "64", 1.5):
+        with pytest.raises(TypeError, match="num_cpu_blocks 必须为 int"):
+            KVOffloadingConfig(num_cpu_blocks=bad_type_blocks)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="sync_load_max_blocks 不能小于 0"):
+        KVOffloadingConfig(num_cpu_blocks=8, sync_load_max_blocks=-1)
+    for bad_type_sync in (True, False, 1.5, "2"):
+        with pytest.raises(TypeError, match="sync_load_max_blocks 必须为 int"):
+            KVOffloadingConfig(
+                num_cpu_blocks=8,
+                sync_load_max_blocks=bad_type_sync,  # type: ignore[arg-type]
+            )
+
+    with pytest.raises(ValueError, match="未知 eviction_policy"):
+        KVOffloadingConfig(num_cpu_blocks=8, eviction_policy="arc")  # type: ignore[arg-type]
+
+
+def test_engine_config_kv_offloading_str_replace_and_rules():
+    base = EngineConfig(
+        PagedCacheConfig(is_prefix_caching_enabled=True),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(
+            max_running_requests=4, batching_policy=RaggedBatchConfig(64)
+        ),
+    )
+    assert (
+        str(base)
+        == "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=64)"
+    )
+
+    offload_cfg = replace(base, kv_offloading_config=KVOffloadingConfig(32))
+    assert offload_cfg.kv_offloading_config == KVOffloadingConfig(32)
+    assert (
+        str(offload_cfg)
+        == "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=64)+kv-offload(cpu_blocks=32)"
+    )
+    assert replace(offload_cfg, kv_offloading_config=None) == base
+
+    offload_sync_cfg = replace(
+        base,
+        kv_offloading_config=KVOffloadingConfig(32, sync_load_max_blocks=2),
+        attention_backend="flash",
+        cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
+    )
+    assert (
+        str(offload_sync_cfg)
+        == "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=64)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=32,sync_load_max_blocks=2)"
+    )
+
+    with pytest.raises(
+        TypeError, match="kv_offloading_config 必须为 KVOffloadingConfig 或 None"
+    ):
+        replace(base, kv_offloading_config="kv-offload(cpu_blocks=32)")  # type: ignore[arg-type]
+
+    # 必须为 paged-kv-cache（含 Dense / NoCache 拒绝）
+    with pytest.raises(ValueError, match="kv offloading 仅支持 paged-kv-cache"):
+        EngineConfig(
+            DenseCacheConfig(),
+            batching_method=BatchingMethod.CONTINUOUS,
+            scheduler_config=SchedulerConfig(batching_policy=PrefillFirstConfig()),
+            kv_offloading_config=KVOffloadingConfig(16),
+        )
+    with pytest.raises(ValueError, match="kv offloading 仅支持 paged-kv-cache"):
+        EngineConfig(
+            NoCacheConfig(),
+            batching_method=BatchingMethod.FIXED,
+            scheduler_config=SchedulerConfig(batching_policy=PrefillFirstConfig()),
+            kv_offloading_config=KVOffloadingConfig(16),
+        )
+
+    # 必须启用 prefix caching
+    with pytest.raises(ValueError, match="kv offloading 依赖 prefix caching"):
+        replace(
+            offload_cfg,
+            kv_cache_config=PagedCacheConfig(is_prefix_caching_enabled=False),
+        )
+
+    # 必须为 continuous-batching
+    with pytest.raises(ValueError, match="kv offloading 仅支持 continuous-batching"):
+        replace(offload_cfg, batching_method=BatchingMethod.FIXED)
+
+    # 必须为 ragged-batch
+    for invalid_policy in (
+        PrefillFirstConfig(),
+        TokenBudgetConfig(64),
+        ChunkedPrefillConfig(64),
+    ):
+        with pytest.raises(
+            ValueError, match="kv offloading 仅支持 ragged-batch 组批策略"
+        ):
+            replace(
+                offload_cfg,
+                scheduler_config=SchedulerConfig(batching_policy=invalid_policy),
+            )
+
+    # 暂不支持与 speculative decoding 同时启用
+    with pytest.raises(
+        ValueError, match="kv offloading 暂不支持与 speculative decoding 同时启用"
+    ):
+        replace(offload_cfg, speculative_config=SpeculativeConfig(2))

@@ -790,7 +790,7 @@ def test_run_scheduler_captures_first_token_logits_across_backends(model, resour
             requests,
             -1,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         assert res.first_token_logits is not None
         assert len(res.first_token_logits) == len(prompts)
@@ -1021,7 +1021,7 @@ def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
         requests,
         -1,
         stop_on_eos=False,
-        should_capture_first_token_logits=True,
+        logits_capture="first-token",
     )
     roomy = run_scheduler(
         EngineConfig(
@@ -1039,7 +1039,7 @@ def test_recompute_preemption_end_to_end_matches_serial_and_first_token_logits(
         requests,
         -1,
         stop_on_eos=False,
-        should_capture_first_token_logits=True,
+        logits_capture="first-token",
     )
 
     assert [s.token_ids for s in tight.sequences] == serial_outputs(

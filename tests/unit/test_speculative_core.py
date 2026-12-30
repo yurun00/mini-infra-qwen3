@@ -231,7 +231,7 @@ def test_kv_cache_manager_lookahead_allocate_rollback_and_admissible() -> None:
     manager.free(0)
     assert manager.num_used_blocks == 0
 
-    # 4. num_admissible 同时计入 prefilling_states 与 candidate_states 的 lookahead
+    # 4. num_admissible 同时计入 reserved_states 与 candidate_states 的 lookahead
     # num_blocks=5（4 个可用块），block_size=4
     tight = KVCacheManager(block_size=4, num_blocks=5)
     c0 = RequestState(Request(10, (1, 2, 3, 4), max_new_tokens=10))  # 需 4+4=8 -> 2 块
@@ -322,7 +322,7 @@ def test_iteration_scheduler_lookahead_and_commit_draft_token_ids() -> None:
     out3 = scheduler.schedule(3.0)
     assert out3 is not None
     # r0 的旧截断指令 (slot=0, new_num_blocks=3) 随本步下发
-    assert out3.truncated_blocks_by_batch_slot == ((0, 3),)
+    assert out3.block_table_update.truncated_blocks_by_batch_slot == ((0, 3),)
     # token_budget=6：r0 占 3 Token（Verify 2 候选），r1 仅分到 3 Token（中间块）
     assert len(out3.scheduled_items) == 2
     scheduler.commit_step(
@@ -524,7 +524,7 @@ def test_commit_step_rollback_prefix_cache_and_eos() -> None:
     req.spec_token_ids = [30, 31, 32]
     out2 = scheduler.schedule(2.0)
     assert out2 is not None
-    assert out2.truncated_blocks_by_batch_slot == ((0, 1),)
+    assert out2.block_table_update.truncated_blocks_by_batch_slot == ((0, 1),)
     assert len(manager.block_table(0)) == 2  # 本步重新分配第 2 块用于 [99, 30, 31, 32]
 
     # 全接受 + Bonus 且命中 EOS 于第 2 个候选（31 == EOS）：
@@ -568,9 +568,9 @@ def test_preemption_clears_spec_tokens_and_pending_truncated_blocks() -> None:
     out2 = scheduler.schedule(2.0)
     assert out2 is not None
     assert out2.preempted_request_ids == (1,)
-    assert out2.retired_batch_slots == (1,)
+    assert out2.block_table_update.retired_batch_slots == (1,)
     # r1 被抢占退场，其旧截断指令必须已清除而非下发给 InputBatch
-    assert out2.truncated_blocks_by_batch_slot == ()
+    assert out2.block_table_update.truncated_blocks_by_batch_slot == ()
     assert r1.status is RequestStatus.PREEMPTED
     assert r1.spec_token_ids == []
     assert scheduler.waiting_queue.requests[0] is r1

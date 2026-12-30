@@ -39,6 +39,7 @@
 - [x] **Recompute Preemption**：统一控制面 Token 切片契约，显存受限时尾部驱逐并在 `WaitingQueue` 队首重算恢复（协同 `prefix caching` 与 `cuda graph`）
 - [x] **Piecewise CUDA Graph**：以 `AttentionBackend` 为切分点按 cudagraph token size 分段捕获非 Attention 骨干图，`full-and-piecewise` 共享 graph pool 覆盖 Decode / Prefill / `MIXED` 全场景
 - [x] **Greedy Speculative Decoding**：小模型多步草稿提议 + Target 单步块验证与贪心回滚，配套单步开销微基准与自然语言 Draft Length 扫描套件
+- [ ] **多进程引擎与 ZeroMQ IPC（Multiprocess EngineCore）**：将前端（Tokenizer / API）、独立 `EngineCore` 调度进程与 GPU `Worker`（含后台 KV I/O 线程）拆分至独立进程，通过 ZeroMQ IPC 序列化传输 `BlockTableUpdate`、`KVConnectorMetadata` / `KVConnectorOutput` 等线协议，消除 Python GIL 争抢
 - [ ] **Tensor Parallelism (TP)**：张量并行分布式推理
 
 ---

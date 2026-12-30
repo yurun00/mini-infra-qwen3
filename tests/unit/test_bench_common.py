@@ -410,7 +410,7 @@ def test_efficiency_compute_for_schedule_prefix_cache_mixed_and_speculative():
             first_token_ms=16.0,
             completion_ms=20.0,
             token_times_ms=[16.0, 20.0],
-            prefix_cache_hit_tokens=40,
+            initial_prefix_cache_hit_tokens=40,
             finish_reason="max_tokens",
         )
         s1.all_token_ids.extend([4, 5])

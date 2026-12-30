@@ -1129,7 +1129,7 @@ def _plot_paged_kv_feature_panel(
     is_prefix_active = (
         sched_case.paged_cache_config is not None
         and sched_case.paged_cache_config.prefix_caching
-        and paged.prefix_cache_prompt_tokens > 0
+        and paged.prefix_cache_queried_tokens > 0
     )
     total_allocs = paged.block_cold_allocation_count + paged.block_reuse_count
     reuse_pct = (
@@ -1141,8 +1141,8 @@ def _plot_paged_kv_feature_panel(
 
     items: list[tuple[str, float, str]] = []
     if is_prefix_active:
-        prompt_toks = paged.prefix_cache_prompt_tokens
-        hit_toks = paged.prefix_cache_hit_tokens
+        prompt_toks = paged.prefix_cache_queried_tokens
+        hit_toks = paged.initial_prefix_cache_hit_tokens
         hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
         items.append(
             ("Prefix\nHit", hit_rate_pct, "#27ae60" if hit_rate_pct > 0 else "#95a5a6")
@@ -1164,8 +1164,8 @@ def _plot_paged_kv_feature_panel(
     ax.tick_params(axis="x", labelsize=8.2)
 
     if is_prefix_active:
-        prompt_toks = paged.prefix_cache_prompt_tokens
-        hit_toks = paged.prefix_cache_hit_tokens
+        prompt_toks = paged.prefix_cache_queried_tokens
+        hit_toks = paged.initial_prefix_cache_hit_tokens
         hit_rate_pct = 100.0 * hit_toks / prompt_toks if prompt_toks > 0 else 0.0
         hit_desc = (
             f"Hit: 0/{prompt_toks} tok (independent)"

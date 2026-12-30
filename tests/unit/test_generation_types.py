@@ -744,7 +744,13 @@ def test_generation_trace_enforces_cpu_tensors():
 def test_generate_captures_first_token_logits_across_all_modes(diverse_model_config):
     """验证 GenerationOptions.logits_capture 在串行、Lockstep 与 Scheduler 路径下统一生
     效。"""
-    from mini_infra import BatchingMethod, EngineConfig, GenerationOptions, generate
+    from mini_infra import (
+        BatchingMethod,
+        EngineConfig,
+        GenerationOptions,
+        ScheduleResult,
+        generate,
+    )
     from mini_infra.config import (
         ChunkedPrefillConfig,
         DenseCacheConfig,
@@ -822,6 +828,21 @@ def test_generate_captures_first_token_logits_across_all_modes(diverse_model_con
             )
             assert cand_res.first_token_logits is not None
             assert max(first_token_logit_errors(serial_res, cand_res).values()) <= 1e-5
+
+        paged_all_res = generate(
+            configs[2],
+            diverse_model_config,
+            "cpu",
+            prompts,
+            2,
+            options=all_opts,
+        )
+        assert isinstance(paged_all_res, ScheduleResult)
+        assert paged_all_res.first_token_logits is not None
+        assert paged_all_res.all_step_logits is not None
+        assert len(paged_all_res.all_step_logits) == len(prompts)
+        assert all(t.shape[0] == 2 for t in paged_all_res.all_step_logits)
+        assert max(first_token_logit_errors(serial_res, paged_all_res).values()) <= 1e-5
 
     with pytest.raises(ValueError, match="CPU"):
         GenerationResult(

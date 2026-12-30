@@ -909,7 +909,7 @@ comparison:
     assert enabled_res.group_metrics["cold"].num_computed_prompt_tokens.median == 18.0
     assert enabled_res.group_metrics["warm"].num_computed_prompt_tokens.median == 4.0
     paged = enabled_res.memory.kv_cache.paged_cache
-    assert paged is not None and paged.prefix_cache_hit_tokens == 2 * 32
+    assert paged is not None and paged.initial_prefix_cache_hit_tokens == 2 * 32
     for res in results:
         assert res.group_metrics["cold"].request_count == 1
         assert res.group_metrics["warm"].request_count == 2

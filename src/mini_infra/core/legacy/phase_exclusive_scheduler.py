@@ -8,6 +8,7 @@ IterationScheduler（ragged-batch 统一 Token-Budget 混批）解耦，用于�
 from collections.abc import Sequence
 
 from mini_infra.config import (
+    BatchingMethod,
     ChunkedPrefillConfig,
     DenseCacheConfig,
     EngineConfig,
@@ -16,7 +17,7 @@ from mini_infra.config import (
 )
 from mini_infra.core.block_manager import BaseKVCacheManager
 from mini_infra.core.legacy.null_block_manager import NULL_KV_CACHE_MANAGER
-from mini_infra.core.request import RequestState
+from mini_infra.core.request import RequestState, RequestStatus
 from mini_infra.core.scheduler import (
     BaseIterationScheduler,
     ScheduledRequest,
@@ -57,8 +58,8 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
             return NULL_KV_CACHE_MANAGER
         return super()._create_kv_cache_manager(num_blocks)
 
-    def reset(self) -> None:
-        super().reset()
+    def reset_run_state(self) -> None:
+        super().reset_run_state()
         self._last_phase = None
 
     def max_step_tokens(self, num_blocks: int, block_size: int) -> int:
@@ -87,6 +88,107 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         self._last_phase = output.phase
         return output
 
+    def _admission_candidates(
+        self,
+        *,
+        reserved_states: Sequence[RequestState] = (),
+    ) -> tuple[RequestState, ...]:
+        """batching、batch slot 与 KV 显存约束下可入场的 WaitingQueue FCFS 前缀。"""
+        is_continuous = self.batching_method is BatchingMethod.CONTINUOUS
+        can_admit = (
+            self.running_queue.can_admit() if is_continuous else not self.running_queue
+        )
+        if not can_admit:
+            return ()
+        candidates = self.waiting_queue.requests[
+            : self.running_queue.num_free_batch_slots
+        ]
+        num_admissible = self.kv_cache_manager.num_admissible(
+            candidates,
+            reserved_states=reserved_states,
+            num_lookahead_tokens=self._num_speculative_tokens,
+        )
+        return candidates[:num_admissible]
+
+    def _admit_and_allocate(
+        self,
+        admissions: Sequence[tuple[RequestState, int]],
+        clock_ms: float,
+        new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]],
+    ) -> tuple[list[ScheduledRequest], tuple[int, ...]]:
+        """原子接纳 WaitingQueue 前缀候选、引用 prefix cache 命中块并分配首步物理块。
+
+        admissions：按 FCFS 次序排列的 (state, num_scheduled_tokens) 序列；
+        先为全部新入场请求引用 computed blocks，再统一 allocate_slots，保证已规划的命中不
+        被同批淘汰。
+        返回 (items, admitted_request_ids)，其中 admitted_request_ids 仅含首次入场（原状态
+        为 WAITING）的请求。
+        """
+        popped = self.waiting_queue.pop_batch(len(admissions))
+        admitted_request_ids = tuple(
+            state.request.request_idx
+            for state in popped
+            if state.status is RequestStatus.WAITING
+        )
+        admitted = self.running_queue.admit(popped, clock_ms)
+        computed_by_batch_slot: dict[int, tuple[int, ...]] = {}
+        starts: list[int] = []
+        for state in admitted:
+            computed = self.kv_cache_manager.get_computed_blocks(state)
+            computed_allocated = self.kv_cache_manager.allocate_slots(
+                state.request.request_idx,
+                0,
+                local_computed_blocks=computed,
+            )
+            assert computed_allocated is not None
+            if state.num_preemptions == 0:
+                state.initial_prefix_cache_hit_tokens = computed.num_tokens
+                self.kv_cache_manager.record_prefix_cache_lookup(
+                    state.request.request_idx,
+                    state.request.prompt_len,
+                    computed.num_tokens,
+                )
+            state.cache_length = computed.num_tokens
+            starts.append(computed.num_tokens)
+            if computed.block_ids:
+                assert state.batch_slot_idx is not None
+                computed_by_batch_slot[state.batch_slot_idx] = computed.block_ids
+
+        items: list[ScheduledRequest] = []
+        for (state, num_scheduled_tokens), start in zip(admissions, starts):
+            should_sample = start + num_scheduled_tokens == state.num_tokens
+            num_lookahead_tokens = (
+                self._num_lookahead_tokens(state, num_scheduled_tokens)
+                if should_sample
+                else 0
+            )
+            allocated_block_ids = self.kv_cache_manager.allocate_slots(
+                state.request.request_idx,
+                num_scheduled_tokens,
+                num_lookahead_tokens=num_lookahead_tokens,
+            )
+            if allocated_block_ids is None:
+                raise RuntimeError(
+                    "入场请求物理块分配失败（num_admissible 容量估算不一致），请增大 num_blocks"
+                )
+            assert state.batch_slot_idx is not None
+            batch_slot_idx = state.batch_slot_idx
+            delta_blocks = (
+                *computed_by_batch_slot.pop(batch_slot_idx, ()),
+                *allocated_block_ids,
+            )
+            if delta_blocks:
+                new_blocks_by_batch_slot.append((batch_slot_idx, delta_blocks))
+            items.append(
+                ScheduledRequest(
+                    state=state,
+                    start=start,
+                    num_scheduled_tokens=num_scheduled_tokens,
+                    should_sample=should_sample,
+                )
+            )
+        return items, admitted_request_ids
+
     def _schedule_decode(
         self, preempted_ids: list[int] | None = None
     ) -> SchedulerOutput | None:
@@ -99,15 +201,15 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
         protected: set[int] = set()
         for state in decoding:
-            item = self._try_schedule_running(
+            result = self._try_schedule_running(
                 state,
                 1,
                 protected=protected,
                 preempted_ids=preempted,
                 new_blocks_by_batch_slot=new_blocks_by_batch_slot,
             )
-            if item is not None:
-                items.append(item)
+            if isinstance(result, ScheduledRequest):
+                items.append(result)
         return self._build_output(
             SchedulePhase.DECODE,
             items,
@@ -126,7 +228,11 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
     ) -> SchedulerOutput:
         """非分块策略（prefill-first / token-budget）的整段 Prefill / 重算入场与分配。"""
         admissions = [
-            (state, state.num_tokens - self.kv_cache_manager.num_computed_tokens(state))
+            (
+                state,
+                state.num_tokens
+                - self.kv_cache_manager.get_computed_blocks(state).num_tokens,
+            )
             for state in candidates
         ]
         new_blocks_by_batch_slot: list[tuple[int, tuple[int, ...]]] = []
@@ -170,7 +276,10 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
             num_selected = 0
             max_chunk_len = 0
             for state in candidates:
-                rem = state.num_tokens - self.kv_cache_manager.num_computed_tokens(state)
+                rem = (
+                    state.num_tokens
+                    - self.kv_cache_manager.get_computed_blocks(state).num_tokens
+                )
                 next_max_chunk_len = max(max_chunk_len, rem)
                 if (num_selected + 1) * next_max_chunk_len > token_budget:
                     break
@@ -202,7 +311,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
         ):
             return self._schedule_decode()
         prefilling = self.running_queue.prefilling_requests
-        new_candidates = self._admission_candidates(prefilling_states=prefilling)
+        new_candidates = self._admission_candidates(reserved_states=prefilling)
         total_candidates = len(prefilling) + len(new_candidates)
         preempted_ids: list[int] = []
         if total_candidates > 0:
@@ -215,15 +324,15 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
                 num_scheduled_tokens = min(
                     state.num_tokens - state.cache_length, chunk_cap
                 )
-                item = self._try_schedule_running(
+                result = self._try_schedule_running(
                     state,
                     num_scheduled_tokens,
                     protected=protected,
                     preempted_ids=preempted_ids,
                     new_blocks_by_batch_slot=new_blocks_by_batch_slot,
                 )
-                if item is not None:
-                    items.append(item)
+                if isinstance(result, ScheduledRequest):
+                    items.append(result)
 
             admitted_request_ids: tuple[int, ...] = ()
             if not preempted_ids and new_candidates:
@@ -232,7 +341,7 @@ class PhaseExclusiveIterationScheduler(BaseIterationScheduler):
                         state,
                         min(
                             state.num_tokens
-                            - self.kv_cache_manager.num_computed_tokens(state),
+                            - self.kv_cache_manager.get_computed_blocks(state).num_tokens,
                             chunk_cap,
                         ),
                     )

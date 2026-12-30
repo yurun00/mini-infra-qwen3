@@ -31,7 +31,13 @@ RUNTIME_DIRS = (
     "entrypoints",
     "profiling",
 )
-RUNTIME_TOP_FILES = ("__init__.py", "device.py", "utils.py")
+RUNTIME_TOP_FILES = (
+    "__init__.py",
+    "block_table.py",
+    "device.py",
+    "kv_transfer.py",
+    "utils.py",
+)
 
 # 唯一允许按 EngineConfig 将请求分派至 legacy 实现的薄路由边界文件（相对 SRC_ROOT）
 ALLOWED_LEGACY_ROUTERS = frozenset(
@@ -173,13 +179,32 @@ def test_config_package_is_pure_cpu_and_below_stack():
         violations
     )
 
-    # 独立子进程验证：导入 mini_infra.config 与 mini_infra.core 均不会间接加载 torch
+    # 独立子进程验证：导入 mini_infra.config、mini_infra.block_table、
+    # mini_infra.kv_transfer 与 mini_infra.core（含 core.kv_connector）均不会间接加载
+    # torch
+    for proto_filename in ("block_table.py", "kv_transfer.py"):
+        proto_path = SRC_ROOT / proto_filename
+        for target in sorted(_extract_imported_modules(proto_path)):
+            parts = target.split(".")
+            if parts[0] == "torch":
+                violations.append(
+                    f"{proto_filename} -> {target} ({proto_filename} 严禁依赖 torch)"
+                )
+            if (
+                parts[0] == "mini_infra"
+                and len(parts) > 1
+                and parts[1] in forbidden_domains
+            ):
+                violations.append(f"{proto_filename} -> {target}")
+    assert not violations, "栈下纯 CPU 线协议模块违反红线:\n  " + "\n  ".join(violations)
+
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             (
-                "import sys, mini_infra.config, mini_infra.core; "
+                "import sys, mini_infra.config, mini_infra.block_table, "
+                "mini_infra.kv_transfer, mini_infra.core, mini_infra.core.kv_connector; "
                 "assert 'torch' not in sys.modules, 'torch leaked into sys.modules'"
             ),
         ],
@@ -323,18 +348,38 @@ def test_legacy_subpackages_respect_five_layer_stack():
 
 
 def test_worker_modules_form_strict_acyclic_dag():
-    """worker 内部模块必须形成严格无环 DAG：model_runner 不得依赖 draft_proposer 或
-    worker，draft_proposer 不得依赖 worker。"""
-    forbidden_edges = (
+    """worker 内部模块必须形成严格无环 DAG：model_runner / draft_proposer 不得依赖
+    worker 或 kv_connector，kv_connector 不得依赖 worker / model_runner /
+    draft_proposer。"""
+    forbidden_edges: list[tuple[Path, tuple[str, ...]]] = [
         (
             Path("worker/model_runner.py"),
-            ("mini_infra.worker.draft_proposer", "mini_infra.worker.worker"),
+            (
+                "mini_infra.worker.draft_proposer",
+                "mini_infra.worker.kv_connector",
+                "mini_infra.worker.worker",
+            ),
         ),
         (
             Path("worker/draft_proposer.py"),
-            ("mini_infra.worker.worker",),
+            (
+                "mini_infra.worker.kv_connector",
+                "mini_infra.worker.worker",
+            ),
         ),
-    )
+    ]
+    for kv_conn_path in sorted((SRC_ROOT / "worker" / "kv_connector").rglob("*.py")):
+        forbidden_edges.append(
+            (
+                kv_conn_path.relative_to(SRC_ROOT),
+                (
+                    "mini_infra.worker.draft_proposer",
+                    "mini_infra.worker.model_runner",
+                    "mini_infra.worker.worker",
+                ),
+            )
+        )
+
     violations: list[str] = []
     for rel_path, forbidden_prefixes in forbidden_edges:
         imported = _extract_imported_modules(SRC_ROOT / rel_path)

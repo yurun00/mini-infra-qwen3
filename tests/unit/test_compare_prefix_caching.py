@@ -48,9 +48,10 @@ def test_run_compare_prefix_caching_on_cpu(diverse_model_config, tmp_path):
     assert result["max_first_token_logit_error"] <= 1e-4
     assert set(result["per_request_first_token_logit_error"]) == {"0", "1", "2", "3"}
     assert (
-        result["enabled_metrics"]["per_request_prefix_cache_hit_tokens"] == expected_hits
+        result["enabled_metrics"]["per_request_initial_prefix_cache_hit_tokens"]
+        == expected_hits
     )
-    assert result["disabled_metrics"]["per_request_prefix_cache_hit_tokens"] == [
+    assert result["disabled_metrics"]["per_request_initial_prefix_cache_hit_tokens"] == [
         0,
         0,
         0,
@@ -63,7 +64,7 @@ def test_run_compare_prefix_caching_on_cpu(diverse_model_config, tmp_path):
     assert result["disabled_metrics"]["num_computed_prompt_tokens"] == sum(
         map(len, sequences)
     )
-    assert result["enabled_metrics"]["prefix_cache_hit_tokens"] == 16
+    assert result["enabled_metrics"]["initial_prefix_cache_hit_tokens"] == 16
     assert result["enabled_metrics"]["prefill_ms_p50"] > 0
     assert result["disabled_metrics"]["prefill_ms_p50"] > 0
 

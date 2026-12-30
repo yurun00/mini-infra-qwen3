@@ -1,6 +1,7 @@
 """调度核心领域包（纯 CPU control plane）：请求模型、三级调度队列、Paged KV Cache 逻辑块管
 理（含 prefix caching）。"""
 
+from mini_infra.block_table import BlockTableUpdate
 from mini_infra.core.block_manager import (
     EMPTY_COMPUTED_BLOCKS,
     NULL_BLOCK_ID,
@@ -15,6 +16,19 @@ from mini_infra.core.block_manager import (
     hash_block_tokens,
     infer_num_blocks_in_pool,
     num_blocks_for_tokens,
+)
+from mini_infra.core.kv_connector import (
+    KVConnectorMetadata,
+    KVConnectorOutput,
+    KVConnectorScheduler,
+    KVConnectorStats,
+    LoadJobSpec,
+    LRUOffloadingManager,
+    OffloadingConnectorScheduler,
+    OffloadingManager,
+    OffloadingManagerStats,
+    StoreJobSpec,
+    TransferCompletions,
 )
 from mini_infra.core.request import (
     Request,
@@ -49,13 +63,23 @@ __all__ = [
     "BaseKVCacheManager",
     "BlockHash",
     "BlockPool",
+    "BlockTableUpdate",
     "ComputedBlocks",
     "FreeKVCacheBlockQueue",
     "IterationScheduler",
     "KVCacheBlock",
     "KVCacheManager",
     "KVCacheStats",
+    "KVConnectorMetadata",
+    "KVConnectorOutput",
+    "KVConnectorScheduler",
+    "KVConnectorStats",
+    "LRUOffloadingManager",
+    "LoadJobSpec",
     "LogitsCaptureMode",
+    "OffloadingConnectorScheduler",
+    "OffloadingManager",
+    "OffloadingManagerStats",
     "Request",
     "RequestMetrics",
     "RequestState",
@@ -65,6 +89,8 @@ __all__ = [
     "ScheduledRequest",
     "SchedulerOutput",
     "SequenceOutput",
+    "StoreJobSpec",
+    "TransferCompletions",
     "WaitingQueue",
     "collapse_uniform",
     "hash_block_tokens",

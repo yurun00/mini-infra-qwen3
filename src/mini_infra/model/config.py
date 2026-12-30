@@ -77,7 +77,7 @@ def model_dtype_from_config(config: Qwen3Config) -> torch.dtype:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """已解析的静态模型配置（不含权重张量，对齐 vLLM ModelConfig 语义）。
+    """已解析的静态模型配置（不含权重张量）。
 
     model:        Hugging Face repo ID 或本地模型目录路径。
     arch_config:  从 config.json 解析的模型结构配置（Qwen3Config）。

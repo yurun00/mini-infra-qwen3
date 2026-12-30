@@ -32,6 +32,7 @@ from typing import NamedTuple
 
 import torch
 
+from mini_infra.block_table import BlockTableUpdate
 from mini_infra.config import CudaGraphMode
 from mini_infra.model.attention import RawAttentionMetadata
 
@@ -68,21 +69,6 @@ class SeqInput(NamedTuple):
     token_ids: Sequence[int]
     start_pos: int
     num_sampled_tokens: int = 1
-
-
-class BlockTableUpdate(NamedTuple):
-    """单步常驻 block table 增量变更（严格按 retire -> truncate -> append 顺序生效）。
-
-    new_blocks_by_batch_slot:       本步向指定 batch_slot_idx 尾部追加的新物理块 ID 序列
-    retired_batch_slots:            已退场请求的 batch_slot_idx（清空 Host 块表，留待复用
-                                    时惰性清零 GPU 残留列）
-    truncated_blocks_by_batch_slot: Speculative Decoding 回滚后的尾部截断指令
-                                    (batch_slot_idx, new_num_blocks)
-    """
-
-    new_blocks_by_batch_slot: Sequence[tuple[int, Sequence[int]]] = ()
-    retired_batch_slots: Sequence[int] = ()
-    truncated_blocks_by_batch_slot: Sequence[tuple[int, int]] = ()
 
 
 class ModelInputs(NamedTuple):
@@ -497,7 +483,7 @@ class InputBatch:
                 f"本步序列数 {num_seqs} 超出 InputBatch max_num_reqs={self.max_num_reqs}"
             )
 
-        if block_table_update is not None:
+        if block_table_update is not None and not block_table_update.is_empty:
             self.apply_block_table_updates(block_table_update)
 
         block_size = self.block_size

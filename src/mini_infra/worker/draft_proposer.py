@@ -389,7 +389,7 @@ class DraftModelProposer:
         )
         # 先统一在 Host 侧消费同源 block table 增量 diff（零 H2D），保证即使空步跳过前向
         # 也能与 Target 块表严格一致；若本步执行 Step 0，则在 execute_model 内一并 H2D。
-        if block_table_update is not None:
+        if block_table_update is not None and not block_table_update.is_empty:
             self.runner.apply_block_table_updates(block_table_update)
 
         # drafts: [num_sampled_seqs, 0..K]

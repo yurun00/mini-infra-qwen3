@@ -13,7 +13,7 @@ description: "运行配置分层与传递规范：栈下纯 CPU 配置包、Hub-
 
 ## 一、配置分层与纯 CPU 红线
 
-1. **栈下零 `torch` 共享配置包**：跨层共享的聚合配置及纯配置枚举（`EngineConfig`、`KVCacheConfig`、`NoCacheConfig`、`DenseCacheConfig`、`PagedCacheConfig`、`BatchingMethod`、`SchedulerConfig`、`BatchingPolicy`、`SpeculativeConfig`、`AttentionBackendKind`、`CudaGraphMode`）必须零 `torch` 导入；**严禁**通过顶层 `import` 间接拉入含 `torch` 的运行时模块（如 `model/attention/backend.py`）。若将 `ModelConfig` 并入跨层配置包，配置对象本身只持纯字符串 `dtype` 与 `Qwen3Config`，`torch.dtype` 映射留在 data plane / `model/` 边界。
+1. **栈下零 `torch` 共享配置包**：跨层共享的聚合配置及纯配置枚举（`EngineConfig`、`KVCacheConfig`、`NoCacheConfig`、`DenseCacheConfig`、`PagedCacheConfig`、`BatchingMethod`、`SchedulerConfig`、`BatchingPolicy`、`SpeculativeConfig`、`KVOffloadingConfig`、`AttentionBackendKind`、`CudaGraphMode`）必须零 `torch` 导入；**严禁**通过顶层 `import` 间接拉入含 `torch` 的运行时模块（如 `model/attention/backend.py`）。若将 `ModelConfig` 并入跨层配置包，配置对象本身只持纯字符串 `dtype` 与 `Qwen3Config`，`torch.dtype` 映射留在 data plane / `model/` 边界。
 2. **严禁反向依赖 `engine/`，重构须先抽包再下沉**：`core/`、`worker/`、`model/` 严禁导入 `mini_infra.engine.config`（见 `AGENTS.md` §二）。向 `core/`、`worker/` 下传整份聚合配置必须以“先将纯配置类型迁至栈下零 `torch` 共享包（如 `mini_infra/config/`，与 `inputs/`、`device.py` 同级）并通过分层依赖测试”为前提，不得为省参数破坏五层单向依赖栈，亦不得在旧路径保留废弃兼容转发（见 `AGENTS.md` §一.3）。
 
 ---
@@ -47,7 +47,7 @@ description: "运行配置分层与传递规范：栈下纯 CPU 配置包、Hub-
 1. **单配置内部不变量 → 各自 `__post_init__` 构造即校验**
    - 仅依赖单个子配置自身字段的合法性（如 `block_size >= 1`、`num_blocks >= 2`、`num_speculative_tokens >= 1`、`token_budget >= 1`、非空字符串与合法枚举值），在对应 dataclass 的 `__post_init__` 内即刻拒绝非法构造。
 2. **跨字段静态组合约束 → 收口于 `EngineConfig.__post_init__`（构造即合法，下游信任）**
-   - 凡仅凭 `EngineConfig` 静态字段即可判定的跨维度互斥与组合约束（如 `paged-kv-cache` 与 `batching_method`、`continuous-batching` 与 `NoCacheConfig`、`chunked-prefill` / `ragged-batch` 与 `PagedCacheConfig`、`cudagraph_mode` 与 `PagedCacheConfig`、`speculative_config` 与 `paged + continuous + ragged`，以及显式指定 `max_running_requests` 时的 `token_budget >= max_running_requests`），**全部集中于 `EngineConfig.__post_init__` 构造即校验**，不再维护外置 `validate_engine_config` 并在各入口手工补调。
+   - 凡仅凭 `EngineConfig` 静态字段即可判定的跨维度互斥与组合约束（如 `paged-kv-cache` 与 `batching_method`、`continuous-batching` 与 `NoCacheConfig`、`chunked-prefill` / `ragged-batch` 与 `PagedCacheConfig`、`cudagraph_mode` 与 `PagedCacheConfig`、`speculative_config` 与 `paged + continuous + ragged`、`kv_offloading_config` 与 `paged(prefix_caching) + continuous + ragged` 及与 `speculative_config` 互斥，以及显式指定 `max_running_requests` 时的 `token_budget >= max_running_requests`），**全部集中于 `EngineConfig.__post_init__` 构造即校验**，不再维护外置 `validate_engine_config` 并在各入口手工补调。
    - 所有下游 Hub（`EngineCore`、`Worker`、`DraftModelProposer`、`IterationScheduler`）无条件信任已构造的 `EngineConfig` 合法（见 `AGENTS.md` §一.6），**严禁**重复编写跨字段组合防呆校验；仅允许用于静态类型收窄的最小断言（如 `assert isinstance(kv_cache_config, PagedCacheConfig)`、`assert speculative_config is not None`）。
 3. **运行期 / 硬件 / 权重 / 负载专属约束 → 保留在持有该上下文的组件内（不得误删）**
    - 纯静态 `EngineConfig` 阶段不存在、必须依赖设备、已加载权重或具体请求序列才能判定的约束，须由对应组件原地校验：

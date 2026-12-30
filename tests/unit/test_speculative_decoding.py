@@ -236,14 +236,9 @@ def _run_stage2_speculative_loop(
             if item.should_sample:
                 sampled_items.append(item)
 
-        block_table_update = BlockTableUpdate(
-            new_blocks_by_batch_slot=sched_out.new_blocks_by_batch_slot,
-            retired_batch_slots=sched_out.retired_batch_slots,
-            truncated_blocks_by_batch_slot=sched_out.truncated_blocks_by_batch_slot,
-        )
         step_out = target_runner.execute_model(
             seq_inputs,
-            block_table_update=block_table_update,
+            block_table_update=sched_out.block_table_update,
             draft_tokens_by_batch_slot=draft_tokens_by_batch_slot,
         )
         assert step_out.sampled_token_ids is not None
@@ -265,7 +260,7 @@ def _run_stage2_speculative_loop(
             seq_inputs,
             step_out.sampled_token_ids,
             max_draft_tokens_by_sampled_seq=max_draft_tokens_by_sampled_seq,
-            block_table_update=block_table_update,
+            block_table_update=sched_out.block_table_update,
             eos_token_id=eos_token_id if stop_on_eos else None,
             should_populate_prefix_cache=is_prefix_caching_enabled,
         )
@@ -513,7 +508,7 @@ def test_draft_proposer_prefix_caching_dual_pool_consistency_and_preemption(
             max_running_requests=2,
             is_prefix_caching_enabled=True,
         )
-        assert manager.stats.prefix_cache_hit_tokens > 0
+        assert manager.stats.initial_prefix_cache_hit_tokens > 0
         for req in requests:
             expected = _greedy_reference_tokens(
                 diverse_model_config, req.token_ids, req.max_new_tokens

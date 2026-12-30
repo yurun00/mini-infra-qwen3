@@ -234,9 +234,9 @@ def test_coresident_engines_share_weights_and_isolate_kv_pools(
     p_warm = res_a_warm.memory.kv_cache.paged_cache
     p_after_b = res_a_after_b.memory.kv_cache.paged_cache
     assert p_cold is not None and p_warm is not None and p_after_b is not None
-    assert p_cold.prefix_cache_hit_tokens == 4
-    assert p_warm.prefix_cache_hit_tokens == 8
-    assert p_after_b.prefix_cache_hit_tokens == 8
+    assert p_cold.initial_prefix_cache_hit_tokens == 4
+    assert p_warm.initial_prefix_cache_hit_tokens == 8
+    assert p_after_b.initial_prefix_cache_hit_tokens == 8
 
     expected_tokens = [s.token_ids for s in res_a_cold.sequences]
     assert [s.token_ids for s in res_a_warm.sequences] == expected_tokens

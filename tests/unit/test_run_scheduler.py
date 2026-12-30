@@ -969,4 +969,4 @@ workload:
     for res in results:
         paged = res.memory.kv_cache.paged_cache
         assert paged is not None
-        assert paged.prefix_cache_hit_tokens == 2 * 4
+        assert paged.initial_prefix_cache_hit_tokens == 2 * 4

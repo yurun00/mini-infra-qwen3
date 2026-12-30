@@ -28,6 +28,7 @@ from mini_infra.config import (
     CudaGraphMode,
 )
 from mini_infra.device import StagedStepTimer, resolve_device, synchronize
+from mini_infra.kv_transfer import KVConnectorOutput
 from mini_infra.model.attention import (
     AttentionBackend,
     AttentionMetadata,
@@ -83,6 +84,8 @@ class ModelRunnerOutput(NamedTuple):
     decode_num_splits:       FlashAttention Paged Decode 通路使用的 Split-KV 分片数
                              （非 Flash backend 或本步无 Decode 序列时为 0，单 pass
                              为 1，触发 Split-KV 为 >= 2）
+    kv_connector_output:     可选 KV Connector 数据面本步回报的完成事件与旁路统计
+                             （由 Worker.execute_model 闭环附着，未启用时为 None）
     """
 
     next_tokens: list[int]
@@ -94,6 +97,7 @@ class ModelRunnerOutput(NamedTuple):
     executed_cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     cudagraph_bucket_tokens: int = 0
     decode_num_splits: int = 0
+    kv_connector_output: KVConnectorOutput | None = None
 
 
 class ModelRunner:

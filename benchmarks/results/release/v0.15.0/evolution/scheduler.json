@@ -211,8 +211,8 @@
             "block_reuse_count": 99,
             "block_release_count": 222,
             "prefix_cache_block_eviction_count": 57,
-            "prefix_cache_prompt_tokens": 1998,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 1998,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.8443358788404666
           }
         }
@@ -1914,8 +1914,8 @@
             "block_reuse_count": 969,
             "block_release_count": 1380,
             "prefix_cache_block_eviction_count": 795,
-            "prefix_cache_prompt_tokens": 12744,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 12744,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.93361181160663
           }
         }
@@ -6064,8 +6064,8 @@
             "block_reuse_count": 7572,
             "block_release_count": 9204,
             "prefix_cache_block_eviction_count": 6723,
-            "prefix_cache_prompt_tokens": 110955,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 110955,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9824778632207142
           }
         }

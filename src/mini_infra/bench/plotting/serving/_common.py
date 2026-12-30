@@ -123,7 +123,7 @@ class ServingSeries:
 
 @dataclass(frozen=True)
 class ServingHeadlineKpis:
-    """对齐 MLPerf / InferenceMAX / vLLM 的单系列核心 Serving 结论指标。"""
+    """单系列核心 Serving 结论指标。"""
 
     series_label: str
     peak_output_tok_s: float

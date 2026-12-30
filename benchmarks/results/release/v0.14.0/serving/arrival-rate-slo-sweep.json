@@ -367,8 +367,8 @@
             "block_reuse_count": 444,
             "block_release_count": 1209,
             "prefix_cache_block_eviction_count": 414,
-            "prefix_cache_prompt_tokens": 13158,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 13158,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9558588932395563
           }
         }
@@ -8935,8 +8935,8 @@
             "block_reuse_count": 444,
             "block_release_count": 1209,
             "prefix_cache_block_eviction_count": 414,
-            "prefix_cache_prompt_tokens": 13158,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 13158,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9571786149844371
           }
         }
@@ -14590,8 +14590,8 @@
             "block_reuse_count": 444,
             "block_release_count": 1209,
             "prefix_cache_block_eviction_count": 414,
-            "prefix_cache_prompt_tokens": 13158,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 13158,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9573818779626957
           }
         }
@@ -19797,8 +19797,8 @@
             "block_reuse_count": 444,
             "block_release_count": 1209,
             "prefix_cache_block_eviction_count": 414,
-            "prefix_cache_prompt_tokens": 13158,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 13158,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9573577188174697
           }
         }
@@ -24976,8 +24976,8 @@
             "block_reuse_count": 444,
             "block_release_count": 1209,
             "prefix_cache_block_eviction_count": 414,
-            "prefix_cache_prompt_tokens": 13158,
-            "prefix_cache_hit_tokens": 0,
+            "prefix_cache_queried_tokens": 13158,
+            "initial_prefix_cache_hit_tokens": 0,
             "mean_block_utilization": 0.9573613569611915
           }
         }

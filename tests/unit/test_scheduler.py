@@ -553,7 +553,7 @@ def test_ragged_batch_prefix_caching_skips_hit_tokens_and_touches_before_allocat
     assert chunk_ranges(mixed) == [(2, 8, 10)]  # 命中 8 Token 跳过，仅计 2 Token
     assert mixed.num_scheduled_tokens == 1 + 2
     assert mixed.num_prefill_tokens == 2
-    assert req2.prefix_cache_hit_tokens == 8
+    assert req2.initial_prefix_cache_hit_tokens == 8
 
 
 # ---------------------------------------------------------------------------
@@ -642,5 +642,7 @@ def test_preemption_recompute_reuses_prefix_cache_without_double_counting_prompt
     assert third.num_recomputed_tokens == 0 and third.admitted_request_ids == ()
     assert states[1].num_recomputed_tokens == 0
     assert recompute_items[0].start == 4 and recompute_items[0].num_scheduled_tokens == 1
-    assert manager.stats.prefix_cache_prompt_tokens == 8  # 仅计入 Req 0 与 Req 1 首次入场
-    assert manager.stats.prefix_cache_hit_tokens == 0  # 初始入场均无共享前缀
+    assert (
+        manager.stats.prefix_cache_queried_tokens == 8
+    )  # 仅计入 Req 0 与 Req 1 首次入场
+    assert manager.stats.initial_prefix_cache_hit_tokens == 0  # 初始入场均无共享前缀

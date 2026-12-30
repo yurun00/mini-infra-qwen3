@@ -1,5 +1,7 @@
 """生成性能度量、显存画像与批调度明细结构体及聚合函数。"""
 
+from __future__ import annotations
+
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from typing import Any, Generic, TypeVar
@@ -12,6 +14,8 @@ from mini_infra.config import (
     DenseCacheConfig,
     KVCacheConfig,
 )
+from mini_infra.core.block_manager import KVCacheStats
+from mini_infra.core.kv_connector import KVConnectorStats, OffloadingManagerStats
 from mini_infra.core.request import RequestState
 from mini_infra.core.scheduler import SchedulePhase
 from mini_infra.core.types import (
@@ -24,6 +28,9 @@ from mini_infra.worker.cuda_graph import (
     CudaGraphCaptureProfile,
     PiecewiseCaptureProfile,
 )
+from mini_infra.worker.kv_connector import TransferBackendKind
+from mini_infra.worker.paged_block_cache import PagedBlockPoolSpec
+from mini_infra.worker.worker import KVCachePoolSpecs
 
 _MetricT = TypeVar("_MetricT")
 
@@ -55,9 +62,8 @@ class PagedCacheProfile:
 
     prefix_cache_block_eviction_count：空闲 cached block 被重新分配而淘汰 block hash 的次
     数；
-    prefix_cache_prompt_tokens / prefix_cache_hit_tokens：参与 prefix cache 匹配的 Prompt
-    Token 总数与命中 Token 数
-    （未启用 prefix caching 时恒为 0）。
+    prefix_cache_queried_tokens / initial_prefix_cache_hit_tokens：参与 prefix cache
+    匹配的首次入场 Prompt Token 总数与命中 Token 数（未启用 prefix caching 时恒为 0）。
     """
 
     block_size: int = 0
@@ -68,16 +74,37 @@ class PagedCacheProfile:
     block_reuse_count: int = 0
     block_release_count: int = 0
     prefix_cache_block_eviction_count: int = 0
-    prefix_cache_prompt_tokens: int = 0
-    prefix_cache_hit_tokens: int = 0
+    prefix_cache_queried_tokens: int = 0
+    initial_prefix_cache_hit_tokens: int = 0
     mean_block_utilization: float = 0.0
+
+    @classmethod
+    def from_stats(
+        cls,
+        pool_spec: PagedBlockPoolSpec,
+        kv_stats: KVCacheStats,
+    ) -> PagedCacheProfile:
+        """从 physical block pool 规格与 KVCacheStats 组装运行期画像。"""
+        return cls(
+            block_size=pool_spec.block_size,
+            bytes_per_block=pool_spec.bytes_per_block,
+            num_blocks=pool_spec.num_blocks,
+            peak_used_blocks=kv_stats.peak_used_blocks,
+            block_cold_allocation_count=kv_stats.block_cold_allocation_count,
+            block_reuse_count=kv_stats.block_reuse_count,
+            block_release_count=kv_stats.block_release_count,
+            prefix_cache_block_eviction_count=kv_stats.prefix_cache_block_eviction_count,
+            prefix_cache_queried_tokens=kv_stats.prefix_cache_queried_tokens,
+            initial_prefix_cache_hit_tokens=kv_stats.initial_prefix_cache_hit_tokens,
+            mean_block_utilization=kv_stats.mean_block_utilization,
+        )
 
     @property
     def prefix_cache_hit_rate(self) -> float:
         """prefix cache Token 命中率（命中 Token 数 / 查询 Prompt Token 数）。"""
         return (
-            self.prefix_cache_hit_tokens / self.prefix_cache_prompt_tokens
-            if self.prefix_cache_prompt_tokens
+            self.initial_prefix_cache_hit_tokens / self.prefix_cache_queried_tokens
+            if self.prefix_cache_queried_tokens
             else 0.0
         )
 
@@ -91,8 +118,8 @@ class PagedCacheProfile:
             "block_reuse_count": self.block_reuse_count,
             "block_release_count": self.block_release_count,
             "prefix_cache_block_eviction_count": self.prefix_cache_block_eviction_count,
-            "prefix_cache_prompt_tokens": self.prefix_cache_prompt_tokens,
-            "prefix_cache_hit_tokens": self.prefix_cache_hit_tokens,
+            "prefix_cache_queried_tokens": self.prefix_cache_queried_tokens,
+            "initial_prefix_cache_hit_tokens": self.initial_prefix_cache_hit_tokens,
             "mean_block_utilization": self.mean_block_utilization,
         }
 
@@ -200,8 +227,10 @@ def summarize_repeated_paged_cache_profiles(
         prefix_cache_block_eviction_count=sum(
             p.prefix_cache_block_eviction_count for p in paged
         ),
-        prefix_cache_prompt_tokens=sum(p.prefix_cache_prompt_tokens for p in paged),
-        prefix_cache_hit_tokens=sum(p.prefix_cache_hit_tokens for p in paged),
+        prefix_cache_queried_tokens=sum(p.prefix_cache_queried_tokens for p in paged),
+        initial_prefix_cache_hit_tokens=sum(
+            p.initial_prefix_cache_hit_tokens for p in paged
+        ),
         mean_block_utilization=sum(p.mean_block_utilization for p in paged) / len(paged),
     )
 
@@ -451,63 +480,180 @@ class SpeculativeMetrics(Generic[_MetricT]):
             ]
         return data
 
+    @classmethod
+    def from_verify_events(
+        cls,
+        *,
+        num_speculative_tokens: int,
+        request_verify_events: Sequence[RequestVerifyEvent],
+        num_draft_forward_steps: int,
+        num_target_verify_steps: int,
+        draft_model_ms: float,
+        draft_prepare_ms: float,
+        draft_kv_cache_pool_bytes: int,
+    ) -> SpeculativeMetrics[float]:
+        """将全过程请求级验证事件明细与 Draft 耗时/显存统计聚合为
+        SpeculativeMetrics。"""
+        event_tuple = tuple(request_verify_events)
+        accepted_per_pos = [0] * num_speculative_tokens
+        proposed_per_pos = [0] * num_speculative_tokens
+        num_proposed_tokens = 0
+        num_accepted_tokens = 0
+        for event in event_tuple:
+            k = event.num_proposed_tokens
+            accepted = event.num_accepted_tokens
+            num_proposed_tokens += k
+            num_accepted_tokens += accepted
+            for pos in range(k):
+                proposed_per_pos[pos] += 1
+            for pos in range(accepted):
+                accepted_per_pos[pos] += 1
+        num_events = len(event_tuple)
+        acceptance_rate = (
+            num_accepted_tokens / num_proposed_tokens if num_proposed_tokens else 0.0
+        )
+        num_all_accepted_events = sum(1 for event in event_tuple if event.is_all_accepted)
+        all_accepted_rate = num_all_accepted_events / num_events if num_events else 0.0
+        mean_accepted_per_round = num_accepted_tokens / num_events if num_events else 0.0
+        mean_acceptance_length = 1.0 + mean_accepted_per_round if num_events else 0.0
+        acc_rate_per_pos = tuple(
+            acc / prop if prop else 0.0
+            for acc, prop in zip(accepted_per_pos, proposed_per_pos)
+        )
+        return SpeculativeMetrics(
+            num_speculative_tokens=num_speculative_tokens,
+            num_request_verify_events=num_events,
+            num_proposed_tokens=num_proposed_tokens,
+            num_accepted_tokens=num_accepted_tokens,
+            acceptance_rate=acceptance_rate,
+            all_accepted_rate=all_accepted_rate,
+            mean_accepted_tokens_per_round=mean_accepted_per_round,
+            mean_acceptance_length=mean_acceptance_length,
+            num_accepted_tokens_per_pos=tuple(accepted_per_pos),
+            num_proposed_tokens_per_pos=tuple(proposed_per_pos),
+            acceptance_rate_per_pos=acc_rate_per_pos,
+            num_draft_forward_steps=num_draft_forward_steps,
+            num_target_verify_steps=num_target_verify_steps,
+            draft_model_ms=draft_model_ms,
+            draft_prepare_ms=draft_prepare_ms,
+            draft_kv_cache_pool_bytes=draft_kv_cache_pool_bytes,
+            request_verify_events=event_tuple,
+        )
 
-def build_speculative_metrics(
-    *,
-    num_speculative_tokens: int,
-    request_verify_events: Sequence[RequestVerifyEvent],
-    num_draft_forward_steps: int,
-    num_target_verify_steps: int,
-    draft_model_ms: float,
-    draft_prepare_ms: float,
-    draft_kv_cache_pool_bytes: int,
-) -> SpeculativeMetrics[float]:
-    """将全过程请求级验证事件明细与 Draft 耗时/显存统计聚合为 SpeculativeMetrics。"""
-    event_tuple = tuple(request_verify_events)
-    accepted_per_pos = [0] * num_speculative_tokens
-    proposed_per_pos = [0] * num_speculative_tokens
-    num_proposed_tokens = 0
-    num_accepted_tokens = 0
-    for event in event_tuple:
-        k = event.num_proposed_tokens
-        accepted = event.num_accepted_tokens
-        num_proposed_tokens += k
-        num_accepted_tokens += accepted
-        for pos in range(k):
-            proposed_per_pos[pos] += 1
-        for pos in range(accepted):
-            accepted_per_pos[pos] += 1
-    num_events = len(event_tuple)
-    acceptance_rate = (
-        num_accepted_tokens / num_proposed_tokens if num_proposed_tokens else 0.0
-    )
-    num_all_accepted_events = sum(1 for event in event_tuple if event.is_all_accepted)
-    all_accepted_rate = num_all_accepted_events / num_events if num_events else 0.0
-    mean_accepted_per_round = num_accepted_tokens / num_events if num_events else 0.0
-    mean_acceptance_length = 1.0 + mean_accepted_per_round if num_events else 0.0
-    acc_rate_per_pos = tuple(
-        acc / prop if prop else 0.0
-        for acc, prop in zip(accepted_per_pos, proposed_per_pos)
-    )
-    return SpeculativeMetrics(
-        num_speculative_tokens=num_speculative_tokens,
-        num_request_verify_events=num_events,
-        num_proposed_tokens=num_proposed_tokens,
-        num_accepted_tokens=num_accepted_tokens,
-        acceptance_rate=acceptance_rate,
-        all_accepted_rate=all_accepted_rate,
-        mean_accepted_tokens_per_round=mean_accepted_per_round,
-        mean_acceptance_length=mean_acceptance_length,
-        num_accepted_tokens_per_pos=tuple(accepted_per_pos),
-        num_proposed_tokens_per_pos=tuple(proposed_per_pos),
-        acceptance_rate_per_pos=acc_rate_per_pos,
-        num_draft_forward_steps=num_draft_forward_steps,
-        num_target_verify_steps=num_target_verify_steps,
-        draft_model_ms=draft_model_ms,
-        draft_prepare_ms=draft_prepare_ms,
-        draft_kv_cache_pool_bytes=draft_kv_cache_pool_bytes,
-        request_verify_events=event_tuple,
-    )
+
+@dataclass(frozen=True)
+class OffloadingMetrics(Generic[_MetricT]):
+    """KV Cache Offloading 旁路聚合统计（支持标量 float 或统计分布 DistributionStats；
+    未启用时为 None，严禁污染 ScheduleEvent.model_ms）。"""
+
+    num_cpu_blocks: int
+    cpu_pool_bytes: int
+    is_cpu_pinned: bool
+    transfer_backend: TransferBackendKind
+    peak_used_cpu_blocks: _MetricT
+    initial_offload_hit_tokens: _MetricT
+    offload_hit_rate: _MetricT
+    num_stored_blocks: _MetricT
+    num_loaded_blocks: _MetricT
+    num_sync_load_jobs: _MetricT
+    num_async_load_jobs: _MetricT
+    num_async_store_jobs: _MetricT
+    num_evicted_cpu_blocks: _MetricT
+    num_skipped_store_blocks: _MetricT
+    store_bytes: _MetricT
+    load_bytes: _MetricT
+    store_transfer_ms: _MetricT
+    load_transfer_ms: _MetricT
+    store_gb_per_s: _MetricT
+    load_gb_per_s: _MetricT
+    transfer_wait_ms: _MetricT
+    num_overlapped_steps: _MetricT
+
+    def to_dict(self) -> dict[str, Any]:
+        """导出为标准评测记录字典结构。"""
+        return {
+            "num_cpu_blocks": self.num_cpu_blocks,
+            "cpu_pool_bytes": self.cpu_pool_bytes,
+            "is_cpu_pinned": self.is_cpu_pinned,
+            "transfer_backend": self.transfer_backend,
+            "peak_used_cpu_blocks": _serialize_metric(self.peak_used_cpu_blocks),
+            "initial_offload_hit_tokens": _serialize_metric(
+                self.initial_offload_hit_tokens
+            ),
+            "offload_hit_rate": _serialize_metric(self.offload_hit_rate),
+            "num_stored_blocks": _serialize_metric(self.num_stored_blocks),
+            "num_loaded_blocks": _serialize_metric(self.num_loaded_blocks),
+            "num_sync_load_jobs": _serialize_metric(self.num_sync_load_jobs),
+            "num_async_load_jobs": _serialize_metric(self.num_async_load_jobs),
+            "num_async_store_jobs": _serialize_metric(self.num_async_store_jobs),
+            "num_evicted_cpu_blocks": _serialize_metric(self.num_evicted_cpu_blocks),
+            "num_skipped_store_blocks": _serialize_metric(self.num_skipped_store_blocks),
+            "store_bytes": _serialize_metric(self.store_bytes),
+            "load_bytes": _serialize_metric(self.load_bytes),
+            "store_transfer_ms": _serialize_metric(self.store_transfer_ms),
+            "load_transfer_ms": _serialize_metric(self.load_transfer_ms),
+            "store_gb_per_s": _serialize_metric(self.store_gb_per_s),
+            "load_gb_per_s": _serialize_metric(self.load_gb_per_s),
+            "transfer_wait_ms": _serialize_metric(self.transfer_wait_ms),
+            "num_overlapped_steps": _serialize_metric(self.num_overlapped_steps),
+        }
+
+    @classmethod
+    def from_stats(
+        cls,
+        pool_specs: KVCachePoolSpecs,
+        conn_stats: KVConnectorStats,
+        mgr_stats: OffloadingManagerStats,
+        *,
+        total_prompt_tokens: int,
+        store_transfer_ms: float,
+        load_transfer_ms: float,
+        transfer_wait_ms: float,
+        num_overlapped_steps: int,
+    ) -> OffloadingMetrics[float]:
+        """将池规格、控制面 L2 命中/淘汰统计与数据面 DMA 耗时汇总为
+        OffloadingMetrics。"""
+        cpu_pool_spec = pool_specs.cpu_offload
+        transfer_backend = pool_specs.offload_transfer_backend
+        assert cpu_pool_spec is not None and transfer_backend is not None
+        offload_hit_rate = (
+            conn_stats.initial_offload_hit_tokens / total_prompt_tokens
+            if total_prompt_tokens
+            else 0.0
+        )
+        store_bytes = mgr_stats.num_stored_blocks * cpu_pool_spec.bytes_per_block
+        load_bytes = mgr_stats.num_loaded_blocks * cpu_pool_spec.bytes_per_block
+        # 带宽口径与 HardwarePeakSpecs.bandwidth_gbs 对齐（SI GB/s = bytes / (ms * 1e6)）
+        store_gb_per_s = (
+            store_bytes / (store_transfer_ms * 1e6) if store_transfer_ms > 0.0 else 0.0
+        )
+        load_gb_per_s = (
+            load_bytes / (load_transfer_ms * 1e6) if load_transfer_ms > 0.0 else 0.0
+        )
+        return OffloadingMetrics(
+            num_cpu_blocks=cpu_pool_spec.num_blocks,
+            cpu_pool_bytes=pool_specs.cpu_offload_total_bytes,
+            is_cpu_pinned=pool_specs.is_cpu_pinned,
+            transfer_backend=transfer_backend,
+            peak_used_cpu_blocks=mgr_stats.peak_used_cpu_blocks,
+            initial_offload_hit_tokens=conn_stats.initial_offload_hit_tokens,
+            offload_hit_rate=offload_hit_rate,
+            num_stored_blocks=mgr_stats.num_stored_blocks,
+            num_loaded_blocks=mgr_stats.num_loaded_blocks,
+            num_sync_load_jobs=conn_stats.num_sync_load_jobs,
+            num_async_load_jobs=conn_stats.num_async_load_jobs,
+            num_async_store_jobs=conn_stats.num_async_store_jobs,
+            num_evicted_cpu_blocks=mgr_stats.num_evicted_cpu_blocks,
+            num_skipped_store_blocks=mgr_stats.num_skipped_store_blocks,
+            store_bytes=store_bytes,
+            load_bytes=load_bytes,
+            store_transfer_ms=store_transfer_ms,
+            load_transfer_ms=load_transfer_ms,
+            store_gb_per_s=store_gb_per_s,
+            load_gb_per_s=load_gb_per_s,
+            transfer_wait_ms=transfer_wait_ms,
+            num_overlapped_steps=num_overlapped_steps,
+        )
 
 
 @dataclass(frozen=True)
@@ -607,7 +753,7 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
     itl_ms_p99: _MetricT
     itl_ms_max: _MetricT
     num_computed_prompt_tokens: (
-        _MetricT  # 实际送入前向的 Prompt Token 数（扣除 prefix_cache_hit_tokens）
+        _MetricT  # 实际送入前向的 Prompt Token 数（扣除 L1 与 L2 外部缓存首次命中）
     )
 
     def to_dict(self) -> dict[str, Any]:
@@ -644,11 +790,14 @@ def compute_request_aggregated_metrics(
 ) -> RequestAggregatedMetrics[float]:
     """计算一组请求的延迟分位数与实际计算 Prompt Token 数（全量与具名请求组共用）。"""
     itls = [itl for r in requests for itl in r.inter_token_latencies_ms]
-    # 业界标准（vLLM / GenAI-Perf）：仅对产出 >1 个 Token 的请求定义 TPOT，
+    # 仅对产出 >1 个 Token 的请求定义 TPOT，
     # 跳过单 Token 请求（无 Decode 阶段）避免 0.0 ms 污染分位数。
     decode_tpots = [r.decode_tpot_ms for r in requests if r.num_output_tokens > 1]
     num_computed_prompt_tokens = sum(
-        s.prompt_len - s.prefix_cache_hit_tokens for s in sequences
+        s.prompt_len
+        - s.initial_prefix_cache_hit_tokens
+        - s.initial_external_cache_hit_tokens
+        for s in sequences
     )
     queue_vals = [r.queue_ms for r in requests]
     prefill_vals = [r.prefill_ms for r in requests]
@@ -839,7 +988,9 @@ def summarize_schedule(
     cudagraph_capture_profile: CudaGraphCaptureProfile | None = None,
     op_breakdown: OpLatencyBreakdown | None = None,
     first_token_logits: tuple[torch.Tensor, ...] | None = None,
+    all_step_logits: tuple[torch.Tensor, ...] | None = None,
     speculative_metrics: SpeculativeMetrics[float] | None = None,
+    offloading_metrics: OffloadingMetrics[float] | None = None,
 ) -> Any:
     """把运行结束后的请求状态与事件流汇总为 ScheduleResult（固定批次与 Continuous
     共用）。"""
@@ -1042,7 +1193,9 @@ def summarize_schedule(
         kv_cache_config=resolved_kv_config,
         cudagraph_capture_profile=cudagraph_capture_profile,
         first_token_logits=first_token_logits,
+        all_step_logits=all_step_logits,
         speculative_metrics=speculative_metrics,
+        offloading_metrics=offloading_metrics,
     )
 
 
@@ -1053,6 +1206,7 @@ __all__ = [
     "GenerationTrace",
     "KVCacheProfile",
     "MemoryProfile",
+    "OffloadingMetrics",
     "PagedCacheProfile",
     "PiecewiseCaptureProfile",
     "RequestAggregatedMetrics",
@@ -1061,7 +1215,6 @@ __all__ = [
     "ScheduleMetrics",
     "SpeculativeMetrics",
     "build_memory_profile",
-    "build_speculative_metrics",
     "compute_execution_metrics",
     "compute_host_submit_reduction",
     "compute_request_aggregated_metrics",

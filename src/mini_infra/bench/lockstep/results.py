@@ -11,7 +11,11 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from mini_infra.bench._metrics import build_execution_metrics
+from mini_infra.bench._metrics import (
+    aggregate_batch_schedule_info,
+    aggregate_distribution_fields,
+    aggregate_execution_metrics,
+)
 from mini_infra.bench.cases import CaseKey, SyntheticPrompts, WorkloadProfile
 from mini_infra.bench.efficiency import (
     EfficiencyMetrics,
@@ -143,20 +147,12 @@ class LockstepCaseResult:
         if not runs:
             raise ValueError("runs 不能为空")
 
-        metrics = build_execution_metrics([r.metrics for r in runs])
+        metrics = aggregate_execution_metrics([r.metrics for r in runs])
         lockstep_metrics: LockstepMetrics[DistributionStats] = LockstepMetrics(
-            ttft_ms=DistributionStats.from_samples(
-                [r.lockstep_metrics.ttft_ms for r in runs]
-            ),
-            mean_tpot_ms=DistributionStats.from_samples(
-                [r.lockstep_metrics.mean_tpot_ms for r in runs]
-            ),
-            p50_tpot_ms=DistributionStats.from_samples(
-                [r.lockstep_metrics.p50_tpot_ms for r in runs]
-            ),
-            p95_tpot_ms=DistributionStats.from_samples(
-                [r.lockstep_metrics.p95_tpot_ms for r in runs]
-            ),
+            **aggregate_distribution_fields(
+                LockstepMetrics,
+                [r.lockstep_metrics for r in runs],
+            )
         )
 
         mib = 1024**2
@@ -174,17 +170,9 @@ class LockstepCaseResult:
             ),
         )
 
-        batch_infos = [r.batch_info for r in runs if r.batch_info is not None]
-        packing: BatchScheduleInfo[DistributionStats] | None = None
-        if batch_infos:
-            packing = BatchScheduleInfo(
-                padding_efficiency=DistributionStats.from_samples(
-                    [b.padding_efficiency for b in batch_infos]
-                ),
-                slot_utilization=DistributionStats.from_samples(
-                    [b.slot_utilization for b in batch_infos]
-                ),
-            )
+        packing = aggregate_batch_schedule_info(
+            [r.batch_info for r in runs if r.batch_info is not None]
+        )
 
         assert isinstance(workload_profile.prompt_source, SyntheticPrompts)
         eff = (

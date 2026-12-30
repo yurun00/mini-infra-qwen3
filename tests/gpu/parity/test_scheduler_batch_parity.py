@@ -406,9 +406,9 @@ def test_prefix_caching_gpu_parity_across_policies() -> None:
                 assert [s.token_ids for s in result.sequences] == golden_tokens, (
                     f"prefix caching divergence: {label}"
                 )
-                assert sum(s.prefix_cache_hit_tokens for s in result.sequences) > 0, (
-                    f"no prefix cache hit: {label}"
-                )
+                assert (
+                    sum(s.initial_prefix_cache_hit_tokens for s in result.sequences) > 0
+                ), f"no prefix cache hit: {label}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="需要 NVIDIA GPU")
@@ -457,7 +457,7 @@ def test_recompute_preemption_gpu_parity() -> None:
             requests,
             eos_token_id=eos_token_id,
             stop_on_eos=False,
-            should_capture_first_token_logits=True,
+            logits_capture="first-token",
         )
         assert roomy_ref.schedule_metrics.num_preemptions == 0
         assert roomy_ref.first_token_logits is not None
@@ -487,7 +487,7 @@ def test_recompute_preemption_gpu_parity() -> None:
                 requests,
                 eos_token_id=eos_token_id,
                 stop_on_eos=False,
-                should_capture_first_token_logits=True,
+                logits_capture="first-token",
             )
             label = (
                 f"prefix_caching={is_prefix_caching_enabled}, "

@@ -28,7 +28,11 @@ from mini_infra.core import (
     BaseIterationScheduler,
     IterationScheduler,
     KVCacheManager,
+    LogitsCaptureMode,
+    OffloadingConnectorScheduler,
     Request,
+    RequestState,
+    ScheduledRequest,
     SchedulePhase,
     SchedulerOutput,
     num_blocks_for_tokens,
@@ -42,20 +46,22 @@ from mini_infra.device import (
 )
 from mini_infra.engine.metrics import (
     CudaGraphCaptureProfile,
+    OffloadingMetrics,
     PagedCacheProfile,
     RequestVerifyEvent,
     ScheduleEvent,
-    build_speculative_metrics,
+    SpeculativeMetrics,
     summarize_schedule,
 )
 from mini_infra.engine.results import ScheduleResult
+from mini_infra.kv_transfer import KVConnectorOutput
 from mini_infra.model.config import ModelConfig
 from mini_infra.profiling import (
     MemorySnapshotTracker,
     ProfilerConfig,
 )
 from mini_infra.worker import (
-    BlockTableUpdate,
+    ModelRunnerOutput,
     SeqInput,
     Worker,
 )
@@ -105,25 +111,126 @@ class EngineLayout:
 class _StepExecution(NamedTuple):
     """EngineCore 单步 Target 执行的内部度量与产出契约。"""
 
+    runner_output: ModelRunnerOutput
     seq_inputs: list[SeqInput]
-    block_table_update: BlockTableUpdate
     sampled_token_ids: tuple[tuple[int, ...], ...]
-    model_ms: float
-    cache_ms: float
-    host_submit_ms: float
-    physical_batch_size: int
     live_kv_cache_bytes: int
-    kv_cache_pool_bytes: int
     accessed_kv_cache_tokens: int
-    executed_cudagraph_mode: CudaGraphMode
     cudagraph_actual_tokens: int = 0
-    cudagraph_bucket_tokens: int = 0
-    decode_num_splits: int = 0
-    first_token_logits: list[tuple[int, torch.Tensor]] | None = None
+
+
+class _LogitsRecorder:
+    """EngineCore 单轮运行的 Logits 采集器（隔离首 Token / 全步切片与拼接状态）。"""
+
+    def __init__(self, mode: LogitsCaptureMode, states: Sequence[RequestState]) -> None:
+        self._mode = mode
+        self._request_ids = tuple(state.request.request_idx for state in states)
+        self._first_token_logits_by_request_idx: dict[int, torch.Tensor] = {}
+        self._step_logits_by_request_idx: dict[int, list[torch.Tensor]] = (
+            {request_idx: [] for request_idx in self._request_ids}
+            if mode == "all-steps"
+            else {}
+        )
+
+    def should_capture_step(self, items: Sequence[ScheduledRequest]) -> bool:
+        """判定本步是否需要向 Worker 请求 D2H 采集采样行 Logits。"""
+        if self._mode == "all-steps":
+            return any(item.should_sample for item in items)
+        if self._mode == "first-token":
+            return any(
+                item.should_sample and item.state.first_token_ms is None for item in items
+            )
+        return False
+
+    def record_step(
+        self,
+        captured_logits: torch.Tensor | None,
+        sampled_items: Sequence[ScheduledRequest],
+        output_lens_before_commit: Sequence[int],
+    ) -> None:
+        """在 commit_step 后按 logits_indices 行偏移切片记录本步实际提交的 Logits。
+
+        captured_logits 按 sampled_items 次序展平排列（Verify 项占 1 + k 行，Prefill
+        尾块与普通 Decode 占 1 行）；抢占重算完成时 output_len_before_commit > 0，
+        不覆写首 Token Logits。
+        """
+        if captured_logits is None:
+            return
+        row = 0
+        for item, output_len_before_commit in zip(
+            sampled_items, output_lens_before_commit
+        ):
+            request_idx = item.state.request.request_idx
+            if self._mode == "all-steps":
+                num_emitted = item.state.num_output_tokens - output_len_before_commit
+                self._step_logits_by_request_idx[request_idx].append(
+                    captured_logits[row : row + num_emitted]
+                )
+            elif output_len_before_commit == 0:
+                assert item.num_sampled_tokens == 1
+                self._first_token_logits_by_request_idx[request_idx] = captured_logits[
+                    row
+                ]
+            row += item.num_sampled_tokens
+        assert row == captured_logits.shape[0]
+
+    def finalize(
+        self,
+    ) -> tuple[tuple[torch.Tensor, ...] | None, tuple[torch.Tensor, ...] | None]:
+        """按请求提交次序导出 `(first_token_logits, all_step_logits)`。"""
+        if self._mode == "none":
+            return None, None
+        if self._mode == "first-token":
+            return (
+                tuple(
+                    self._first_token_logits_by_request_idx[request_idx]
+                    for request_idx in self._request_ids
+                ),
+                None,
+            )
+        all_step_logits = tuple(
+            torch.cat(self._step_logits_by_request_idx[request_idx], dim=0)
+            for request_idx in self._request_ids
+        )
+        return tuple(t[0] for t in all_step_logits), all_step_logits
+
+
+@dataclass(slots=True)
+class _OffloadingRunTotals:
+    """EngineCore 单轮运行的 KV Offloading 步级计时与重叠计数累加器。"""
+
+    load_transfer_ms: float = 0.0
+    store_transfer_ms: float = 0.0
+    transfer_wait_ms: float = 0.0
+    num_overlapped_steps: int = 0
+
+    def record(
+        self,
+        kv_out: KVConnectorOutput | None,
+        *,
+        is_overlapped: bool = False,
+    ) -> float:
+        """累加单步/排空回报的传输耗时与重叠步数，返回本次 wait_ms。"""
+        if is_overlapped:
+            self.num_overlapped_steps += 1
+        if kv_out is None:
+            return 0.0
+        self.load_transfer_ms += kv_out.load_transfer_ms
+        self.store_transfer_ms += kv_out.store_transfer_ms
+        self.transfer_wait_ms += kv_out.wait_ms
+        return kv_out.wait_ms
 
 
 class EngineCore:
-    """现代主干引擎核心：串联 IterationScheduler 与 Worker 的统一编排器。"""
+    """现代主干引擎核心：串联 IterationScheduler 与 Worker 的统一编排器。
+
+    TODO(multiprocess-ipc): 演进至多进程引擎架构：将前端（Entrypoints / Tokenizer /
+    Detokenizer）、独立 EngineCore 进程（Scheduler + KVCacheManager）与 GPU Worker
+    进程（含后台 KV I/O 线程）解耦为独立进程，经 ZeroMQ IPC 序列化传输纯 Python 线协
+    议（请求输入、BlockTableUpdate、KVConnectorMetadata ↓ 与采样结果、
+    KVConnectorOutput ↑），彻底隔离调度循环、文本处理与 Worker 执行/异步 I/O，消除
+    Python GIL 争抢。
+    """
 
     def __init__(
         self,
@@ -156,6 +263,11 @@ class EngineCore:
         if engine_config.speculative_config is not None and scheduler_cls is not None:
             raise ValueError(
                 "speculative decoding 仅支持主干 IterationScheduler，"
+                "不可注入自定义 scheduler_cls"
+            )
+        if engine_config.kv_offloading_config is not None and scheduler_cls is not None:
+            raise ValueError(
+                "kv offloading 仅支持主干 IterationScheduler，"
                 "不可注入自定义 scheduler_cls"
             )
         worker = Worker(
@@ -215,6 +327,8 @@ class EngineCore:
         self.snapshot_tracker.record_stage("00_paged_before_pool_init")
         self.pool_specs = self.worker.initialize_kv_cache(layout.num_blocks)
         self.snapshot_tracker.record_stage("01_paged_pool_allocated")
+        if self.pool_specs.cpu_offload is not None:
+            self.snapshot_tracker.record_stage("01a_cpu_offload_pool_allocated")
         self.cudagraph_capture_profile: CudaGraphCaptureProfile | None = None
         if self.worker.cudagraph_mode is not CudaGraphMode.NONE:
             self.cudagraph_capture_profile = self.worker.capture_model()
@@ -224,20 +338,18 @@ class EngineCore:
         self,
         output: SchedulerOutput,
         *,
-        should_capture_first_token_logits: bool = False,
+        should_capture_logits: bool = False,
     ) -> _StepExecution:
-        """消费单步 SchedulerOutput 的统一 scheduled_items 与增量 diff，经 Worker 有状态
-        InputBatch 执行。
+        """消费单步非空 SchedulerOutput 的统一 scheduled_items、增量 diff 与可选
+        kv_connector_metadata，经 Worker 单趟执行。
 
-        支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 的 P+D 混批（MIXED）：前导
-        Decode 项在前、
-        Prefill / Chunk / 重算项在后，与 SchedulerOutput.scheduled_items 及 commit_step 次
-        序严格一致。
+        支持纯 PREFILL、纯 DECODE、抢占重算与 ragged-batch 混批（MIXED）；前导 Decode
+        项在前、Prefill / Chunk / 重算项在后，与 SchedulerOutput.scheduled_items 及
+        commit_step 次序严格一致。
         """
         seq_inputs: list[SeqInput] = []
         draft_tokens_by_batch_slot: dict[int, tuple[int, ...]] = {}
         accessed_kv_cache_tokens = 0
-        has_first_token_completion = False
         for item in output.scheduled_items:
             state = item.state
             assert state.batch_slot_idx is not None
@@ -261,22 +373,15 @@ class EngineCore:
                 )
             )
             accessed_kv_cache_tokens += item.start
-            if item.should_sample and state.first_token_ms is None:
-                has_first_token_completion = True
-        should_capture = should_capture_first_token_logits and has_first_token_completion
 
-        block_table_update = BlockTableUpdate(
-            new_blocks_by_batch_slot=output.new_blocks_by_batch_slot,
-            retired_batch_slots=output.retired_batch_slots,
-            truncated_blocks_by_batch_slot=output.truncated_blocks_by_batch_slot,
-        )
         step_out = self.worker.execute_model(
             seq_inputs,
-            block_table_update=block_table_update,
+            block_table_update=output.block_table_update,
             draft_tokens_by_batch_slot=(
                 draft_tokens_by_batch_slot if self.worker.has_drafter else None
             ),
-            should_capture_logits=should_capture,
+            should_capture_logits=should_capture_logits,
+            kv_connector_metadata=output.kv_connector_metadata,
         )
         if output.phase is SchedulePhase.DECODE:
             stage_name = "03_paged_decode_step"
@@ -285,26 +390,6 @@ class EngineCore:
         else:
             stage_name = "02_paged_prefill_step"
         self.snapshot_tracker.record_stage(stage_name, dump=False)
-        # captured_logits 按 logits_indices 展平排列（Verify 项占 1 + k 行，Prefill
-        # 尾块占 1 行）：按 num_sampled_tokens 累加偏移定位首次 Prefill 完成的首 Token
-        # Logits，重算完成不覆写。
-        first_token_logits: list[tuple[int, torch.Tensor]] | None = None
-        if step_out.captured_logits is not None:
-            first_token_logits = []
-            logits_row_idx = 0
-            for item in output.scheduled_items:
-                num_sampled = item.num_sampled_tokens
-                if num_sampled == 0:
-                    continue
-                if item.state.first_token_ms is None:
-                    assert num_sampled == 1
-                    first_token_logits.append(
-                        (
-                            item.state.request.request_idx,
-                            step_out.captured_logits[logits_row_idx],
-                        )
-                    )
-                logits_row_idx += num_sampled
         if self.worker.has_drafter:
             assert step_out.sampled_token_ids is not None
             sampled_token_ids = step_out.sampled_token_ids
@@ -315,22 +400,13 @@ class EngineCore:
             sum(len(seq.token_ids) for seq in seq_inputs) if is_cudagraph_step else 0
         )
         return _StepExecution(
+            runner_output=step_out,
             seq_inputs=seq_inputs,
-            block_table_update=block_table_update,
             sampled_token_ids=sampled_token_ids,
-            model_ms=step_out.model_ms,
-            cache_ms=step_out.prepare_ms,
-            host_submit_ms=step_out.host_submit_ms,
-            physical_batch_size=len(seq_inputs),
             live_kv_cache_bytes=self._kv_cache_manager().num_used_blocks
             * self.pool_specs.total_bytes_per_block,
-            kv_cache_pool_bytes=self.pool_specs.total_bytes,
             accessed_kv_cache_tokens=accessed_kv_cache_tokens,
-            first_token_logits=first_token_logits,
-            executed_cudagraph_mode=step_out.executed_cudagraph_mode,
             cudagraph_actual_tokens=cudagraph_actual_tokens,
-            cudagraph_bucket_tokens=step_out.cudagraph_bucket_tokens,
-            decode_num_splits=step_out.decode_num_splits,
         )
 
     def _kv_cache_manager(self) -> KVCacheManager:
@@ -346,20 +422,24 @@ class EngineCore:
             f"num_used_blocks={num_used_blocks}"
         )
 
-    def _collect_paged_cache_profile(self) -> PagedCacheProfile:
-        stats = self._kv_cache_manager().stats
-        return PagedCacheProfile(
-            block_size=self.pool_specs.target.block_size,
-            bytes_per_block=self.pool_specs.target.bytes_per_block,
-            num_blocks=self.pool_specs.target.num_blocks,
-            peak_used_blocks=stats.peak_used_blocks,
-            block_cold_allocation_count=stats.block_cold_allocation_count,
-            block_reuse_count=stats.block_reuse_count,
-            block_release_count=stats.block_release_count,
-            prefix_cache_block_eviction_count=stats.prefix_cache_block_eviction_count,
-            prefix_cache_prompt_tokens=stats.prefix_cache_prompt_tokens,
-            prefix_cache_hit_tokens=stats.prefix_cache_hit_tokens,
-            mean_block_utilization=stats.mean_block_utilization,
+    def _collect_offloading_metrics(
+        self,
+        total_prompt_tokens: int,
+        totals: _OffloadingRunTotals,
+    ) -> OffloadingMetrics[float] | None:
+        if self.engine_config.kv_offloading_config is None:
+            return None
+        connector = self.scheduler.kv_connector
+        assert isinstance(connector, OffloadingConnectorScheduler)
+        return OffloadingMetrics.from_stats(
+            self.pool_specs,
+            connector.stats,
+            connector.offloading_manager.stats,
+            total_prompt_tokens=total_prompt_tokens,
+            store_transfer_ms=totals.store_transfer_ms,
+            load_transfer_ms=totals.load_transfer_ms,
+            transfer_wait_ms=totals.transfer_wait_ms,
+            num_overlapped_steps=totals.num_overlapped_steps,
         )
 
     @torch.inference_mode()
@@ -369,7 +449,7 @@ class EngineCore:
         eos_token_id: int | None = None,
         *,
         stop_on_eos: bool = True,
-        should_capture_first_token_logits: bool = False,
+        logits_capture: LogitsCaptureMode = "none",
         should_reset_prefix_cache: bool = False,
         should_profile: bool = True,
     ) -> ScheduleResult:
@@ -404,22 +484,21 @@ class EngineCore:
         states, arrival_queue, clock_ms = prepare_schedule(
             requests, self.layout.max_running_requests
         )
-        self.scheduler.reset()
         if should_reset_prefix_cache:
             self.scheduler.reset_prefix_cache()
+        self.scheduler.reset_run_state()
         self.worker.clear_batch()
         synchronize(self.device)
         reset_peak_memory(self.device)
         events: list[ScheduleEvent] = []
-        first_token_logits_by_request_idx: dict[int, torch.Tensor] | None = (
-            {} if should_capture_first_token_logits else None
-        )
+        logits_recorder = _LogitsRecorder(logits_capture, states)
         pending_scheduler_ms = 0.0
         request_verify_events: list[RequestVerifyEvent] = []
         num_draft_forward_steps = 0
         num_target_verify_steps = 0
         total_draft_model_ms = 0.0
         total_draft_prepare_ms = 0.0
+        offloading_totals = _OffloadingRunTotals()
 
         if should_profile:
             self.worker.start_profile()
@@ -429,6 +508,10 @@ class EngineCore:
                 # 1. 外部到达：把当前时刻已到达的请求移入等待队列
                 sched_start = time.perf_counter()
                 self.scheduler.add_requests(arrival_queue.pop_arrived(clock_ms))
+                had_inflight_transfers_before_step = (
+                    self.scheduler.kv_connector is not None
+                    and self.scheduler.kv_connector.has_pending_transfers
+                )
 
                 # 2. 迭代调度决策与逻辑块分配
                 output = self.scheduler.schedule(clock_ms)
@@ -437,6 +520,34 @@ class EngineCore:
                     pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
                     continue
                 pending_scheduler_ms += (time.perf_counter() - sched_start) * 1000.0
+
+                # 0-token 纯 KV 传输等待步：推进阻塞等待并消化完成事件，不写入
+                # ScheduleEvent（零污染 Decode/Eager 步数与 MFU/MBU）
+                if not output.scheduled_items:
+                    step_out = self.worker.execute_model(
+                        (),
+                        block_table_update=output.block_table_update,
+                        kv_connector_metadata=output.kv_connector_metadata,
+                    )
+                    kv_out = step_out.kv_connector_output
+                    clock_ms += offloading_totals.record(kv_out)
+                    update_start = time.perf_counter()
+                    self.scheduler.commit_step(
+                        output,
+                        (),
+                        clock_ms,
+                        eos_token_id,
+                        stop_on_eos,
+                        kv_connector_output=kv_out,
+                    )
+                    pending_scheduler_ms += (time.perf_counter() - update_start) * 1000.0
+                    if not self.scheduler.running_queue:
+                        retired_batch_slots = self.scheduler.flush_retired_batch_slots()
+                        if retired_batch_slots:
+                            self.worker.retire_batch_slots(retired_batch_slots)
+                        if not self.scheduler.has_unfinished_requests:
+                            self._assert_idle_blocks_released()
+                    continue
 
                 # 3. 执行单步 Target 前向（活跃 CUDA/NVTX 剖析窗口内打步级 phase:* 标签）
                 num_active_requests = len(self.scheduler.running_queue)
@@ -447,14 +558,21 @@ class EngineCore:
                 ):
                     step_exec = self._execute_step(
                         output,
-                        should_capture_first_token_logits=should_capture_first_token_logits,
+                        should_capture_logits=logits_recorder.should_capture_step(
+                            output.scheduled_items
+                        ),
                     )
-                if (
-                    first_token_logits_by_request_idx is not None
-                    and step_exec.first_token_logits is not None
-                ):
-                    for request_idx, req_logits in step_exec.first_token_logits:
-                        first_token_logits_by_request_idx[request_idx] = req_logits
+                runner_out = step_exec.runner_output
+                kv_out = runner_out.kv_connector_output
+                has_async_load_in_step = output.kv_connector_metadata is not None and any(
+                    job.is_async for job in output.kv_connector_metadata.load_jobs
+                )
+                offloading_totals.record(
+                    kv_out,
+                    is_overlapped=(
+                        had_inflight_transfers_before_step or has_async_load_in_step
+                    ),
+                )
 
                 # 4. 启用 Speculative Decoding 时在 Worker 侧连续完成 Draft 提议，
                 #    随后统一推进本步逻辑时钟（Target + Draft 总耗时）
@@ -493,7 +611,7 @@ class EngineCore:
                             max_draft_tokens_by_sampled_seq=(
                                 max_draft_tokens_by_sampled_seq
                             ),
-                            block_table_update=step_exec.block_table_update,
+                            block_table_update=output.block_table_update,
                             eos_token_id=eos_token_id if stop_on_eos else None,
                             should_populate_prefix_cache=(
                                 self._paged_cache_config.is_prefix_caching_enabled
@@ -510,8 +628,8 @@ class EngineCore:
 
                 # 5. 统一推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、
                 #    草稿回填与块回收）
-                total_model_ms = step_exec.model_ms + draft_model_ms
-                total_cache_ms = step_exec.cache_ms + draft_prepare_ms
+                total_model_ms = runner_out.model_ms + draft_model_ms
+                total_cache_ms = runner_out.prepare_ms + draft_prepare_ms
                 total_step_ms = total_model_ms + total_cache_ms
                 clock_ms += total_step_ms
                 update_start = time.perf_counter()
@@ -522,11 +640,18 @@ class EngineCore:
                     eos_token_id,
                     stop_on_eos,
                     draft_token_ids=draft_token_ids,
+                    kv_connector_output=kv_out,
                 )
                 scheduler_ms = (
                     pending_scheduler_ms + (time.perf_counter() - update_start) * 1000.0
                 )
                 pending_scheduler_ms = 0.0
+
+                logits_recorder.record_step(
+                    runner_out.captured_logits,
+                    sampled_items,
+                    sampled_output_lens_before_commit,
+                )
 
                 step_idx = len(events)
                 num_generated_tokens = 0
@@ -555,7 +680,8 @@ class EngineCore:
                     retired_batch_slots = self.scheduler.flush_retired_batch_slots()
                     if retired_batch_slots:
                         self.worker.retire_batch_slots(retired_batch_slots)
-                    self._assert_idle_blocks_released()
+                    if not self.scheduler.has_unfinished_requests:
+                        self._assert_idle_blocks_released()
 
                 events.append(
                     ScheduleEvent(
@@ -564,7 +690,7 @@ class EngineCore:
                         finished_request_ids=tuple(
                             s.request.request_idx for s in finished
                         ),
-                        physical_batch_size=step_exec.physical_batch_size,
+                        physical_batch_size=len(step_exec.seq_inputs),
                         num_scheduled_requests=len(output.scheduled_items),
                         num_active_requests=num_active_requests,
                         num_generated_tokens=num_generated_tokens,
@@ -574,40 +700,41 @@ class EngineCore:
                         cache_management_ms=total_cache_ms,
                         scheduler_ms=scheduler_ms,
                         live_kv_cache_bytes=step_exec.live_kv_cache_bytes,
-                        kv_cache_pool_bytes=step_exec.kv_cache_pool_bytes,
+                        kv_cache_pool_bytes=self.pool_specs.total_bytes,
                         cache_realign_moved_bytes=0,
                         accessed_kv_cache_tokens=step_exec.accessed_kv_cache_tokens,
                         is_oversize_prefill=output.is_oversize_prefill,
                         num_prefill_chunks=output.num_prefill_chunks,
                         num_prefill_tokens=output.num_prefill_tokens,
-                        host_submit_ms=step_exec.host_submit_ms,
+                        host_submit_ms=runner_out.host_submit_ms,
                         preempted_request_ids=output.preempted_request_ids,
                         num_recomputed_tokens=output.num_recomputed_tokens,
-                        cudagraph_mode=step_exec.executed_cudagraph_mode,
+                        cudagraph_mode=runner_out.executed_cudagraph_mode,
                         cudagraph_actual_tokens=step_exec.cudagraph_actual_tokens,
-                        cudagraph_bucket_tokens=step_exec.cudagraph_bucket_tokens,
-                        decode_num_splits=step_exec.decode_num_splits,
+                        cudagraph_bucket_tokens=runner_out.cudagraph_bucket_tokens,
+                        decode_num_splits=runner_out.decode_num_splits,
                         draft_model_ms=draft_model_ms,
                     )
                 )
 
+            drain_out = self.worker.drain_kv_transfers()
+            offloading_totals.record(drain_out)
+            if drain_out is not None and drain_out.has_finished_jobs:
+                self.scheduler.apply_kv_transfer_completions(drain_out)
+            retired_batch_slots = self.scheduler.flush_retired_batch_slots()
+            if retired_batch_slots:
+                self.worker.retire_batch_slots(retired_batch_slots)
+            self._assert_idle_blocks_released()
             synchronize(self.device)
             e2e_wall_ms = (time.perf_counter() - wall_start) * 1000.0
         finally:
             if should_profile:
                 self.worker.stop_profile()
 
-        first_token_logits = (
-            tuple(
-                first_token_logits_by_request_idx[state.request.request_idx]
-                for state in states
-            )
-            if first_token_logits_by_request_idx is not None
-            else None
-        )
+        first_token_logits, all_step_logits = logits_recorder.finalize()
         speculative_config = self.engine_config.speculative_config
         speculative_metrics = (
-            build_speculative_metrics(
+            SpeculativeMetrics.from_verify_events(
                 num_speculative_tokens=speculative_config.num_speculative_tokens,
                 request_verify_events=request_verify_events,
                 num_draft_forward_steps=num_draft_forward_steps,
@@ -618,6 +745,10 @@ class EngineCore:
             )
             if speculative_config is not None
             else None
+        )
+        offloading_metrics = self._collect_offloading_metrics(
+            sum(state.request.prompt_len for state in states),
+            offloading_totals,
         )
 
         return summarize_schedule(
@@ -630,13 +761,17 @@ class EngineCore:
             e2e_wall_ms=e2e_wall_ms,
             is_cuda=self.device.type == "cuda",
             kv_cache_config=self._paged_cache_config,
-            paged_cache_profile=self._collect_paged_cache_profile(),
+            paged_cache_profile=PagedCacheProfile.from_stats(
+                self.pool_specs.target, self._kv_cache_manager().stats
+            ),
             cudagraph_capture_profile=self.cudagraph_capture_profile,
             op_breakdown=(
                 self.worker.get_latency_breakdown() if should_profile else None
             ),
             first_token_logits=first_token_logits,
+            all_step_logits=all_step_logits,
             speculative_metrics=speculative_metrics,
+            offloading_metrics=offloading_metrics,
         )
 
     def close(self) -> None:

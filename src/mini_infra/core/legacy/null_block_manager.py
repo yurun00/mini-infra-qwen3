@@ -20,24 +20,29 @@ class NullKVCacheManager(BaseKVCacheManager):
     def num_admissible(
         self,
         states: Sequence[RequestState],
-        prefilling_states: Sequence[RequestState],
+        reserved_states: Sequence[RequestState],
         *,
         num_lookahead_tokens: int = 0,
     ) -> int:
         return len(states)
 
-    def num_computed_tokens(self, state: RequestState) -> int:
-        return 0
-
-    def allocate_computed_blocks(self, state: RequestState) -> ComputedBlocks:
+    def get_computed_blocks(self, state: RequestState) -> ComputedBlocks:
         return EMPTY_COMPUTED_BLOCKS
+
+    def record_prefix_cache_lookup(
+        self, request_idx: int, prompt_len: int, hit_tokens: int
+    ) -> None:
+        return None
 
     def allocate_slots(
         self,
         request_idx: int,
         num_new_tokens: int,
         *,
+        local_computed_blocks: ComputedBlocks | None = None,
+        num_external_computed_tokens: int = 0,
         num_lookahead_tokens: int = 0,
+        should_delay_cache_blocks: bool = False,
     ) -> tuple[int, ...] | None:
         return ()
 

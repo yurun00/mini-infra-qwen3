@@ -47,12 +47,17 @@ def _prefill(manager: KVCacheManager, request: Request) -> list[int]:
     """模拟一次入场 + 整段 Prompt Prefill + K/V 落盘后登记 cached block，返回 block
     table。"""
     state = RequestState(request)
-    computed = manager.allocate_computed_blocks(state)
+    computed = manager.get_computed_blocks(state)
     assert (
         manager.allocate_slots(
-            request.request_idx, request.prompt_len - computed.num_tokens
+            request.request_idx,
+            request.prompt_len - computed.num_tokens,
+            local_computed_blocks=computed,
         )
         is not None
+    )
+    manager.record_prefix_cache_lookup(
+        request.request_idx, request.prompt_len, computed.num_tokens
     )
     state.cache_length = request.prompt_len
     manager.cache_blocks(state)
@@ -82,8 +87,7 @@ def test_get_computed_blocks_matches_longest_full_block_prefix_and_keeps_last_to
     assert manager.block_pool.num_cached_blocks == 2  # 半块不登记
 
     shares_two_blocks = RequestState(Request(1, (*range(1, 9), 50, 51, 52), 4))
-    assert manager._get_computed_blocks(shares_two_blocks) == [1, 2]
-    assert manager.num_computed_tokens(shares_two_blocks) == 8
+    assert manager.get_computed_blocks(shares_two_blocks) == ComputedBlocks((1, 2), 8)
     # Prompt 恰为 2 个满块：最多命中 (8 - 1) // 4 = 1 块，保留最后一个 Token 前向计算首
     # Token logits
     assert manager._get_computed_blocks(
@@ -104,19 +108,24 @@ def test_computed_blocks_are_shared_by_reference_count_and_survive_owner_release
     _prefill(manager, Request(0, tuple(range(1, 11)), 4))
     sharer = RequestState(Request(1, (*range(1, 9), 50, 51, 52), 4))
 
-    assert manager.allocate_computed_blocks(sharer) == ComputedBlocks((1, 2), 8)
-    assert manager.block_table(1) == [1, 2]
+    computed = manager.get_computed_blocks(sharer)
+    assert computed == ComputedBlocks((1, 2), 8)
+    # 只读查询不改引用计数
+    assert [manager.block_pool.blocks[b].ref_cnt for b in (1, 2, 3)] == [1, 1, 1]
+    assert manager.allocate_slots(1, 3, local_computed_blocks=computed) == (4,)
+    with pytest.raises(AssertionError, match="local_computed_blocks 仅允许用于"):
+        manager.allocate_slots(1, 1, local_computed_blocks=ComputedBlocks((), 0))
+    manager.record_prefix_cache_lookup(1, sharer.request.prompt_len, computed.num_tokens)
     assert [manager.block_pool.blocks[b].ref_cnt for b in (1, 2, 3)] == [
         2,
         2,
         1,
     ]
-    assert manager.allocate_slots(1, 3) == (4,)
     assert manager.block_table(1) == [1, 2, 4]
     assert manager.num_used_blocks == 4
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
-        manager.stats.prefix_cache_hit_tokens,
+        manager.stats.prefix_cache_queried_tokens,
+        manager.stats.initial_prefix_cache_hit_tokens,
     ) == (10 + 11, 8)
 
     manager.free(0)  # 共享块仍被请求 1 引用：只有私有块 3 回到 free block queue
@@ -140,7 +149,7 @@ def test_lazy_eviction_reuses_lru_free_blocks_and_evicts_tail_blocks_first():
     assert _prefill(manager, Request(0, (1, 2, 3, 4, 5), 1)) == [1, 2, 3]
     manager.free(0)  # 逆序释放：free block queue 次序为 3, 2, 1
 
-    assert manager.allocate_computed_blocks(
+    assert manager.get_computed_blocks(
         RequestState(Request(1, (7, 8, 9), 1))
     ) == ComputedBlocks((), 0)
     assert manager.allocate_slots(1, 3) == (
@@ -150,10 +159,12 @@ def test_lazy_eviction_reuses_lru_free_blocks_and_evicts_tail_blocks_first():
     assert manager.block_table(1) == [3, 2]
     assert manager.stats.prefix_cache_block_eviction_count == 1
     assert manager.block_pool.num_cached_blocks == 1
-    # 根块 1 仍保留：前缀 (1, 2) 命中，第二块已被淘汰
-    assert manager._get_computed_blocks(RequestState(Request(2, (1, 2, 3, 4, 6), 1))) == [
-        1
-    ]
+    # 根块 1 仍保留：前缀 (1, 2) 命中，第二块已被淘汰；容量不足时原子返回 None（零副作用）
+    hit_one = manager.get_computed_blocks(RequestState(Request(2, (1, 2, 3, 4, 6), 1)))
+    assert hit_one == ComputedBlocks((1,), 2)
+    assert manager.allocate_slots(2, 3, local_computed_blocks=hit_one) is None
+    assert manager.block_pool.blocks[1].ref_cnt == 0
+    assert manager.num_free_blocks == 1
 
 
 def test_num_admissible_charges_free_cached_hits_once():
@@ -190,8 +201,8 @@ def test_disabled_manager_never_hits_or_caches():
         manager._get_computed_blocks(RequestState(Request(1, (1, 2, 3, 4, 5), 1))) == []
     )
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
-        manager.stats.prefix_cache_hit_tokens,
+        manager.stats.prefix_cache_queried_tokens,
+        manager.stats.initial_prefix_cache_hit_tokens,
     ) == (0, 0)
 
 
@@ -203,8 +214,9 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
         batch_slot_idx=0,
         admitted_ms=1.0,
     )
-    assert manager.allocate_computed_blocks(state) == ComputedBlocks((), 0)
+    assert manager.get_computed_blocks(state) == ComputedBlocks((), 0)
     assert manager.allocate_slots(0, 9) == (1, 2, 3)
+    manager.record_prefix_cache_lookup(0, state.request.prompt_len, 0)
     for tok in (4, 5, 6, 7, 8, 9, 10):
         state.append_token(tok, float(tok))
     # 模拟重算推进跳过块边界（cache_length 从 0 跳至 9，非 block_size 整数倍）：前 2 个满
@@ -213,8 +225,8 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
     manager.cache_blocks(state)
     assert manager.block_pool.num_cached_blocks == 2
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
-        manager.stats.prefix_cache_hit_tokens,
+        manager.stats.prefix_cache_queried_tokens,
+        manager.stats.initial_prefix_cache_hit_tokens,
     ) == (3, 0)
 
     # 抢占释放后重新入场：all_token_ids 长度为 10，可命中包含已生成 Token 在内的前 2 块（8
@@ -224,11 +236,12 @@ def test_cache_blocks_handles_multi_token_jump_and_recompute_prefix_hits():
     state.mark_preempted()
     assert state.num_preemptions == 1 and state.cache_length == 0
     assert state.admitted_ms == 1.0 and state.first_token_ms == 4.0
-    assert manager.num_computed_tokens(state) == 8
-    assert manager.allocate_computed_blocks(state) == ComputedBlocks((1, 2), 8)
+    computed_after = manager.get_computed_blocks(state)
+    assert computed_after == ComputedBlocks((1, 2), 8)
+    assert manager.allocate_slots(0, 0, local_computed_blocks=computed_after) == ()
     assert (
-        manager.stats.prefix_cache_prompt_tokens,
-        manager.stats.prefix_cache_hit_tokens,
+        manager.stats.prefix_cache_queried_tokens,
+        manager.stats.initial_prefix_cache_hit_tokens,
     ) == (3, 0)
 
 
@@ -352,16 +365,16 @@ def test_prefix_caching_outputs_match_serial_and_skip_cached_prefill(
     assert [s.token_ids for s in enabled.sequences] == expected
     assert [s.token_ids for s in disabled.sequences] == expected
     # 首个请求冷启动无命中；后续请求命中公共前缀的整块（命中长度恒为 block_size 的整数倍）
-    cached = [s.prefix_cache_hit_tokens for s in enabled.sequences]
+    cached = [s.initial_prefix_cache_hit_tokens for s in enabled.sequences]
     assert cached[0] == 0 and sum(cached) > 0
     assert all(n % block_size == 0 and n <= len(SHARED_PREFIX) for n in cached)
-    assert all(s.prefix_cache_hit_tokens == 0 for s in disabled.sequences)
+    assert all(s.initial_prefix_cache_hit_tokens == 0 for s in disabled.sequences)
     # 命中部分不再计入 Prefill 计费 Token；画像统计与逐请求命中一致
     assert _num_padded_prefill_tokens(enabled) < _num_padded_prefill_tokens(disabled)
     profile = enabled.memory.kv_cache.paged_cache
     assert profile is not None
-    assert profile.prefix_cache_hit_tokens == sum(cached)
-    assert profile.prefix_cache_prompt_tokens == sum(len(p) for p in prompts)
+    assert profile.initial_prefix_cache_hit_tokens == sum(cached)
+    assert profile.prefix_cache_queried_tokens == sum(len(p) for p in prompts)
     # 每个请求恰入场一次（入场首 chunk 起点为命中长度而非 0）
     assert sorted(i for e in enabled.events for i in e.admitted_request_ids) == list(
         range(len(requests))
@@ -378,7 +391,7 @@ def test_identical_prompt_hits_all_but_the_last_token_block(model):
         model, [prompt, prompt], [3, 3]
     )
     # 最多命中 (12 - 1) // 4 = 2 块：最后一个满块须重算以产出首 Token logits
-    assert [s.prefix_cache_hit_tokens for s in result.sequences] == [0, 8]
+    assert [s.initial_prefix_cache_hit_tokens for s in result.sequences] == [0, 8]
 
 
 def test_running_request_blocks_are_shared_while_it_decodes(model):
@@ -394,7 +407,7 @@ def test_running_request_blocks_are_shared_while_it_decodes(model):
     assert [s.token_ids for s in enabled.sequences] == serial_outputs(
         model, prompts, budgets
     )
-    assert enabled.sequences[1].prefix_cache_hit_tokens == len(SHARED_PREFIX)
+    assert enabled.sequences[1].initial_prefix_cache_hit_tokens == len(SHARED_PREFIX)
     assert (
         enabled.memory.kv_cache.paged_cache.peak_used_blocks
         < disabled.memory.kv_cache.paged_cache.peak_used_blocks
@@ -417,7 +430,7 @@ def test_generated_token_blocks_are_cached_for_multi_turn_prompts(model):
     )
     # 首轮写入 K/V 的 Token 为 6 + 9 = 15 个（最后一个生成 Token 不前向）：3 个满块 = 12
     # Token，超出首轮 Prompt
-    assert result.sequences[1].prefix_cache_hit_tokens == 12
+    assert result.sequences[1].initial_prefix_cache_hit_tokens == 12
 
 
 def test_tight_pool_evicts_cached_blocks_and_stays_correct(model):
@@ -432,7 +445,7 @@ def test_tight_pool_evicts_cached_blocks_and_stays_correct(model):
     tight = run_paged(model, requests, 1, block_size=4, is_prefix_caching_enabled=True)
     assert [s.token_ids for s in tight.sequences] == expected
     assert tight.memory.kv_cache.paged_cache.prefix_cache_block_eviction_count > 0
-    assert tight.sequences[3].prefix_cache_hit_tokens == 0
+    assert tight.sequences[3].initial_prefix_cache_hit_tokens == 0
 
     # 更大的 pool 可同时保留三组前缀：A 再次到来命中其 8 Token 前缀
     roomy = run_paged(
@@ -444,7 +457,7 @@ def test_tight_pool_evicts_cached_blocks_and_stays_correct(model):
         is_prefix_caching_enabled=True,
     )
     assert [s.token_ids for s in roomy.sequences] == expected
-    assert roomy.sequences[3].prefix_cache_hit_tokens == 8
+    assert roomy.sequences[3].initial_prefix_cache_hit_tokens == 8
 
 
 def test_prefix_caching_with_fixed_batching_matches_serial(model):
@@ -465,7 +478,7 @@ def test_prefix_caching_with_fixed_batching_matches_serial(model):
         model, prompts, budgets
     )
     # 第二波请求命中第一波写入的公共前缀块
-    assert [s.prefix_cache_hit_tokens for s in result.sequences] == [0, 0, 8, 8]
+    assert [s.initial_prefix_cache_hit_tokens for s in result.sequences] == [0, 0, 8, 8]
 
 
 def test_same_middle_block_under_different_prefix_never_hits(model):
@@ -490,7 +503,7 @@ def test_same_middle_block_under_different_prefix_never_hits(model):
     assert [s.token_ids for s in result.sequences] == serial_outputs(
         model, prompts, budgets
     )
-    assert [s.prefix_cache_hit_tokens for s in result.sequences] == [0, 0]
+    assert [s.initial_prefix_cache_hit_tokens for s in result.sequences] == [0, 0]
 
 
 def test_engine_core_rejects_unreleased_blocks_when_idle(model):

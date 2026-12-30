@@ -81,7 +81,7 @@ class StepLatencyStats:
 class VerifyStepCost:
     """单个 draft_length（γ）对应的 Target 块验证（q = γ + 1）延迟与理论盈亏平衡分析。
 
-    estimated_draft_proposal_ms 按本地 vLLM V1 架构 DraftModelProposer 的每轮 γ 步前向估算
+    estimated_draft_proposal_ms 按 DraftModelProposer 的每轮 γ 步前向估算
     （1 步追平 + γ - 1 步纯 1-Token 续步）；break_even_acceptance_rate 超过 1.0 表示即使
     100% 接受，该 γ 的纯模型开销也高于 target-only。
     """
@@ -139,9 +139,7 @@ class SpeculativeStepCostResult:
                 "cudagraph_mode": self.cudagraph_mode.value,
                 "warmup": self.warmup,
                 "repeats": self.repeats,
-                "draft_proposal_steps_per_round": (
-                    "gamma (vLLM V1 catch-up + gamma-1 decode)"
-                ),
+                "draft_proposal_steps_per_round": "gamma (1 catch-up + gamma-1 decode)",
             },
             "target_single_token": self.target_single_token.to_dict(),
             "draft_single_token": self.draft_single_token.to_dict(),
