@@ -1,7 +1,7 @@
 """单设备 Worker 协同编排层（归属 ④ worker data plane）。
 
 核心职责与边界：
-- 对齐 vLLM V1 的 `EngineCore → Worker → ModelRunner` 纵向分层：持有并协调单设备
+- 承接 `EngineCore → Worker → ModelRunner` 纵向分层：持有并协调单设备
   `WorkerResourcePool`、步级 `Profiler`、Target 单模型 Runner（`model_runner`）及可选
   `DraftModelProposer`（`drafter`）；
 - 统一管理 Target 与 Draft 的 `InputBatch` 预分配、双 physical block pool 分配

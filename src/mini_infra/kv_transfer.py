@@ -55,7 +55,7 @@ class KVConnectorMetadata:
 
     TODO(pd-disaggregation): 当前字段绑定 CPU Offloading 的 `LoadJobSpec` /
     `StoreJobSpec`（含 `cpu_block_ids`）；后续接入 PD 分离时，将 `KVConnectorMetadata`
-    泛化为各后端可扩展的抽象/联合协议（对齐 vLLM `KVConnectorMetadata` 基类模式）。
+    泛化为各后端可扩展的抽象/联合协议。
     """
 
     load_jobs: tuple[LoadJobSpec, ...] = ()
