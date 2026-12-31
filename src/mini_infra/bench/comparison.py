@@ -109,6 +109,10 @@ class Comparison:
                     val = _parse_int(dim.value, raw, is_nullable=True)
                 case CaseDimension.NUM_SPECULATIVE_TOKENS:
                     val = _parse_int(dim.value, raw, is_nullable=True, min_value=1)
+                case CaseDimension.KV_OFFLOAD_CPU_BLOCKS:
+                    val = _parse_int(dim.value, raw, is_nullable=True, min_value=1)
+                case CaseDimension.KV_OFFLOAD_SYNC_LOAD_MAX_BLOCKS:
+                    val = _parse_int(dim.value, raw, is_nullable=True, min_value=0)
                 case CaseDimension.PREFIX_CACHING:
                     if not isinstance(raw, bool):
                         raise ValueError("baseline.prefix_caching 必须是布尔值")
@@ -188,19 +192,30 @@ class ComparisonResult:
         return f"{self.ratio:.4f}"
 
     def format_summary(self) -> str:
-        """格式化单条基准对比摘要行。"""
+        """格式化单条基准对比摘要行。
+
+        候选侧展示完整参数标签（保留 group_by 分组上下文，避免多组撞行）；若基线携带
+        候选侧缺省的参数键（如固定 num_blocks 或非零 sync_max 回退至默认），一并标出
+        `vs baseline (...)` 消除单向盲区。
+        """
         wid_abbr = self.candidate_key.abbreviated_workload_id
         cand_info = self.candidate_key.abbreviated_engine_config
-        if self.candidate_key.block_size is not None:
-            cand_info += f" (block={self.candidate_key.block_size})"
-        if self.candidate_key.token_budget is not None:
-            cand_info += f" (budget={self.candidate_key.token_budget})"
-        if self.candidate_key.draft_model is not None:
-            short_draft = self.candidate_key.draft_model.rstrip("/").rsplit("/", 1)[-1]
-            cand_info += f" (draft={short_draft})"
-        if self.candidate_key.num_speculative_tokens is not None:
-            cand_info += f" (spec_k={self.candidate_key.num_speculative_tokens})"
-        return f"  [{wid_abbr}] {self.metric_name} ({cand_info} vs baseline): {self._formatted_value()}"
+        cand_tags = self.candidate_key.abbreviated_param_tags
+        if cand_tags:
+            cand_info = f"{cand_info} ({', '.join(cand_tags)})"
+        cand_tag_names = {tag.split("=", 1)[0] for tag in cand_tags}
+        base_only_tags = tuple(
+            tag
+            for tag in self.baseline_key.abbreviated_param_tags
+            if tag.split("=", 1)[0] not in cand_tag_names
+        )
+        base_info = (
+            f"baseline ({', '.join(base_only_tags)})" if base_only_tags else "baseline"
+        )
+        return (
+            f"  [{wid_abbr}] {self.metric_name} ({cand_info} vs {base_info}): "
+            f"{self._formatted_value()}"
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

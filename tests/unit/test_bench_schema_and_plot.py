@@ -1349,7 +1349,16 @@ def test_kv_offloading_schema_and_plotting_compat(
     assert len(wide_df) == 1
     assert "makespan_ms.median" in wide_df.columns
     assert "v0.17.0" in markdown_table([validated], validated)
-    assert generate_profiling_summary(validated)
+    legacy_summary = generate_profiling_summary(validated)
+    assert "**KV Cache Offloading（`cu_memcpy_batch`，pinned）**" in legacy_summary
+    assert "`cpu offload pool` 峰值 `24/64` 块" in legacy_summary
+    assert "Host Submit D2H/H2D" not in legacy_summary
+
+    full_summary = generate_profiling_summary(validated_full)
+    assert "**KV Cache Offloading（`cu_memcpy_batch`，pinned）**" in full_summary
+    assert "Host Submit D2H/H2D `0.18` / `0.09 ms`" in full_summary
+    assert "非暴露传输 `8.50 ms`（隐藏占比 `94.4%`）" in full_summary
+    assert "LRU 淘汰 `2` 块 / 背压跳过 `1` 块" in full_summary
 
     captured_figs: list = []
     orig_close = plt.close
@@ -1358,6 +1367,21 @@ def test_kv_offloading_schema_and_plotting_compat(
         with warnings.catch_warnings():
             warnings.simplefilter("error", UserWarning)
             plot_profiling_and_optimization(validated, tmp_path / "prof_offload.png")
+            legacy_titles = [
+                ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()
+            ]
+            assert any(
+                "Feature: KV Offloading (cu_memcpy_batch)" in t for t in legacy_titles
+            )
+            plot_profiling_and_optimization(
+                validated_full, tmp_path / "prof_offload_full.png"
+            )
+            full_titles = [
+                ax.get_title() for ax in captured_figs[-1].axes if ax.get_title()
+            ]
+            assert any(
+                "Feature: KV Offloading (cu_memcpy_batch)" in t for t in full_titles
+            )
     finally:
         for fig in captured_figs:
             orig_close(fig)

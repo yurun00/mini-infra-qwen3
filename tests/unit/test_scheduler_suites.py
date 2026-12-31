@@ -31,6 +31,7 @@ from mini_infra.bench.suite import (
 )
 from mini_infra.config import (
     BatchingMethod,
+    CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
     KVCacheConfig,
@@ -538,7 +539,7 @@ def test_compute_comparisons():
     # 验证 ComparisonResult.format_summary() 实例方法
     comp_line = c0.format_summary()
     assert "[wor_A]" in comp_line
-    assert "pkc+cb" in comp_line
+    assert "paged+cb" in comp_line
     assert "speedup 1.25x" in comp_line
 
     # 验证 baseline 找不到时报错
@@ -566,14 +567,14 @@ def test_compute_comparisons():
     # 验证 SchedulerCaseResult.format_summary() 与 format_table
     summary_str = paged_16.format_summary()
     assert "[wor_A]" in summary_str
-    assert "pkc+cb" in summary_str
+    assert "paged+cb" in summary_str
     assert "pool 1000.0 MB" in summary_str
 
     full_csv = format_table(cases, suite_name="test-suite")
     assert "tes-sui" in full_csv
     assert "wor_A" in full_csv
-    assert "dkc+cb" in full_csv
-    assert "pkc+cb" in full_csv
+    assert "dense+cb" in full_csv
+    assert "paged+cb" in full_csv
     assert "1000.00" in full_csv
 
 
@@ -620,19 +621,19 @@ def test_format_table_abbreviations():
         cfg_abbr(
             EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
         )
-        == "dkc+cb"
+        == "dense+cb"
     )
     assert (
         cfg_abbr(EngineConfig(DenseCacheConfig(), batching_method=BatchingMethod.FIXED))
-        == "dkc+fb"
+        == "dense+fb"
     )
     assert (
         cfg_abbr(
             EngineConfig(PagedCacheConfig(), batching_method=BatchingMethod.CONTINUOUS)
         )
-        == "pkc+cb"
+        == "paged+cb"
     )
-    assert cfg_abbr(EngineConfig(NoCacheConfig())) == "nc"
+    assert cfg_abbr(EngineConfig(NoCacheConfig())) == "nocache"
 
     dense_key = CaseKey(
         "variable_output_length",
@@ -640,7 +641,7 @@ def test_format_table_abbreviations():
         batching_method=BatchingMethod.CONTINUOUS,
         max_running_requests=16,
     )
-    assert dense_key.abbreviated_display_name == "[var_out_len] | dkc+cb | mrr=16"
+    assert dense_key.abbreviated_display_name == "[var_out_len] | dense+cb | mrr=16"
 
     paged_key = CaseKey(
         "long_short_stress",
@@ -652,7 +653,42 @@ def test_format_table_abbreviations():
     )
     assert (
         paged_key.abbreviated_display_name
-        == "[lon_sho_str] | pkc+cb | mrr=16 | blk-sz=16"
+        == "[lon_sho_str] | paged+cb | mrr=16 | block=16 | num_blocks=64"
+    )
+    paged_key_large = CaseKey(
+        "long_short_stress",
+        caching_method="paged-kv-cache",
+        batching_method=BatchingMethod.CONTINUOUS,
+        max_running_requests=16,
+        block_size=16,
+        num_blocks=128,
+    )
+    assert paged_key.abbreviated_display_name != paged_key_large.abbreviated_display_name
+
+    full_pw_key = CaseKey(
+        "w",
+        caching_method="paged-kv-cache",
+        batching_method=BatchingMethod.CONTINUOUS,
+        max_running_requests=4,
+        block_size=16,
+        prefix_caching=True,
+        batching_policy="ragged-batch",
+        token_budget=256,
+        attention_backend="flash",
+        cudagraph_mode=CudaGraphMode.FULL_AND_PIECEWISE,
+        kv_offload_cpu_blocks=64,
+        kv_offload_sync_load_max_blocks=4,
+    )
+    assert (
+        full_pw_key.abbreviated_engine_config
+        == "paged+pc+cb+ragged+flash+cg(f+p)+offload"
+    )
+    assert full_pw_key.abbreviated_param_tags == (
+        "mrr=4",
+        "block=16",
+        "budget=256",
+        "offload_cpu=64",
+        "sync_max=4",
     )
 
 
@@ -808,15 +844,18 @@ def test_prefix_caching_builtin_suite():
     )
     assert enabled.to_dict()["prefix_caching"] is True
     assert "prefix_caching" not in disabled.to_dict()
-    assert enabled.abbreviated_engine_config == "pkc+pc+cb+cp"
+    assert enabled.abbreviated_engine_config == "paged+pc+cb+chunked"
     assert CaseKey.from_dict(enabled.to_dict()) == enabled
     assert enabled.engine_config.kv_cache_config.is_prefix_caching_enabled
+
+    from mini_infra.bench.cases import SharedPrefix
 
     prof = suite.cases[0].workload_profile
     assert prof == suite.cases[1].workload_profile
     assert prof.workload_id == "shared_prefix_2048"
+    expected_prefix = SharedPrefix("shared", 2048)
     assert prof.prompt_source == SyntheticPrompts(
-        prompt_lens=(2112,) * 8, global_shared_prefix_len=2048
+        prompt_lens=(2112,) * 8, shared_prefixes=(expected_prefix,) * 8
     )
     assert prof.output_budgets == (32,) * 8
     assert prof.arrival_ms == (0.0,) * 8
@@ -827,7 +866,7 @@ def test_prefix_caching_builtin_suite():
     # 拆成 1 + 7 具名组与单组 count=8 生成的请求序列逐 Token 一致
     single_group = WorkloadProfile(
         "shared_prefix_2048",
-        SyntheticPrompts((2112,) * 8, global_shared_prefix_len=2048),
+        SyntheticPrompts((2112,) * 8, shared_prefixes=(expected_prefix,) * 8),
         (32,) * 8,
         (0.0,) * 8,
     )
@@ -884,10 +923,9 @@ sweep:
       - {kind: paged-kv-cache, prefix_caching: true}
 workload:
   id: mini_shared
-  global_shared_prefix_len: 16
   groups:
-    - {name: cold, count: 1, prompt_len: 18, output_len: 3}
-    - {name: warm, count: 2, prompt_len: 18, output_len: 3}
+    - {name: cold, count: 1, prompt_len: 18, shared_prefix: {id: shared, length: 16}, output_len: 3}
+    - {name: warm, count: 2, prompt_len: 18, shared_prefix: {id: shared, length: 16}, output_len: 3}
 comparison:
   group_by: [workload_id]
   baseline: {prefix_caching: false}
@@ -979,8 +1017,8 @@ def test_flash_attention_builtin_suite():
     )
     assert "attention_backend" not in eager_key.to_dict()
     assert flash_key.to_dict()["attention_backend"] == "flash"
-    assert eager_key.abbreviated_engine_config == "pkc+cb+cp"
-    assert flash_key.abbreviated_engine_config == "pkc+cb+cp+fa"
+    assert eager_key.abbreviated_engine_config == "paged+cb+chunked"
+    assert flash_key.abbreviated_engine_config == "paged+cb+chunked+flash"
     assert CaseKey.from_dict(flash_key.to_dict()) == flash_key
     assert flash_key.engine_config.attention_backend == "flash"
 
@@ -1172,8 +1210,8 @@ def test_cuda_graph_decode_scaling_builtin_suite():
     assert cg_key.canonical_id.endswith("/block=16/attn=flash/cudagraph_mode=full-decode")
     assert "cudagraph_mode" not in eager_key.to_dict()
     assert cg_key.to_dict()["cudagraph_mode"] == "full-decode"
-    assert eager_key.abbreviated_engine_config == "pkc+cb+fa"
-    assert cg_key.abbreviated_engine_config == "pkc+cb+fa+cgfd"
+    assert eager_key.abbreviated_engine_config == "paged+cb+flash"
+    assert cg_key.abbreviated_engine_config == "paged+cb+flash+cg(full)"
     assert CaseKey.from_dict(cg_key.to_dict()) == cg_key
     assert eager_key.engine_config.cudagraph_mode == "none"
     assert cg_key.engine_config.cudagraph_mode == "full-decode"

@@ -140,8 +140,8 @@ def test_case_key_batching_policy_dimensions():
     assert key.token_budget == 512
     assert key.engine_config == budget_case.engine_config
     assert key.canonical_id.endswith("/block=16/sched=token-budget/budget=512")
-    assert key.abbreviated_engine_config == "pkc+cb+tb"
-    assert key.abbreviated_display_name.endswith("| blk-sz=16 | budget=512")
+    assert key.abbreviated_engine_config == "paged+cb+budget"
+    assert key.abbreviated_display_name.endswith("| block=16 | budget=512")
     assert str(key.engine_config).endswith("+mrr=8+token-budget(token_budget=512)")
     assert key.to_dict()["batching_policy"] == "token-budget"
     assert key.to_dict()["token_budget"] == 512

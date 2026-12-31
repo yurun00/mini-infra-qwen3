@@ -13,6 +13,7 @@ from pydantic import ValidationError
 from mini_infra.bench.cases import (
     BenchmarkCase,
     RequestGroup,
+    SharedPrefix,
     SyntheticPrompts,
     TextPrompts,
     WorkloadProfile,
@@ -69,10 +70,11 @@ def test_prompt_source_sum_type_and_to_payload():
     text_source = TextPrompts(prompts=("hello", "world wide"))
     assert text_source.kind == "text"
     assert text_source.num_requests == 2
-    assert not hasattr(text_source, "global_shared_prefix_len")
+    assert not hasattr(text_source, "shared_prefixes")
     assert not hasattr(text_source, "prompt_lens")
 
-    synth_source = SyntheticPrompts(prompt_lens=(8, 16), global_shared_prefix_len=4)
+    p4 = SharedPrefix("shared", 4)
+    synth_source = SyntheticPrompts(prompt_lens=(8, 16), shared_prefixes=(p4, p4))
     assert synth_source.kind == "synthetic"
     assert synth_source.num_requests == 2
     assert not hasattr(synth_source, "prompts")
@@ -104,8 +106,11 @@ def test_prompt_source_sum_type_and_to_payload():
         SyntheticPrompts(prompt_lens=())
     with pytest.raises(ValueError, match="必须大于 0"):
         SyntheticPrompts(prompt_lens=(4, 0))
-    with pytest.raises(ValueError, match="global_shared_prefix_len"):
-        SyntheticPrompts(prompt_lens=(4, 8), global_shared_prefix_len=5)
+    with pytest.raises(ValueError, match="不能大于 prompt_lens"):
+        SyntheticPrompts(
+            prompt_lens=(4, 8),
+            shared_prefixes=(SharedPrefix("s", 5), SharedPrefix("s", 5)),
+        )
     with pytest.raises(ValueError, match="output_budgets 长度"):
         WorkloadProfile(
             workload_id="bad_len",
@@ -169,7 +174,7 @@ def test_request_group_and_workload_spec_sum_type_rules():
     with pytest.raises(ValidationError):
         TextRequestGroupSpec.model_validate({"prompts": [123], "output_len": 4})
 
-    # 3. WorkloadSpec 校验纯文本 / 纯合成组，并拒绝混用与 text + global_shared_prefix_len
+    # 3. WorkloadSpec 校验纯文本 / 纯合成组，并拒绝混用与 text + shared_prefix
     w_text = WorkloadSpec.model_validate(
         {"groups": [{"count": 2, "prompts": ["hello", "world"], "output_len": 4}]}
     )
@@ -177,12 +182,19 @@ def test_request_group_and_workload_spec_sum_type_rules():
 
     w_synth = WorkloadSpec.model_validate(
         {
-            "global_shared_prefix_len": 4,
-            "groups": [{"count": 2, "prompt_len": 8, "output_len": 4}],
+            "groups": [
+                {
+                    "count": 2,
+                    "prompt_len": 8,
+                    "shared_prefix": {"id": "shared", "length": 4},
+                    "output_len": 4,
+                }
+            ],
         }
     )
     assert isinstance(w_synth.groups[0], SyntheticRequestGroupSpec)
-    assert w_synth.global_shared_prefix_len == 4
+    assert w_synth.groups[0].shared_prefix is not None
+    assert w_synth.groups[0].shared_prefix.length == 4
 
     with pytest.raises(ValidationError, match="不可混用"):
         WorkloadSpec.model_validate(
@@ -193,11 +205,17 @@ def test_request_group_and_workload_spec_sum_type_rules():
                 ]
             }
         )
-    with pytest.raises(ValidationError, match="global_shared_prefix_len"):
+    with pytest.raises(ValidationError):
         WorkloadSpec.model_validate(
             {
-                "global_shared_prefix_len": 4,
-                "groups": [{"count": 1, "prompts": ["hello"], "output_len": 4}],
+                "groups": [
+                    {
+                        "count": 1,
+                        "prompts": ["hello"],
+                        "shared_prefix": {"id": "s", "length": 4},
+                        "output_len": 4,
+                    }
+                ],
             }
         )
 

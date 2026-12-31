@@ -131,6 +131,16 @@ def engine_config_to_suite_set_args(config: EngineConfig) -> list[str]:
         if spec_cfg.revision is not None:
             speculative_spec["draft_revision"] = spec_cfg.revision
 
+    offload_cfg = config.kv_offloading_config
+    if offload_cfg is None:
+        kv_offloading_spec: dict[str, Any] | None = None
+    else:
+        kv_offloading_spec = {
+            "num_cpu_blocks": offload_cfg.num_cpu_blocks,
+            "sync_load_max_blocks": offload_cfg.sync_load_max_blocks,
+            "eviction_policy": offload_cfg.eviction_policy,
+        }
+
     overrides: list[tuple[str, str]] = [
         ("system.batching_method", config.batching_method.value),
         ("system.caching_spec", _compact_yaml_json(caching_spec)),
@@ -138,6 +148,7 @@ def engine_config_to_suite_set_args(config: EngineConfig) -> list[str]:
         ("system.attention_backend", config.attention_backend),
         ("system.cudagraph_mode", config.cudagraph_mode.value),
         ("system.speculative_spec", _compact_yaml_json(speculative_spec)),
+        ("system.kv_offloading_spec", _compact_yaml_json(kv_offloading_spec)),
     ]
     args: list[str] = []
     for key, val in overrides:
@@ -288,6 +299,20 @@ def _build_scheduler_case_cmd(
             cmd.extend(["--draft-model", config.speculative_config.model])
         if config.speculative_config.revision is not None:
             cmd.extend(["--draft-revision", config.speculative_config.revision])
+    if config.kv_offloading_config is not None:
+        cmd.extend(
+            [
+                "--kv-offload-cpu-blocks",
+                str(config.kv_offloading_config.num_cpu_blocks),
+            ]
+        )
+        if config.kv_offloading_config.sync_load_max_blocks > 0:
+            cmd.extend(
+                [
+                    "--kv-offload-sync-load-max-blocks",
+                    str(config.kv_offloading_config.sync_load_max_blocks),
+                ]
+            )
     policy = config.scheduler_config.batching_policy
     if isinstance(policy, BudgetedBatchingPolicy):
         cmd.extend(

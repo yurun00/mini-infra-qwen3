@@ -120,7 +120,7 @@ def test_case_key_and_benchmark_case_for_speculative():
         draft_model="Qwen/Qwen3-0.6B",
     )
     assert spec_key.canonical_id.endswith("/draft=Qwen_Qwen3-0.6B/spec_k=4")
-    assert spec_key.abbreviated_engine_config.endswith("+s")
+    assert spec_key.abbreviated_engine_config.endswith("+spec")
     assert "| spec_k=4" in spec_key.abbreviated_display_name
     assert spec_key.engine_config.speculative_config == SpeculativeConfig(
         4, model="Qwen/Qwen3-0.6B"

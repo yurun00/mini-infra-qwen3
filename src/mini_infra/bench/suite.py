@@ -130,6 +130,11 @@ class BenchmarkSuite:
                         if cs.speculative_spec is not None
                         else None
                     ),
+                    kv_offloading_config=(
+                        cs.kv_offloading_spec.kv_offloading_config
+                        if cs.kv_offloading_spec is not None
+                        else None
+                    ),
                     suite_name=loaded.spec.name,
                     engine=engine,
                 )

@@ -740,7 +740,7 @@ comparison:
     assert suite.comparison is not None
     comparisons = compute_comparisons(cases, suite.comparison)
     assert len(comparisons) == 1
-    assert "(budget=4)" in comparisons[0].format_summary()
+    assert "budget=4" in comparisons[0].format_summary()
 
     class DummyArgs:
         tag = "test-tag"
@@ -929,8 +929,7 @@ sweep:
 workload:
   vars: {plen: 6}
   id: g_p${plen}
-  global_shared_prefix_len: 4
-  groups: [{count: 2, prompt_len: "${plen}", output_len: 2}]
+  groups: [{count: 2, prompt_len: "${plen}", shared_prefix: {id: shared, length: 4}, output_len: 2}]
 """,
         encoding="utf-8",
     )

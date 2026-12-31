@@ -689,8 +689,15 @@ def _plot_scheduler_walltime_and_phase_panel(
     target_model_ms = max(0.0, total_model_ms - draft_ms)
     cache_ms = sched.cache_management_ms.median
     sched_ms = sched.scheduler_ms.median if sched.scheduler_ms is not None else 0.0
-    denom_ms = max(wall_ms, target_model_ms + draft_ms + cache_ms + sched_ms)
-    other_ms = max(0.0, denom_ms - (target_model_ms + draft_ms + cache_ms + sched_ms))
+    kv_wait_ms = (
+        sched_case.offloading_metrics.transfer_wait_ms.median
+        if sched_case.offloading_metrics is not None
+        else 0.0
+    )
+    denom_ms = max(wall_ms, target_model_ms + draft_ms + cache_ms + sched_ms + kv_wait_ms)
+    other_ms = max(
+        0.0, denom_ms - (target_model_ms + draft_ms + cache_ms + sched_ms + kv_wait_ms)
+    )
 
     segments: list[tuple[str, float, str]] = []
     if denom_ms > 0:
@@ -700,6 +707,8 @@ def _plot_scheduler_walltime_and_phase_panel(
             segments.append(("Draft Model", 100.0 * draft_ms / denom_ms, "#9b59b6"))
         if cache_ms > 0:
             segments.append(("Cache/H2D", 100.0 * cache_ms / denom_ms, "#e67e22"))
+        if kv_wait_ms > 0:
+            segments.append(("KV Wait", 100.0 * kv_wait_ms / denom_ms, "#1abc9c"))
         if sched_ms > 0:
             segments.append(("CPU Sched", 100.0 * sched_ms / denom_ms, "#e74c3c"))
         other_pct = 100.0 * other_ms / denom_ms
@@ -1098,6 +1107,13 @@ def _collect_scheduler_feature_panels(
             )
         )
 
+    if sched_case.offloading_metrics is not None:
+        renderers.append(
+            lambda fig, slot, panel_number: _plot_offloading_feature_panel(
+                fig.add_subplot(slot), sched_case, panel_number
+            )
+        )
+
     if sched_case.cudagraph_capture_profile is not None:
         renderers.append(
             lambda fig, slot, panel_number: _plot_cudagraph_feature_panel(
@@ -1361,6 +1377,72 @@ def _plot_speculative_feature_panel(
         ax,
         title=f"{panel_number}. Feature: Speculative Decoding (k={sm.num_speculative_tokens})",
         ylabel=ylabel,
+        xlabel=note,
+        title_size=10.0,
+    )
+    ax.xaxis.label.set_fontsize(7.4)
+    ax.xaxis.label.set_color("#55606e")
+
+
+def _plot_offloading_feature_panel(
+    ax: "Axes",
+    sched_case: SchedulerCaseRecord,
+    panel_number: int,
+) -> None:
+    """Feature 面板：KV Cache Offloading 的 L2 命中、cpu offload pool 峰值与隐藏占比。"""
+    om = sched_case.offloading_metrics
+    assert om is not None
+    l2_hit_pct = 100.0 * om.offload_hit_rate.median
+    cpu_peak_pct = (
+        100.0 * om.peak_used_cpu_blocks.median / om.num_cpu_blocks
+        if om.num_cpu_blocks > 0
+        else 0.0
+    )
+    total_xfer_ms = om.store_transfer_ms.median + om.load_transfer_ms.median
+    if om.hidden_transfer_ratio is not None:
+        hidden_pct = 100.0 * om.hidden_transfer_ratio.median
+    elif total_xfer_ms > 0.0:
+        hidden_pct = (
+            100.0 * max(0.0, total_xfer_ms - om.transfer_wait_ms.median) / total_xfer_ms
+        )
+    else:
+        hidden_pct = 0.0
+
+    items: list[tuple[str, float, str]] = [
+        ("L2\nHit", l2_hit_pct, "#27ae60" if l2_hit_pct > 0 else "#95a5a6"),
+        ("CPU Pool\nPeak", cpu_peak_pct, "#8e44ad"),
+        ("Transfer\nHidden", hidden_pct, "#16a085"),
+    ]
+    n_loads = om.num_sync_load_jobs.median + om.num_async_load_jobs.median
+    if n_loads > 0.0:
+        async_load_pct = 100.0 * om.num_async_load_jobs.median / n_loads
+        items.append(("Async\nLoad", async_load_pct, "#2980b9"))
+
+    bars = ax.bar(
+        [name for name, _, _ in items],
+        [val for _, val, _ in items],
+        color=[color for _, _, color in items],
+        alpha=0.88,
+        width=0.48,
+    )
+    annotate_vertical_bars(ax, bars, fmt="{:.1f}%", fontsize=7.9, y_offset=2.5)
+    ax.set_ylim(0, 118)
+    ax.tick_params(axis="x", labelsize=8.2)
+
+    cpu_pool_mb = om.cpu_pool_bytes / _MIB
+    note = (
+        f"D2H: {om.store_gb_per_s.median:.1f} GB/s ({om.store_transfer_ms.median:.1f} ms) | "
+        f"H2D: {om.load_gb_per_s.median:.1f} GB/s ({om.load_transfer_ms.median:.1f} ms) | "
+        f"Wait: {om.transfer_wait_ms.median:.1f} ms\n"
+        f"Pool: {om.peak_used_cpu_blocks.median:.0f}/{om.num_cpu_blocks} blks "
+        f"({cpu_pool_mb:.0f} MiB) | Overlap: {om.num_overlapped_steps.median:.0f} steps | "
+        f"Evict/Skip: {om.num_evicted_cpu_blocks.median:.0f}/"
+        f"{om.num_skipped_store_blocks.median:.0f}"
+    )
+    style_axis(
+        ax,
+        title=f"{panel_number}. Feature: KV Offloading ({om.transfer_backend})",
+        ylabel="Ratio (%)",
         xlabel=note,
         title_size=10.0,
     )

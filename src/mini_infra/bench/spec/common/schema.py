@@ -22,6 +22,8 @@ from mini_infra.config import (
     CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
+    EvictionPolicyKind,
+    KVOffloadingConfig,
     NoCacheConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
@@ -35,8 +37,9 @@ from mini_infra.config import (
 SuiteEngine = Literal["scheduler", "lockstep"]
 
 
-# 严格正整数 / 严格正浮点数：拒绝 YAML 中的布尔值与字符串隐式转换。
+# 严格正整数 / 非负整数 / 严格正浮点数：拒绝 YAML 中的布尔值与字符串隐式转换。
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
+NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 PositiveFloat = Annotated[float, Field(strict=True, gt=0.0)]
 NonNegativeFloat = Annotated[float, Field(ge=0.0)]
 NonEmptyStr = Annotated[str, Field(strict=True, min_length=1)]
@@ -250,11 +253,27 @@ class _BaseRequestGroupSpec(_Strict):
             )
 
 
+class SharedPrefixSpec(_Strict):
+    """合成请求组的可选共享前缀声明。
+
+    同一 workload 中多个请求组复用相同 `id` 时共享确定性一致的前缀 Token 流，不同 `id`
+    彼此隔离。
+    """
+
+    id: NonBlankStr
+    length: PositiveInt
+
+
 class SyntheticRequestGroupSpec(_BaseRequestGroupSpec):
-    """合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。"""
+    """合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。
+
+    可选指定组级 `shared_prefix`（`{id, length}`）：同一 workload 中多个请求组可复用
+    相同 `id` 共享精确前缀，不同 `id` 各自隔离。
+    """
 
     count: PositiveInt
     prompt_len: LengthSpec
+    shared_prefix: SharedPrefixSpec | None = None
 
     @model_validator(mode="after")
     def _check_synthetic_shapes(self) -> "SyntheticRequestGroupSpec":
@@ -328,14 +347,11 @@ class WorkloadSpec(_Strict):
     seed / seed_salt：随机分布（log_uniform / poisson / random_without_replacement）共用
     一个 `random.Random(seed * 1000 + seed_salt)`，按组顺序依次抽样，因此结果由种子严格确
     定。
-    global_shared_prefix_len：全体合成请求跨组共享的公共前缀 Token 数（仅支持合成
-    prompt_len 工作负载，不可与自然语言 prompts 混用）。
     """
 
     groups: Annotated[list[RequestGroupSpec], Field(min_length=1)]
     seed: Annotated[int, Field(strict=True)] | None = None
     seed_salt: Annotated[int, Field(strict=True)] = 0
-    global_shared_prefix_len: Annotated[int, Field(strict=True, ge=0)] = 0
 
     @model_validator(mode="after")
     def _check_workload(self) -> "WorkloadSpec":
@@ -346,8 +362,6 @@ class WorkloadSpec(_Strict):
         has_synthetic = any(isinstance(g, SyntheticRequestGroupSpec) for g in self.groups)
         if has_text and has_synthetic:
             raise ValueError("同一 workload 中不可混用自然语言 prompts 与合成 prompt_len")
-        if has_text and self.global_shared_prefix_len > 0:
-            raise ValueError("自然语言 prompts 工作负载不支持 global_shared_prefix_len")
 
         stochastic = any(
             (
@@ -386,11 +400,7 @@ def normalize_workload_body(body: dict[str, Any]) -> dict[str, Any]:
 
     供 expand 阶段在插值完成后、模型校验前调用。
     """
-    meta = {
-        key: body[key]
-        for key in ("seed", "seed_salt", "global_shared_prefix_len")
-        if key in body
-    }
+    meta = {key: body[key] for key in ("seed", "seed_salt") if key in body}
     rest = {key: value for key, value in body.items() if key not in meta}
     if "groups" in rest:
         if _REQUEST_GROUP_FIELDS & rest.keys():
@@ -636,6 +646,30 @@ class SpeculativeSpec(_Strict):
         )
 
 
+class KVOffloadingSpec(_Strict):
+    """L2 Host CPU KV Cache Offloading 配置声明（与 config.KVOffloadingConfig 对齐）。"""
+
+    num_cpu_blocks: PositiveInt | None = None
+    sync_load_max_blocks: NonNegativeInt = 0
+    eviction_policy: EvictionPolicyKind = "lru"
+
+    def inherit_from(self, base: "_Strict | None") -> "KVOffloadingSpec":
+        """从基线 KVOffloadingSpec 继承未显式指定的字段。"""
+        if not isinstance(base, KVOffloadingSpec):
+            return self
+        return super().inherit_from(base)
+
+    @property
+    def kv_offloading_config(self) -> KVOffloadingConfig:
+        if self.num_cpu_blocks is None:
+            raise ValueError("kv_offloading_spec 必须提供 num_cpu_blocks")
+        return KVOffloadingConfig(
+            self.num_cpu_blocks,
+            sync_load_max_blocks=self.sync_load_max_blocks,
+            eviction_policy=self.eviction_policy,
+        )
+
+
 class SystemSpec(_Strict):
     engine_mode: EngineModeSpec
     batching_method: BatchingMethod
@@ -644,6 +678,7 @@ class SystemSpec(_Strict):
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     speculative_spec: SpeculativeSpec | None = None
+    kv_offloading_spec: KVOffloadingSpec | None = None
 
     @property
     def default_engine_config(self) -> EngineConfig:
@@ -657,6 +692,11 @@ class SystemSpec(_Strict):
             speculative_config=(
                 self.speculative_spec.speculative_config
                 if self.speculative_spec is not None
+                else None
+            ),
+            kv_offloading_config=(
+                self.kv_offloading_spec.kv_offloading_config
+                if self.kv_offloading_spec is not None
                 else None
             ),
         )
@@ -694,6 +734,7 @@ __all__ = [
     "ExplicitArrival",
     "ExplicitLength",
     "IntervalArrival",
+    "KVOffloadingSpec",
     "LadderLength",
     "LengthSpec",
     "LockstepEngineSpec",
@@ -703,6 +744,7 @@ __all__ = [
     "NoCacheSpec",
     "NonEmptyStr",
     "NonNegativeFloat",
+    "NonNegativeInt",
     "PagedCacheSpec",
     "PoissonArrival",
     "PositiveFloat",
@@ -716,6 +758,7 @@ __all__ = [
     "RequestGroupSpec",
     "SchedulerEngineSpec",
     "SchedulerSpec",
+    "SharedPrefixSpec",
     "SloSpec",
     "SpeculativeSpec",
     "SuiteEngine",

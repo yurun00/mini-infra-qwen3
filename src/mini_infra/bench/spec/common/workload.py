@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 from mini_infra.bench.cases import (
     PromptSource,
     RequestGroup,
+    SharedPrefix,
     SyntheticPrompts,
     TextPrompts,
     _check_request_groups,
@@ -103,7 +104,6 @@ class ResolvedWorkloadSpec:
             start = len(budgets)
             source = _expand_group_prompt_source(
                 group,
-                global_shared_prefix_len=spec.global_shared_prefix_len,
                 rng=rng,
                 base_dir=base_dir,
                 context=context,
@@ -181,7 +181,6 @@ def _build_prompt_source(parts: Sequence[PromptSource]) -> PromptSource:
 def _expand_group_prompt_source(
     group: RequestGroupSpec,
     *,
-    global_shared_prefix_len: int,
     rng: random.Random | None,
     base_dir: Path | None,
     context: str,
@@ -189,10 +188,17 @@ def _expand_group_prompt_source(
     """按请求组类型将单组 Prompt 规格展开为对应的 PromptSource。"""
     match group:
         case SyntheticRequestGroupSpec():
-            return SyntheticPrompts(
-                prompt_lens=expand_length(group.prompt_len, group.count, rng),
-                global_shared_prefix_len=global_shared_prefix_len,
-            )
+            prompt_lens = expand_length(group.prompt_len, group.count, rng)
+            if group.shared_prefix is not None:
+                prefix = SharedPrefix(
+                    prefix_id=group.shared_prefix.id,
+                    length=group.shared_prefix.length,
+                )
+                return SyntheticPrompts(
+                    prompt_lens=prompt_lens,
+                    shared_prefixes=(prefix,) * group.count,
+                )
+            return SyntheticPrompts(prompt_lens=prompt_lens)
         case TextRequestGroupSpec():
             return TextPrompts(
                 prompts=expand_prompts(group.prompts, group.effective_count)

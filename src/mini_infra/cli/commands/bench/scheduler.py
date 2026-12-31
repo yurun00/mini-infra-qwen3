@@ -40,6 +40,7 @@ from mini_infra.config import (
     CudaGraphMode,
     DenseCacheConfig,
     EngineConfig,
+    KVOffloadingConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SpeculativeConfig,
@@ -137,6 +138,21 @@ def _add_scheduler_case_args(
         "--draft-revision",
         default=None,
         help="草稿模型版本（默认按 MODEL_REVISIONS 自动解析）",
+    )
+    p.add_argument(
+        "--kv-offload-cpu-blocks",
+        type=int,
+        default=None,
+        help="L2 Host CPU KV Cache Offloading 的 cpu offload pool 容量（CPU 物理块数，>= 1）；"
+        "非空时仅支持开启 prefix caching 的 paged-kv-cache + continuous-batching + "
+        "ragged-batch（默认: %(default)s，关闭）",
+    )
+    p.add_argument(
+        "--kv-offload-sync-load-max-blocks",
+        type=int,
+        default=0,
+        help="触发 sync_load 快路径的最大 L2 命中块数阈值（>= 0；须配合 "
+        "--kv-offload-cpu-blocks 使用，默认: %(default)s）",
     )
     p.add_argument(
         "--prompt-length",
@@ -257,6 +273,21 @@ def handle_case(args: argparse.Namespace) -> int:
             model=draft_model_id,
             revision=draft_revision,
         )
+    kv_offload_cpu_blocks = args.kv_offload_cpu_blocks
+    kv_offload_sync_load_max_blocks = args.kv_offload_sync_load_max_blocks
+    if kv_offload_cpu_blocks is None and kv_offload_sync_load_max_blocks != 0:
+        raise ValueError(
+            "指定非零 --kv-offload-sync-load-max-blocks 时必须同时指定 "
+            "--kv-offload-cpu-blocks"
+        )
+    kv_offloading_config: KVOffloadingConfig | None = (
+        KVOffloadingConfig(
+            kv_offload_cpu_blocks,
+            sync_load_max_blocks=kv_offload_sync_load_max_blocks,
+        )
+        if kv_offload_cpu_blocks is not None
+        else None
+    )
     prompt_modes_specified = sum(
         x is not None for x in (args.prompts, args.prompts_file, args.prompt_lens)
     )
@@ -274,6 +305,7 @@ def handle_case(args: argparse.Namespace) -> int:
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
         speculative_config=speculative_config,
+        kv_offloading_config=kv_offloading_config,
     )
 
     device = require_cuda()
@@ -359,6 +391,7 @@ def handle_case(args: argparse.Namespace) -> int:
         attention_backend=attention_backend,
         cudagraph_mode=cudagraph_mode,
         speculative_config=speculative_config,
+        kv_offloading_config=kv_offloading_config,
         suite_name=case_name,
         engine="scheduler",
     )

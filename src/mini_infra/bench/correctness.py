@@ -173,6 +173,8 @@ def check_correctness(
             raise ValueError("golden 基准只能由 eager attention backend 生成")
         if config.speculative_config is not None:
             raise ValueError("golden 基准不能由 speculative decoding 生成")
+        if config.kv_offloading_config is not None:
+            raise ValueError("golden 基准不能由 kv offloading 生成")
 
     # Golden 基准为单请求（batch=1）输出；单请求校验时将并发容量置空（按请求数推导为 1），
     # 避免 DenseSlotCache 因预分配空闲 batch slot 触发 cuBLAS GEMV -> Tensor Core GEMM 算

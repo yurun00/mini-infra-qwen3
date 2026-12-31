@@ -631,8 +631,7 @@ def test_comparison_spec_supports_speculative_dims_and_null_baseline():
         ratio=0.5,
         relative_delta=-0.5,
     ).format_summary()
-    assert "(draft=Qwen3-0.6B)" in summary
-    assert "(spec_k=4)" in summary
+    assert "mrr=1, block=16, budget=256, draft=Qwen3-0.6B, spec_k=4" in summary
     assert "speedup 2.00x" in summary
 
 

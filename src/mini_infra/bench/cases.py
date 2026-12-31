@@ -25,6 +25,7 @@ from mini_infra.config import (
     EngineConfig,
     KVCacheConfig,
     KVCacheKind,
+    KVOffloadingConfig,
     PagedCacheConfig,
     PrefillFirstConfig,
     SchedulerConfig,
@@ -45,6 +46,26 @@ if TYPE_CHECKING:
 
 DEFAULT_WARMUP = 3
 DEFAULT_REPEATS = 10
+
+_ABBR_CACHE: dict[KVCacheKind, str] = {
+    "none": "nocache",
+    "dense-kv-cache": "dense",
+    "paged-kv-cache": "paged",
+}
+_ABBR_BATCHING: dict[BatchingMethod, str] = {
+    BatchingMethod.FIXED: "fb",
+    BatchingMethod.CONTINUOUS: "cb",
+}
+_ABBR_POLICY: dict[BatchingPolicyKind, str] = {
+    "token-budget": "budget",
+    "chunked-prefill": "chunked",
+    "ragged-batch": "ragged",
+}
+_ABBR_CUDAGRAPH: dict[CudaGraphMode, str] = {
+    CudaGraphMode.FULL_DECODE: "cg(full)",
+    CudaGraphMode.PIECEWISE: "cg(pw)",
+    CudaGraphMode.FULL_AND_PIECEWISE: "cg(f+p)",
+}
 
 
 class ProfilingMode(str, Enum):
@@ -81,6 +102,8 @@ class CaseDimension(str, Enum):
     NUM_SPECULATIVE_TOKENS = "num_speculative_tokens"
     DRAFT_MODEL = "draft_model"
     DRAFT_REVISION = "draft_revision"
+    KV_OFFLOAD_CPU_BLOCKS = "kv_offload_cpu_blocks"
+    KV_OFFLOAD_SYNC_LOAD_MAX_BLOCKS = "kv_offload_sync_load_max_blocks"
     # TODO: 后续引入正交调度维度时在此平铺扩展（严禁塞入 BATCHING_POLICY）：
     # QUEUE_POLICY = "queue_policy"        # "fcfs" | "priority" | "srtf"
     # PREEMPTION_MODE = "preemption_mode"  # "recompute" | "swap"
@@ -141,6 +164,8 @@ class CaseKey:
     num_speculative_tokens: int | None = None
     draft_model: str | None = None
     draft_revision: str | None = None
+    kv_offload_cpu_blocks: int | None = None
+    kv_offload_sync_load_max_blocks: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -151,6 +176,14 @@ class CaseKey:
             )
         if self.draft_revision is not None and self.draft_model is None:
             raise ValueError("指定 draft_revision 时必须同时提供 draft_model")
+        if self.kv_offload_cpu_blocks is None:
+            if self.kv_offload_sync_load_max_blocks is not None:
+                raise ValueError(
+                    "指定 kv_offload_sync_load_max_blocks 时必须同时指定 "
+                    "kv_offload_cpu_blocks"
+                )
+        elif self.kv_offload_sync_load_max_blocks is None:
+            object.__setattr__(self, "kv_offload_sync_load_max_blocks", 0)
 
     @property
     def engine_config(self) -> EngineConfig:
@@ -164,6 +197,14 @@ class CaseKey:
             if self.num_speculative_tokens is not None
             else None
         )
+        if self.kv_offload_cpu_blocks is not None:
+            assert self.kv_offload_sync_load_max_blocks is not None
+            kv_offloading_config: KVOffloadingConfig | None = KVOffloadingConfig(
+                self.kv_offload_cpu_blocks,
+                sync_load_max_blocks=self.kv_offload_sync_load_max_blocks,
+            )
+        else:
+            kv_offloading_config = None
         return EngineConfig(
             kv_cache_config=kv_cache_config_from_str(
                 self.caching_method,
@@ -180,6 +221,7 @@ class CaseKey:
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
             speculative_config=speculative_config,
+            kv_offloading_config=kv_offloading_config,
         )
 
     @property
@@ -239,6 +281,13 @@ class CaseKey:
             parts.append(f"draft_rev={self.draft_revision}")
         if self.num_speculative_tokens is not None:
             parts.append(f"spec_k={self.num_speculative_tokens}")
+        if self.kv_offload_cpu_blocks is not None:
+            parts.append(f"offload_cpu={self.kv_offload_cpu_blocks}")
+        if (
+            self.kv_offload_sync_load_max_blocks is not None
+            and self.kv_offload_sync_load_max_blocks > 0
+        ):
+            parts.append(f"sync_load_max={self.kv_offload_sync_load_max_blocks}")
         return "/".join(parts)
 
     @property
@@ -254,54 +303,71 @@ class CaseKey:
 
     @property
     def abbreviated_engine_config(self) -> str:
-        """提取策略名各维度各词首字母缩写，保留 '+' 分隔符（如
-        dense-kv-cache+continuous-batching -> dkc+cb）。
+        """提取可读的紧凑策略短标签，保留 '+' 分隔符（如
+        dense-kv-cache+continuous-batching -> dense+cb）。
 
-        非默认组批策略追加在末尾（如 paged-kv-cache+continuous-batching+token-budget ->
-        pkc+cb+tb）；
-        开启 prefix caching 时紧随缓存类型（如 pkc+pc+cb+cp）。
+        非默认组批策略、attention backend、cuda graph、speculative 与 kv offloading
+        按固定顺序追加（如 paged+pc+cb+ragged+flash+cg(f+p)+offload）。
         """
-        cache_label = "no-cache" if self.caching_method == "none" else self.caching_method
-        parts = [cache_label]
+        parts = [_ABBR_CACHE[self.caching_method]]
         if self.prefix_caching:
-            parts.append("prefix-caching")
-        if self.batching_method != BatchingMethod.NONE:
-            parts.append(self.batching_method.value)
+            parts.append("pc")
+        if self.batching_method in _ABBR_BATCHING:
+            parts.append(_ABBR_BATCHING[self.batching_method])
         if not self._is_default_batching_policy:
-            parts.append(self.batching_policy)
+            parts.append(_ABBR_POLICY[self.batching_policy])
         if not self._is_default_attention_backend:
-            parts.append(f"{self.attention_backend}-attention")
+            parts.append(self.attention_backend)
         if not self._is_default_cudagraph_mode:
-            parts.append(f"cuda-graph-{self.cudagraph_mode}")
+            parts.append(_ABBR_CUDAGRAPH[self.cudagraph_mode])
         if self.num_speculative_tokens is not None:
-            parts.append("speculative")
-        return "+".join(
-            "".join(w[0] for w in part.replace("_", "-").split("-") if w)
-            for part in parts
-        )
+            parts.append("spec")
+        if self.kv_offload_cpu_blocks is not None:
+            parts.append("offload")
+        return "+".join(parts)
+
+    @property
+    def abbreviated_param_tags(self) -> tuple[str, ...]:
+        """提取所有已显式配置的数值/描述符短标签元组（统一 snake_case 键名，供
+        abbreviated_display_name 与 ComparisonResult.format_summary 共享）。"""
+        tags: list[str] = []
+        if self.max_running_requests is not None:
+            tags.append(f"mrr={self.max_running_requests}")
+        if self.block_size is not None:
+            tags.append(f"block={self.block_size}")
+        if self.num_blocks is not None:
+            tags.append(f"num_blocks={self.num_blocks}")
+        if self.token_budget is not None:
+            tags.append(f"budget={self.token_budget}")
+        if self.draft_model is not None:
+            short_draft = self.draft_model.rstrip("/").rsplit("/", 1)[-1]
+            tags.append(f"draft={short_draft}")
+        if self.draft_revision is not None:
+            tags.append(f"draft_rev={self.draft_revision}")
+        if self.num_speculative_tokens is not None:
+            tags.append(f"spec_k={self.num_speculative_tokens}")
+        if self.kv_offload_cpu_blocks is not None:
+            tags.append(f"offload_cpu={self.kv_offload_cpu_blocks}")
+        if (
+            self.kv_offload_sync_load_max_blocks is not None
+            and self.kv_offload_sync_load_max_blocks > 0
+        ):
+            tags.append(f"sync_max={self.kv_offload_sync_load_max_blocks}")
+        return tuple(tags)
 
     @property
     def abbreviated_display_name(self) -> str:
-        """提取用例键的缩写显示名。
+        """提取用例键的紧凑终端显示名。
 
-        如 [vol] | dkc+cb | mrr=16、[lss] | pkc+cb | mrr=16 | blk-sz=16 或 [pre_bur] |
-        pkc+cb+tb | mrr=8 | budget=512。
+        如 [var_out_len] | dense+cb | mrr=16、[lon_sho_str] | paged+cb | mrr=16 |
+        block=16 | num_blocks=64 或 [pre_bur] | paged+cb+budget | mrr=8 | block=16 |
+        budget=512。
         """
         parts = [
             f"[{self.abbreviated_workload_id}]",
             self.abbreviated_engine_config,
+            *self.abbreviated_param_tags,
         ]
-        if self.max_running_requests is not None:
-            parts.append(f"mrr={self.max_running_requests}")
-        if self.block_size is not None:
-            parts.append(f"blk-sz={self.block_size}")
-        if self.token_budget is not None:
-            parts.append(f"budget={self.token_budget}")
-        if self.draft_model is not None:
-            short_draft = self.draft_model.rstrip("/").rsplit("/", 1)[-1]
-            parts.append(f"draft={short_draft}")
-        if self.num_speculative_tokens is not None:
-            parts.append(f"spec_k={self.num_speculative_tokens}")
         return " | ".join(parts)
 
     def __str__(self) -> str:
@@ -337,6 +403,10 @@ class CaseKey:
             data["draft_model"] = self.draft_model
         if self.draft_revision is not None:
             data["draft_revision"] = self.draft_revision
+        if self.kv_offload_cpu_blocks is not None:
+            data["kv_offload_cpu_blocks"] = self.kv_offload_cpu_blocks
+        if self.kv_offload_sync_load_max_blocks is not None:
+            data["kv_offload_sync_load_max_blocks"] = self.kv_offload_sync_load_max_blocks
         return data
 
     @classmethod
@@ -385,6 +455,16 @@ class CaseKey:
                 if data.get("draft_revision") is not None
                 else None
             ),
+            kv_offload_cpu_blocks=(
+                int(data["kv_offload_cpu_blocks"])
+                if data.get("kv_offload_cpu_blocks") is not None
+                else None
+            ),
+            kv_offload_sync_load_max_blocks=(
+                int(data["kv_offload_sync_load_max_blocks"])
+                if data.get("kv_offload_sync_load_max_blocks") is not None
+                else None
+            ),
         )
 
 
@@ -422,25 +502,52 @@ def _check_request_groups(
 
 
 @dataclass(frozen=True, slots=True)
+class SharedPrefix:
+    """合成 Prompt 的共享前缀值对象（纯标量：相同 prefix_id 复用同一确定性前缀流）。"""
+
+    prefix_id: str
+    length: int
+
+    def __post_init__(self) -> None:
+        if not self.prefix_id.strip():
+            raise ValueError("SharedPrefix.prefix_id 必须为非空白字符串")
+        if self.length <= 0:
+            raise ValueError(f"SharedPrefix.length 必须大于 0，实际为 {self.length}")
+
+
+@dataclass(frozen=True, slots=True)
 class SyntheticPrompts:
-    """合成伪随机 Prompt 来源：由逐请求长度与可选公共前缀长度决定。"""
+    """合成伪随机 Prompt 来源：由逐请求长度与可选逐请求 SharedPrefix 决定（按需局部材
+    质化）。
+
+    `shared_prefixes` 为 None 表示整批请求均无共享前缀；非 None 时与 `prompt_lens`
+    等长，单条元素为 `SharedPrefix` 表示复用该 `prefix_id` 对应前缀流，`None` 表示该
+    请求无共享前缀。
+    """
 
     kind: ClassVar[Literal["synthetic"]] = "synthetic"
     prompt_lens: tuple[int, ...]
-    global_shared_prefix_len: int = 0
+    shared_prefixes: tuple[SharedPrefix | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.prompt_lens:
             raise ValueError("SyntheticPrompts.prompt_lens 不能为空")
         if any(length <= 0 for length in self.prompt_lens):
             raise ValueError("SyntheticPrompts.prompt_lens 每项必须大于 0")
-        if self.global_shared_prefix_len < 0 or self.global_shared_prefix_len > min(
-            self.prompt_lens
-        ):
-            raise ValueError(
-                f"global_shared_prefix_len ({self.global_shared_prefix_len}) 须落在 "
-                f"[0, {min(self.prompt_lens)}] 内"
-            )
+        if self.shared_prefixes is not None:
+            if len(self.shared_prefixes) != len(self.prompt_lens):
+                raise ValueError(
+                    f"SyntheticPrompts.shared_prefixes 长度 ({len(self.shared_prefixes)}) "
+                    f"必须等于 prompt_lens 长度 ({len(self.prompt_lens)})"
+                )
+            for idx, (prefix, prompt_len) in enumerate(
+                zip(self.shared_prefixes, self.prompt_lens)
+            ):
+                if prefix is not None and prefix.length > prompt_len:
+                    raise ValueError(
+                        f"shared_prefixes[{idx}].length ({prefix.length}) "
+                        f"不能大于 prompt_lens[{idx}] ({prompt_len})"
+                    )
 
     @property
     def num_requests(self) -> int:
@@ -448,19 +555,21 @@ class SyntheticPrompts:
 
     @classmethod
     def from_parts(cls, parts: Sequence[SyntheticPrompts]) -> SyntheticPrompts:
-        """将多个合成 Prompt 分片合并为单个 SyntheticPrompts（要求公共前缀长度一致）。"""
+        """将多个合成 Prompt 分片合并为单个 SyntheticPrompts。"""
         if not parts:
             raise ValueError("SyntheticPrompts.from_parts 至少需要一个分片")
-        prefix_len = parts[0].global_shared_prefix_len
-        if any(part.global_shared_prefix_len != prefix_len for part in parts[1:]):
-            prefix_lens = [part.global_shared_prefix_len for part in parts]
-            raise ValueError(
-                "SyntheticPrompts.from_parts 要求所有分片的 global_shared_prefix_len 一致，"
-                f"实际为 {prefix_lens}"
-            )
+        prompt_lens = tuple(length for part in parts for length in part.prompt_lens)
+        if all(part.shared_prefixes is None for part in parts):
+            return cls(prompt_lens=prompt_lens)
+        merged_prefixes: list[SharedPrefix | None] = []
+        for part in parts:
+            if part.shared_prefixes is not None:
+                merged_prefixes.extend(part.shared_prefixes)
+            else:
+                merged_prefixes.extend([None] * part.num_requests)
         return cls(
-            prompt_lens=tuple(length for part in parts for length in part.prompt_lens),
-            global_shared_prefix_len=prefix_len,
+            prompt_lens=prompt_lens,
+            shared_prefixes=tuple(merged_prefixes),
         )
 
 
@@ -583,12 +692,14 @@ class WorkloadProfile:
         match self.prompt_source:
             case SyntheticPrompts(
                 prompt_lens=prompt_lens,
-                global_shared_prefix_len=global_shared_prefix_len,
+                shared_prefixes=shared_prefixes,
             ):
                 from mini_infra.bench.synthetic import make_sequences
 
                 sequences = make_sequences(
-                    prompt_lens, vocab_size, global_shared_prefix_len
+                    prompt_lens,
+                    vocab_size,
+                    shared_prefixes=shared_prefixes,
                 )
             case TextPrompts(prompts=prompts):
                 if tokenizer is None:
@@ -626,6 +737,7 @@ class BenchmarkCase:
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     speculative_config: SpeculativeConfig | None = None
+    kv_offloading_config: KVOffloadingConfig | None = None
     suite_name: str | None = None
     engine: Literal["scheduler", "lockstep"] = "scheduler"
 
@@ -652,6 +764,7 @@ class BenchmarkCase:
             attention_backend=self.attention_backend,
             cudagraph_mode=self.cudagraph_mode,
             speculative_config=self.speculative_config,
+            kv_offloading_config=self.kv_offloading_config,
         )
 
     @property
@@ -694,6 +807,16 @@ class BenchmarkCase:
                 if self.speculative_config is not None
                 else None
             ),
+            kv_offload_cpu_blocks=(
+                self.kv_offloading_config.num_cpu_blocks
+                if self.kv_offloading_config is not None
+                else None
+            ),
+            kv_offload_sync_load_max_blocks=(
+                self.kv_offloading_config.sync_load_max_blocks
+                if self.kv_offloading_config is not None
+                else None
+            ),
         )
 
     def format_summary(self) -> str:
@@ -724,6 +847,7 @@ __all__ = [
     "ProfilingMode",
     "PromptSource",
     "RequestGroup",
+    "SharedPrefix",
     "SyntheticPrompts",
     "TextPrompts",
     "WorkloadProfile",

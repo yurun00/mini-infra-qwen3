@@ -26,7 +26,9 @@
         "cudagraph_mode",
         "num_speculative_tokens",
         "draft_model",
-        "draft_revision"
+        "draft_revision",
+        "kv_offload_cpu_blocks",
+        "kv_offload_sync_load_max_blocks"
       ],
       "title": "CaseDimension",
       "type": "string"
@@ -102,6 +104,39 @@
         }
       },
       "title": "ExecutionSpec",
+      "type": "object"
+    },
+    "KVOffloadingSpec": {
+      "additionalProperties": false,
+      "description": "L2 Host CPU KV Cache Offloading 配置声明（与 config.KVOffloadingConfig 对齐）。",
+      "properties": {
+        "num_cpu_blocks": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Num Cpu Blocks"
+        },
+        "sync_load_max_blocks": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Sync Load Max Blocks",
+          "type": "integer"
+        },
+        "eviction_policy": {
+          "const": "lru",
+          "default": "lru",
+          "title": "Eviction Policy",
+          "type": "string"
+        }
+      },
+      "title": "KVOffloadingSpec",
       "type": "object"
     },
     "LockstepEngineSpec": {
@@ -455,6 +490,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/SpeculativeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kv_offloading_spec": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KVOffloadingSpec"
             },
             {
               "type": "null"
@@ -830,9 +876,31 @@
       "title": "PromptsFileRequestGroupSpec",
       "type": "object"
     },
+    "SharedPrefixSpec": {
+      "additionalProperties": false,
+      "description": "合成请求组的可选共享前缀声明。\n\n同一 workload 中多个请求组复用相同 `id` 时共享确定性一致的前缀 Token 流，不同 `id`\n彼此隔离。",
+      "properties": {
+        "id": {
+          "pattern": "\\S",
+          "title": "Id",
+          "type": "string"
+        },
+        "length": {
+          "exclusiveMinimum": 0,
+          "title": "Length",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "length"
+      ],
+      "title": "SharedPrefixSpec",
+      "type": "object"
+    },
     "SyntheticRequestGroupSpec": {
       "additionalProperties": false,
-      "description": "合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。",
+      "description": "合成长度分布请求组（持有必填 count 与 prompt_len，不含 prompts）。\n\n可选指定组级 `shared_prefix`（`{id, length}`）：同一 workload 中多个请求组可复用\n相同 `id` 共享精确前缀，不同 `id` 各自隔离。",
       "properties": {
         "name": {
           "anyOf": [
@@ -941,6 +1009,17 @@
             }
           ],
           "title": "Prompt Len"
+        },
+        "shared_prefix": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SharedPrefixSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [

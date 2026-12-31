@@ -29,6 +29,7 @@ from mini_infra.bench.spec.common.schema import (
     CachingSpec,
     CheckSpec,
     ExecutionSpec,
+    KVOffloadingSpec,
     MinMaxRunningRequestsCheck,
     PagedCacheSpec,
     RequestGroupSpec,
@@ -76,6 +77,9 @@ class SystemSweepSpec(_Strict):
     cudagraph_mode: Annotated[list[CudaGraphMode], Field(min_length=1)] | None = None
     speculative_spec: (
         Annotated[list[SpeculativeSpec | None], Field(min_length=1)] | None
+    ) = None
+    kv_offloading_spec: (
+        Annotated[list[KVOffloadingSpec | None], Field(min_length=1)] | None
     ) = None
 
 
@@ -190,6 +194,18 @@ class SuiteSpec(_Strict):
             for s in self.sweep.system.speculative_spec
         ]
 
+    @property
+    def effective_sweep_kv_offloading_specs(self) -> list[KVOffloadingSpec | None]:
+        """计算 sweep 展开实际生效的 KVOffloadingSpec 列表：非空项未显式指定的字段从
+        system.kv_offloading_spec 继承。"""
+        if self.sweep.system.kv_offloading_spec is None:
+            return [self.system.kv_offloading_spec]
+        base = self.system.kv_offloading_spec
+        return [
+            None if s is None else s.inherit_from(base)
+            for s in self.sweep.system.kv_offloading_spec
+        ]
+
     @field_validator("name")
     @classmethod
     def _check_name(cls, value: str) -> str:
@@ -243,6 +259,7 @@ class SuiteSpec(_Strict):
         effective_attention_backends = self.effective_sweep_attention_backends
         effective_cudagraph_modes = self.effective_sweep_cudagraph_modes
         effective_speculative_specs = self.effective_sweep_speculative_specs
+        effective_kv_offloading_specs = self.effective_sweep_kv_offloading_specs
 
         # 3. 根据引擎类别校验对应特性的支持边界
         if isinstance(self.system.engine_mode, SchedulerEngineSpec):
@@ -253,6 +270,7 @@ class SuiteSpec(_Strict):
                 effective_attention_backends,
                 effective_cudagraph_modes,
                 effective_speculative_specs,
+                effective_kv_offloading_specs,
             )
         else:
             self._check_lockstep(
@@ -261,6 +279,7 @@ class SuiteSpec(_Strict):
                 effective_scheduler_specs,
                 effective_cudagraph_modes,
                 effective_speculative_specs,
+                effective_kv_offloading_specs,
             )
         return self
 
@@ -272,6 +291,7 @@ class SuiteSpec(_Strict):
         effective_attention_backends: list[AttentionBackendKind],
         effective_cudagraph_modes: list[CudaGraphMode],
         effective_speculative_specs: list[SpeculativeSpec | None],
+        effective_kv_offloading_specs: list[KVOffloadingSpec | None],
     ) -> None:
         if any(spec.max_running_requests is None for spec in effective_scheduler_specs):
             raise ValueError(
@@ -291,13 +311,14 @@ class SuiteSpec(_Strict):
 
         # 静态跨字段与子配置组合约束统一委托给 EngineConfig.__post_init__（含
         # SchedulerConfig.__post_init__），避免在 YAML schema 层维护第二套校验规则。
-        for batch, caching, sched, attn, cg, spec in itertools.product(
+        for batch, caching, sched, attn, cg, spec, offload_spec in itertools.product(
             effective_batching_methods,
             effective_caching_specs,
             effective_scheduler_specs,
             effective_attention_backends,
             effective_cudagraph_modes,
             effective_speculative_specs,
+            effective_kv_offloading_specs,
         ):
             EngineConfig(
                 kv_cache_config=caching.kv_cache_config,
@@ -308,6 +329,11 @@ class SuiteSpec(_Strict):
                 speculative_config=(
                     spec.speculative_config if spec is not None else None
                 ),
+                kv_offloading_config=(
+                    offload_spec.kv_offloading_config
+                    if offload_spec is not None
+                    else None
+                ),
             )
 
     def _check_lockstep(
@@ -317,6 +343,7 @@ class SuiteSpec(_Strict):
         effective_scheduler_specs: list[SchedulerSpec],
         effective_cudagraph_modes: list[CudaGraphMode],
         effective_speculative_specs: list[SpeculativeSpec | None],
+        effective_kv_offloading_specs: list[KVOffloadingSpec | None],
     ) -> None:
         if any(s.max_running_requests is not None for s in effective_scheduler_specs):
             raise ValueError("lockstep suite 不支持 max_running_requests")
@@ -331,6 +358,8 @@ class SuiteSpec(_Strict):
             raise ValueError("lockstep suite 不支持 cudagraph_mode")
         if any(s is not None for s in effective_speculative_specs):
             raise ValueError("lockstep suite 不支持 speculative_spec")
+        if any(o is not None for o in effective_kv_offloading_specs):
+            raise ValueError("lockstep suite 不支持 kv_offloading_spec")
         if BatchingMethod.CONTINUOUS in effective_batching_methods:
             raise ValueError("lockstep suite 不支持 continuous-batching")
         if self.execution.interleave:

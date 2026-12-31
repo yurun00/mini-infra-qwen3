@@ -15,6 +15,7 @@ from mini_infra.bench.cases import TextPrompts
 from mini_infra.bench.spec.common.checks import run_check
 from mini_infra.bench.spec.common.schema import (
     CachingSpec,
+    KVOffloadingSpec,
     SchedulerSpec,
     SpeculativeSpec,
 )
@@ -41,6 +42,7 @@ class CaseSpec:
     attention_backend: AttentionBackendKind = "eager"
     cudagraph_mode: CudaGraphMode = CudaGraphMode.NONE
     speculative_spec: SpeculativeSpec | None = None
+    kv_offloading_spec: KVOffloadingSpec | None = None
 
 
 def _expand_workload_points(spec: SuiteSpec) -> list[dict[str, Any]]:
@@ -88,12 +90,13 @@ _SystemCase = tuple[
     AttentionBackendKind,
     CudaGraphMode,
     SpeculativeSpec | None,
+    KVOffloadingSpec | None,
 ]
 
 
 def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
     """展开系统配置维度的组合：(batching_method, caching_spec, scheduler_spec,
-    attention_backend, cudagraph_mode, speculative_spec)。"""
+    attention_backend, cudagraph_mode, speculative_spec, kv_offloading_spec)。"""
     yield from itertools.product(
         spec.effective_sweep_batching_methods,
         spec.effective_sweep_caching_specs,
@@ -101,6 +104,7 @@ def _generate_system_cases(spec: SuiteSpec) -> Iterator[_SystemCase]:
         spec.effective_sweep_attention_backends,
         spec.effective_sweep_cudagraph_modes,
         spec.effective_sweep_speculative_specs,
+        spec.effective_sweep_kv_offloading_specs,
     )
 
 
@@ -112,7 +116,7 @@ def _validate_checks(
     if not spec.checks:
         return
     mrr_axis = list(
-        dict.fromkeys(sched.max_running_requests for _, _, sched, _, _, _ in sys_cases)
+        dict.fromkeys(sched.max_running_requests for _, _, sched, _, _, _, _ in sys_cases)
     )
     for workload, mrr in itertools.product(workloads, mrr_axis):
         for check in spec.checks:
@@ -146,6 +150,7 @@ def expand_suite_spec(spec: SuiteSpec, *, base_dir: Path | None = None) -> list[
             attention_backend=attention_backend,
             cudagraph_mode=cudagraph_mode,
             speculative_spec=speculative_spec,
+            kv_offloading_spec=kv_offloading_spec,
         )
         for workload in workloads
         for (
@@ -155,6 +160,7 @@ def expand_suite_spec(spec: SuiteSpec, *, base_dir: Path | None = None) -> list[
             attention_backend,
             cudagraph_mode,
             speculative_spec,
+            kv_offloading_spec,
         ) in sys_cases
     ]
 

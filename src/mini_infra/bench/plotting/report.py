@@ -586,6 +586,38 @@ def _format_scheduler_profiling_summary(
             f"惰性淘汰 `{paged.prefix_cache_block_eviction_count}` 个 cached block。"
         )
 
+    if sched_case.offloading_metrics is not None:
+        om = sched_case.offloading_metrics
+        cpu_pool_mb = om.cpu_pool_bytes / float(1024**2)
+        pin_tag = "pinned" if om.is_cpu_pinned else "pageable"
+        submit_note = ""
+        if om.store_submit_ms is not None and om.load_submit_ms is not None:
+            submit_note = (
+                f"，Host Submit D2H/H2D `{om.store_submit_ms.median:.2f}` / "
+                f"`{om.load_submit_ms.median:.2f} ms`"
+            )
+        hidden_note = ""
+        if (
+            om.non_exposed_transfer_ms is not None
+            and om.hidden_transfer_ratio is not None
+        ):
+            hidden_note = (
+                f"，非暴露传输 `{om.non_exposed_transfer_ms.median:.2f} ms`"
+                f"（隐藏占比 `{om.hidden_transfer_ratio.median * 100:.1f}%`）"
+            )
+        lines.append(
+            f"- 🔹 **KV Cache Offloading（`{om.transfer_backend}`，{pin_tag}）**："
+            f"`cpu offload pool` 峰值 `{om.peak_used_cpu_blocks.median:.0f}/{om.num_cpu_blocks}` 块"
+            f"（`{cpu_pool_mb:.1f} MiB`），L2 命中率 `{om.offload_hit_rate.median * 100:.1f}%`"
+            f"（`{om.initial_offload_hit_tokens.median:.0f}` Token），"
+            f"store/load `{om.num_stored_blocks.median:.0f}/{om.num_loaded_blocks.median:.0f}` 块"
+            f"（`{om.store_gb_per_s.median:.2f}` / `{om.load_gb_per_s.median:.2f} GB/s`"
+            f"{submit_note}），前台等待 `{om.transfer_wait_ms.median:.2f} ms`{hidden_note}，"
+            f"重叠 `{om.num_overlapped_steps.median:.0f}` 步，"
+            f"LRU 淘汰 `{om.num_evicted_cpu_blocks.median:.0f}` 块 / "
+            f"背压跳过 `{om.num_skipped_store_blocks.median:.0f}` 块。"
+        )
+
     cg = sched_case.cudagraph_capture_profile
     if cg is not None:
         mib = float(1024**2)

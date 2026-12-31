@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Sequence
 
 import torch
+
+from mini_infra.bench.cases import SharedPrefix
 
 
 def make_sequence(
@@ -31,34 +34,61 @@ def make_sequence(
     return ids.tolist()
 
 
+def _named_prefix_salt(prefix_id: str) -> int:
+    """将具名前缀 ID 映射为确定性负盐值（与正向后缀盐 `23 * (index + 1)` 完全隔离）。"""
+    return -(1000 + (zlib.crc32(prefix_id.encode("utf-8")) % 1_000_000))
+
+
 def make_sequences(
     lengths: Sequence[int],
     vocab_size: int,
-    global_shared_prefix_len: int = 0,
+    *,
+    shared_prefixes: Sequence[SharedPrefix | None] | None = None,
 ) -> list[list[int]]:
-    """批量生成指定长度列表的合成 prompt sequences（支持等长或不等长）。
+    """批量生成指定长度列表的合成 prompt sequences（支持等长、不等长与多组共享前缀）。
 
-    每条 sequence 由全体跨组共享的 global_shared_prefix_len 个公共前缀 Token 与按固定
-    salt 规则 (23 * (index + 1)) 生成的私有后缀拼接而成，确保 batch 内各序列后缀不同且确
-    定可复现；global_shared_prefix_len = 0 时退化为各序列完全独立。
+    - `shared_prefixes is None`：每条序列按固定 salt 规则 `23 * (index + 1)` 独立生成；
+    - `shared_prefixes is not None`：按逐请求 `SharedPrefix(prefix_id, length)` 生成共享
+      前缀（相同 `prefix_id` 复用同一确定性前缀流，不同 `prefix_id` 确定性隔离，`None`
+      表示无共享前缀），后接逐请求私有后缀。
 
     Args:
-        lengths: 各序列总长度列表（含公共前缀），如 [128, 128] 或 [16, 32, 64, 128]。
+        lengths: 各序列总长度列表（含共享前缀），如 [128, 128] 或 [16, 32, 64, 128]。
         vocab_size: 词表大小。
-        global_shared_prefix_len: 全体序列全局共享的公共前缀长度，须不大于最短序列长度，
-            默认 0。
+        shared_prefixes: 可选逐请求共享前缀序列，长度须等于 `lengths`。
 
     Returns:
         包含各序列 Python int 列表的列表。
     """
-    prefix = make_sequence(global_shared_prefix_len, vocab_size, salt=-1)
-    return [
-        prefix
-        + make_sequence(
-            length - global_shared_prefix_len, vocab_size, salt=23 * (index + 1)
+    if shared_prefixes is None:
+        return [
+            make_sequence(length, vocab_size, salt=23 * (index + 1))
+            for index, length in enumerate(lengths)
+        ]
+
+    max_len_by_prefix_id: dict[str, int] = {}
+    for prefix in shared_prefixes:
+        if prefix is None:
+            continue
+        if prefix.length > max_len_by_prefix_id.get(prefix.prefix_id, 0):
+            max_len_by_prefix_id[prefix.prefix_id] = prefix.length
+
+    prefix_tokens_by_id = {
+        prefix_id: make_sequence(max_len, vocab_size, salt=_named_prefix_salt(prefix_id))
+        for prefix_id, max_len in max_len_by_prefix_id.items()
+    }
+
+    sequences: list[list[int]] = []
+    for index, (length, prefix) in enumerate(zip(lengths, shared_prefixes)):
+        prefix_tokens = (
+            prefix_tokens_by_id[prefix.prefix_id][: prefix.length]
+            if prefix is not None
+            else []
         )
-        for index, length in enumerate(lengths)
-    ]
+        prefix_len = prefix.length if prefix is not None else 0
+        suffix = make_sequence(length - prefix_len, vocab_size, salt=23 * (index + 1))
+        sequences.append(prefix_tokens + suffix)
+    return sequences
 
 
 __all__ = [

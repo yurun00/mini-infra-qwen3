@@ -71,6 +71,8 @@ class ReleaseSpec(_Strict):
         if isinstance(self.system.engine_mode, LockstepEngineSpec):
             if self.system.speculative_spec is not None:
                 raise ValueError("lockstep release 不支持 speculative_spec")
+            if self.system.kv_offloading_spec is not None:
+                raise ValueError("lockstep release 不支持 kv_offloading_spec")
             if isinstance(self.system.caching_spec, PagedCacheSpec):
                 raise ValueError("lockstep release 不支持 paged-kv-cache")
             if self.system.cudagraph_mode != "none":

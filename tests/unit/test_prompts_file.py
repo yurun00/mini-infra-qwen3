@@ -513,25 +513,31 @@ def test_plot_history_handles_mixed_none_correctness_and_decode_tpot(tmp_path):
 
 
 def test_prompt_source_from_parts_and_mixed_rejection(tmp_path):
-    from mini_infra.bench.cases import SyntheticPrompts
+    from mini_infra.bench.cases import SharedPrefix, SyntheticPrompts
     from mini_infra.bench.spec.common.workload import _build_prompt_source
 
+    p4 = SharedPrefix("shared", 4)
     syn = SyntheticPrompts.from_parts(
         [
-            SyntheticPrompts((8, 16), global_shared_prefix_len=4),
-            SyntheticPrompts((32,), global_shared_prefix_len=4),
+            SyntheticPrompts((8, 16), shared_prefixes=(p4, p4)),
+            SyntheticPrompts((32,), shared_prefixes=(p4,)),
         ]
     )
-    assert syn == SyntheticPrompts(prompt_lens=(8, 16, 32), global_shared_prefix_len=4)
+    assert syn == SyntheticPrompts(prompt_lens=(8, 16, 32), shared_prefixes=(p4, p4, p4))
+    syn_mixed_prefix = SyntheticPrompts.from_parts(
+        [
+            SyntheticPrompts((8, 16), shared_prefixes=(p4, p4)),
+            SyntheticPrompts((32,)),
+        ]
+    )
+    assert syn_mixed_prefix == SyntheticPrompts(
+        prompt_lens=(8, 16, 32), shared_prefixes=(p4, p4, None)
+    )
+    assert SyntheticPrompts.from_parts(
+        [SyntheticPrompts((8, 16)), SyntheticPrompts((32,))]
+    ) == SyntheticPrompts(prompt_lens=(8, 16, 32))
     with pytest.raises(ValueError, match="至少需要一个分片"):
         SyntheticPrompts.from_parts([])
-    with pytest.raises(ValueError, match="global_shared_prefix_len 一致"):
-        SyntheticPrompts.from_parts(
-            [
-                SyntheticPrompts((8, 16), global_shared_prefix_len=4),
-                SyntheticPrompts((32,), global_shared_prefix_len=0),
-            ]
-        )
 
     corpus = _write_jsonl(tmp_path / "p.jsonl", ["p0", "p1"])
     single_file_part = TextPrompts(
