@@ -1,7 +1,7 @@
 # Scheduler Release 自然语言 Prompt 语料库
 
 本目录存放 `benchmarks/specs/release/scheduler.yaml` 使用的三档受控自然语言 Prompt 语料（JSONL），
-由 `scripts/benchmark/build_release_corpus.py`（`--seed 2026`）按 `Qwen3Tokenizer.encode_chat_prompt` 实测长度确定性分层抽样生成。
+由 `scripts/data/build_release_corpus.py`（`--seed 2026`）按 `Qwen3Tokenizer.encode_chat_prompt` 实测长度确定性分层抽样生成。
 
 ## 数据来源与许可证
 

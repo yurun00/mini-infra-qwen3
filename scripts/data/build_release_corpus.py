@@ -8,7 +8,7 @@
 本脚本为一次性离线构建工具，不进入核心运行时依赖栈。
 
 用法：
-    python scripts/benchmark/build_release_corpus.py
+    python scripts/data/build_release_corpus.py
 """
 
 from __future__ import annotations
@@ -339,7 +339,7 @@ def _write_readme(
         "# Scheduler Release 自然语言 Prompt 语料库",
         "",
         "本目录存放 `benchmarks/specs/release/scheduler.yaml` 使用的三档受控自然语言 Prompt 语料（JSONL），",
-        "由 `scripts/benchmark/build_release_corpus.py`（`--seed "
+        "由 `scripts/data/build_release_corpus.py`（`--seed "
         + str(seed)
         + "`）按 `Qwen3Tokenizer.encode_chat_prompt` 实测长度确定性分层抽样生成。",
         "",
