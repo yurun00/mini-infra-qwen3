@@ -224,9 +224,17 @@ class _ManualTransfer(_InflightTransfer):
 class _ManualOffloadingHandler(OffloadingHandler[_ManualTransfer]):
     """测试专用 OffloadingHandler：按 job_id 显式控制完成时刻，零生产代码侵入。"""
 
-    def __init__(self, copy_backend: BatchCopyBackend) -> None:
+    def __init__(
+        self,
+        copy_backend: BatchCopyBackend,
+        *,
+        submit_ms: float = 0.25,
+        drain_wait_ms: float = 0.0,
+    ) -> None:
         super().__init__(copy_backend)
         self._ready_job_ids: set[int] = set()
+        self._submit_ms = submit_ms
+        self._drain_wait_ms = drain_wait_ms
 
     def mark_ready(self, job_id: int) -> None:
         self._ready_job_ids.add(job_id)
@@ -242,6 +250,7 @@ class _ManualOffloadingHandler(OffloadingHandler[_ManualTransfer]):
                 job_id=job.job_id,
                 num_blocks=len(job.gpu_block_ids),
                 is_async=job.is_async,
+                submit_wall_ms=self._submit_ms,
             )
         )
 
@@ -254,6 +263,7 @@ class _ManualOffloadingHandler(OffloadingHandler[_ManualTransfer]):
                 job_id=job.job_id,
                 num_blocks=len(job.gpu_block_ids),
                 is_async=True,
+                submit_wall_ms=self._submit_ms,
             )
         )
 
@@ -270,7 +280,7 @@ class _ManualOffloadingHandler(OffloadingHandler[_ManualTransfer]):
         for queue in (self._inflight_loads, self._inflight_stores):
             for item in queue:
                 self._ready_job_ids.add(item.job_id)
-        return 0.0
+        return self._drain_wait_ms
 
 
 class _GatedKVConnectorWorker(KVConnectorWorker):
@@ -379,6 +389,8 @@ class _GatedKVConnectorWorker(KVConnectorWorker):
             loaded_blocks=sum(n for _, n in ready_loads),
             stored_blocks=sum(n for _, n in ready_stores),
             wait_ms=inner_out.wait_ms,
+            load_submit_ms=inner_out.load_submit_ms if ready_loads else 0.0,
+            store_submit_ms=inner_out.store_submit_ms if ready_stores else 0.0,
         )
 
     def wait_for_all_transfers(self) -> KVConnectorOutput:
@@ -400,6 +412,8 @@ class _GatedKVConnectorWorker(KVConnectorWorker):
             loaded_blocks=sum(n for _, n in ready_loads),
             stored_blocks=sum(n for _, n in ready_stores),
             wait_ms=inner_out.wait_ms,
+            load_submit_ms=inner_out.load_submit_ms,
+            store_submit_ms=inner_out.store_submit_ms,
         )
 
     def close(self) -> None:
@@ -424,7 +438,11 @@ def test_offloading_handler_fifo_idle_wait_and_drain() -> None:
     )
     cpu_cache = CpuPinnedBlockCache(2, 5, 4, 1, 8, torch.float32, is_pinned=False)
     backend = create_batch_copy_backend(gpu_cache, cpu_cache)
-    handler = _ManualOffloadingHandler(backend)
+    handler = _ManualOffloadingHandler(
+        backend,
+        submit_ms=0.25,
+        drain_wait_ms=3.5,
+    )
 
     # 1. 队首 async_load (10) 未完成时，即使后续 async_load (11) 已就绪也须严守 FIFO；
     #    store (12) 跑在独立队列上互不阻塞。
@@ -444,12 +462,17 @@ def test_offloading_handler_fifo_idle_wait_and_drain() -> None:
     assert out1.finished_load_job_ids == ()
     assert out1.finished_store_job_ids == (12,)
     assert out1.stored_blocks == 2
+    assert out1.load_submit_ms == 0.0
+    assert out1.store_submit_ms == pytest.approx(0.25)
+    assert out1.wait_ms == 0.0
 
     # 队首 (10) 就绪后，同队列已就绪的 (11) 一并按 FIFO 回收
     handler.mark_ready(10)
     out2 = handler.poll_finished(should_wait_if_idle=False)
     assert out2.finished_load_job_ids == (10, 11)
     assert out2.loaded_blocks == 2
+    assert out2.load_submit_ms == pytest.approx(0.5)
+    assert out2.store_submit_ms == 0.0
     assert handler.has_inflight_transfers is False
 
     # 2. 0-token 步 should_wait_if_idle=True 仅推进最早在途作业 (job_id 最小)，不空转
@@ -457,15 +480,42 @@ def test_offloading_handler_fifo_idle_wait_and_drain() -> None:
         LoadJobSpec(job_id=20, cpu_block_ids=(0,), gpu_block_ids=(1,), is_async=True)
     )
     handler.submit_store(StoreJobSpec(job_id=21, gpu_block_ids=(2,), cpu_block_ids=(4,)))
-    out_idle = handler.poll_finished(should_wait_if_idle=True)
-    assert out_idle.finished_load_job_ids == (20,)
-    assert out_idle.finished_store_job_ids == ()
+    out_idle_load = handler.poll_finished(should_wait_if_idle=True)
+    assert out_idle_load.finished_load_job_ids == (20,)
+    assert out_idle_load.finished_store_job_ids == ()
+    assert out_idle_load.load_submit_ms == pytest.approx(0.25)
+    assert out_idle_load.wait_ms >= 0.0
     assert handler.has_inflight_transfers is True
 
-    # 3. wait_for_all 排空剩余全部在途作业
+    # 仅剩 store (21) 时，0-token 步推进剩余 store
+    out_idle_store = handler.poll_finished(should_wait_if_idle=True)
+    assert out_idle_store.finished_load_job_ids == ()
+    assert out_idle_store.finished_store_job_ids == (21,)
+    assert out_idle_store.store_submit_ms == pytest.approx(0.25)
+    assert out_idle_store.wait_ms >= 0.0
+    assert handler.has_inflight_transfers is False
+
+    # 3. wait_for_all 排空剩余全部在途作业并汇总总 wait_ms
+    handler.submit_load(
+        LoadJobSpec(job_id=30, cpu_block_ids=(0,), gpu_block_ids=(1,), is_async=True)
+    )
+    handler.submit_store(StoreJobSpec(job_id=31, gpu_block_ids=(2,), cpu_block_ids=(4,)))
     out_drain = handler.wait_for_all()
-    assert out_drain.finished_store_job_ids == (21,)
+    assert out_drain.finished_load_job_ids == (30,)
+    assert out_drain.finished_store_job_ids == (31,)
+    assert out_drain.loaded_blocks == 1
     assert out_drain.stored_blocks == 1
+    assert out_drain.load_submit_ms == pytest.approx(0.25)
+    assert out_drain.store_submit_ms == pytest.approx(0.25)
+    assert out_drain.wait_ms == pytest.approx(3.5)
+    # 4. sync_load 当步完成时直接将 sync 阻塞时间计入 wait_ms，不污染 async_load
+    handler.submit_load(
+        LoadJobSpec(job_id=40, cpu_block_ids=(0,), gpu_block_ids=(1,), is_async=False)
+    )
+    out_sync = handler.poll_finished(should_wait_if_idle=False)
+    assert out_sync.finished_load_job_ids == (40,)
+    assert out_sync.load_transfer_ms == pytest.approx(1.0)
+    assert out_sync.wait_ms == pytest.approx(1.0)
     assert handler.has_inflight_transfers is False
     handler.close()
 

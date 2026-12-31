@@ -1084,6 +1084,8 @@ def test_run_args_kv_offloading_flags_compare_feature_and_print_result(
         "KV Offloading L2 命中:",
         "KV Offloading 作业与重叠:",
         "KV Offloading 传输性能:",
+        "submit=",
+        "KV Offloading 等待与隐藏:",
     ):
         assert key in out
 

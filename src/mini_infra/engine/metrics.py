@@ -564,9 +564,13 @@ class OffloadingMetrics(Generic[_MetricT]):
     load_bytes: _MetricT
     store_transfer_ms: _MetricT
     load_transfer_ms: _MetricT
+    store_submit_ms: _MetricT
+    load_submit_ms: _MetricT
     store_gb_per_s: _MetricT
     load_gb_per_s: _MetricT
     transfer_wait_ms: _MetricT
+    non_exposed_transfer_ms: _MetricT
+    hidden_transfer_ratio: _MetricT
     num_overlapped_steps: _MetricT
 
     def to_dict(self) -> dict[str, Any]:
@@ -592,9 +596,13 @@ class OffloadingMetrics(Generic[_MetricT]):
             "load_bytes": _serialize_metric(self.load_bytes),
             "store_transfer_ms": _serialize_metric(self.store_transfer_ms),
             "load_transfer_ms": _serialize_metric(self.load_transfer_ms),
+            "store_submit_ms": _serialize_metric(self.store_submit_ms),
+            "load_submit_ms": _serialize_metric(self.load_submit_ms),
             "store_gb_per_s": _serialize_metric(self.store_gb_per_s),
             "load_gb_per_s": _serialize_metric(self.load_gb_per_s),
             "transfer_wait_ms": _serialize_metric(self.transfer_wait_ms),
+            "non_exposed_transfer_ms": _serialize_metric(self.non_exposed_transfer_ms),
+            "hidden_transfer_ratio": _serialize_metric(self.hidden_transfer_ratio),
             "num_overlapped_steps": _serialize_metric(self.num_overlapped_steps),
         }
 
@@ -608,6 +616,8 @@ class OffloadingMetrics(Generic[_MetricT]):
         total_prompt_tokens: int,
         store_transfer_ms: float,
         load_transfer_ms: float,
+        store_submit_ms: float,
+        load_submit_ms: float,
         transfer_wait_ms: float,
         num_overlapped_steps: int,
     ) -> OffloadingMetrics[float]:
@@ -630,6 +640,13 @@ class OffloadingMetrics(Generic[_MetricT]):
         load_gb_per_s = (
             load_bytes / (load_transfer_ms * 1e6) if load_transfer_ms > 0.0 else 0.0
         )
+        total_transfer_ms = store_transfer_ms + load_transfer_ms
+        non_exposed_transfer_ms = max(0.0, total_transfer_ms - transfer_wait_ms)
+        hidden_transfer_ratio = (
+            non_exposed_transfer_ms / total_transfer_ms
+            if total_transfer_ms > 0.0
+            else 0.0
+        )
         return OffloadingMetrics(
             num_cpu_blocks=cpu_pool_spec.num_blocks,
             cpu_pool_bytes=pool_specs.cpu_offload_total_bytes,
@@ -649,9 +666,13 @@ class OffloadingMetrics(Generic[_MetricT]):
             load_bytes=load_bytes,
             store_transfer_ms=store_transfer_ms,
             load_transfer_ms=load_transfer_ms,
+            store_submit_ms=store_submit_ms,
+            load_submit_ms=load_submit_ms,
             store_gb_per_s=store_gb_per_s,
             load_gb_per_s=load_gb_per_s,
             transfer_wait_ms=transfer_wait_ms,
+            non_exposed_transfer_ms=non_exposed_transfer_ms,
+            hidden_transfer_ratio=hidden_transfer_ratio,
             num_overlapped_steps=num_overlapped_steps,
         )
 
@@ -1018,7 +1039,10 @@ def summarize_schedule(
     makespan_ms = max(r.completion_ms for r in requests) - min(
         r.arrival_ms for r in requests
     )
-    busy_ms = sum(e.step_ms for e in events)
+    transfer_wait_ms = (
+        offloading_metrics.transfer_wait_ms if offloading_metrics is not None else 0.0
+    )
+    busy_ms = sum(e.step_ms for e in events) + transfer_wait_ms
     model_ms = sum(e.model_ms for e in events)
     cache_ms = sum(e.cache_management_ms for e in events)
     scheduler_ms = sum(e.scheduler_ms for e in events)

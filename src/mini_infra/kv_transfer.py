@@ -70,6 +70,10 @@ class KVConnectorMetadata:
 class KVConnectorOutput:
     """数据面经 ModelRunnerOutput 单次回报给控制面的 KV 传输完成事件与旁路统计。
 
+    `load_submit_ms` 与 `store_submit_ms` 为本步已回报完成作业对应的 Host 侧提交耗时
+    （ms）；`wait_ms` 为本步前台因等待传输产生的总阻塞等待耗时（含 `sync_load` 阻塞
+    计算流的等待及 0-token 空步/排空的阻塞等待，ms）。
+
     TODO(kv-transfer-fault-tolerance): 当前本地 DRAM 拷贝假设传输必然成功；后续接入
     NVMe / 远端缓存或 PD 分离时，可增补 `invalid_block_ids`（或失败作业列表）回报
     加载失败，供调度器借助 `delay cache blocks` 优雅回退 `cache_length` 并回队重算。
@@ -82,6 +86,8 @@ class KVConnectorOutput:
     loaded_blocks: int = 0
     stored_blocks: int = 0
     wait_ms: float = 0.0
+    load_submit_ms: float = 0.0
+    store_submit_ms: float = 0.0
 
     @property
     def has_finished_jobs(self) -> bool:

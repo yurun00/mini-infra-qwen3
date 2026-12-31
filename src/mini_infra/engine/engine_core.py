@@ -201,6 +201,8 @@ class _OffloadingRunTotals:
 
     load_transfer_ms: float = 0.0
     store_transfer_ms: float = 0.0
+    load_submit_ms: float = 0.0
+    store_submit_ms: float = 0.0
     transfer_wait_ms: float = 0.0
     num_overlapped_steps: int = 0
 
@@ -210,13 +212,16 @@ class _OffloadingRunTotals:
         *,
         is_overlapped: bool = False,
     ) -> float:
-        """累加单步/排空回报的传输耗时与重叠步数，返回本次 wait_ms。"""
+        """累加单步/排空回报的传输耗时、提交耗时、前台等待与重叠步数，返回本次
+        wait_ms。"""
         if is_overlapped:
             self.num_overlapped_steps += 1
         if kv_out is None:
             return 0.0
         self.load_transfer_ms += kv_out.load_transfer_ms
         self.store_transfer_ms += kv_out.store_transfer_ms
+        self.load_submit_ms += kv_out.load_submit_ms
+        self.store_submit_ms += kv_out.store_submit_ms
         self.transfer_wait_ms += kv_out.wait_ms
         return kv_out.wait_ms
 
@@ -438,6 +443,8 @@ class EngineCore:
             total_prompt_tokens=total_prompt_tokens,
             store_transfer_ms=totals.store_transfer_ms,
             load_transfer_ms=totals.load_transfer_ms,
+            store_submit_ms=totals.store_submit_ms,
+            load_submit_ms=totals.load_submit_ms,
             transfer_wait_ms=totals.transfer_wait_ms,
             num_overlapped_steps=totals.num_overlapped_steps,
         )
@@ -567,7 +574,7 @@ class EngineCore:
                 has_async_load_in_step = output.kv_connector_metadata is not None and any(
                     job.is_async for job in output.kv_connector_metadata.load_jobs
                 )
-                offloading_totals.record(
+                step_wait_ms = offloading_totals.record(
                     kv_out,
                     is_overlapped=(
                         had_inflight_transfers_before_step or has_async_load_in_step
@@ -627,11 +634,11 @@ class EngineCore:
                     self.worker.step_profile()
 
                 # 5. 统一推进逻辑时钟并写回本步产出（Token 追加、EOS/预算判定、
-                #    草稿回填与块回收）
+                #    草稿回填与块回收；非空步若有 sync_load 等待同步推进 clock_ms）
                 total_model_ms = runner_out.model_ms + draft_model_ms
                 total_cache_ms = runner_out.prepare_ms + draft_prepare_ms
                 total_step_ms = total_model_ms + total_cache_ms
-                clock_ms += total_step_ms
+                clock_ms += total_step_ms + step_wait_ms
                 update_start = time.perf_counter()
                 finished = self.scheduler.commit_step(
                     output,

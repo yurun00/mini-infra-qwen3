@@ -497,14 +497,24 @@ def _print_offloading_metrics(result: ScheduleResult) -> None:
         )
     )
     print(
-        "KV Offloading 传输性能: store=%.2f ms (%.2f GB/s), load=%.2f ms (%.2f GB/s), "
-        "前台等待=%.2f ms"
+        "KV Offloading 传输性能: store=%.2f ms (submit=%.3f ms, %.2f GB/s), "
+        "load=%.2f ms (submit=%.3f ms, %.2f GB/s)"
         % (
             om.store_transfer_ms,
+            om.store_submit_ms,
             om.store_gb_per_s,
             om.load_transfer_ms,
+            om.load_submit_ms,
             om.load_gb_per_s,
+        )
+    )
+    print(
+        "KV Offloading 等待与隐藏: 前台等待=%.2f ms, "
+        "非暴露传输=%.2f ms (隐藏占比 %.1f%%)"
+        % (
             om.transfer_wait_ms,
+            om.non_exposed_transfer_ms,
+            om.hidden_transfer_ratio * 100.0,
         )
     )
 

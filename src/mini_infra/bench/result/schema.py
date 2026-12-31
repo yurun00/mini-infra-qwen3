@@ -362,9 +362,13 @@ class OffloadingMetricsRecord(_RecordModel):
     load_bytes: DistributionStatsRecord
     store_transfer_ms: DistributionStatsRecord
     load_transfer_ms: DistributionStatsRecord
+    store_submit_ms: DistributionStatsRecord | None = None
+    load_submit_ms: DistributionStatsRecord | None = None
     store_gb_per_s: DistributionStatsRecord
     load_gb_per_s: DistributionStatsRecord
     transfer_wait_ms: DistributionStatsRecord
+    non_exposed_transfer_ms: DistributionStatsRecord | None = None
+    hidden_transfer_ratio: DistributionStatsRecord | None = None
     num_overlapped_steps: DistributionStatsRecord
 
 

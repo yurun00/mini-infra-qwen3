@@ -37,14 +37,17 @@ class _InflightTransfer:
     job_id: int
     num_blocks: int
     is_async: bool
+    submit_wall_ms: float
 
 
 @dataclass(frozen=True, slots=True)
 class _CudaInflightTransfer(_InflightTransfer):
-    """CUDA 路径在途传输记录：由非空起止 CUDA Event 跟踪完成态与硬件耗时。"""
+    """CUDA 路径在途传输记录：由起止 CUDA Event 跟踪硬件耗时，sync_load 额外复用
+    compute_stream 的 ready_event 精确计量含队头排队的计算流阻塞等待。"""
 
     start_event: torch.cuda.Event
     end_event: torch.cuda.Event
+    sync_ready_event: torch.cuda.Event | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +95,10 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
     def _transfer_elapsed_ms(self, item: _TransferT) -> float:
         """读取已完成作业的拷贝耗时（ms）。"""
 
+    def _sync_wait_elapsed_ms(self, item: _TransferT) -> float:
+        """读取已完成 sync 作业阻塞计算流的等待耗时（ms）；非 CUDA 默认复用拷贝耗时。"""
+        return self._transfer_elapsed_ms(item)
+
     @abc.abstractmethod
     def _wait_for_transfer(self, target: _TransferT) -> None:
         """阻塞等待或快进至指定在途作业完成（供 0-token 空步防空转使用）。"""
@@ -108,18 +115,23 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
 
     def _drain_ready_queue(
         self, queue: deque[_TransferT]
-    ) -> tuple[list[int], float, int]:
+    ) -> tuple[list[int], float, float, float, int]:
         """按 FIFO 次序回收队首已完成的传输作业，返回 `(job_ids, transfer_ms,
-        num_blocks)`。"""
+        submit_ms, sync_wait_ms, num_blocks)`。"""
         finished_job_ids: list[int] = []
         transfer_ms = 0.0
+        submit_ms = 0.0
+        sync_wait_ms = 0.0
         num_blocks = 0
         while queue and self._is_transfer_ready(queue[0]):
             head = queue.popleft()
             finished_job_ids.append(head.job_id)
             transfer_ms += self._transfer_elapsed_ms(head)
+            submit_ms += head.submit_wall_ms
+            if not head.is_async:
+                sync_wait_ms += self._sync_wait_elapsed_ms(head)
             num_blocks += head.num_blocks
-        return finished_job_ids, transfer_ms, num_blocks
+        return finished_job_ids, transfer_ms, submit_ms, sync_wait_ms, num_blocks
 
     def _select_earliest_inflight(self) -> _TransferT:
         """在非空在途队列队首中选取最早提交（job_id 最小）的一笔作业。"""
@@ -134,14 +146,22 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
     def poll_finished(self, *, should_wait_if_idle: bool = False) -> KVConnectorOutput:
         """非阻塞回收已完成作业；0-token 步且无新完成时按需等待最早在途作业。"""
         self._before_poll()
-        finished_loads, load_ms, loaded_blocks = self._drain_ready_queue(
-            self._inflight_loads
-        )
-        finished_stores, store_ms, stored_blocks = self._drain_ready_queue(
-            self._inflight_stores
-        )
+        (
+            finished_loads,
+            load_ms,
+            load_submit_ms,
+            sync_load_wait_ms,
+            loaded_blocks,
+        ) = self._drain_ready_queue(self._inflight_loads)
+        (
+            finished_stores,
+            store_ms,
+            store_submit_ms,
+            _,
+            stored_blocks,
+        ) = self._drain_ready_queue(self._inflight_stores)
 
-        wait_ms = 0.0
+        wait_ms = sync_load_wait_ms
         if (
             should_wait_if_idle
             and not finished_loads
@@ -150,19 +170,29 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
         ):
             wait_start_s = time.perf_counter()
             self._wait_for_transfer(self._select_earliest_inflight())
-            wait_ms = (time.perf_counter() - wait_start_s) * 1000.0
+            wait_ms += (time.perf_counter() - wait_start_s) * 1000.0
 
-            extra_loads, extra_load_ms, extra_loaded_blocks = self._drain_ready_queue(
-                self._inflight_loads
-            )
-            extra_stores, extra_store_ms, extra_stored_blocks = self._drain_ready_queue(
-                self._inflight_stores
-            )
+            (
+                extra_loads,
+                extra_load_ms,
+                extra_load_submit_ms,
+                _,
+                extra_loaded_blocks,
+            ) = self._drain_ready_queue(self._inflight_loads)
+            (
+                extra_stores,
+                extra_store_ms,
+                extra_store_submit_ms,
+                _,
+                extra_stored_blocks,
+            ) = self._drain_ready_queue(self._inflight_stores)
             finished_loads.extend(extra_loads)
             load_ms += extra_load_ms
+            load_submit_ms += extra_load_submit_ms
             loaded_blocks += extra_loaded_blocks
             finished_stores.extend(extra_stores)
             store_ms += extra_store_ms
+            store_submit_ms += extra_store_submit_ms
             stored_blocks += extra_stored_blocks
 
         return KVConnectorOutput(
@@ -173,20 +203,33 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
             loaded_blocks=loaded_blocks,
             stored_blocks=stored_blocks,
             wait_ms=wait_ms,
+            load_submit_ms=load_submit_ms,
+            store_submit_ms=store_submit_ms,
         )
 
     def wait_for_all(self) -> KVConnectorOutput:
-        """同步等待全部在途 Load / Store 作业完成并排空队列。"""
+        """同步等待全部在途异步 Load / Store 作业完成并排空队列。"""
         if not self.has_inflight_transfers:
             return KVConnectorOutput()
+        assert all(item.is_async for item in self._inflight_loads), (
+            "wait_for_all() 仅允许在当步 sync_load 已由 poll_finished() 回收后调用"
+        )
 
         wait_ms = self._wait_for_all_inflight()
-        finished_loads, load_ms, loaded_blocks = self._drain_ready_queue(
-            self._inflight_loads
-        )
-        finished_stores, store_ms, stored_blocks = self._drain_ready_queue(
-            self._inflight_stores
-        )
+        (
+            finished_loads,
+            load_ms,
+            load_submit_ms,
+            _,
+            loaded_blocks,
+        ) = self._drain_ready_queue(self._inflight_loads)
+        (
+            finished_stores,
+            store_ms,
+            store_submit_ms,
+            _,
+            stored_blocks,
+        ) = self._drain_ready_queue(self._inflight_stores)
         return KVConnectorOutput(
             finished_load_job_ids=tuple(finished_loads),
             finished_store_job_ids=tuple(finished_stores),
@@ -195,6 +238,8 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
             loaded_blocks=loaded_blocks,
             stored_blocks=stored_blocks,
             wait_ms=wait_ms,
+            load_submit_ms=load_submit_ms,
+            store_submit_ms=store_submit_ms,
         )
 
     def close(self) -> None:
@@ -234,10 +279,11 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
         job_id: int,
         is_async: bool,
     ) -> _CudaInflightTransfer:
+        submit_start_s = time.perf_counter()
         compute_stream = torch.cuda.current_stream(self._device)
         # 确保前序 compute stream 对相关 GPU 块的读写已结束（H2D 防块复用写后读竞态，
-        # D2H 确保当步 K/V 落盘完成）
-        ready_event = torch.cuda.Event(enable_timing=False)
+        # D2H 确保当步 K/V 落盘完成）；sync_load 复用本事件作为计算流停顿计时起点
+        ready_event = torch.cuda.Event(enable_timing=not is_async)
         ready_event.record(compute_stream)
         stream.wait_event(ready_event)
 
@@ -254,12 +300,15 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
         if not is_async:
             # sync_load 快路径：纯 GPU 侧事件保序，零 CPU 同步
             compute_stream.wait_event(end_event)
+        submit_wall_ms = (time.perf_counter() - submit_start_s) * 1000.0
         return _CudaInflightTransfer(
             job_id=job_id,
             num_blocks=len(src_block_ids),
             is_async=is_async,
+            submit_wall_ms=submit_wall_ms,
             start_event=start_event,
             end_event=end_event,
+            sync_ready_event=None if is_async else ready_event,
         )
 
     def submit_load(self, job: LoadJobSpec) -> None:
@@ -291,6 +340,10 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
 
     def _transfer_elapsed_ms(self, item: _CudaInflightTransfer) -> float:
         return item.start_event.elapsed_time(item.end_event)
+
+    def _sync_wait_elapsed_ms(self, item: _CudaInflightTransfer) -> float:
+        assert item.sync_ready_event is not None
+        return item.sync_ready_event.elapsed_time(item.end_event)
 
     def _before_poll(self) -> None:
         # 当步提交的 sync_load 已由 compute_stream.wait_event 保证先于前向完成，此处对末笔
@@ -342,6 +395,7 @@ class CpuOnlyOffloadingHandler(OffloadingHandler[_CpuInflightTransfer]):
             job_id=job_id,
             num_blocks=len(src_block_ids),
             is_async=is_async,
+            submit_wall_ms=cpu_transfer_ms,
             cpu_transfer_ms=cpu_transfer_ms,
         )
 

@@ -250,6 +250,96 @@ def test_gpu_sync_load_cross_stream_wait_event_no_race() -> None:
             assert out.finished_load_job_ids == (iter_idx + 1,)
             assert out.loaded_blocks == num_transfer_blocks
             assert out.load_transfer_ms > 0.0
+            assert out.wait_ms >= out.load_transfer_ms * 0.9
+    finally:
+        connector.close()
+
+
+def test_gpu_sync_load_wait_ms_captures_queue_stall_without_corrupting_bandwidth() -> (
+    None
+):
+    """验证前序未完大块 async_load 与后续小块 sync_load 共享 load_stream 时：
+    - sync_load 的 wait_ms（ready_event -> end_event）精确包含队头排队等待，且多笔
+      sync_load 不重复计费；
+    - load_transfer_ms（start_event -> end_event）保持纯 DMA 硬件耗时，不污染带宽。"""
+    device = _require_cuda()
+    num_layers = 24
+    big_blocks = 32
+    small_blocks = 1
+    gpu_cache = PagedBlockCache(
+        num_layers=num_layers,
+        num_blocks=big_blocks + small_blocks * 2 + 2,
+        block_size=16,
+        num_kv_heads=8,
+        head_dim=128,
+        dtype=torch.float16,
+        device=device,
+    )
+    connector = OffloadingConnectorWorker(
+        gpu_cache, num_cpu_blocks=big_blocks + small_blocks * 2
+    )
+    try:
+        # 1. 先单独测量 1 块 sync_load 在空载 load_stream 上的纯 DMA 基线耗时
+        warmup_meta = KVConnectorMetadata(
+            load_jobs=(
+                LoadJobSpec(
+                    job_id=1,
+                    cpu_block_ids=(0,),
+                    gpu_block_ids=(1,),
+                    is_async=False,
+                ),
+            )
+        )
+        connector.bind_connector_metadata(warmup_meta)
+        connector.start_load_kv()
+        connector.clear_connector_metadata()
+        solo_out = connector.get_finished()
+        assert solo_out.finished_load_job_ids == (1,)
+        assert solo_out.load_transfer_ms > 0.0
+        assert solo_out.wait_ms >= solo_out.load_transfer_ms * 0.9
+
+        # 2. 先发射大块 async_load，紧接着在同条 load_stream 追加 2 笔小块 sync_load
+        async_meta = KVConnectorMetadata(
+            load_jobs=(
+                LoadJobSpec(
+                    job_id=2,
+                    cpu_block_ids=tuple(range(big_blocks)),
+                    gpu_block_ids=tuple(range(1, big_blocks + 1)),
+                    is_async=True,
+                ),
+            )
+        )
+        connector.bind_connector_metadata(async_meta)
+        connector.start_load_kv()
+        connector.clear_connector_metadata()
+
+        sync_meta = KVConnectorMetadata(
+            load_jobs=(
+                LoadJobSpec(
+                    job_id=3,
+                    cpu_block_ids=(big_blocks,),
+                    gpu_block_ids=(big_blocks + 1,),
+                    is_async=False,
+                ),
+                LoadJobSpec(
+                    job_id=4,
+                    cpu_block_ids=(big_blocks + 1,),
+                    gpu_block_ids=(big_blocks + 2,),
+                    is_async=False,
+                ),
+            )
+        )
+        connector.bind_connector_metadata(sync_meta)
+        connector.start_load_kv()
+        connector.clear_connector_metadata()
+
+        out = connector.get_finished()
+        assert out.finished_load_job_ids == (2, 3, 4)
+        assert out.loaded_blocks == big_blocks + small_blocks * 2
+        # wait_ms 须捕捉到前序大块 async_load 的队头等待（显著大于两笔 1 块单独 DMA）
+        assert out.wait_ms > solo_out.load_transfer_ms * 4.0
+        # 多笔 sync_load 严禁重复计费队头等待，总 wait_ms 不得大幅超过全部 DMA 总耗时
+        assert out.wait_ms <= out.load_transfer_ms * 1.35 + 0.5
     finally:
         connector.close()
 

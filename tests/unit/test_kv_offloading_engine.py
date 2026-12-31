@@ -62,6 +62,7 @@ class _HeldJob:
     num_blocks: int
     remaining_polls: int
     transfer_ms: float
+    submit_ms: float
 
 
 class _StepDelayedKVConnectorWorker(KVConnectorWorker):
@@ -114,16 +115,20 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
     def start_save_kv(self) -> None:
         self._inner.start_save_kv()
 
-    def _drain_matured(self, queue: deque[_HeldJob]) -> tuple[list[int], float, int]:
+    def _drain_matured(
+        self, queue: deque[_HeldJob]
+    ) -> tuple[list[int], float, float, int]:
         job_ids: list[int] = []
         transfer_ms = 0.0
+        submit_ms = 0.0
         num_blocks = 0
         while queue and queue[0].remaining_polls <= 0:
             head = queue.popleft()
             job_ids.append(head.job_id)
             transfer_ms += head.transfer_ms
+            submit_ms += head.submit_ms
             num_blocks += head.num_blocks
-        return job_ids, transfer_ms, num_blocks
+        return job_ids, transfer_ms, submit_ms, num_blocks
 
     def get_finished(self, *, should_wait_if_idle: bool = False) -> KVConnectorOutput:
         # 先让前序步骤扣留的作业推进 1 步倒计时
@@ -136,20 +141,28 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
 
         finished_loads: list[int] = []
         load_ms = 0.0
+        load_submit_ms = 0.0
         loaded_blocks = 0
         finished_stores: list[int] = []
         store_ms = 0.0
+        store_submit_ms = 0.0
         stored_blocks = 0
 
         # 回收前序到期的异步作业（FIFO）
-        matured_loads, m_load_ms, m_loaded = self._drain_matured(self._held_loads)
+        matured_loads, m_load_ms, m_load_submit_ms, m_loaded = self._drain_matured(
+            self._held_loads
+        )
         finished_loads.extend(matured_loads)
         load_ms += m_load_ms
+        load_submit_ms += m_load_submit_ms
         loaded_blocks += m_loaded
 
-        matured_stores, m_store_ms, m_stored = self._drain_matured(self._held_stores)
+        matured_stores, m_store_ms, m_store_submit_ms, m_stored = self._drain_matured(
+            self._held_stores
+        )
         finished_stores.extend(matured_stores)
         store_ms += m_store_ms
+        store_submit_ms += m_store_submit_ms
         stored_blocks += m_stored
 
         # 吸收本步内层完成回报：sync_load 立即回报，异步按配置扣留
@@ -157,11 +170,15 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
         per_load_ms = (
             inner_out.load_transfer_ms / num_inner_loads if num_inner_loads else 0.0
         )
+        per_load_submit_ms = (
+            inner_out.load_submit_ms / num_inner_loads if num_inner_loads else 0.0
+        )
         for job_id in inner_out.finished_load_job_ids:
             num_blocks, is_async = self._load_meta.pop(job_id)
             if not is_async or self._async_load_delay_polls == 0:
                 finished_loads.append(job_id)
                 load_ms += per_load_ms
+                load_submit_ms += per_load_submit_ms
                 loaded_blocks += num_blocks
             else:
                 self._held_loads.append(
@@ -170,6 +187,7 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
                         num_blocks=num_blocks,
                         remaining_polls=self._async_load_delay_polls,
                         transfer_ms=per_load_ms,
+                        submit_ms=per_load_submit_ms,
                     )
                 )
 
@@ -177,11 +195,15 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
         per_store_ms = (
             inner_out.store_transfer_ms / num_inner_stores if num_inner_stores else 0.0
         )
+        per_store_submit_ms = (
+            inner_out.store_submit_ms / num_inner_stores if num_inner_stores else 0.0
+        )
         for job_id in inner_out.finished_store_job_ids:
             num_blocks = self._store_blocks.pop(job_id)
             if self._store_delay_polls == 0:
                 finished_stores.append(job_id)
                 store_ms += per_store_ms
+                store_submit_ms += per_store_submit_ms
                 stored_blocks += num_blocks
             else:
                 self._held_stores.append(
@@ -190,10 +212,11 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
                         num_blocks=num_blocks,
                         remaining_polls=self._store_delay_polls,
                         transfer_ms=per_store_ms,
+                        submit_ms=per_store_submit_ms,
                     )
                 )
 
-        wait_ms = 0.0
+        wait_ms = inner_out.wait_ms
         if (
             should_wait_if_idle
             and not finished_loads
@@ -201,7 +224,7 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
             and (self._held_loads or self._held_stores)
         ):
             self.num_idle_waits += 1
-            wait_ms = self._synthetic_wait_ms
+            wait_ms += self._synthetic_wait_ms
             pick_load = bool(self._held_loads) and (
                 not self._held_stores
                 or self._held_loads[0].job_id <= self._held_stores[0].job_id
@@ -210,11 +233,13 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
                 head = self._held_loads.popleft()
                 finished_loads.append(head.job_id)
                 load_ms += head.transfer_ms
+                load_submit_ms += head.submit_ms
                 loaded_blocks += head.num_blocks
             else:
                 head = self._held_stores.popleft()
                 finished_stores.append(head.job_id)
                 store_ms += head.transfer_ms
+                store_submit_ms += head.submit_ms
                 stored_blocks += head.num_blocks
 
         return KVConnectorOutput(
@@ -225,12 +250,15 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
             loaded_blocks=loaded_blocks,
             stored_blocks=stored_blocks,
             wait_ms=wait_ms,
+            load_submit_ms=load_submit_ms,
+            store_submit_ms=store_submit_ms,
         )
 
     def wait_for_all_transfers(self) -> KVConnectorOutput:
         inner_out = self._inner.wait_for_all_transfers()
         finished_loads = list(inner_out.finished_load_job_ids)
         load_ms = inner_out.load_transfer_ms
+        load_submit_ms = inner_out.load_submit_ms
         loaded_blocks = inner_out.loaded_blocks
         for job_id in inner_out.finished_load_job_ids:
             self._load_meta.pop(job_id, None)
@@ -238,10 +266,12 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
             head = self._held_loads.popleft()
             finished_loads.append(head.job_id)
             load_ms += head.transfer_ms
+            load_submit_ms += head.submit_ms
             loaded_blocks += head.num_blocks
 
         finished_stores = list(inner_out.finished_store_job_ids)
         store_ms = inner_out.store_transfer_ms
+        store_submit_ms = inner_out.store_submit_ms
         stored_blocks = inner_out.stored_blocks
         for job_id in inner_out.finished_store_job_ids:
             self._store_blocks.pop(job_id, None)
@@ -249,6 +279,7 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
             head = self._held_stores.popleft()
             finished_stores.append(head.job_id)
             store_ms += head.transfer_ms
+            store_submit_ms += head.submit_ms
             stored_blocks += head.num_blocks
 
         return KVConnectorOutput(
@@ -259,6 +290,8 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
             loaded_blocks=loaded_blocks,
             stored_blocks=stored_blocks,
             wait_ms=inner_out.wait_ms,
+            load_submit_ms=load_submit_ms,
+            store_submit_ms=store_submit_ms,
         )
 
     def close(self) -> None:
@@ -419,6 +452,12 @@ def test_engine_offloading_sync_load_fast_path_all_step_logits_parity(
     assert om.store_bytes == om.num_stored_blocks * (
         om.cpu_pool_bytes // om.num_cpu_blocks
     )
+    assert om.load_submit_ms == pytest.approx(om.load_transfer_ms)
+    assert om.store_submit_ms == pytest.approx(om.store_transfer_ms)
+    # sync_load 属于前台暴露等待，仅异步后台 store 计入 non_exposed_transfer_ms
+    assert om.transfer_wait_ms == pytest.approx(om.load_transfer_ms)
+    assert om.non_exposed_transfer_ms == pytest.approx(om.store_transfer_ms)
+    assert 0.0 <= om.hidden_transfer_ratio <= 1.0
     assert om.num_overlapped_steps == 0
     assert all(e.num_scheduled_tokens > 0 for e in result.events)
 
@@ -515,6 +554,12 @@ def test_engine_offloading_async_load_overlap_and_zero_token_step_purity(
     assert all(e.num_scheduled_requests > 0 for e in result.events)
     assert delayed.num_idle_waits >= 1
     assert om.transfer_wait_ms == pytest.approx(delayed.num_idle_waits * 2.5)
+    assert om.load_submit_ms > 0.0
+    assert om.store_submit_ms > 0.0
+    assert om.non_exposed_transfer_ms == pytest.approx(
+        max(0.0, om.load_transfer_ms + om.store_transfer_ms - om.transfer_wait_ms)
+    )
+    assert 0.0 <= om.hidden_transfer_ratio <= 1.0
 
 
 def test_engine_delay_free_blocks_prevents_false_preemption_and_idle_assert(
@@ -582,6 +627,7 @@ def test_engine_delay_free_blocks_prevents_false_preemption_and_idle_assert(
     assert delayed.num_idle_waits >= 1
     assert result.offloading_metrics is not None
     assert result.offloading_metrics.transfer_wait_ms > 0.0
+    assert 0.0 <= result.offloading_metrics.hidden_transfer_ratio <= 1.0
     assert all(e.num_scheduled_tokens > 0 for e in result.events)
 
 
@@ -772,6 +818,11 @@ def test_scheduler_case_result_aggregates_offloading_metrics_and_efficiency(
         validated_case.offloading_metrics.initial_offload_hit_tokens.median
         == pytest.approx(12.0)
     )
+    assert validated_case.offloading_metrics.load_submit_ms is not None
+    assert validated_case.offloading_metrics.store_submit_ms is not None
+    assert validated_case.offloading_metrics.non_exposed_transfer_ms is not None
+    assert validated_case.offloading_metrics.hidden_transfer_ratio is not None
+    assert 0.0 <= validated_case.offloading_metrics.hidden_transfer_ratio.median <= 1.0
 
     # 校验 EfficiencyMetrics.compute_for_schedule 扣除了 L2 命中 Token 的 Prefill FLOPs
     eff_with_l2 = EfficiencyMetrics.compute_for_schedule(cost, peaks, [runs[0]])

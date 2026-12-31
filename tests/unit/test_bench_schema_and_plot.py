@@ -1289,6 +1289,33 @@ def test_kv_offloading_schema_and_plotting_compat(
     assert isinstance(v_case.offloading_metrics, OffloadingMetricsRecord)
     assert v_case.offloading_metrics.transfer_backend == "cu_memcpy_batch"
     assert v_case.offloading_metrics.offload_hit_rate.median == pytest.approx(0.5)
+    # 兼容缺少细粒度提交与隐藏占比字段的历史记录（缺省为 None）
+    assert v_case.offloading_metrics.store_submit_ms is None
+    assert v_case.offloading_metrics.load_submit_ms is None
+    assert v_case.offloading_metrics.non_exposed_transfer_ms is None
+    assert v_case.offloading_metrics.hidden_transfer_ratio is None
+
+    # 携带完整细粒度提交耗时与隐藏占比的新记录同样通过校验
+    case_d["offloading_metrics"].update(
+        {
+            "store_submit_ms": stat(0.18),
+            "load_submit_ms": stat(0.09),
+            "non_exposed_transfer_ms": stat(8.5),
+            "hidden_transfer_ratio": stat(8.5 / 9.0),
+        }
+    )
+    validated_full = validate_benchmark_record(offload_dict, require_single_case=True)
+    assert isinstance(validated_full, SchedulerBenchmarkRecord)
+    full_om = validated_full.cases[0].offloading_metrics
+    assert isinstance(full_om, OffloadingMetricsRecord)
+    assert full_om.store_submit_ms is not None
+    assert full_om.store_submit_ms.median == pytest.approx(0.18)
+    assert full_om.load_submit_ms is not None
+    assert full_om.load_submit_ms.median == pytest.approx(0.09)
+    assert full_om.non_exposed_transfer_ms is not None
+    assert full_om.non_exposed_transfer_ms.median == pytest.approx(8.5)
+    assert full_om.hidden_transfer_ratio is not None
+    assert 0.0 <= full_om.hidden_transfer_ratio.median <= 1.0
 
     key_rec = CaseKeyRecord(
         workload_id="w",
