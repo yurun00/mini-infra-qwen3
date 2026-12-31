@@ -2,11 +2,13 @@
 
 from mini_infra.worker.kv_connector.base import KVConnectorWorker
 from mini_infra.worker.kv_connector.batch_copy import (
+    TRANSFER_BACKEND_KINDS,
     BatchCopyBackend,
     CuMemcpyBatchCopyBackend,
     TorchSliceCopyBackend,
     TransferBackendKind,
     TritonBatchCopyBackend,
+    available_batch_copy_backends,
     coalesce_block_pairs,
     create_batch_copy_backend,
 )
@@ -28,9 +30,11 @@ __all__ = [
     "KVConnectorWorker",
     "OffloadingConnectorWorker",
     "OffloadingHandler",
+    "TRANSFER_BACKEND_KINDS",
     "TorchSliceCopyBackend",
     "TransferBackendKind",
     "TritonBatchCopyBackend",
+    "available_batch_copy_backends",
     "coalesce_block_pairs",
     "create_batch_copy_backend",
     "create_offloading_handler",

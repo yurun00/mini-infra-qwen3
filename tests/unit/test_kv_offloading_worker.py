@@ -29,13 +29,16 @@ from mini_infra.worker import (
     BatchCopyBackend,
     BlockTableUpdate,
     CpuPinnedBlockCache,
+    CuMemcpyBatchCopyBackend,
     KVCachePoolSpecs,
     KVConnectorWorker,
     OffloadingConnectorWorker,
     OffloadingHandler,
     PagedBlockCache,
     SeqInput,
+    TritonBatchCopyBackend,
     Worker,
+    available_batch_copy_backends,
     coalesce_block_pairs,
     create_batch_copy_backend,
 )
@@ -762,3 +765,43 @@ def test_worker_kv_connector_static_isolation_and_no_request_idx() -> None:
                 violations.append(f"{rel}:{node.lineno} accesses .request_idx")
 
     assert not violations, "KV Connector 数据面隔离违例:\n  " + "\n  ".join(violations)
+
+
+def test_available_batch_copy_backends_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 available_batch_copy_backends 按设备类型、驱动支持与 is_pinned 返回唯一优先
+    级。"""
+    assert available_batch_copy_backends("cpu") == ("torch_copy",)
+    assert available_batch_copy_backends(torch.device("cpu"), is_pinned=False) == (
+        "torch_copy",
+    )
+
+    cuda_dev = torch.device("cuda", 0)
+    monkeypatch.setattr(
+        CuMemcpyBatchCopyBackend, "is_available", classmethod(lambda _: True)
+    )
+    monkeypatch.setattr(
+        TritonBatchCopyBackend, "is_available", classmethod(lambda _: True)
+    )
+    assert available_batch_copy_backends(cuda_dev, is_pinned=True) == (
+        "cu_memcpy_batch",
+        "triton_batch",
+        "torch_copy",
+    )
+    assert available_batch_copy_backends(cuda_dev, is_pinned=False) == (
+        "cu_memcpy_batch",
+        "torch_copy",
+    )
+
+    monkeypatch.setattr(
+        CuMemcpyBatchCopyBackend, "is_available", classmethod(lambda _: False)
+    )
+    assert available_batch_copy_backends(cuda_dev, is_pinned=True) == (
+        "triton_batch",
+        "torch_copy",
+    )
+    assert available_batch_copy_backends(cuda_dev, is_pinned=False) == ("torch_copy",)
+
+    monkeypatch.setattr(
+        TritonBatchCopyBackend, "is_available", classmethod(lambda _: False)
+    )
+    assert available_batch_copy_backends(cuda_dev, is_pinned=True) == ("torch_copy",)

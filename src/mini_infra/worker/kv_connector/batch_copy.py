@@ -29,10 +29,16 @@ except ImportError:  # CPU-only 环境不要求安装 Triton。
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
 
+from mini_infra.device import resolve_device
 from mini_infra.worker.kv_connector.cpu_offload_cache import CpuPinnedBlockCache
 from mini_infra.worker.paged_block_cache import PagedBlockCache
 
 TransferBackendKind = Literal["cu_memcpy_batch", "triton_batch", "torch_copy"]
+TRANSFER_BACKEND_KINDS: tuple[TransferBackendKind, ...] = (
+    "cu_memcpy_batch",
+    "triton_batch",
+    "torch_copy",
+)
 
 # CUDA Driver API 版本阈值与枚举常量（对应 cuda.h，供 ctypes 直连 libcuda.so.1）
 _MIN_BATCH_MEMCPY_DRIVER_VERSION = 12080  # CUDA 12.8（cuMemcpyBatchAsync）
@@ -634,6 +640,29 @@ class TorchSliceCopyBackend(BatchCopyBackend):
         self._cpu_cache = None
 
 
+def available_batch_copy_backends(
+    device: torch.device | str,
+    *,
+    is_pinned: bool = True,
+) -> tuple[TransferBackendKind, ...]:
+    """按自动选择优先级返回目标设备当前可用的批量拷贝后端列表。
+
+    - 非 CUDA 设备：仅返回 `("torch_copy",)`；
+    - CUDA 设备：按 `cu_memcpy_batch`（CUDA 12.8+/13.0）-> `triton_batch`（需
+      `is_pinned=True`）-> `torch_copy` 顺序列出当前驱动与环境支持的全部后端。
+    """
+    resolved_device = resolve_device(device)
+    if resolved_device.type != "cuda":
+        return ("torch_copy",)
+    available: list[TransferBackendKind] = []
+    if CuMemcpyBatchCopyBackend.is_available():
+        available.append("cu_memcpy_batch")
+    if is_pinned and TritonBatchCopyBackend.is_available():
+        available.append("triton_batch")
+    available.append("torch_copy")
+    return tuple(available)
+
+
 def create_batch_copy_backend(
     gpu_cache: PagedBlockCache,
     cpu_cache: CpuPinnedBlockCache,
@@ -642,7 +671,7 @@ def create_batch_copy_backend(
 ) -> BatchCopyBackend:
     """按运行环境与可选显式偏好构造批量层块拷贝后端。
 
-    自动选择优先级：
+    自动选择优先级与 `available_batch_copy_backends` 严格同源：
     - 非 CUDA 设备：`torch_copy`；
     - CUDA 设备：`cu_memcpy_batch`（CUDA 12.8+/13.0）-> `triton_batch`（pinned）->
       `torch_copy`。
@@ -651,31 +680,31 @@ def create_batch_copy_backend(
     `cu_memcpy_batch` 与 `triton_batch`，在每次 `copy_blocks` 运行期按合并后切片
     字节大小动态分流（离散小块走 Triton 快路径，大块/重叠期走硬件 DMA）。
     """
-    if preferred_backend == "cu_memcpy_batch":
+    backend_kind = (
+        preferred_backend
+        if preferred_backend is not None
+        else available_batch_copy_backends(
+            gpu_cache.kv_pools[0][0].device,
+            is_pinned=cpu_cache.is_pinned,
+        )[0]
+    )
+    if backend_kind == "cu_memcpy_batch":
         return CuMemcpyBatchCopyBackend(gpu_cache, cpu_cache)
-    if preferred_backend == "triton_batch":
+    if backend_kind == "triton_batch":
         return TritonBatchCopyBackend(gpu_cache, cpu_cache)
-    if preferred_backend == "torch_copy":
+    if backend_kind == "torch_copy":
         return TorchSliceCopyBackend(gpu_cache, cpu_cache)
-    if preferred_backend is not None:
-        raise ValueError(f"未知批量拷贝后端：{preferred_backend!r}")
-
-    gpu_device = gpu_cache.kv_pools[0][0].device
-    if gpu_device.type != "cuda":
-        return TorchSliceCopyBackend(gpu_cache, cpu_cache)
-    if CuMemcpyBatchCopyBackend.is_available():
-        return CuMemcpyBatchCopyBackend(gpu_cache, cpu_cache)
-    if cpu_cache.is_pinned and TritonBatchCopyBackend.is_available():
-        return TritonBatchCopyBackend(gpu_cache, cpu_cache)
-    return TorchSliceCopyBackend(gpu_cache, cpu_cache)
+    raise ValueError(f"未知批量拷贝后端：{backend_kind!r}")
 
 
 __all__ = [
     "BatchCopyBackend",
     "CuMemcpyBatchCopyBackend",
+    "TRANSFER_BACKEND_KINDS",
     "TorchSliceCopyBackend",
     "TransferBackendKind",
     "TritonBatchCopyBackend",
+    "available_batch_copy_backends",
     "coalesce_block_pairs",
     "create_batch_copy_backend",
 ]

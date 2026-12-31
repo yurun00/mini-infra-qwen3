@@ -589,7 +589,7 @@ def _format_scheduler_profiling_summary(
     if sched_case.offloading_metrics is not None:
         om = sched_case.offloading_metrics
         cpu_pool_mb = om.cpu_pool_bytes / float(1024**2)
-        pin_tag = "pinned" if om.is_cpu_pinned else "pageable"
+        pin_tag = "pinned" if om.is_cpu_pinned else "unpinned"
         submit_note = ""
         if om.store_submit_ms is not None and om.load_submit_ms is not None:
             submit_note = (

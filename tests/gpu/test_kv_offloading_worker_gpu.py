@@ -25,6 +25,7 @@ from mini_infra.kv_transfer import (
 )
 from mini_infra.verification.smoke import build_tiny_model, save_model_dir
 from mini_infra.worker import (
+    TRANSFER_BACKEND_KINDS,
     BlockTableUpdate,
     CpuGpuOffloadingHandler,
     CpuPinnedBlockCache,
@@ -35,6 +36,7 @@ from mini_infra.worker import (
     TransferBackendKind,
     TritonBatchCopyBackend,
     Worker,
+    available_batch_copy_backends,
     create_batch_copy_backend,
 )
 
@@ -49,7 +51,7 @@ def _require_cuda() -> torch.device:
 
 @pytest.mark.parametrize(
     "backend_name",
-    ["cu_memcpy_batch", "triton_batch", "torch_copy"],
+    TRANSFER_BACKEND_KINDS,
 )
 @pytest.mark.parametrize(
     "dtype",
@@ -60,10 +62,8 @@ def test_gpu_batch_copy_backends_bit_exact(
     dtype: torch.dtype,
 ) -> None:
     device = _require_cuda()
-    if backend_name == "cu_memcpy_batch" and not CuMemcpyBatchCopyBackend.is_available():
-        pytest.skip("当前驱动不支持 cuMemcpyBatchAsync")
-    if backend_name == "triton_batch" and not TritonBatchCopyBackend.is_available():
-        pytest.skip("当前环境未安装 Triton")
+    if backend_name not in available_batch_copy_backends(device):
+        pytest.skip(f"当前环境不支持拷贝后端 {backend_name}")
 
     torch.manual_seed(2026)
     num_layers = 4
