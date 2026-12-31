@@ -32,7 +32,16 @@ class SequenceOutput:
 
 @dataclass(frozen=True)
 class RequestMetrics:
-    """单个请求在逻辑时间线上的关键时间戳与延迟指标（单位 ms）。"""
+    """单个请求在逻辑时间线上的关键时间戳与延迟指标（单位 ms）。
+
+    TTFT 严格三分拆解（各项恒非负）：
+        ttft_ms == queue_ms + initial_remote_kv_wait_ms + prefill_ms
+    - queue_ms:                  首次入场前在 WaitingQueue 纯排队等待耗时；
+    - initial_remote_kv_wait_ms: 首次入场前在 WAITING_FOR_REMOTE_KVS 等待异步 L2 KV
+                                 加载的逻辑停留时长（不含抢占恢复，未触发时为 0.0）；
+    - prefill_ms:                首次入场 RunningQueue 后至产出首 Token 的 Prefill
+                                 耗时。
+    """
 
     request_idx: int
     arrival_ms: float
@@ -41,15 +50,21 @@ class RequestMetrics:
     completion_ms: float
     num_output_tokens: int
     token_times_ms: tuple[float, ...]
+    initial_remote_kv_wait_ms: float = 0.0
 
     @property
     def queue_ms(self) -> float:
-        return self.admitted_ms - self.arrival_ms
+        """首次入场前在 WaitingQueue 纯排队等待耗时（剥离
+        initial_remote_kv_wait_ms）。"""
+        return max(
+            0.0, self.admitted_ms - self.arrival_ms - self.initial_remote_kv_wait_ms
+        )
 
     @property
     def prefill_ms(self) -> float:
-        """从入场调度到产出首 Token 的 Prefill 阶段耗时（剥离 queue_ms，满足 ttft_ms ==
-        queue_ms + prefill_ms）。"""
+        """从入场调度到产出首 Token 的 Prefill 阶段耗时（剥离 queue_ms 与
+        initial_remote_kv_wait_ms，满足 ttft_ms == queue_ms +
+        initial_remote_kv_wait_ms + prefill_ms）。"""
         return self.first_token_ms - self.admitted_ms
 
     @property

@@ -150,6 +150,11 @@ class RequestAggregatedMetricsRecord(_RecordModel):
     queue_ms_p50: DistributionStatsRecord
     queue_ms_p95: DistributionStatsRecord
     queue_ms_p99: DistributionStatsRecord | None = None
+    # 首次入场前在 WAITING_FOR_REMOTE_KVS 停留的逻辑时长（从 queue_ms 剥离）：
+    # 早于 kv-offloading 拆分的历史记录无此字段，缺省为 None
+    initial_remote_kv_wait_ms_p50: DistributionStatsRecord | None = None
+    initial_remote_kv_wait_ms_p95: DistributionStatsRecord | None = None
+    initial_remote_kv_wait_ms_p99: DistributionStatsRecord | None = None
     # 剥离排队的请求级 Prefill 阶段延迟（first_token_ms - admitted_ms）：早于
     # prefix-caching 的历史记录无此字段，缺省为 None
     prefill_ms_p50: DistributionStatsRecord | None = None

@@ -374,6 +374,11 @@ def _print_schedule_metrics(result: ScheduleResult) -> None:
     sm = result.schedule_metrics
     print("Makespan: %.2f ms" % sm.makespan_ms)
     print("排队延迟 p50/p95: %.2f / %.2f ms" % (sm.queue_ms_p50, sm.queue_ms_p95))
+    if result.offloading_metrics is not None or sm.initial_remote_kv_wait_ms_p95 > 0.0:
+        print(
+            "远程 KV 等待 p50/p95: %.2f / %.2f ms"
+            % (sm.initial_remote_kv_wait_ms_p50, sm.initial_remote_kv_wait_ms_p95)
+        )
     print("Prefill 延迟 p50/p95: %.2f / %.2f ms" % (sm.prefill_ms_p50, sm.prefill_ms_p95))
     print("TTFT p50/p95: %.2f / %.2f ms" % (sm.ttft_ms_p50, sm.ttft_ms_p95))
     print(

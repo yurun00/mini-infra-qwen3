@@ -725,9 +725,9 @@ class EngineCore:
                 )
 
             drain_out = self.worker.drain_kv_transfers()
-            offloading_totals.record(drain_out)
+            clock_ms += offloading_totals.record(drain_out)
             if drain_out is not None and drain_out.has_finished_jobs:
-                self.scheduler.apply_kv_transfer_completions(drain_out)
+                self.scheduler.apply_kv_transfer_completions(drain_out, clock_ms)
             retired_batch_slots = self.scheduler.flush_retired_batch_slots()
             if retired_batch_slots:
                 self.worker.retire_batch_slots(retired_batch_slots)

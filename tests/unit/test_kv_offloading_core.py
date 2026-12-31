@@ -762,7 +762,8 @@ def test_preemption_pins_inflight_store_and_recovers_prefix_from_cpu_l2() -> Non
     # Step 2：先完成 store_jobs[0] 并保留 req1_store_job 在途，
     # 驱逐 req1 后验证其 2 个源块仍受 pin 保护（ref_cnt == 1），绝不被覆写
     scheduler.apply_kv_transfer_completions(
-        KVConnectorOutput(finished_store_job_ids=(store_jobs[0].job_id,))
+        KVConnectorOutput(finished_store_job_ids=(store_jobs[0].job_id,)),
+        1.5,
     )
     preempted: list[int] = []
     scheduler._preempt_victim(req1, preempted)
@@ -772,7 +773,8 @@ def test_preemption_pins_inflight_store_and_recovers_prefix_from_cpu_l2() -> Non
 
     # req1 的 D2H 完成后：源 GPU 块安全 unpin 归零，且 CPU L2 已就绪（无 double-free）
     scheduler.apply_kv_transfer_completions(
-        KVConnectorOutput(finished_store_job_ids=(req1_store_job.job_id,))
+        KVConnectorOutput(finished_store_job_ids=(req1_store_job.job_id,)),
+        1.8,
     )
     for bid in req1_gpu_blocks:
         assert scheduler.kv_cache_manager.block_pool.blocks[bid].ref_cnt == 0
@@ -1044,14 +1046,16 @@ def test_multi_store_delayed_free_waits_for_all_inflight_stores() -> None:
 
     # 仅完成 store1：仍有 store2 在途，req0 的延迟 GPU 块绝不可提前释放
     scheduler.apply_kv_transfer_completions(
-        KVConnectorOutput(finished_store_job_ids=(store1.job_id,))
+        KVConnectorOutput(finished_store_job_ids=(store1.job_id,)),
+        3.5,
     )
     assert scheduler.kv_connector.has_pending_block_frees is True
     assert scheduler.kv_cache_manager.num_used_blocks == 2
 
     # 完成 store2：两笔在途卸载全部落盘，延迟 GPU 块彻底释放归零
     scheduler.apply_kv_transfer_completions(
-        KVConnectorOutput(finished_store_job_ids=(store2.job_id,))
+        KVConnectorOutput(finished_store_job_ids=(store2.job_id,)),
+        4.0,
     )
     assert scheduler.kv_connector.has_pending_block_frees is False
     assert scheduler.has_unfinished_requests is False
@@ -1138,3 +1142,135 @@ def test_tiny_pool_reclaims_waiting_remote_blocks_without_oom_or_double_stats() 
     assert out_r2 is not None
     assert scheduler.kv_connector.stats.initial_offload_hit_tokens == 8
     assert scheduler.kv_cache_manager.stats.prefix_cache_queried_tokens == 8 + 9
+    assert r2.initial_remote_kv_wait_ms == pytest.approx(1.0)
+    assert r2.admitted_ms == pytest.approx(6.0)
+
+
+def test_initial_remote_kv_wait_ms_split_from_queue_ms_and_post_admission_isolation() -> (
+    None
+):
+    """验证 WAITING_FOR_REMOTE_KVS 停留时间从 queue_ms 精确拆出：
+    1. 首次入场前停留记入 initial_remote_kv_wait_ms，满足 ttft_ms == queue_ms +
+       initial_remote_kv_wait_ms + prefill_ms；
+    2. 首次入场前被回收并二次进入 WAITING_FOR_REMOTE_KVS 时准确累加；
+    3. 首次入场后（admitted_ms 已固定）被抢占恢复再次进入 WAITING_FOR_REMOTE_KVS，
+       不污染 initial_remote_kv_wait_ms 与 queue_ms（严防负 queue_ms）。
+    """
+    scheduler = _make_offloading_scheduler(
+        block_size=4,
+        num_blocks=16,
+        max_running_requests=2,
+        token_budget=32,
+        num_cpu_blocks=8,
+        sync_load_max_blocks=0,
+    )
+    assert isinstance(scheduler.kv_connector, OffloadingConnectorScheduler)
+    prefix = (10, 11, 12, 13, 14, 15, 16, 17)  # 2 整块
+
+    # 预热 CPU L2（2 块）并清空 GPU L1
+    warm = RequestState(Request(0, (*prefix, 99), max_new_tokens=1, arrival_ms=0.0))
+    scheduler.add_requests([warm])
+    ow = scheduler.schedule(0.0)
+    assert ow is not None and ow.kv_connector_metadata is not None
+    scheduler.commit_step(
+        ow,
+        _sampled_for(ow),
+        1.0,
+        kv_connector_output=KVConnectorOutput(
+            finished_store_job_ids=tuple(
+                j.job_id for j in ow.kv_connector_metadata.store_jobs
+            )
+        ),
+    )
+    scheduler.kv_cache_manager.reset_prefix_cache()
+    scheduler.reset_run_state()
+
+    # 1. r1 在 t=2.0 入场持续运行，使后续 L2 命中请求进入 WAITING_FOR_REMOTE_KVS
+    r1 = RequestState(Request(1, (1, 2, 3, 4, 5), max_new_tokens=10, arrival_ms=2.0))
+    scheduler.add_requests([r1])
+    o1 = scheduler.schedule(2.0)
+    assert o1 is not None
+    scheduler.commit_step(o1, _sampled_for(o1), 5.0)
+
+    # 2. r2 于 t=3.0 到达，在 WaitingQueue 等到 t=5.0（2.0 ms）后进入
+    #    WAITING_FOR_REMOTE_KVS，在 t=9.0（4.0 ms）完成第一次 H2D
+    r2 = RequestState(Request(2, (*prefix, 88), max_new_tokens=2, arrival_ms=3.0))
+    scheduler.add_requests([r2])
+    o2 = scheduler.schedule(5.0)
+    assert o2 is not None and o2.kv_connector_metadata is not None
+    assert r2.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert r2.initial_remote_kv_wait_start_ms == pytest.approx(5.0)
+    load1 = o2.kv_connector_metadata.load_jobs[0]
+    scheduler.commit_step(
+        o2,
+        _sampled_for(o2),
+        9.0,
+        kv_connector_output=KVConnectorOutput(finished_load_job_ids=(load1.job_id,)),
+    )
+    assert r2.initial_remote_kv_wait_start_ms is None
+    assert r2.initial_remote_kv_wait_ms == pytest.approx(4.0)
+    assert r2.admitted_ms is None
+
+    def _evict_free_gpu_cached_blocks() -> None:
+        pool = scheduler.kv_cache_manager.block_pool
+        free_count = pool.free_block_queue.num_free_blocks
+        if free_count > 0:
+            pool.free(pool.allocate(free_count))
+
+    # 模拟首次入场前被回收，随后在 t=10.0（额外排队 1.0 ms）二次进入
+    # WAITING_FOR_REMOTE_KVS，并在 t=13.0（额外等待 3.0 ms）完成第二次 H2D
+    assert scheduler._reclaim_one_waiting_remote_blocks() is True
+    _evict_free_gpu_cached_blocks()
+    o3 = scheduler.schedule(10.0)
+    assert o3 is not None and o3.kv_connector_metadata is not None
+    assert r2.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert r2.initial_remote_kv_wait_start_ms == pytest.approx(10.0)
+    load2 = o3.kv_connector_metadata.load_jobs[0]
+    scheduler.commit_step(
+        o3,
+        _sampled_for(o3),
+        13.0,
+        kv_connector_output=KVConnectorOutput(finished_load_job_ids=(load2.job_id,)),
+    )
+    assert r2.initial_remote_kv_wait_ms == pytest.approx(7.0)  # 4.0 + 3.0
+
+    # r2 在 t=15.0（额外排队 2.0 ms）正式入场，t=18.0 产出首 Token（prefill 3.0 ms）
+    o4 = scheduler.schedule(15.0)
+    assert o4 is not None
+    assert r2.status is RequestStatus.RUNNING
+    assert r2.admitted_ms == pytest.approx(15.0)
+    scheduler.commit_step(o4, _sampled_for(o4), 18.0)
+    assert r2.first_token_ms == pytest.approx(18.0)
+
+    # 3. 首次入场后被抢占并重入 WAITING_FOR_REMOTE_KVS（t=20.0 -> t=35.0，远超初始排队）
+    preempted: list[int] = []
+    scheduler._preempt_victim(r2, preempted)
+    assert preempted == [2]
+    _evict_free_gpu_cached_blocks()
+    o5 = scheduler.schedule(20.0)
+    assert o5 is not None and o5.kv_connector_metadata is not None
+    assert r2.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert r2.initial_remote_kv_wait_start_ms is None  # 已入场后不污染初始等待时长
+    load3 = o5.kv_connector_metadata.load_jobs[0]
+    scheduler.commit_step(
+        o5,
+        _sampled_for(o5),
+        35.0,
+        kv_connector_output=KVConnectorOutput(finished_load_job_ids=(load3.job_id,)),
+    )
+    assert r2.initial_remote_kv_wait_ms == pytest.approx(7.0)
+
+    # 恢复并完成 r2 的第 2 个输出 Token（t=40.0）
+    o6 = scheduler.schedule(36.0)
+    assert o6 is not None
+    finished = scheduler.commit_step(o6, _sampled_for(o6), 40.0)
+    assert any(s.request.request_idx == 2 for s in finished)
+
+    metrics = r2.to_request_metrics()
+    assert metrics.initial_remote_kv_wait_ms == pytest.approx(7.0)
+    assert metrics.queue_ms == pytest.approx(5.0)  # (5-3) + (10-9) + (15-13)
+    assert metrics.prefill_ms == pytest.approx(3.0)  # 18 - 15
+    assert metrics.ttft_ms == pytest.approx(15.0)  # 18 - 3
+    assert metrics.ttft_ms == pytest.approx(
+        metrics.queue_ms + metrics.initial_remote_kv_wait_ms + metrics.prefill_ms
+    )

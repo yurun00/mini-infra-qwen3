@@ -83,6 +83,12 @@ class RequestState:
         default_factory=list
     )  # 上一步 Draft 提出的待校验候选 Token（未验证，不写入 all_token_ids）
     admitted_ms: float | None = None
+    initial_remote_kv_wait_ms: float = (
+        0.0  # 首次入场前在 WAITING_FOR_REMOTE_KVS 累计停留的逻辑时长（ms，不含抢占恢复）
+    )
+    initial_remote_kv_wait_start_ms: float | None = (
+        None  # 首次入场前进入 WAITING_FOR_REMOTE_KVS 时的逻辑时钟（离开时结算清零）
+    )
     first_token_ms: float | None = None
     completion_ms: float | None = None
     token_times_ms: list[float] = field(default_factory=list)
@@ -118,6 +124,7 @@ class RequestState:
     def mark_preempted(self) -> None:
         """将请求标记为被抢占（recompute）：释放槽位与 KV 进度并置为 PREEMPTED，保留已生成
         Token 与历史时间戳。"""
+        assert self.initial_remote_kv_wait_start_ms is None
         self.status = RequestStatus.PREEMPTED
         self.batch_slot_idx = None
         self.cache_length = 0
@@ -188,6 +195,7 @@ class RequestState:
 
     def to_request_metrics(self) -> RequestMetrics:
         """导出为不可变的单请求时间线指标 RequestMetrics。"""
+        assert self.initial_remote_kv_wait_start_ms is None
         request_idx = self.request.request_idx
         return RequestMetrics(
             request_idx=request_idx,
@@ -197,6 +205,7 @@ class RequestState:
             completion_ms=_require(self.completion_ms, "completion_ms", request_idx),
             num_output_tokens=self.num_output_tokens,
             token_times_ms=tuple(self.token_times_ms),
+            initial_remote_kv_wait_ms=self.initial_remote_kv_wait_ms,
         )
 
 

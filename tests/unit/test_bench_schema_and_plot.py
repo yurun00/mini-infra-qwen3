@@ -545,6 +545,8 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     schedule = current["cases"][0]["schedule"]
     for key, value in (
         ("scheduler_ms", 1.2),
+        ("initial_remote_kv_wait_ms_p50", 4.5),
+        ("initial_remote_kv_wait_ms_p95", 9.0),
         ("prefill_ms_p50", 18.0),
         ("prefill_ms_p95", 36.0),
         ("num_prefill_steps", 6.0),
@@ -570,6 +572,8 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     rec_current = validate_benchmark_record(current, require_single_case=True)
     assert isinstance(rec_legacy, SchedulerBenchmarkRecord)
     assert isinstance(rec_current, SchedulerBenchmarkRecord)
+    assert rec_legacy.cases[0].schedule.initial_remote_kv_wait_ms_p50 is None
+    assert rec_current.cases[0].schedule.initial_remote_kv_wait_ms_p50 is not None
     assert rec_legacy.cases[0].schedule.prefill_ms_p50 is None
     assert rec_current.cases[0].schedule.prefill_ms_p50 is not None
     assert rec_legacy.cases[0].schedule.max_consecutive_prefill_steps is None
@@ -604,6 +608,8 @@ def test_mixed_legacy_and_step_metric_scheduler_records_plot_and_report(
     assert wide_df["num_preemptions.median"].iloc[1] == pytest.approx(2.0)
     assert wide_df["num_recomputed_tokens.median"].isna().iloc[0]
     assert wide_df["num_recomputed_tokens.median"].iloc[1] == pytest.approx(96.0)
+    assert wide_df["initial_remote_kv_wait_ms_p50.median"].isna().iloc[0]
+    assert wide_df["initial_remote_kv_wait_ms_p50.median"].iloc[1] == pytest.approx(4.5)
     assert wide_df["prefill_ms_p50.median"].isna().iloc[0]
     assert wide_df["prefill_ms_p50.median"].iloc[1] == pytest.approx(18.0)
     assert wide_df["max_consecutive_prefill_steps.median"].isna().iloc[0]
@@ -1056,6 +1062,9 @@ def test_phase2_metrics_schema_plotting_and_legacy_compat(
     }
     sched = case_d["schedule"]
     sched["queue_ms_p99"] = stat(480.0)
+    sched["initial_remote_kv_wait_ms_p50"] = stat(5.0)
+    sched["initial_remote_kv_wait_ms_p95"] = stat(12.0)
+    sched["initial_remote_kv_wait_ms_p99"] = stat(15.0)
     sched["prefill_ms_p50"] = stat(20.0)
     sched["prefill_ms_p95"] = stat(45.0)
     sched["prefill_ms_p99"] = stat(55.0)

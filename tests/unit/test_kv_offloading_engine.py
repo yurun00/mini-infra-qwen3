@@ -460,6 +460,9 @@ def test_engine_offloading_sync_load_fast_path_all_step_logits_parity(
     assert 0.0 <= om.hidden_transfer_ratio <= 1.0
     assert om.num_overlapped_steps == 0
     assert all(e.num_scheduled_tokens > 0 for e in result.events)
+    # sync_load 不进入 WAITING_FOR_REMOTE_KVS，全请求 initial_remote_kv_wait_ms 恒为 0
+    assert all(rm.initial_remote_kv_wait_ms == 0.0 for rm in result.request_metrics)
+    assert result.schedule_metrics.initial_remote_kv_wait_ms_p95 == 0.0
 
 
 def test_engine_offloading_async_load_overlap_and_zero_token_step_purity(
@@ -558,6 +561,19 @@ def test_engine_offloading_async_load_overlap_and_zero_token_step_purity(
     assert om.store_submit_ms > 0.0
     assert om.non_exposed_transfer_ms == pytest.approx(
         max(0.0, om.load_transfer_ms + om.store_transfer_ms - om.transfer_wait_ms)
+    )
+    # Req 0 未走 WAITING_FOR_REMOTE_KVS；Req 1 异步加载停留时长独立拆出，TTFT 严格三分守恒
+    rm0, rm1 = result.request_metrics
+    assert rm0.initial_remote_kv_wait_ms == 0.0
+    assert rm1.initial_remote_kv_wait_ms > 0.0
+    assert rm1.queue_ms >= 0.0
+    assert rm1.queue_ms < rm1.admitted_ms - rm1.arrival_ms
+    for rm in (rm0, rm1):
+        assert rm.ttft_ms == pytest.approx(
+            rm.queue_ms + rm.initial_remote_kv_wait_ms + rm.prefill_ms
+        )
+    assert result.schedule_metrics.initial_remote_kv_wait_ms_p95 == pytest.approx(
+        rm1.initial_remote_kv_wait_ms
     )
     assert 0.0 <= om.hidden_transfer_ratio <= 1.0
 

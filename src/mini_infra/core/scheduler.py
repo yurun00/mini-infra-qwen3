@@ -539,9 +539,12 @@ class BaseIterationScheduler(abc.ABC):
         if self.kv_connector is not None:
             self.kv_connector.reset_prefix_cache()
 
-    def apply_kv_transfer_completions(self, connector_output: KVConnectorOutput) -> None:
+    def apply_kv_transfer_completions(
+        self, connector_output: KVConnectorOutput, clock_ms: float
+    ) -> None:
         """消化数据面回报的 KV 传输完成事件：解除源 GPU 块 pin、释放延迟释块，并将完成异
-        步加载的请求登记 GPU cached block 后插回 WaitingQueue 队首。"""
+        步加载的请求结算 initial_remote_kv_wait_ms、登记 GPU cached block 后插回
+        WaitingQueue 队首。"""
         if self.kv_connector is None or not connector_output.has_finished_jobs:
             return
         assert isinstance(self.kv_cache_manager, KVCacheManager)
@@ -552,6 +555,14 @@ class BaseIterationScheduler(abc.ABC):
             self.kv_cache_manager.free(request_idx)
         for request_idx in reversed(completions.completed_async_load_request_ids):
             state = self._waiting_for_remote_kvs.pop(request_idx)
+            # 仅首次入场前（admitted_ms is None）进入 WAITING_FOR_REMOTE_KVS 时会置位
+            # 起点；抢占恢复期间再次异步加载保持为 None，不污染初始 TTFT 拆解。
+            if state.initial_remote_kv_wait_start_ms is not None:
+                assert clock_ms >= state.initial_remote_kv_wait_start_ms
+                state.initial_remote_kv_wait_ms += (
+                    clock_ms - state.initial_remote_kv_wait_start_ms
+                )
+                state.initial_remote_kv_wait_start_ms = None
             state.cache_length += state.pending_external_load_tokens
             state.pending_external_load_tokens = 0
             self.kv_cache_manager.cache_blocks(state)
@@ -598,7 +609,7 @@ class BaseIterationScheduler(abc.ABC):
           `_pending_truncated_blocks` 同步给双 `InputBatch`。
         """
         if kv_connector_output is not None:
-            self.apply_kv_transfer_completions(kv_connector_output)
+            self.apply_kv_transfer_completions(kv_connector_output, clock_ms)
         if not scheduler_output.scheduled_items:
             return []
 
@@ -999,6 +1010,8 @@ class IterationScheduler(BaseIterationScheduler):
             # 状态流转（async_load 挂起等待 H2D；其余直接入场进入 RunningQueue）
             if is_async_load:
                 state.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                if state.admitted_ms is None:
+                    state.initial_remote_kv_wait_start_ms = clock_ms
                 state.cache_length = gpu_hit_tokens
                 state.pending_external_load_tokens = ext_tokens
                 self._waiting_for_remote_kvs[state.request.request_idx] = state

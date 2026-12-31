@@ -428,6 +428,18 @@ def _format_scheduler_profiling_summary(
         return f"，P99 = `{stat.median:{fmt}} ms`" if stat is not None else ""
 
     has_p99 = sched.ttft_ms_p99 is not None
+    remote_wait_text = (
+        f"**远程 KV 等待**：P50 = `{sched.initial_remote_kv_wait_ms_p50.median:.1f} ms`，"
+        f"P95 = `{sched.initial_remote_kv_wait_ms_p95.median:.1f} ms`"
+        f"{_fmt_p99(sched.initial_remote_kv_wait_ms_p99)}；"
+        if sched.initial_remote_kv_wait_ms_p50 is not None
+        and sched.initial_remote_kv_wait_ms_p95 is not None
+        and (
+            sched.initial_remote_kv_wait_ms_p50.median > 0.0
+            or sched.initial_remote_kv_wait_ms_p95.median > 0.0
+        )
+        else ""
+    )
     pf_text = (
         f"**Prefill 延迟**：P50 = `{sched.prefill_ms_p50.median:.1f} ms`，"
         f"P95 = `{sched.prefill_ms_p95.median:.1f} ms`{_fmt_p99(sched.prefill_ms_p99)}；"
@@ -448,7 +460,7 @@ def _format_scheduler_profiling_summary(
             f"### 2. 请求排队、尾延迟与特性实测（{pct_title}）",
             f"- 🔹 **排队延迟**：P50 = `{sched.queue_ms_p50.median:.1f} ms`，"
             f"P95 = `{sched.queue_ms_p95.median:.1f} ms`{_fmt_p99(sched.queue_ms_p99)}；"
-            f"{pf_text}**TTFT**：P50 = `{sched.ttft_ms_p50.median:.1f} ms`，"
+            f"{remote_wait_text}{pf_text}**TTFT**：P50 = `{sched.ttft_ms_p50.median:.1f} ms`，"
             f"P95 = `{sched.ttft_ms_p95.median:.1f} ms`{_fmt_p99(sched.ttft_ms_p99)}。",
             *tpot_line,
             f"- 🔹 **相邻 Token 步间延迟（ITL）**：P50 = `{itl_p50:.2f} ms`，"

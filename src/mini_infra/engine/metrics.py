@@ -757,6 +757,9 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
     queue_ms_p50: _MetricT
     queue_ms_p95: _MetricT
     queue_ms_p99: _MetricT
+    initial_remote_kv_wait_ms_p50: _MetricT
+    initial_remote_kv_wait_ms_p95: _MetricT
+    initial_remote_kv_wait_ms_p99: _MetricT
     prefill_ms_p50: _MetricT
     prefill_ms_p95: _MetricT
     prefill_ms_p99: _MetricT
@@ -783,6 +786,15 @@ class RequestAggregatedMetrics(Generic[_MetricT]):
             "queue_ms_p50": _serialize_metric(self.queue_ms_p50),
             "queue_ms_p95": _serialize_metric(self.queue_ms_p95),
             "queue_ms_p99": _serialize_metric(self.queue_ms_p99),
+            "initial_remote_kv_wait_ms_p50": _serialize_metric(
+                self.initial_remote_kv_wait_ms_p50
+            ),
+            "initial_remote_kv_wait_ms_p95": _serialize_metric(
+                self.initial_remote_kv_wait_ms_p95
+            ),
+            "initial_remote_kv_wait_ms_p99": _serialize_metric(
+                self.initial_remote_kv_wait_ms_p99
+            ),
             "prefill_ms_p50": _serialize_metric(self.prefill_ms_p50),
             "prefill_ms_p95": _serialize_metric(self.prefill_ms_p95),
             "prefill_ms_p99": _serialize_metric(self.prefill_ms_p99),
@@ -821,6 +833,7 @@ def compute_request_aggregated_metrics(
         for s in sequences
     )
     queue_vals = [r.queue_ms for r in requests]
+    initial_remote_kv_wait_vals = [r.initial_remote_kv_wait_ms for r in requests]
     prefill_vals = [r.prefill_ms for r in requests]
     ttft_vals = [r.ttft_ms for r in requests]
     e2e_vals = [r.end_to_end_ms for r in requests]
@@ -829,6 +842,9 @@ def compute_request_aggregated_metrics(
         queue_ms_p50=percentile(queue_vals, 50),
         queue_ms_p95=percentile(queue_vals, 95),
         queue_ms_p99=percentile(queue_vals, 99),
+        initial_remote_kv_wait_ms_p50=percentile(initial_remote_kv_wait_vals, 50),
+        initial_remote_kv_wait_ms_p95=percentile(initial_remote_kv_wait_vals, 95),
+        initial_remote_kv_wait_ms_p99=percentile(initial_remote_kv_wait_vals, 99),
         prefill_ms_p50=percentile(prefill_vals, 50),
         prefill_ms_p95=percentile(prefill_vals, 95),
         prefill_ms_p99=percentile(prefill_vals, 99),
