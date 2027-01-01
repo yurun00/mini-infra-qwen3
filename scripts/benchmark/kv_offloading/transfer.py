@@ -19,6 +19,7 @@ r"""KV Cache Offloading 物理传输带宽微基准脚本（PCIe D2H/H2D 与三�
 from __future__ import annotations
 
 import argparse
+import gc
 import random
 import time
 from collections.abc import Callable, Sequence
@@ -120,7 +121,7 @@ class FlatCopyReference:
 
 @dataclass(frozen=True)
 class PinnedAllocationStats:
-    """`CpuPinnedBlockCache` 整池预分配墙钟耗时分布。"""
+    """`CpuPinnedBlockCache` 整池冷预分配（绕过 CachingHostAllocator）墙钟耗时分布。"""
 
     num_blocks: int
     num_bytes: int
@@ -477,11 +478,16 @@ def run_transfer_benchmark(
 
     emit_progress(
         on_progress,
-        f"[transfer] 测量预分配耗时 "
+        f"[transfer] 测量真实冷预分配耗时 "
         f"(blocks={max_blocks}, repeats={allocation_repeats})...",
     )
     alloc_samples: list[float] = []
     for _ in range(allocation_repeats):
+        # 清空 PyTorch CachingHostAllocator 缓存，避免复用前序已锁定的 Host 内存而只测到
+        # memset(0)；确保每轮均测量真实冷 cudaHostAlloc（OS 页锁定 + DMA 映射 + 零初始化）
+        if is_cuda:
+            gc.collect()
+            torch.accelerator.empty_host_cache()
         synchronize(resolved_device)
         t0 = time.perf_counter()
         probe = CpuPinnedBlockCache(
@@ -495,6 +501,9 @@ def run_transfer_benchmark(
         )
         alloc_samples.append((time.perf_counter() - t0) * 1000.0)
         del probe
+    if is_cuda:
+        gc.collect()
+        torch.accelerator.empty_host_cache()
 
     return TransferBenchmarkResult(
         device=str(resolved_device),
@@ -573,7 +582,7 @@ def format_transfer_table(result: TransferBenchmarkResult) -> str:
             f"H2D {unpinned.h2d_device_ms.median:.3f} ms ({unpinned.h2d_gb_per_s:.2f} GB/s)"
         )
     alloc = result.pinned_allocation
-    kind = "pinned" if alloc.is_pinned else "host"
+    kind = "cold pinned" if alloc.is_pinned else "host"
     lines.append(
         f"  Pre-allocation ({alloc.num_blocks} blocks / {alloc.num_bytes / 2**20:.1f} MiB, "
         f"{kind}): median {alloc.wall_ms.median:.1f} ms (p95 {alloc.wall_ms.p95:.1f} ms)"
