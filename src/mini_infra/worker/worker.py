@@ -290,13 +290,18 @@ class Worker:
             self.kv_connector.bind_connector_metadata(kv_connector_metadata)
         try:
             if has_kv_connector_metadata:
-                self.kv_connector.start_load_kv()
+                self.kv_connector.start_load_kv(should_defer_async=bool(seq_inputs))
             if seq_inputs:
                 runner_out = self.model_runner.execute_model(
                     seq_inputs,
                     block_table_update=block_table_update,
                     draft_tokens_by_batch_slot=draft_tokens_by_batch_slot,
                     should_capture_logits=should_capture_logits,
+                    on_async_work=(
+                        self.kv_connector.flush_deferred_async_loads
+                        if has_kv_connector_metadata
+                        else None
+                    ),
                 )
             else:
                 # 0-token 纯传输等待步仍可能随一次性 flush 的增量 diff 携带上步退场/抢占的

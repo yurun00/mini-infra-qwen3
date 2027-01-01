@@ -43,9 +43,14 @@ _NULL_BLOCK_ID = 0
 # context_lens 屏蔽该块）。
 _PAD_SLOT_ID = _NULL_BLOCK_ID
 
-# Token 级一维元数据单次合并 DMA 阈值（<= 4096 时整段 arena 间隙不超过 64 KB，单次
-# cudaMemcpyAsync 优于分片调用）。
-_COALESCED_TOKEN_ARENA_THRESHOLD = 4096
+# 一维元数据 inline H2D 上限：单次合并 <= 16 KiB，超限时按 8 KiB 分段/分片拷贝（实测
+# 16 KiB 分片累计 > 48 KiB，如 2048-token Prefill 的 88 B + 3x16 KiB + 8 B 或 4x16 KiB，
+# 会溢出 pushbuffer 退回 Copy Engine，8 KiB 至 32x8 KiB=256 KiB 仍稳定走 inline copy），
+# 以免撞上 H2D Copy Engine 被后台 KV Offloading `load_stream` 队头阻塞。
+# 仅针对当前环境（NVIDIA L4 sm_89 / Driver 580.196.07 / CUDA 13.0，单次阈值 24 KiB）有效；
+# CUDA 未公开查询该阈值的 API，换卡或驱动版本后未必成立。
+_INLINE_H2D_COALESCE_MAX_BYTES = 16 * 1024
+_INLINE_H2D_CHUNK_MAX_BYTES = 8 * 1024
 
 
 class SeqInput(NamedTuple):
@@ -735,6 +740,20 @@ class InputBatch:
             + num_padded_seqs
         ] = self._pad_slots[:num_pad]
 
+    def _copy_1d_inline_to_device(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+        """按 <= _INLINE_H2D_CHUNK_MAX_BYTES（8 KiB）分片异步 H2D 一维切片，避免多段大块
+        连续提交溢出命令缓冲而掉回 H2D Copy Engine 队列。"""
+        num_elems = src.numel()
+        max_chunk_elems = _INLINE_H2D_CHUNK_MAX_BYTES // src.element_size()
+        if num_elems <= max_chunk_elems:
+            dst.copy_(src, non_blocking=self.is_non_blocking)
+            return
+        for chunk_start in range(0, num_elems, max_chunk_elems):
+            chunk_end = min(chunk_start + max_chunk_elems, num_elems)
+            dst[chunk_start:chunk_end].copy_(
+                src[chunk_start:chunk_end], non_blocking=self.is_non_blocking
+            )
+
     def _copy_meta_arena_to_device(
         self,
         num_seqs: int,
@@ -744,49 +763,49 @@ class InputBatch:
     ) -> None:
         """将 Host arena 中本步有效前缀异步 H2D 至固定基址 GPU arena。
 
-        常规容量下单次合并 DMA（num_sampled == 0 时截断跳过末尾 logits_indices 区间）；
-        超大池稀疏步下分段异步拷贝避免无效带宽消耗。
+        单次合并拷贝字节数不超过 `_INLINE_H2D_COALESCE_MAX_BYTES`（16 KiB）时合并为单次
+        inline copy（num_sampled == 0 时截断跳过末尾 logits_indices 区间）；超过时按有效
+        前缀分段并按 `_INLINE_H2D_CHUNK_MAX_BYTES`（8 KiB）分片异步拷贝，既避免无效带宽
+        消耗，又确保元数据 H2D 始终走命令缓冲 inline copy 而不与后台 KV Offloading
+        `load_stream` 竞争 H2D Copy Engine。
         """
+        # TODO(input-batch): 长期演进可逐步把 positions / slot_mapping 下沉到 GPU
+        # kernel，或用 UVA 视图替代 cudaMemcpyAsync，从根源上消除元数据 H2D 拷贝。
         cpu_arena = self._meta_arena.cpu
         gpu_arena = self._meta_arena.gpu
-        if (
-            self.max_num_tokens <= _COALESCED_TOKEN_ARENA_THRESHOLD
-            or num_padded_tokens * 4 >= self.max_num_tokens
-        ):
-            copy_end = (
-                self._logits_offset + num_sampled
-                if num_sampled > 0
-                else self._slot_mapping_offset + num_slot_mapping_tokens
-            )
+        copy_end = (
+            self._logits_offset + num_sampled
+            if num_sampled > 0
+            else self._slot_mapping_offset + num_slot_mapping_tokens
+        )
+        if copy_end * cpu_arena.element_size() <= _INLINE_H2D_COALESCE_MAX_BYTES:
             gpu_arena[:copy_end].copy_(
                 cpu_arena[:copy_end], non_blocking=self.is_non_blocking
             )
         else:
             if num_seqs > 0:
                 seq_end = self._ctx_offset + num_seqs
-                gpu_arena[:seq_end].copy_(
-                    cpu_arena[:seq_end], non_blocking=self.is_non_blocking
-                )
-            self.input_ids_gpu[:num_padded_tokens].copy_(
+                self._copy_1d_inline_to_device(gpu_arena[:seq_end], cpu_arena[:seq_end])
+            self._copy_1d_inline_to_device(
+                self.input_ids_gpu[:num_padded_tokens],
                 cpu_arena[self._input_offset : self._input_offset + num_padded_tokens],
-                non_blocking=self.is_non_blocking,
             )
-            self.positions_gpu[:num_padded_tokens].copy_(
+            self._copy_1d_inline_to_device(
+                self.positions_gpu[:num_padded_tokens],
                 cpu_arena[self._pos_offset : self._pos_offset + num_padded_tokens],
-                non_blocking=self.is_non_blocking,
             )
             if num_slot_mapping_tokens > 0:
-                self.slot_mapping_gpu[:num_slot_mapping_tokens].copy_(
+                self._copy_1d_inline_to_device(
+                    self.slot_mapping_gpu[:num_slot_mapping_tokens],
                     cpu_arena[
                         self._slot_mapping_offset : self._slot_mapping_offset
                         + num_slot_mapping_tokens
                     ],
-                    non_blocking=self.is_non_blocking,
                 )
             if num_sampled > 0:
-                self.logits_indices_gpu[:num_sampled].copy_(
+                self._copy_1d_inline_to_device(
+                    self.logits_indices_gpu[:num_sampled],
                     cpu_arena[self._logits_offset : self._logits_offset + num_sampled],
-                    non_blocking=self.is_non_blocking,
                 )
 
     def _build_cudagraph_decode_raw_attn_metadata(

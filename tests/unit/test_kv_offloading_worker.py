@@ -12,6 +12,7 @@ import torch
 
 from mini_infra.config import (
     BatchingMethod,
+    CudaGraphMode,
     EngineConfig,
     KVOffloadingConfig,
     PagedCacheConfig,
@@ -242,7 +243,13 @@ class _ManualOffloadingHandler(OffloadingHandler[_ManualTransfer]):
     def mark_ready(self, job_id: int) -> None:
         self._ready_job_ids.add(job_id)
 
-    def submit_load(self, job: LoadJobSpec) -> None:
+    def submit_load(
+        self,
+        job: LoadJobSpec,
+        *,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> None:
+        del ready_event
         self._copy_backend.copy_blocks(
             job.cpu_block_ids, job.gpu_block_ids, is_h2d=True, stream=None
         )
@@ -338,8 +345,11 @@ class _GatedKVConnectorWorker(KVConnectorWorker):
     def clear_connector_metadata(self) -> None:
         self._inner.clear_connector_metadata()
 
-    def start_load_kv(self) -> None:
-        self._inner.start_load_kv()
+    def start_load_kv(self, *, should_defer_async: bool = False) -> None:
+        self._inner.start_load_kv(should_defer_async=should_defer_async)
+
+    def flush_deferred_async_loads(self) -> None:
+        self._inner.flush_deferred_async_loads()
 
     def start_save_kv(self) -> None:
         self._inner.start_save_kv()
@@ -805,3 +815,154 @@ def test_available_batch_copy_backends_priority(monkeypatch: pytest.MonkeyPatch)
         TritonBatchCopyBackend, "is_available", classmethod(lambda _: False)
     )
     assert available_batch_copy_backends(cuda_dev, is_pinned=True) == ("torch_copy",)
+
+
+def test_worker_schedules_deferred_async_load_by_step_mode(
+    diverse_model_config: ModelConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证非空前向步按本步执行模式（Eager vs CUDA Graph）分流延后发射 async_load：
+    - Eager 步（NONE）：sync_load -> prepare_step -> async_load -> forward -> store；
+    - CUDA Graph 步（FULL_DECODE）：sync_load -> prepare_step -> replay -> async_load
+      -> store；
+    - 0-token 纯传输等待步：不延后，直接发射 async_load。"""
+    worker = Worker(
+        _make_offload_engine_config(block_size=4, num_cpu_blocks=6),
+        diverse_model_config,
+        "cpu",
+    )
+    try:
+        worker.initialize_input_batch(4, max_num_reqs=2, max_num_tokens=16)
+        worker.initialize_kv_cache(num_blocks=8)
+        assert isinstance(worker.kv_connector, OffloadingConnectorWorker)
+        handler = worker.kv_connector._require_handler()
+
+        events: list[str] = []
+        orig_submit_load = handler.submit_load
+        orig_submit_store = handler.submit_store
+        orig_prepare_step = worker.model_runner.input_batch.prepare_step
+        orig_run_backbone = worker.model_runner._run_backbone
+
+        def traced_submit_load(
+            job: LoadJobSpec, *, ready_event: torch.cuda.Event | None = None
+        ) -> None:
+            kind = "async_load" if job.is_async else "sync_load"
+            events.append(f"{kind}:{job.job_id}")
+            orig_submit_load(job, ready_event=ready_event)
+
+        def traced_submit_store(job: StoreJobSpec) -> None:
+            events.append(f"store:{job.job_id}")
+            orig_submit_store(job)
+
+        def traced_prepare_step(*args, **kwargs):
+            events.append("prepare_step")
+            return orig_prepare_step(*args, **kwargs)
+
+        def traced_run_backbone(*args, **kwargs):
+            events.append("forward")
+            return orig_run_backbone(*args, **kwargs)
+
+        monkeypatch.setattr(handler, "submit_load", traced_submit_load)
+        monkeypatch.setattr(handler, "submit_store", traced_submit_store)
+        monkeypatch.setattr(
+            worker.model_runner.input_batch, "prepare_step", traced_prepare_step
+        )
+        monkeypatch.setattr(worker.model_runner, "_run_backbone", traced_run_backbone)
+
+        # 1. Eager 步：sync_load(1) -> prepare_step -> async_load(2) -> forward
+        #    -> store(3)
+        out = worker.execute_model(
+            [SeqInput(batch_slot_idx=0, token_ids=(1, 2, 3, 4), start_pos=0)],
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=((0, (1,)),)),
+            kv_connector_metadata=KVConnectorMetadata(
+                load_jobs=(
+                    LoadJobSpec(
+                        job_id=2, cpu_block_ids=(0,), gpu_block_ids=(3,), is_async=True
+                    ),
+                    LoadJobSpec(
+                        job_id=1, cpu_block_ids=(1,), gpu_block_ids=(2,), is_async=False
+                    ),
+                ),
+                store_jobs=(
+                    StoreJobSpec(job_id=3, gpu_block_ids=(1,), cpu_block_ids=(2,)),
+                ),
+            ),
+        )
+        assert events == [
+            "sync_load:1",
+            "prepare_step",
+            "async_load:2",
+            "forward",
+            "store:3",
+        ]
+        assert out.kv_connector_output is not None
+        assert out.kv_connector_output.finished_load_job_ids == (1, 2)
+        assert out.kv_connector_output.finished_store_job_ids == (3,)
+
+        # 2. CUDA Graph 步：sync_load(5) -> prepare_step -> replay -> async_load(6)
+        #    -> store(7)
+        events.clear()
+
+        class _FakeFullGraphWrapper:
+            def replay(self, padded_num_seqs: int) -> torch.Tensor:
+                events.append("replay")
+                return torch.zeros(
+                    (padded_num_seqs, diverse_model_config.arch_config.hidden_size)
+                )
+
+        dispatcher = worker.model_runner._require_cudagraph_dispatcher()
+        monkeypatch.setattr(
+            dispatcher,
+            "dispatch_seq_inputs",
+            lambda _seq_inputs: (CudaGraphMode.FULL_DECODE, 1),
+        )
+        monkeypatch.setattr(
+            worker.model_runner,
+            "_require_full_cudagraph_wrapper",
+            lambda: _FakeFullGraphWrapper(),
+        )
+        cg_out = worker.execute_model(
+            [SeqInput(batch_slot_idx=0, token_ids=(5,), start_pos=4)],
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=((0, (5,)),)),
+            kv_connector_metadata=KVConnectorMetadata(
+                load_jobs=(
+                    LoadJobSpec(
+                        job_id=6, cpu_block_ids=(0,), gpu_block_ids=(4,), is_async=True
+                    ),
+                    LoadJobSpec(
+                        job_id=5, cpu_block_ids=(1,), gpu_block_ids=(6,), is_async=False
+                    ),
+                ),
+                store_jobs=(
+                    StoreJobSpec(job_id=7, gpu_block_ids=(1,), cpu_block_ids=(3,)),
+                ),
+            ),
+        )
+        assert events == [
+            "sync_load:5",
+            "prepare_step",
+            "replay",
+            "async_load:6",
+            "store:7",
+        ]
+        assert cg_out.kv_connector_output is not None
+        assert cg_out.kv_connector_output.finished_load_job_ids == (5, 6)
+        assert cg_out.kv_connector_output.finished_store_job_ids == (7,)
+
+        # 3. 0-token 步不延后 async_load，直接发射并回报完成
+        events.clear()
+        zero_out = worker.execute_model(
+            (),
+            kv_connector_metadata=KVConnectorMetadata(
+                load_jobs=(
+                    LoadJobSpec(
+                        job_id=4, cpu_block_ids=(0,), gpu_block_ids=(7,), is_async=True
+                    ),
+                ),
+            ),
+        )
+        assert events == ["async_load:4"]
+        assert zero_out.kv_connector_output is not None
+        assert zero_out.kv_connector_output.finished_load_job_ids == (4,)
+    finally:
+        worker.close()

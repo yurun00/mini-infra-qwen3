@@ -74,6 +74,7 @@ def test_staged_step_timer_cpu():
 def test_staged_step_timer_cuda_mock():
     cuda_device = torch.device("cuda:0")
     prep_start = MagicMock()
+    prep_end = MagicMock()
     model_start = MagicMock()
     model_end = MagicMock()
     prep_start.elapsed_time.side_effect = [0.25, 0.15]
@@ -88,13 +89,14 @@ def test_staged_step_timer_cuda_mock():
     with (
         patch("torch.cuda.synchronize") as mock_device_sync,
         patch(
-            "torch.cuda.Event", side_effect=[prep_start, model_start, model_end]
+            "torch.cuda.Event",
+            side_effect=[prep_start, prep_end, model_start, model_end],
         ) as mock_event,
     ):
         timer = StagedStepTimer(cuda_device)
-        assert mock_event.call_count == 3
+        assert mock_event.call_count == 4
 
-        # 连续跑 2 步：复用同一组 3 个 Event，每步仅同步 model_end（不阻塞其他流）
+        # 连续跑 2 步：复用同一组 4 个 Event，每步仅同步 model_end（不阻塞其他流）
         for expected_prepare_ms, expected_model_ms in ((0.25, 7.5), (0.15, 8.0)):
             sync_before = model_end.synchronize.call_count
             timer.start_prepare()
@@ -108,12 +110,67 @@ def test_staged_step_timer_cuda_mock():
             assert timings.model_ms == expected_model_ms
             assert 1.0 <= timings.host_submit_ms < 12.0
 
-        assert mock_event.call_count == 3
+        assert mock_event.call_count == 4
         assert prep_start.record.call_count == 2
+        assert prep_end.record.call_count == 2
         assert model_start.record.call_count == 2
         assert model_end.record.call_count == 2
-        prep_start.elapsed_time.assert_called_with(model_start)
+        prep_start.elapsed_time.assert_called_with(prep_end)
         model_start.elapsed_time.assert_called_with(model_end)
+
+
+def test_staged_step_timer_on_before_model_excludes_callback_time():
+    """验证 start_model(on_before_model=...) 在 prepare 结束打点之后、model 起点打点之前
+    执行，既不污染 prepare_ms，也不污染 model_ms 与 host_submit_ms。"""
+    # 1. CPU 路径
+    cpu_timer = StagedStepTimer(torch.device("cpu"))
+    cpu_timer.start_prepare()
+    time.sleep(0.002)
+    cpu_timer.start_model(on_before_model=lambda: time.sleep(0.02))
+    time.sleep(0.002)
+    cpu_timings = cpu_timer.finish()
+    assert cpu_timings.prepare_ms < 15.0
+    assert cpu_timings.model_ms < 15.0
+    assert cpu_timings.host_submit_ms < 15.0
+
+    # 2. CUDA 路径：复用预分配的 4 个 Event，回调严格落在 prep_end 与 model_start 之间
+    cuda_device = torch.device("cuda:0")
+    prep_start = MagicMock()
+    prep_end = MagicMock()
+    model_start = MagicMock()
+    model_end = MagicMock()
+    prep_start.elapsed_time.side_effect = [0.12, 0.08]
+    model_start.elapsed_time.side_effect = [7.0, 6.5]
+    order: list[str] = []
+    prep_end.record.side_effect = lambda: order.append("prep_end")
+    model_start.record.side_effect = lambda: order.append("model_start")
+
+    with patch(
+        "torch.cuda.Event",
+        side_effect=[prep_start, prep_end, model_start, model_end],
+    ) as mock_event:
+        timer = StagedStepTimer(cuda_device)
+        timer.start_prepare()
+        timer.start_model(on_before_model=lambda: (order.append("cb"), time.sleep(0.015)))
+        time.sleep(0.002)
+        t1 = timer.finish()
+        assert order == ["prep_end", "cb", "model_start"]
+        assert t1.prepare_ms == 0.12
+        assert t1.model_ms == 7.0
+        assert t1.host_submit_ms < 12.0
+        prep_start.elapsed_time.assert_called_with(prep_end)
+
+        # 下一步不传回调同样复用同一组 4 个 Event
+        order.clear()
+        timer.start_prepare()
+        timer.start_model()
+        t2 = timer.finish()
+        assert order == ["prep_end", "model_start"]
+        assert t2.prepare_ms == 0.08
+        assert t2.model_ms == 6.5
+        assert mock_event.call_count == 4
+        assert prep_end.record.call_count == 2
+        prep_start.elapsed_time.assert_called_with(prep_end)
 
 
 def test_pending_step_latencies_cpu():

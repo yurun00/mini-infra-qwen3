@@ -484,3 +484,83 @@ def test_input_batch_truncate_blocks_and_apply_updates():
         batch.apply_block_table_updates(
             BlockTableUpdate(truncated_blocks_by_batch_slot=[(1, -1)])
         )
+
+
+def test_input_batch_caps_meta_h2d_within_inline_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 `_copy_meta_arena_to_device` 合并拷贝严格不越过 16 KiB inline copy 上限，且
+    分段回退路径按 8 KiB 分片，避免多段连续拷贝溢出命令缓冲掉回 H2D Copy Engine：
+    - 小容量 arena（max_num_tokens=256，约 6.2 KiB）保持单次合并拷贝（<= 16 KiB）；
+    - 中大容量 arena（max_num_tokens=1024 / 2048 / 4096）无论是稀疏 Decode 还是超长
+      Prefill，均自动切为分段并按 <= 8 KiB 分片拷贝，且数据逐位一致。"""
+    from mini_infra.worker.input_batch import (
+        _INLINE_H2D_CHUNK_MAX_BYTES,
+        _INLINE_H2D_COALESCE_MAX_BYTES,
+    )
+
+    recorded_bytes: list[int] = []
+    orig_copy = torch.Tensor.copy_
+
+    def tracking_copy(self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
+        recorded_bytes.append(self.numel() * self.element_size())
+        return orig_copy(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", tracking_copy)
+
+    # 1. 小容量（256）：合并字节约 6.2 KiB <= 16 KiB -> 仅 1 次 copy_
+    small_batch = InputBatch(
+        max_num_reqs=2,
+        max_num_tokens=256,
+        max_blocks_per_req=4,
+        block_size=16,
+        device=CPU,
+    )
+    small_batch.prepare_step(
+        [SeqInput(0, [11], start_pos=0)],
+        block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=((0, (1,)),)),
+    )
+    recorded_bytes.clear()
+    small_batch.prepare_step([SeqInput(0, [12], start_pos=1)])
+    assert len(recorded_bytes) == 1
+    assert recorded_bytes[0] <= _INLINE_H2D_COALESCE_MAX_BYTES
+
+    # 2. 中大容量（1024 / 2048 / 4096）：Decode、常规 Prefill 与单字段超 16 KiB 的超长
+    #    Prefill 均按 <= 16 KiB 分段/分片拷贝，且数据逐位一致
+    for max_num_tokens, prefill_len in ((1024, 512), (2048, 2048), (4096, 4096)):
+        large_batch = InputBatch(
+            max_num_reqs=2,
+            max_num_tokens=max_num_tokens,
+            max_blocks_per_req=prefill_len // 16 + 2,
+            block_size=16,
+            device=CPU,
+        )
+        blocks = tuple(range(1, prefill_len // 16 + 2))
+        large_batch.prepare_step(
+            [SeqInput(0, list(range(prefill_len)), start_pos=0)],
+            block_table_update=BlockTableUpdate(new_blocks_by_batch_slot=((0, blocks),)),
+        )
+        # 稳态 Decode（仅几十字节）
+        recorded_bytes.clear()
+        decode_in = large_batch.prepare_step([SeqInput(0, [77], start_pos=prefill_len)])
+        assert len(recorded_bytes) > 1
+        assert max(recorded_bytes) <= 256
+        assert decode_in.input_ids.tolist() == [77]
+        assert decode_in.position_ids.tolist() == [prefill_len]
+
+        # 满容量 Prefill（含 2048 / 4096 tokens 需自动按 8 KiB 分片）
+        recorded_bytes.clear()
+        prefill_tokens = list(range(100, 100 + prefill_len))
+        num_sampled = prefill_len if prefill_len > 2048 else 1
+        prefill_in = large_batch.prepare_step(
+            [SeqInput(0, prefill_tokens, start_pos=0, num_sampled_tokens=num_sampled)]
+        )
+        assert max(recorded_bytes) <= _INLINE_H2D_CHUNK_MAX_BYTES
+        assert prefill_in.input_ids.tolist() == prefill_tokens
+        assert prefill_in.position_ids.tolist() == list(range(prefill_len))
+        expected_slots = [blocks[pos // 16] * 16 + pos % 16 for pos in range(prefill_len)]
+        assert prefill_in.raw_attn_metadata.slot_mapping.tolist() == expected_slots
+        expected_logits = (
+            list(range(prefill_len)) if num_sampled > 1 else [prefill_len - 1]
+        )
+        assert prefill_in.logits_indices.tolist() == expected_logits

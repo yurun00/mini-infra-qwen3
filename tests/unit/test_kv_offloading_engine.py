@@ -109,8 +109,11 @@ class _StepDelayedKVConnectorWorker(KVConnectorWorker):
     def clear_connector_metadata(self) -> None:
         self._inner.clear_connector_metadata()
 
-    def start_load_kv(self) -> None:
-        self._inner.start_load_kv()
+    def start_load_kv(self, *, should_defer_async: bool = False) -> None:
+        self._inner.start_load_kv(should_defer_async=should_defer_async)
+
+    def flush_deferred_async_loads(self) -> None:
+        self._inner.flush_deferred_async_loads()
 
     def start_save_kv(self) -> None:
         self._inner.start_save_kv()

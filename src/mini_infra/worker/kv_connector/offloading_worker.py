@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from mini_infra.kv_transfer import KVConnectorMetadata, KVConnectorOutput
+import torch
+
+from mini_infra.kv_transfer import KVConnectorMetadata, KVConnectorOutput, LoadJobSpec
 from mini_infra.worker.kv_connector.base import KVConnectorWorker
 from mini_infra.worker.kv_connector.batch_copy import (
     TransferBackendKind,
@@ -62,6 +64,8 @@ class OffloadingConnectorWorker(KVConnectorWorker):
         self._cpu_cache: CpuPinnedBlockCache | None = cpu_cache
         self._handler: OffloadingHandler[Any] | None = handler
         self._bound_metadata: KVConnectorMetadata | None = None
+        self._deferred_async_loads: tuple[LoadJobSpec, ...] = ()
+        self._deferred_ready_event: torch.cuda.Event | None = None
         self._is_closed = False
 
     @property
@@ -93,21 +97,40 @@ class OffloadingConnectorWorker(KVConnectorWorker):
 
     def clear_connector_metadata(self) -> None:
         self._bound_metadata = None
+        self._deferred_async_loads = ()
+        self._deferred_ready_event = None
 
-    def start_load_kv(self) -> None:
+    def start_load_kv(self, *, should_defer_async: bool = False) -> None:
         handler = self._require_handler()
         if self._bound_metadata is None:
             raise RuntimeError("调用 start_load_kv() 前必须先绑定 KVConnectorMetadata")
         load_jobs = self._bound_metadata.load_jobs
         if not load_jobs:
             return
-        # 先发射 sync_load，再发射 async_load，避免 load_stream 队头阻塞拖慢当步前向。
+        # 先发射 sync_load，再处理 async_load，避免 load_stream 队头阻塞拖慢当步前向。
         for job in load_jobs:
             if not job.is_async:
                 handler.submit_load(job)
-        for job in load_jobs:
-            if job.is_async:
-                handler.submit_load(job)
+        async_jobs = tuple(job for job in load_jobs if job.is_async)
+        if not async_jobs:
+            return
+        if should_defer_async:
+            self._deferred_ready_event = handler.capture_compute_event()
+            self._deferred_async_loads = async_jobs
+            return
+        for job in async_jobs:
+            handler.submit_load(job)
+
+    def flush_deferred_async_loads(self) -> None:
+        if not self._deferred_async_loads:
+            return
+        handler = self._require_handler()
+        async_jobs = self._deferred_async_loads
+        ready_event = self._deferred_ready_event
+        self._deferred_async_loads = ()
+        self._deferred_ready_event = None
+        for job in async_jobs:
+            handler.submit_load(job, ready_event=ready_event)
 
     def start_save_kv(self) -> None:
         handler = self._require_handler()
@@ -129,6 +152,8 @@ class OffloadingConnectorWorker(KVConnectorWorker):
             return
         self._is_closed = True
         self._bound_metadata = None
+        self._deferred_async_loads = ()
+        self._deferred_ready_event = None
         if self._handler is not None:
             self._handler.close()
             self._handler = None

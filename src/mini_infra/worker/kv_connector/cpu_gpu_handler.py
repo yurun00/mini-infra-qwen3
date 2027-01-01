@@ -79,8 +79,18 @@ class OffloadingHandler(abc.ABC, Generic[_TransferT]):
         """是否存在尚未回报完成的在途 Load / Store 作业。"""
         return bool(self._inflight_loads or self._inflight_stores)
 
+    def capture_compute_event(self) -> torch.cuda.Event | None:
+        """捕获当前计算流状态事件（供延后发射的 async_load 仅等待步前状态、不等待当步前
+        向）；非 CUDA 路径返回 None。"""
+        return None
+
     @abc.abstractmethod
-    def submit_load(self, job: LoadJobSpec) -> None:
+    def submit_load(
+        self,
+        job: LoadJobSpec,
+        *,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> None:
         """提交一笔 CPU -> GPU H2D 加载作业。"""
 
     @abc.abstractmethod
@@ -269,6 +279,11 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
         self._load_stream = torch.cuda.Stream(device=device)
         self._store_stream = torch.cuda.Stream(device=device)
 
+    def capture_compute_event(self) -> torch.cuda.Event:
+        event = torch.cuda.Event(enable_timing=False)
+        event.record(torch.cuda.current_stream(self._device))
+        return event
+
     def _submit_on_stream(
         self,
         *,
@@ -278,13 +293,18 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
         is_h2d: bool,
         job_id: int,
         is_async: bool,
+        ready_event: torch.cuda.Event | None = None,
     ) -> _CudaInflightTransfer:
         submit_start_s = time.perf_counter()
         compute_stream = torch.cuda.current_stream(self._device)
         # 确保前序 compute stream 对相关 GPU 块的读写已结束（H2D 防块复用写后读竞态，
-        # D2H 确保当步 K/V 落盘完成）；sync_load 复用本事件作为计算流停顿计时起点
-        ready_event = torch.cuda.Event(enable_timing=not is_async)
-        ready_event.record(compute_stream)
+        # D2H 确保当步 K/V 落盘完成）；延后发射的 async_load 复用步前捕获的 ready_event，
+        # 避免 load_stream 等待当步正在执行的前向；sync_load 复用本事件作为停顿计时起点
+        if ready_event is None:
+            ready_event = torch.cuda.Event(enable_timing=not is_async)
+            ready_event.record(compute_stream)
+        else:
+            assert is_async, "sync_load 必须使用带计时的现场 ready_event"
         stream.wait_event(ready_event)
 
         start_event = torch.cuda.Event(enable_timing=True)
@@ -311,7 +331,12 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
             sync_ready_event=None if is_async else ready_event,
         )
 
-    def submit_load(self, job: LoadJobSpec) -> None:
+    def submit_load(
+        self,
+        job: LoadJobSpec,
+        *,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> None:
         self._inflight_loads.append(
             self._submit_on_stream(
                 stream=self._load_stream,
@@ -320,6 +345,7 @@ class CpuGpuOffloadingHandler(OffloadingHandler[_CudaInflightTransfer]):
                 is_h2d=True,
                 job_id=job.job_id,
                 is_async=job.is_async,
+                ready_event=ready_event,
             )
         )
 
@@ -399,7 +425,13 @@ class CpuOnlyOffloadingHandler(OffloadingHandler[_CpuInflightTransfer]):
             cpu_transfer_ms=cpu_transfer_ms,
         )
 
-    def submit_load(self, job: LoadJobSpec) -> None:
+    def submit_load(
+        self,
+        job: LoadJobSpec,
+        *,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> None:
+        del ready_event
         self._inflight_loads.append(
             self._copy_sync(
                 src_block_ids=job.cpu_block_ids,

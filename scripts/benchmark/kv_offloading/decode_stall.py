@@ -279,12 +279,16 @@ def _measure_decode_stall_for_backend(
         total_wall_ms = (time.perf_counter() - t_start) * 1000.0
         return copy_wall_ms, total_wall_ms
 
+    def _launch_dual_stream_copies() -> None:
+        copy_backend.copy_blocks(d2h_gpu_ids, cpu_ids, is_h2d=False, stream=store_stream)
+        copy_backend.copy_blocks(cpu_ids, h2d_gpu_ids, is_h2d=True, stream=load_stream)
+
     def _trial_async_dual_stream() -> tuple[float, float, float]:
         synchronize(device)
         t_start = time.perf_counter()
-        copy_backend.copy_blocks(d2h_gpu_ids, cpu_ids, is_h2d=False, stream=store_stream)
-        copy_backend.copy_blocks(cpu_ids, h2d_gpu_ids, is_h2d=True, stream=load_stream)
-        out = runner.execute_model(decode_inputs)
+        out = runner.execute_model(
+            decode_inputs, on_async_work=_launch_dual_stream_copies
+        )
         decode_wall_ms = (time.perf_counter() - t_start) * 1000.0
         store_stream.synchronize()
         load_stream.synchronize()

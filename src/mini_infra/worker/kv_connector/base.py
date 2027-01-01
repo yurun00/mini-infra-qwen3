@@ -38,8 +38,18 @@ class KVConnectorWorker(abc.ABC):
         """清除本步已绑定的 KVConnectorMetadata。"""
 
     @abc.abstractmethod
-    def start_load_kv(self) -> None:
-        """按已绑定元数据发射本步全部 Load 作业（sync_load 注入 GPU 侧 wait_event）。"""
+    def start_load_kv(self, *, should_defer_async: bool = False) -> None:
+        """按已绑定元数据发射本步 Load 作业（sync_load 立即发射并注入 wait_event）。
+
+        should_defer_async=True 时暂存 async_load 并在步前捕获 compute_stream 屏障事件，
+        待当步 `prepare_step()` 之后（Eager 步）或前向发射之后、同步之前（CUDA Graph 步）
+        经 `flush_deferred_async_loads()` 并发提交，兼顾消除 CUDA Graph 步的 CPU 填表气泡
+        与避免 Eager 步延迟发射 DMA。
+        """
+
+    @abc.abstractmethod
+    def flush_deferred_async_loads(self) -> None:
+        """发射此前由 `start_load_kv(should_defer_async=True)` 暂存的 async_load 作业。"""
 
     @abc.abstractmethod
     def start_save_kv(self) -> None:

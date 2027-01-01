@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import torch
@@ -456,6 +456,7 @@ class ModelRunner:
         block_table_update: BlockTableUpdate | None = None,
         draft_tokens_by_batch_slot: Mapping[int, Sequence[int]] | None = None,
         should_capture_logits: bool = False,
+        on_async_work: Callable[[], None] | None = None,
     ) -> ModelRunnerOutput:
         """统一单步执行入口：消费 block table 增量 diff 组装静态缓冲输入、前向写池与图外按
         需采样（及可选设备端 Speculative Verify）。
@@ -487,7 +488,13 @@ class ModelRunner:
             if draft_tokens_by_batch_slot is not None
             else None
         )
-        self._step_timer.start_model()
+        # TODO(kv-offloading): 一旦将 CuMemcpyBatchCopyBackend 描述符组装循环下沉为
+        # 极薄 C 扩展（8 ms -> 0.1 ms）或引入 Async Scheduling，可统一在 prepare_step()
+        # 之后、forward 之前提交后台异步作业，无需按 step_mode 分流。
+        should_defer_until_sync = step_mode is not CudaGraphMode.NONE
+        self._step_timer.start_model(
+            on_before_model=None if should_defer_until_sync else on_async_work
+        )
         built_attn_metadata: AttentionMetadata | None = None
         if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
             # [padded_num_seqs, hidden_size] 图内静态骨干输出 -> 图外仅对真实待采样行计算
@@ -519,7 +526,9 @@ class ModelRunner:
             if draft_tokens_by_sampled_seq is not None
             else None
         )
-        timings = self._step_timer.finish()
+        timings = self._step_timer.finish(
+            on_before_sync=on_async_work if should_defer_until_sync else None
+        )
         if step_inputs.cudagraph_mode is CudaGraphMode.FULL_DECODE:
             # 直接读取录制期固化的 Split-KV 分片数（与图内实际录制的分片严格同源）
             decode_num_splits = self._full_decode_num_splits_by_batch_size.get(
