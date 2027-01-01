@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../suite.schema.json
 name: eager-vs-flash-chunked-prefill
 description: >-
-  真实 Qwen3-0.6B Chunked Prefill 与 Decode 端到端对照实验（对应 chapter_09 benchmark_engine.py）：
+  真实 Qwen3-0.6B Chunked Prefill 与 Decode 端到端对照实验：
   单请求 2048-token 合成定长 Prompt、token_budget=256 硬预算（8 次 Chunked Prefill）+ 16-token 固定输出预算
   （15 次后续 Decode）、Paged KV Cache（block_size=16，prefix caching 关闭），奇偶轮次交替运行 eager 与 flash
   attention backend，对比模型前向总耗时（e2e_model_ms）、makespan、service TTFT（prefill_ms_p50）、输出吞吐与峰值显存。

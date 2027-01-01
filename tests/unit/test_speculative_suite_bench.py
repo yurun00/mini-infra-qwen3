@@ -1,4 +1,4 @@
-"""Stage 5 单元测试：复合 speculative_spec 扫描、sweep Draft 绑定与 chapter_11 主实验套件
+"""单元测试：复合 speculative_spec 扫描、sweep Draft 绑定与 Draft Length 主实验套件
 （纯 CPU）。"""
 
 from __future__ import annotations

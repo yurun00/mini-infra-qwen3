@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../suite.schema.json
 name: kv-offloading-cpu-capacity-lru-sweep
 description: >-
-  cpu offload pool 容量拐点与 LRU 淘汰边界扫描（本地 L2 Prefix Cache 架构独有维度）：
+  cpu offload pool 容量拐点与 LRU 淘汰边界扫描：
   4 个独立租户（tenant_1..4）各持 1024-token 共享前缀 + 32-token 私有后缀（单请求占 67 块，66 个满块），
   在单并发（mrr=1）与紧凑 GPU 池（num_blocks=68，可用 67 块，每次切换 100% 挤出 L1）下按阶梯复用距离
   访问（t1 -> t2 -> t3 -> t4 -> t3 -> t2 -> t1 -> t4）；扫描 num_cpu_blocks 跨越 4 个区间：

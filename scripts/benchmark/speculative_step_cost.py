@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 r"""Speculative Decoding 单步开销微基准脚本（拆分 Target q=1、Draft q=1 与 Target
-块验证 q=γ+1，对齐 chapter_11/benchmark_components.py）。
+块验证 q=γ+1）。
 
 直接复用 ModelRunner + physical block pool 在固定 Prompt KV 上下文位置原地测量各原子步：
 - Prompt 仅在初始化阶段 Prefill 一次，并一次性为 batch slot 0 预分配覆盖

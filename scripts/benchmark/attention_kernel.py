@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-r"""eager 与 flash attention backend 的独立进程长序列 Attention 微基准（对齐
-https://github.com/SVDX-lab/miniinfra/tree/main/inference/ chapter_09
-benchmark_attention.py）。
+r"""eager 与 flash attention backend 的独立进程长序列 Attention 微基准。
 
 每个 (长度, backend) 组合在独立子进程中运行，避免前一个 OOM 或 CUDA Caching Allocator 状态
 污染后续样本。

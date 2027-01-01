@@ -1,8 +1,8 @@
 # yaml-language-server: $schema=../../suite.schema.json
 name: target-only-vs-speculative-draft-lengths
 description: >-
-  Greedy Speculative Decoding 扫描草稿长度 γ（target-only vs γ=1/2/4/8）的主对照实验
-  （对齐 chapter_11/benchmark_speculative.py）：在相同 paged-kv-cache(block_size=16)、
+  Greedy Speculative Decoding 扫描草稿长度 γ（target-only vs γ=1/2/4/8）的主对照实验：
+  在相同 paged-kv-cache(block_size=16)、
   continuous-batching、ragged-batch(token_budget=256)、max_running_requests=1 与 flash
   attention backend 下，分别在解释问答（中等接受率）、代码补全（较高接受率）与重复结构续写
   （极高接受率）三类真实自然语言 Prompt 上，交错对比 Target-only 基线与不同 Draft Length
