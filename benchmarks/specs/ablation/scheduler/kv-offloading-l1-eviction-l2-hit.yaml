@@ -23,6 +23,7 @@ system:
     max_running_requests: 1
     batching_policy: {kind: ragged-batch, token_budget: 512}
   attention_backend: flash
+  cudagraph_mode: full-and-piecewise
 sweep:
   system:
     kv_offloading_spec:

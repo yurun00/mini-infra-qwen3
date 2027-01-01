@@ -667,7 +667,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cudagraph-mode",
         choices=[m.value for m in CudaGraphMode],
-        default=CudaGraphMode.NONE.value,
+        default=CudaGraphMode.FULL_AND_PIECEWISE.value,
         help="EngineCore 使用的 CUDA Graph 模式（默认: %(default)s）",
     )
     parser.add_argument("--warmup", type=int, default=1)

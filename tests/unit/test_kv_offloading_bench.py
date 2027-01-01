@@ -53,6 +53,7 @@ from mini_infra.cli.commands.bench.release import (
 )
 from mini_infra.config import (
     BatchingMethod,
+    CudaGraphMode,
     EngineConfig,
     KVOffloadingConfig,
     PagedCacheConfig,
@@ -805,8 +806,11 @@ def test_builtin_kv_offloading_ablation_suites_structure_and_invariants() -> Non
     assert lru_sims[2]["evicted_cpu_blocks"] > lru_sims[3]["evicted_cpu_blocks"] > 0
     assert lru_sims[4]["evicted_cpu_blocks"] == 0
 
-    # 确认 4 套均能生成完整的奇偶交替执行计划
+    # 确认 4 套均默认启用 full-and-piecewise CUDA Graph 且能生成完整的奇偶交替执行计划
     for suite in (s_hit, s_async, s_pre, s_lru):
+        assert all(
+            c.key.cudagraph_mode is CudaGraphMode.FULL_AND_PIECEWISE for c in suite.cases
+        )
         plan = build_scheduler_run_plan(
             suite.cases,
             warmup=suite.warmup,

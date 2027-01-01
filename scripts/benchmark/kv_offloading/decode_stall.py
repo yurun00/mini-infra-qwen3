@@ -345,7 +345,7 @@ def run_decode_stall_benchmark(
     context_tokens: int = 512,
     block_size: int = 16,
     attention_backend: AttentionBackendKind = "flash",
-    cudagraph_mode: CudaGraphMode | str = CudaGraphMode.NONE,
+    cudagraph_mode: CudaGraphMode | str = CudaGraphMode.FULL_AND_PIECEWISE,
     backends: Sequence[TransferBackendKind] | None = None,
     warmup: int = 3,
     repeats: int = 10,
@@ -542,7 +542,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cudagraph-mode",
         choices=[m.value for m in CudaGraphMode],
-        default=CudaGraphMode.NONE.value,
+        default=CudaGraphMode.FULL_AND_PIECEWISE.value,
         help="ModelRunner 使用的 CUDA Graph 模式（默认: %(default)s）",
     )
     parser.add_argument("--warmup", type=int, default=3)

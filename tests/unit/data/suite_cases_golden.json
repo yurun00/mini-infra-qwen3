@@ -10679,11 +10679,11 @@
         "kv_offload_cpu_blocks"
       ],
       "engine_configs": [
-        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
-        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=64)",
-        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=160)",
-        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=224)",
-        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=384)"
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=64)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=160)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=224)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=384)"
       ],
       "comparison": {
         "metrics": [
@@ -10723,7 +10723,7 @@
       "cases": [
         {
           "workload_id": "cpu_capacity_lru_4tenants",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -10790,7 +10790,7 @@
         },
         {
           "workload_id": "cpu_capacity_lru_4tenants",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=64)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=64)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -10857,7 +10857,7 @@
         },
         {
           "workload_id": "cpu_capacity_lru_4tenants",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=160)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=160)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -10924,7 +10924,7 @@
         },
         {
           "workload_id": "cpu_capacity_lru_4tenants",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=224)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=224)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -10991,7 +10991,7 @@
         },
         {
           "workload_id": "cpu_capacity_lru_4tenants",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=384)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=384)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -11066,8 +11066,8 @@
         "kv_offload_cpu_blocks"
       ],
       "engine_configs": [
-        "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
-        "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=512)"
+        "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)",
+        "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=512)"
       ],
       "comparison": {
         "metrics": [
@@ -11117,7 +11117,7 @@
       "cases": [
         {
           "workload_id": "l1_eviction_l2_hit_2048",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -11170,7 +11170,7 @@
         },
         {
           "workload_id": "l1_eviction_l2_hit_2048",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=512)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=512)",
           "max_running_requests": 1,
           "paged_cache_config": {
             "block_size": 16,
@@ -11231,12 +11231,12 @@
         "kv_offload_cpu_blocks"
       ],
       "engine_configs": [
-        "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
-        "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
-        "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
-        "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
-        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
-        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)"
+        "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
+        "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)",
+        "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
+        "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)"
       ],
       "comparison": {
         "metrics": [
@@ -11282,7 +11282,7 @@
       "cases": [
         {
           "workload_id": "capacity_pressure_8req",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 6,
           "paged_cache_config": {
             "block_size": 16,
@@ -11349,7 +11349,7 @@
         },
         {
           "workload_id": "capacity_pressure_8req",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)",
           "max_running_requests": 6,
           "paged_cache_config": {
             "block_size": 16,
@@ -11416,7 +11416,7 @@
         },
         {
           "workload_id": "capacity_pressure_8req",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 6,
           "paged_cache_config": {
             "block_size": 16,
@@ -11483,7 +11483,7 @@
         },
         {
           "workload_id": "capacity_pressure_8req",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)",
           "max_running_requests": 6,
           "paged_cache_config": {
             "block_size": 16,
@@ -11550,7 +11550,7 @@
         },
         {
           "workload_id": "capacity_pressure_8req",
-          "engine_config": "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+          "engine_config": "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)",
           "max_running_requests": 6,
           "paged_cache_config": {
             "block_size": 16,
@@ -11617,7 +11617,7 @@
         },
         {
           "workload_id": "capacity_pressure_8req",
-          "engine_config": "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "engine_config": "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)",
           "max_running_requests": 6,
           "paged_cache_config": {
             "block_size": 16,
@@ -11692,8 +11692,8 @@
         "kv_offload_sync_load_max_blocks"
       ],
       "engine_configs": [
-        "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024,sync_load_max_blocks=10000)",
-        "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)"
+        "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024,sync_load_max_blocks=10000)",
+        "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)"
       ],
       "comparison": {
         "metrics": [
@@ -11743,7 +11743,7 @@
       "cases": [
         {
           "workload_id": "sync_vs_async_load_2048",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024,sync_load_max_blocks=10000)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024,sync_load_max_blocks=10000)",
           "max_running_requests": 4,
           "paged_cache_config": {
             "block_size": 16,
@@ -11831,7 +11831,7 @@
         },
         {
           "workload_id": "sync_vs_async_load_2048",
-          "engine_config": "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+cuda-graph(full-and-piecewise)+kv-offload(cpu_blocks=1024)",
           "max_running_requests": 4,
           "paged_cache_config": {
             "block_size": 16,

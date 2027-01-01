@@ -320,7 +320,7 @@ def test_decode_stall_benchmark_cpu_guard_formatting_and_cli(
 
     defaults = mod.parse_args([])
     assert defaults.attention_backend == "flash"
-    assert defaults.cudagraph_mode == "none"
+    assert defaults.cudagraph_mode == "full-and-piecewise"
     assert defaults.context_tokens == 512
     parsed = mod.parse_args(
         [
@@ -437,7 +437,7 @@ def test_recovery_benchmark_cpu_all_modes_validation_and_cli(
 
     defaults = mod.parse_args([])
     assert defaults.attention_backend == "flash"
-    assert defaults.cudagraph_mode == "none"
+    assert defaults.cudagraph_mode == "full-and-piecewise"
     assert defaults.lengths == [256, 512, 1024, 2048, 4096]
     parsed = mod.parse_args(
         [
