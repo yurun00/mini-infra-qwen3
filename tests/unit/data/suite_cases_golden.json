@@ -10671,6 +10671,1254 @@
       "repeats": 3,
       "warmup": 1
     },
+    "kv-offloading-cpu-capacity-lru-sweep": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 1,
+      "interleave": [
+        "kv_offload_cpu_blocks"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=64)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=160)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=224)",
+        "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=384)"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "schedule_metrics.num_computed_prompt_tokens",
+            "kind": "reduction",
+            "name": "computed-prompt-tokens"
+          },
+          {
+            "path": "schedule_metrics.prefill_ms_p50",
+            "kind": "reduction",
+            "name": "prefill-p50"
+          },
+          {
+            "path": "schedule_metrics.ttft_ms_p50",
+            "kind": "reduction",
+            "name": "TTFT-p50"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "kv_offload_cpu_blocks": null
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "cpu_capacity_lru_4tenants",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 68
+          },
+          "specs": [
+            [
+              0,
+              "149e6654f920712e",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "b14c36b1bc052f85",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              2,
+              "90de0ef60a50f282",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              3,
+              "63a8c79386e8e0ce",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              4,
+              "0286f889d3b37a87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              5,
+              "2236a4f44158fa87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              6,
+              "20a98a9e01477989",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              7,
+              "5fff7ec65a8a692a",
+              1056,
+              16,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "cpu_capacity_lru_4tenants",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=64)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 68
+          },
+          "specs": [
+            [
+              0,
+              "149e6654f920712e",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "b14c36b1bc052f85",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              2,
+              "90de0ef60a50f282",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              3,
+              "63a8c79386e8e0ce",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              4,
+              "0286f889d3b37a87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              5,
+              "2236a4f44158fa87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              6,
+              "20a98a9e01477989",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              7,
+              "5fff7ec65a8a692a",
+              1056,
+              16,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "cpu_capacity_lru_4tenants",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=160)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 68
+          },
+          "specs": [
+            [
+              0,
+              "149e6654f920712e",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "b14c36b1bc052f85",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              2,
+              "90de0ef60a50f282",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              3,
+              "63a8c79386e8e0ce",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              4,
+              "0286f889d3b37a87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              5,
+              "2236a4f44158fa87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              6,
+              "20a98a9e01477989",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              7,
+              "5fff7ec65a8a692a",
+              1056,
+              16,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "cpu_capacity_lru_4tenants",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=224)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 68
+          },
+          "specs": [
+            [
+              0,
+              "149e6654f920712e",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "b14c36b1bc052f85",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              2,
+              "90de0ef60a50f282",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              3,
+              "63a8c79386e8e0ce",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              4,
+              "0286f889d3b37a87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              5,
+              "2236a4f44158fa87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              6,
+              "20a98a9e01477989",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              7,
+              "5fff7ec65a8a692a",
+              1056,
+              16,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "cpu_capacity_lru_4tenants",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=68,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=384)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 68
+          },
+          "specs": [
+            [
+              0,
+              "149e6654f920712e",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              1,
+              "b14c36b1bc052f85",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              2,
+              "90de0ef60a50f282",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              3,
+              "63a8c79386e8e0ce",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              4,
+              "0286f889d3b37a87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              5,
+              "2236a4f44158fa87",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              6,
+              "20a98a9e01477989",
+              1056,
+              16,
+              0.0
+            ],
+            [
+              7,
+              "5fff7ec65a8a692a",
+              1056,
+              16,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
+    "kv-offloading-l1-eviction-l2-hit": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 1,
+      "interleave": [
+        "kv_offload_cpu_blocks"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
+        "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=512)"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "group_metrics.tenant_a_warm1.prefill_ms_p50",
+            "kind": "reduction",
+            "name": "warm-a1-prefill"
+          },
+          {
+            "path": "group_metrics.tenant_b_warm2.prefill_ms_p50",
+            "kind": "reduction",
+            "name": "warm-b2-prefill"
+          },
+          {
+            "path": "schedule_metrics.prefill_ms_p50",
+            "kind": "reduction",
+            "name": "prefill-p50"
+          },
+          {
+            "path": "schedule_metrics.ttft_ms_p50",
+            "kind": "reduction",
+            "name": "TTFT-p50"
+          },
+          {
+            "path": "schedule_metrics.num_computed_prompt_tokens",
+            "kind": "reduction",
+            "name": "computed-prompt-tokens"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "kv_offload_cpu_blocks": null
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "l1_eviction_l2_hit_2048",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 135
+          },
+          "specs": [
+            [
+              0,
+              "72981ae92965d74d",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              1,
+              "e4fdc65ea997a1b8",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              2,
+              "36e73867b2390cea",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              3,
+              "9d0d86cafdbd52e0",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              4,
+              "b4b1133e030ee350",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "d377b4ae5633924d",
+              2112,
+              32,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "l1_eviction_l2_hit_2048",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=135,prefix_caching)+continuous-batching+mrr=1+ragged-batch(token_budget=512)+flash-attention+kv-offload(cpu_blocks=512)",
+          "max_running_requests": 1,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 135
+          },
+          "specs": [
+            [
+              0,
+              "72981ae92965d74d",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              1,
+              "e4fdc65ea997a1b8",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              2,
+              "36e73867b2390cea",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              3,
+              "9d0d86cafdbd52e0",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              4,
+              "b4b1133e030ee350",
+              2112,
+              32,
+              0.0
+            ],
+            [
+              5,
+              "d377b4ae5633924d",
+              2112,
+              32,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
+    "kv-offloading-preemption-capacity-pressure": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 6,
+      "interleave": [
+        "kv_offload_cpu_blocks"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+        "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+        "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+        "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+        "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "schedule_metrics.num_recomputed_tokens",
+            "kind": "reduction",
+            "name": "recomputed-tokens"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p95",
+            "kind": "reduction",
+            "name": "ITL-p95"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_max",
+            "kind": "reduction",
+            "name": "ITL-max"
+          },
+          {
+            "path": "schedule_metrics.ttft_ms_p95",
+            "kind": "speedup",
+            "name": "TTFT-p95"
+          }
+        ],
+        "group_by": [
+          "workload_id",
+          "num_blocks"
+        ],
+        "baseline": {
+          "kv_offload_cpu_blocks": null
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "capacity_pressure_8req",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 6,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 230
+          },
+          "specs": [
+            [
+              0,
+              "ae54d4b198e04926",
+              1536,
+              192,
+              0.0
+            ],
+            [
+              1,
+              "41afe69a6ab04aec",
+              768,
+              192,
+              40.0
+            ],
+            [
+              2,
+              "737cf863d72dccd3",
+              1280,
+              192,
+              80.0
+            ],
+            [
+              3,
+              "85bbf5a5113fd694",
+              1024,
+              192,
+              120.0
+            ],
+            [
+              4,
+              "da491030bdbdcb59",
+              1792,
+              192,
+              160.0
+            ],
+            [
+              5,
+              "7b7fac48537ff496",
+              896,
+              192,
+              200.0
+            ],
+            [
+              6,
+              "2843eab33d90961f",
+              1152,
+              192,
+              240.0
+            ],
+            [
+              7,
+              "c4781d89a2210d96",
+              640,
+              192,
+              280.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "capacity_pressure_8req",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=230,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "max_running_requests": 6,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 230
+          },
+          "specs": [
+            [
+              0,
+              "ae54d4b198e04926",
+              1536,
+              192,
+              0.0
+            ],
+            [
+              1,
+              "41afe69a6ab04aec",
+              768,
+              192,
+              40.0
+            ],
+            [
+              2,
+              "737cf863d72dccd3",
+              1280,
+              192,
+              80.0
+            ],
+            [
+              3,
+              "85bbf5a5113fd694",
+              1024,
+              192,
+              120.0
+            ],
+            [
+              4,
+              "da491030bdbdcb59",
+              1792,
+              192,
+              160.0
+            ],
+            [
+              5,
+              "7b7fac48537ff496",
+              896,
+              192,
+              200.0
+            ],
+            [
+              6,
+              "2843eab33d90961f",
+              1152,
+              192,
+              240.0
+            ],
+            [
+              7,
+              "c4781d89a2210d96",
+              640,
+              192,
+              280.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "capacity_pressure_8req",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 6,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 320
+          },
+          "specs": [
+            [
+              0,
+              "ae54d4b198e04926",
+              1536,
+              192,
+              0.0
+            ],
+            [
+              1,
+              "41afe69a6ab04aec",
+              768,
+              192,
+              40.0
+            ],
+            [
+              2,
+              "737cf863d72dccd3",
+              1280,
+              192,
+              80.0
+            ],
+            [
+              3,
+              "85bbf5a5113fd694",
+              1024,
+              192,
+              120.0
+            ],
+            [
+              4,
+              "da491030bdbdcb59",
+              1792,
+              192,
+              160.0
+            ],
+            [
+              5,
+              "7b7fac48537ff496",
+              896,
+              192,
+              200.0
+            ],
+            [
+              6,
+              "2843eab33d90961f",
+              1152,
+              192,
+              240.0
+            ],
+            [
+              7,
+              "c4781d89a2210d96",
+              640,
+              192,
+              280.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "capacity_pressure_8req",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=320,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "max_running_requests": 6,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 320
+          },
+          "specs": [
+            [
+              0,
+              "ae54d4b198e04926",
+              1536,
+              192,
+              0.0
+            ],
+            [
+              1,
+              "41afe69a6ab04aec",
+              768,
+              192,
+              40.0
+            ],
+            [
+              2,
+              "737cf863d72dccd3",
+              1280,
+              192,
+              80.0
+            ],
+            [
+              3,
+              "85bbf5a5113fd694",
+              1024,
+              192,
+              120.0
+            ],
+            [
+              4,
+              "da491030bdbdcb59",
+              1792,
+              192,
+              160.0
+            ],
+            [
+              5,
+              "7b7fac48537ff496",
+              896,
+              192,
+              200.0
+            ],
+            [
+              6,
+              "2843eab33d90961f",
+              1152,
+              192,
+              240.0
+            ],
+            [
+              7,
+              "c4781d89a2210d96",
+              640,
+              192,
+              280.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "capacity_pressure_8req",
+          "engine_config": "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention",
+          "max_running_requests": 6,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "ae54d4b198e04926",
+              1536,
+              192,
+              0.0
+            ],
+            [
+              1,
+              "41afe69a6ab04aec",
+              768,
+              192,
+              40.0
+            ],
+            [
+              2,
+              "737cf863d72dccd3",
+              1280,
+              192,
+              80.0
+            ],
+            [
+              3,
+              "85bbf5a5113fd694",
+              1024,
+              192,
+              120.0
+            ],
+            [
+              4,
+              "da491030bdbdcb59",
+              1792,
+              192,
+              160.0
+            ],
+            [
+              5,
+              "7b7fac48537ff496",
+              896,
+              192,
+              200.0
+            ],
+            [
+              6,
+              "2843eab33d90961f",
+              1152,
+              192,
+              240.0
+            ],
+            [
+              7,
+              "c4781d89a2210d96",
+              640,
+              192,
+              280.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "capacity_pressure_8req",
+          "engine_config": "paged-kv-cache(block_size=16,prefix_caching)+continuous-batching+mrr=6+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "max_running_requests": 6,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": null
+          },
+          "specs": [
+            [
+              0,
+              "ae54d4b198e04926",
+              1536,
+              192,
+              0.0
+            ],
+            [
+              1,
+              "41afe69a6ab04aec",
+              768,
+              192,
+              40.0
+            ],
+            [
+              2,
+              "737cf863d72dccd3",
+              1280,
+              192,
+              80.0
+            ],
+            [
+              3,
+              "85bbf5a5113fd694",
+              1024,
+              192,
+              120.0
+            ],
+            [
+              4,
+              "da491030bdbdcb59",
+              1792,
+              192,
+              160.0
+            ],
+            [
+              5,
+              "7b7fac48537ff496",
+              896,
+              192,
+              200.0
+            ],
+            [
+              6,
+              "2843eab33d90961f",
+              1152,
+              192,
+              240.0
+            ],
+            [
+              7,
+              "c4781d89a2210d96",
+              640,
+              192,
+              280.0
+            ]
+          ]
+        }
+      ]
+    },
+    "kv-offloading-sync-vs-async-load": {
+      "warmup": 1,
+      "repeats": 3,
+      "max_running_requests": 4,
+      "interleave": [
+        "kv_offload_sync_load_max_blocks"
+      ],
+      "engine_configs": [
+        "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024,sync_load_max_blocks=10000)",
+        "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)"
+      ],
+      "comparison": {
+        "metrics": [
+          {
+            "path": "group_metrics.steady_decode.itl_ms_p95",
+            "kind": "reduction",
+            "name": "steady-ITL-p95"
+          },
+          {
+            "path": "group_metrics.steady_decode.itl_ms_max",
+            "kind": "reduction",
+            "name": "steady-ITL-max"
+          },
+          {
+            "path": "schedule_metrics.itl_ms_p95",
+            "kind": "reduction",
+            "name": "ITL-p95"
+          },
+          {
+            "path": "offloading_metrics.transfer_wait_ms",
+            "kind": "reduction",
+            "name": "transfer-wait"
+          },
+          {
+            "path": "offloading_metrics.hidden_transfer_ratio",
+            "kind": "gain",
+            "name": "hidden-ratio"
+          },
+          {
+            "path": "schedule_metrics.makespan_ms",
+            "kind": "speedup",
+            "name": "makespan"
+          },
+          {
+            "path": "metrics.throughput_tok_s",
+            "kind": "gain",
+            "name": "throughput"
+          }
+        ],
+        "group_by": [
+          "workload_id"
+        ],
+        "baseline": {
+          "kv_offload_sync_load_max_blocks": "10000"
+        }
+      },
+      "cases": [
+        {
+          "workload_id": "sync_vs_async_load_2048",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024,sync_load_max_blocks=10000)",
+          "max_running_requests": 4,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 193
+          },
+          "specs": [
+            [
+              0,
+              "8f6c0513e64c53b0",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              1,
+              "593eff80bf65a440",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              2,
+              "6a0f1a77f32f05e0",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              3,
+              "b41935d42782941e",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              4,
+              "2c872731ef0ff19e",
+              3072,
+              1,
+              0.0
+            ],
+            [
+              5,
+              "e674269f7eeb4d53",
+              256,
+              128,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              128,
+              0.0
+            ],
+            [
+              7,
+              "7a022d80080c66db",
+              2064,
+              16,
+              0.0
+            ],
+            [
+              8,
+              "c84caa5bf88dd677",
+              2064,
+              16,
+              0.0
+            ],
+            [
+              9,
+              "4153f5f61a420fb6",
+              2064,
+              16,
+              0.0
+            ],
+            [
+              10,
+              "ba900a2e46b5aec4",
+              2064,
+              16,
+              0.0
+            ]
+          ]
+        },
+        {
+          "workload_id": "sync_vs_async_load_2048",
+          "engine_config": "paged-kv-cache(block_size=16,num_blocks=193,prefix_caching)+continuous-batching+mrr=4+ragged-batch(token_budget=256)+flash-attention+kv-offload(cpu_blocks=1024)",
+          "max_running_requests": 4,
+          "paged_cache_config": {
+            "block_size": 16,
+            "num_blocks": 193
+          },
+          "specs": [
+            [
+              0,
+              "8f6c0513e64c53b0",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              1,
+              "593eff80bf65a440",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              2,
+              "6a0f1a77f32f05e0",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              3,
+              "b41935d42782941e",
+              2064,
+              4,
+              0.0
+            ],
+            [
+              4,
+              "2c872731ef0ff19e",
+              3072,
+              1,
+              0.0
+            ],
+            [
+              5,
+              "e674269f7eeb4d53",
+              256,
+              128,
+              0.0
+            ],
+            [
+              6,
+              "b33dc00765383852",
+              256,
+              128,
+              0.0
+            ],
+            [
+              7,
+              "7a022d80080c66db",
+              2064,
+              16,
+              0.0
+            ],
+            [
+              8,
+              "c84caa5bf88dd677",
+              2064,
+              16,
+              0.0
+            ],
+            [
+              9,
+              "4153f5f61a420fb6",
+              2064,
+              16,
+              0.0
+            ],
+            [
+              10,
+              "ba900a2e46b5aec4",
+              2064,
+              16,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
     "paged-eager-vs-paged-flash-varlen": {
       "warmup": 1,
       "repeats": 3,

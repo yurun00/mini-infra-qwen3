@@ -1304,9 +1304,11 @@ def test_kv_offloading_schema_and_plotting_compat(
     assert v_case.offloading_metrics.non_exposed_transfer_ms is None
     assert v_case.offloading_metrics.hidden_transfer_ratio is None
 
-    # 携带完整细粒度提交耗时与隐藏占比的新记录同样通过校验
+    # 携带完整细粒度提交耗时、隐藏占比与淘汰/跳过计数的新记录同样通过校验
     case_d["offloading_metrics"].update(
         {
+            "num_evicted_cpu_blocks": stat(2.0),
+            "num_skipped_store_blocks": stat(1.0),
             "store_submit_ms": stat(0.18),
             "load_submit_ms": stat(0.09),
             "non_exposed_transfer_ms": stat(8.5),

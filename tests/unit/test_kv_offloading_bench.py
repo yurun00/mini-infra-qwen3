@@ -627,3 +627,190 @@ def test_bench_scheduler_case_cli_and_release_helpers_for_kv_offloading(
     assert cmd[cmd.index("--kv-offload-cpu-blocks") + 1] == "16"
     assert "--kv-offload-sync-load-max-blocks" in cmd
     assert cmd[cmd.index("--kv-offload-sync-load-max-blocks") + 1] == "2"
+
+
+def _simulate_offloading_case(case: BenchmarkCase) -> dict[str, object]:
+    """在纯 CPU 调度器上模拟单个 KV Offloading 用例，验证 L1/L2 命中、sync/async 负载、
+    抢占重算与 CPU LRU 淘汰等物理不变量。"""
+    from mini_infra.core import IterationScheduler, prepare_schedule
+    from mini_infra.core.block_manager import infer_num_blocks_in_pool
+    from mini_infra.core.kv_connector import OffloadingConnectorScheduler
+    from mini_infra.kv_transfer import KVConnectorOutput
+
+    reqs = case.workload_profile.to_payload(vocab_size=32000)
+    cfg = case.engine_config
+    assert isinstance(cfg.kv_cache_config, PagedCacheConfig)
+    assert cfg.scheduler_config.max_running_requests is not None
+    mrr = cfg.scheduler_config.max_running_requests
+    bs = cfg.kv_cache_config.block_size
+    num_blocks = (
+        cfg.kv_cache_config.num_blocks
+        if cfg.kv_cache_config.num_blocks is not None
+        else infer_num_blocks_in_pool(reqs, mrr, bs)
+    )
+    sched = IterationScheduler(cfg, mrr, num_blocks)
+    states, arrival_queue, clock_ms = prepare_schedule(reqs, mrr)
+    preemptions = 0
+    recomputed = 0
+    inflight_loads: list[int] = []
+    inflight_stores: list[int] = []
+
+    while arrival_queue or sched.has_unfinished_requests:
+        sched.add_requests(arrival_queue.pop_arrived(clock_ms))
+        out = sched.schedule(clock_ms)
+        if out is None:
+            clock_ms = arrival_queue.next_arrival_ms()
+            continue
+        preemptions += len(out.preempted_request_ids)
+        recomputed += out.num_recomputed_tokens
+        fin_loads = list(inflight_loads)
+        fin_stores = list(inflight_stores)
+        inflight_loads.clear()
+        inflight_stores.clear()
+        meta = out.kv_connector_metadata
+        if meta is not None:
+            for load_job in meta.load_jobs:
+                if not load_job.is_async:
+                    fin_loads.append(load_job.job_id)
+                else:
+                    inflight_loads.append(load_job.job_id)
+            for store_job in meta.store_jobs:
+                inflight_stores.append(store_job.job_id)
+        if not out.scheduled_items and not fin_loads and not fin_stores:
+            fin_loads.extend(inflight_loads)
+            inflight_loads.clear()
+            fin_stores.extend(inflight_stores)
+            inflight_stores.clear()
+        kv_out = KVConnectorOutput(
+            finished_load_job_ids=tuple(fin_loads),
+            finished_store_job_ids=tuple(fin_stores),
+        )
+        sampled = [(7,) for item in out.scheduled_items if item.should_sample]
+        clock_ms += 5.0 if out.scheduled_items else 0.5
+        sched.commit_step(
+            out,
+            sampled,
+            clock_ms,
+            eos_token_id=-1,
+            stop_on_eos=False,
+            kv_connector_output=kv_out,
+        )
+
+    conn = sched.kv_connector
+    sync_loads = 0
+    async_loads = 0
+    loaded_blocks = 0
+    evicted_cpu_blocks = 0
+    if isinstance(conn, OffloadingConnectorScheduler):
+        sync_loads = conn.stats.num_sync_load_jobs
+        async_loads = conn.stats.num_async_load_jobs
+        loaded_blocks = conn.offloading_manager.stats.num_loaded_blocks
+        evicted_cpu_blocks = conn.offloading_manager.stats.num_evicted_cpu_blocks
+    return {
+        "preemptions": preemptions,
+        "recomputed": recomputed,
+        "l1_hits": [s.initial_prefix_cache_hit_tokens for s in states],
+        "l2_hits": [s.initial_external_cache_hit_tokens for s in states],
+        "sync_loads": sync_loads,
+        "async_loads": async_loads,
+        "loaded_blocks": loaded_blocks,
+        "evicted_cpu_blocks": evicted_cpu_blocks,
+    }
+
+
+def test_builtin_kv_offloading_ablation_suites_structure_and_invariants() -> None:
+    """验证 4 套内置 KV Offloading 消融 YAML 套件的展开、排期、对比契约与调度物理不
+    变量。"""
+    from mini_infra.bench.suite import get_benchmark_suite
+
+    # 1. kv-offloading-l1-eviction-l2-hit：双租户交替 100% 挤出 L1，4 次回访全命中 L2
+    s_hit = get_benchmark_suite("scheduler", "kv-offloading-l1-eviction-l2-hit")
+    assert len(s_hit.cases) == 2
+    assert s_hit.interleave == (CaseDimension.KV_OFFLOAD_CPU_BLOCKS,)
+    assert s_hit.comparison is not None
+    assert s_hit.comparison.baseline == {CaseDimension.KV_OFFLOAD_CPU_BLOCKS: None}
+    assert [c.key.kv_offload_cpu_blocks for c in s_hit.cases] == [None, 512]
+    hit_base = _simulate_offloading_case(s_hit.cases[0])
+    hit_off = _simulate_offloading_case(s_hit.cases[1])
+    assert hit_base["l1_hits"] == [0] * 6 and hit_base["l2_hits"] == [0] * 6
+    assert hit_off["l1_hits"] == [0] * 6
+    assert hit_off["l2_hits"] == [0, 0, 2048, 2048, 2048, 2048]
+    assert hit_off["sync_loads"] == 4 and hit_off["async_loads"] == 0
+    assert hit_off["evicted_cpu_blocks"] == 0
+
+    # 2. kv-offloading-sync-vs-async-load：单变量对照 sync_load vs async_load
+    s_async = get_benchmark_suite("scheduler", "kv-offloading-sync-vs-async-load")
+    assert len(s_async.cases) == 2
+    assert s_async.interleave == (CaseDimension.KV_OFFLOAD_SYNC_LOAD_MAX_BLOCKS,)
+    assert s_async.comparison is not None
+    assert s_async.comparison.baseline == {
+        CaseDimension.KV_OFFLOAD_SYNC_LOAD_MAX_BLOCKS: 10000
+    }
+    assert [c.key.kv_offload_sync_load_max_blocks for c in s_async.cases] == [10000, 0]
+    sim_sync = _simulate_offloading_case(s_async.cases[0])
+    sim_async = _simulate_offloading_case(s_async.cases[1])
+    assert sim_sync["l1_hits"] == [0] * 11 and sim_async["l1_hits"] == [0] * 11
+    expected_l2 = [0, 0, 0, 0, 0, 0, 0, 2048, 2048, 2048, 2048]
+    assert sim_sync["l2_hits"] == expected_l2 and sim_async["l2_hits"] == expected_l2
+    assert sim_sync["sync_loads"] == 4 and sim_sync["async_loads"] == 0
+    assert sim_async["sync_loads"] == 0 and sim_async["async_loads"] == 4
+
+    # 3. kv-offloading-preemption-capacity-pressure：230/320 压力触发抢占 + null 负对照
+    s_pre = get_benchmark_suite("scheduler", "kv-offloading-preemption-capacity-pressure")
+    assert len(s_pre.cases) == 6
+    assert s_pre.interleave == (CaseDimension.KV_OFFLOAD_CPU_BLOCKS,)
+    assert s_pre.comparison is not None
+    assert s_pre.comparison.group_by == (
+        CaseDimension.WORKLOAD_ID,
+        CaseDimension.NUM_BLOCKS,
+    )
+    assert s_pre.comparison.baseline == {CaseDimension.KV_OFFLOAD_CPU_BLOCKS: None}
+    assert [(c.key.num_blocks, c.key.kv_offload_cpu_blocks) for c in s_pre.cases] == [
+        (230, None),
+        (230, 1024),
+        (320, None),
+        (320, 1024),
+        (None, None),
+        (None, 1024),
+    ]
+    pre_230_base = _simulate_offloading_case(s_pre.cases[0])
+    pre_230_off = _simulate_offloading_case(s_pre.cases[1])
+    pre_320_base = _simulate_offloading_case(s_pre.cases[2])
+    pre_320_off = _simulate_offloading_case(s_pre.cases[3])
+    pre_big_base = _simulate_offloading_case(s_pre.cases[4])
+    pre_big_off = _simulate_offloading_case(s_pre.cases[5])
+    assert pre_230_base["preemptions"] >= 1 and pre_230_off["preemptions"] >= 1
+    assert pre_230_off["recomputed"] < pre_230_base["recomputed"]
+    assert pre_230_off["loaded_blocks"] > 0
+    assert pre_320_base["preemptions"] >= 1 and pre_320_off["preemptions"] >= 1
+    assert pre_320_off["recomputed"] < pre_320_base["recomputed"]
+    assert pre_320_off["loaded_blocks"] > 0
+    assert pre_big_base["preemptions"] == 0 and pre_big_off["preemptions"] == 0
+    assert pre_big_off["loaded_blocks"] == 0
+
+    # 4. kv-offloading-cpu-capacity-lru-sweep：阶梯式复用距离扫描产生单调命中曲线
+    s_lru = get_benchmark_suite("scheduler", "kv-offloading-cpu-capacity-lru-sweep")
+    assert len(s_lru.cases) == 5
+    assert s_lru.interleave == (CaseDimension.KV_OFFLOAD_CPU_BLOCKS,)
+    assert [c.key.kv_offload_cpu_blocks for c in s_lru.cases] == [
+        None,
+        64,
+        160,
+        224,
+        384,
+    ]
+    lru_sims = [_simulate_offloading_case(c) for c in s_lru.cases]
+    assert [sum(sim["l2_hits"]) for sim in lru_sims] == [0, 0, 1024, 2048, 4096]
+    assert lru_sims[1]["evicted_cpu_blocks"] > lru_sims[2]["evicted_cpu_blocks"] > 0
+    assert lru_sims[2]["evicted_cpu_blocks"] > lru_sims[3]["evicted_cpu_blocks"] > 0
+    assert lru_sims[4]["evicted_cpu_blocks"] == 0
+
+    # 确认 4 套均能生成完整的奇偶交替执行计划
+    for suite in (s_hit, s_async, s_pre, s_lru):
+        plan = build_scheduler_run_plan(
+            suite.cases,
+            warmup=suite.warmup,
+            repeats=suite.repeats,
+            interleave=suite.interleave,
+        )
+        assert len(plan) == len(suite.cases) * (suite.warmup + suite.repeats)

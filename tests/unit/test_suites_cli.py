@@ -277,6 +277,10 @@ def test_suites_schema_kind_release(capsys):
         ("concurrency-pareto-serving", "共 24 步"),
         ("chunked-prefill-vs-ragged-batch-pareto", "共 48 步"),
         ("arrival-rate-slo-sweep", "共 20 步"),
+        ("kv-offloading-l1-eviction-l2-hit", "共 8 步"),
+        ("kv-offloading-sync-vs-async-load", "共 8 步"),
+        ("kv-offloading-preemption-capacity-pressure", "共 24 步"),
+        ("kv-offloading-cpu-capacity-lru-sweep", "共 20 步"),
     ],
 )
 def test_pareto_and_qps_suites_dry_run(capsys, suite_name: str, expected_steps: str):

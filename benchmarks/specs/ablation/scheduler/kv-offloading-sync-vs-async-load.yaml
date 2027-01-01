@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=../../suite.schema.json
+name: kv-offloading-sync-vs-async-load
+description: >-
+  单变量对比同步快路径（sync_load，当步经 compute_stream.wait_event 等待 H2D）与异步重叠加载
+  （async_load，经 WAITING_FOR_REMOTE_KVS 后台 H2D 与在途 Decode 并发）：
+  先由 4 条 2064-token 长前缀请求预热 cpu offload pool（1024 块），再由 3072-token 干扰请求
+  占满全部 192 个可用 GPU 块 100% 挤出 L1；随后 2 条持续 Decode 请求（steady_decode，128 步）
+  入场并在途期间，4 条同前缀回访请求依次在有活跃计算时触发 2048-token L2 H2D 加载。
+  仅改变 sync_load_max_blocks（10000 vs 0），量化异步加载对共存请求 ITL P95/max、前台等待、
+  传输隐藏占比、Makespan 与吞吐的影响。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [kv_offload_sync_load_max_blocks]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec:
+    kind: paged-kv-cache
+    block_size: 16
+    num_blocks: 193
+    prefix_caching: true
+  scheduler_spec:
+    max_running_requests: 4
+    batching_policy: {kind: ragged-batch, token_budget: 256}
+  attention_backend: flash
+  kv_offloading_spec: {num_cpu_blocks: 1024, sync_load_max_blocks: 10000}
+sweep:
+  system:
+    kv_offloading_spec:
+      - {num_cpu_blocks: 1024, sync_load_max_blocks: 10000}
+      - {num_cpu_blocks: 1024, sync_load_max_blocks: 0}
+workload:
+  vars:
+    shared_prefix_len: 2048
+    doc_prompt_len: 2064  # shared_prefix_len + 16-token 私有后缀（130 块）
+    evictor_prompt_len: 3072  # 占满全部 192 个可用 GPU 块，100% 挤出 L1
+  id: sync_vs_async_load_${shared_prefix_len}
+  groups:
+    - {name: doc_a_cold, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_a, length: "${shared_prefix_len}"}, output_len: 4}
+    - {name: doc_b_cold, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_b, length: "${shared_prefix_len}"}, output_len: 4}
+    - {name: doc_c_cold, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_c, length: "${shared_prefix_len}"}, output_len: 4}
+    - {name: doc_d_cold, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_d, length: "${shared_prefix_len}"}, output_len: 4}
+    - {name: evictor, count: 1, prompt_len: "${evictor_prompt_len}", output_len: 1}
+    - {name: steady_decode, count: 2, prompt_len: 256, output_len: 128}
+    - {name: l2_warm_a, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_a, length: "${shared_prefix_len}"}, output_len: 16}
+    - {name: l2_warm_b, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_b, length: "${shared_prefix_len}"}, output_len: 16}
+    - {name: l2_warm_c, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_c, length: "${shared_prefix_len}"}, output_len: 16}
+    - {name: l2_warm_d, count: 1, prompt_len: "${doc_prompt_len}", shared_prefix: {id: doc_d, length: "${shared_prefix_len}"}, output_len: 16}
+comparison:
+  group_by: [workload_id]
+  baseline: {kv_offload_sync_load_max_blocks: 10000}
+  metrics:
+    - {path: group_metrics.steady_decode.itl_ms_p95, kind: reduction, name: steady-ITL-p95}
+    - {path: group_metrics.steady_decode.itl_ms_max, kind: reduction, name: steady-ITL-max}
+    - {path: schedule_metrics.itl_ms_p95, kind: reduction, name: ITL-p95}
+    - {path: offloading_metrics.transfer_wait_ms, kind: reduction, name: transfer-wait}
+    - {path: offloading_metrics.hidden_transfer_ratio, kind: gain, name: hidden-ratio}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}

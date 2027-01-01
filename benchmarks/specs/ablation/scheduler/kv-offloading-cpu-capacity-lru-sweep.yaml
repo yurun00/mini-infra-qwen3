@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=../../suite.schema.json
+name: kv-offloading-cpu-capacity-lru-sweep
+description: >-
+  cpu offload pool 容量拐点与 LRU 淘汰边界扫描（本地 L2 Prefix Cache 架构独有维度）：
+  4 个独立租户（tenant_1..4）各持 1024-token 共享前缀 + 32-token 私有后缀（单请求占 67 块，66 个满块），
+  在单并发（mrr=1）与紧凑 GPU 池（num_blocks=68，可用 67 块，每次切换 100% 挤出 L1）下按阶梯复用距离
+  访问（t1 -> t2 -> t3 -> t4 -> t3 -> t2 -> t1 -> t4）；扫描 num_cpu_blocks 跨越 4 个区间：
+  关闭（null）、过小抖动（64 块，0/4 命中且频繁淘汰）、仅容 2 租户（160 块，1/4 命中）、
+  仅容 3 租户（224 块，2/4 命中）至充裕覆盖全工作集（384 块，4/4 命中且零淘汰），量化 L2 容量边际收益曲线。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [kv_offload_cpu_blocks]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec:
+    kind: paged-kv-cache
+    block_size: 16
+    num_blocks: 68
+    prefix_caching: true
+  scheduler_spec:
+    max_running_requests: 1
+    batching_policy: {kind: ragged-batch, token_budget: 512}
+  attention_backend: flash
+sweep:
+  system:
+    kv_offloading_spec:
+      - null
+      - {num_cpu_blocks: 64}
+      - {num_cpu_blocks: 160}
+      - {num_cpu_blocks: 224}
+      - {num_cpu_blocks: 384}
+workload:
+  vars:
+    shared_prefix_len: 1024
+    prompt_len: 1056  # shared_prefix_len + 32-token 私有后缀（含 16 输出共需 67 块）
+    output_len: 16
+  id: cpu_capacity_lru_4tenants
+  groups:
+    - {name: t1_cold, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_1, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t2_cold, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_2, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t3_cold, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_3, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t4_cold, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_4, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t3_warm, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_3, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t2_warm, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_2, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t1_warm, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_1, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: t4_warm, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_4, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+comparison:
+  group_by: [workload_id]
+  baseline: {kv_offload_cpu_blocks: null}
+  metrics:
+    - {path: schedule_metrics.num_computed_prompt_tokens, kind: reduction, name: computed-prompt-tokens}
+    - {path: schedule_metrics.prefill_ms_p50, kind: reduction, name: prefill-p50}
+    - {path: schedule_metrics.ttft_ms_p50, kind: reduction, name: TTFT-p50}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}

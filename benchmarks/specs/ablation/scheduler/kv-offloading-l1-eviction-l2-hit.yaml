@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=../../suite.schema.json
+name: kv-offloading-l1-eviction-l2-hit
+description: >-
+  多租户长前缀工作集超出紧凑 GPU L1 physical block pool 后的 CPU L2 跨请求复用实验：
+  两个租户（tenant_a / tenant_b）各持 2048-token 共享前缀 + 64-token 私有后缀，在单并发
+  （mrr=1）与紧凑 GPU 池（num_blocks=135，可用 134 块恰容 1 个请求）下交替发起 3 轮对话；
+  每次租户切换 100% 挤出前序租户在 GPU L1 的 cached block，奇偶交替对比关闭 Offloading
+  （被迫全量重算 Prefill）与开启 L2 cpu offload pool（512 块，4 条回访请求均 0 L1 命中、
+  2048-token L2 命中）的回访 Prefill/TTFT 延迟、实际计算 Prompt Token 数、Makespan 与吞吐收益。
+execution:
+  warmup: 1
+  repeats: 3
+  interleave: [kv_offload_cpu_blocks]
+system:
+  engine_mode: scheduler
+  batching_method: continuous-batching
+  caching_spec:
+    kind: paged-kv-cache
+    block_size: 16
+    num_blocks: 135
+    prefix_caching: true
+  scheduler_spec:
+    max_running_requests: 1
+    batching_policy: {kind: ragged-batch, token_budget: 512}
+  attention_backend: flash
+sweep:
+  system:
+    kv_offloading_spec:
+      - null
+      - {num_cpu_blocks: 512}
+workload:
+  vars:
+    shared_prefix_len: 2048
+    prompt_len: 2112  # shared_prefix_len + 64-token 私有后缀（含 32 输出共需 134 块）
+    output_len: 32
+  id: l1_eviction_l2_hit_${shared_prefix_len}
+  groups:
+    - {name: tenant_a_cold, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_a, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: tenant_b_cold, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_b, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: tenant_a_warm1, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_a, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: tenant_b_warm1, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_b, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: tenant_a_warm2, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_a, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+    - {name: tenant_b_warm2, count: 1, prompt_len: "${prompt_len}", shared_prefix: {id: tenant_b, length: "${shared_prefix_len}"}, output_len: "${output_len}"}
+comparison:
+  group_by: [workload_id]
+  baseline: {kv_offload_cpu_blocks: null}
+  metrics:
+    - {path: group_metrics.tenant_a_warm1.prefill_ms_p50, kind: reduction, name: warm-a1-prefill}
+    - {path: group_metrics.tenant_b_warm2.prefill_ms_p50, kind: reduction, name: warm-b2-prefill}
+    - {path: schedule_metrics.prefill_ms_p50, kind: reduction, name: prefill-p50}
+    - {path: schedule_metrics.ttft_ms_p50, kind: reduction, name: TTFT-p50}
+    - {path: schedule_metrics.num_computed_prompt_tokens, kind: reduction, name: computed-prompt-tokens}
+    - {path: schedule_metrics.makespan_ms, kind: speedup, name: makespan}
+    - {path: metrics.throughput_tok_s, kind: gain, name: throughput}
