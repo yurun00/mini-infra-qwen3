@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import torch
@@ -150,6 +151,11 @@ class ModelRunner:
         self._full_decode_num_splits_by_batch_size: dict[int, int] = {}
         self._piecewise_cudagraph_wrapper: PiecewiseCudaGraphWrapper | None = None
         self._step_timer = StagedStepTimer(self.device)
+        # 独立输出 D2H 流：隔离步尾采样 Token / Logits 回传与 compute_stream，防止
+        # compute_stream 上次活跃引擎粘滞到 D2H Copy Engine 而拖慢下一步定时事件与小 H2D。
+        self._output_copy_stream: torch.cuda.Stream | None = (
+            torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
+        )
 
         loaded_model = self._resource_pool.acquire_model(model_config, self.device)
         param = next(loaded_model.parameters())
@@ -284,6 +290,7 @@ class ModelRunner:
         self._model = None
         self._dtype = None
         self._attn_metadata_builder = None
+        self._output_copy_stream = None
 
     def _run_backbone(
         self,
@@ -488,6 +495,9 @@ class ModelRunner:
             if draft_tokens_by_batch_slot is not None
             else None
         )
+        # CUDA Graph 步前向发射仅 ~0.2-0.5 ms 且步尾同步排空 GPU，须在 replay() 发射后、
+        # synchronize() 前再拼 ctypes 描述符以藏进本步 GPU 计算；Eager 步 CPU 逐算子发射
+        # 本身长达数十 ms，放在 forward 前避免推迟 DMA 启动。
         # TODO(kv-offloading): 一旦将 CuMemcpyBatchCopyBackend 描述符组装循环下沉为
         # 极薄 C 扩展（8 ms -> 0.1 ms）或引入 Async Scheduling，可统一在 prepare_step()
         # 之后、forward 之前提交后台异步作业，无需按 step_mode 分流。
@@ -538,17 +548,25 @@ class ModelRunner:
             decode_num_splits = built_attn_metadata.decode_num_splits
         else:
             decode_num_splits = 0
-        captured_logits = (
-            sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
-            if should_capture_logits
-            else None
+        # finish() 已完成 compute_stream 同步，在独立 output_copy_stream 上同步 D2H 回传，
+        # 保持 compute_stream 上次活跃引擎停留在 Compute Engine。
+        output_copy_ctx = (
+            torch.cuda.stream(self._output_copy_stream)
+            if self._output_copy_stream is not None
+            else nullcontext()
         )
-        if rejection_output is not None:
-            sampled_token_ids = extract_sampled_token_ids(rejection_output)
-            next_tokens = [tok for seq_toks in sampled_token_ids for tok in seq_toks]
-        else:
-            sampled_token_ids = None
-            next_tokens = next_token.squeeze(-1).tolist()
+        with output_copy_ctx:
+            captured_logits = (
+                sampled_logits.to(device="cpu", dtype=torch.float32, copy=True)
+                if should_capture_logits
+                else None
+            )
+            if rejection_output is not None:
+                sampled_token_ids = extract_sampled_token_ids(rejection_output)
+                next_tokens = [tok for seq_toks in sampled_token_ids for tok in seq_toks]
+            else:
+                sampled_token_ids = None
+                next_tokens = next_token.squeeze(-1).tolist()
         return ModelRunnerOutput(
             next_tokens=next_tokens,
             model_ms=timings.model_ms,

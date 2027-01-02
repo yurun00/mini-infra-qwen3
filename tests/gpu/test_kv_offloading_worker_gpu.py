@@ -4,6 +4,7 @@ sync_load wait_event 无竞态与 CUDA Worker 闭环。"""
 from __future__ import annotations
 
 import dataclasses
+import time
 from pathlib import Path
 
 import pytest
@@ -564,3 +565,105 @@ def test_gpu_worker_cudagraph_full_decode_with_kv_offloading(tmp_path: Path) -> 
             )
     finally:
         worker.close()
+
+
+def test_gpu_model_runner_output_copy_stream_avoids_dual_ce_prepare_stall(
+    tmp_path: Path,
+) -> None:
+    """验证 ModelRunner 在独立 output_copy_stream 上执行步尾 D2H 回传，避免 compute_stream
+    粘滞到 D2H Copy Engine 并在双引擎并发时阻塞下一步定时事件与小元数据 H2D。"""
+    device = _require_cuda()
+    model = build_tiny_model()
+    model_config = save_model_dir(model, tmp_path / "gpu_tiny_out_stream")
+
+    engine_config = EngineConfig(
+        kv_cache_config=PagedCacheConfig(block_size=4, is_prefix_caching_enabled=True),
+        batching_method=BatchingMethod.CONTINUOUS,
+        scheduler_config=SchedulerConfig(batching_policy=RaggedBatchConfig(16)),
+    )
+    worker = Worker(engine_config, model_config, device)
+    try:
+        runner = worker.model_runner
+        compute_stream = torch.cuda.current_stream(device)
+        assert runner._output_copy_stream is not None
+        assert runner._output_copy_stream.cuda_stream != compute_stream.cuda_stream
+
+        with torch.inference_mode():
+            worker.initialize_input_batch(4, max_num_reqs=2, max_num_tokens=16)
+            worker.initialize_kv_cache(num_blocks=8)
+            out = runner.execute_model(
+                [SeqInput(batch_slot_idx=0, token_ids=(3, 5, 7, 9), start_pos=0)],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=((0, (1,)),)
+                ),
+                should_capture_logits=True,
+            )
+            assert len(out.next_tokens) == 1
+            assert out.captured_logits is not None
+            assert out.captured_logits.device.type == "cpu"
+
+            # 构造双流大块 D2H（64 MiB）+ H2D（64 MiB）模拟后台 store_stream + load_stream
+            n_elems = 16 * 1024 * 1024  # 64 MiB (int32)
+            gpu_d2h = torch.empty(n_elems, dtype=torch.int32, device=device)
+            cpu_d2h = torch.empty(n_elems, dtype=torch.int32, pin_memory=True)
+            cpu_h2d = torch.empty(n_elems, dtype=torch.int32, pin_memory=True)
+            gpu_h2d = torch.empty(n_elems, dtype=torch.int32, device=device)
+            meta_cpu = torch.zeros(384, dtype=torch.long, pin_memory=True)  # 3,072 B
+            meta_gpu = torch.zeros(384, dtype=torch.long, device=device)
+
+            store_stream = torch.cuda.Stream(device=device)
+            load_stream = torch.cuda.Stream(device=device)
+
+            # 预热并标定单向 D2H 基准耗时
+            with torch.cuda.stream(store_stream):
+                cpu_d2h.copy_(gpu_d2h, non_blocking=True)
+            with torch.cuda.stream(load_stream):
+                gpu_h2d.copy_(cpu_h2d, non_blocking=True)
+            torch.cuda.synchronize(device)
+
+            d2h_start = torch.cuda.Event(enable_timing=True)
+            d2h_end = torch.cuda.Event(enable_timing=True)
+            with torch.cuda.stream(store_stream):
+                d2h_start.record(store_stream)
+                cpu_d2h.copy_(gpu_d2h, non_blocking=True)
+                d2h_end.record(store_stream)
+            d2h_end.synchronize()
+            d2h_ms = d2h_start.elapsed_time(d2h_end)
+            assert d2h_ms > 0.5
+
+            # 再跑一步 execute_model（步尾在 output_copy_stream 上做 D2H），随后双 CE 满载
+            # 下在 compute_stream 记录定时事件 + 3,072 B 元数据 H2D，确认零队头阻塞
+            runner.execute_model(
+                [
+                    SeqInput(
+                        batch_slot_idx=0,
+                        token_ids=(out.next_tokens[0],),
+                        start_pos=4,
+                    )
+                ],
+                block_table_update=BlockTableUpdate(
+                    new_blocks_by_batch_slot=((0, (2,)),)
+                ),
+            )
+
+            prep_start = torch.cuda.Event(enable_timing=True)
+            prep_end = torch.cuda.Event(enable_timing=True)
+            t0 = time.perf_counter()
+            with torch.cuda.stream(store_stream):
+                cpu_d2h.copy_(gpu_d2h, non_blocking=True)
+            with torch.cuda.stream(load_stream):
+                gpu_h2d.copy_(cpu_h2d, non_blocking=True)
+            prep_start.record(compute_stream)
+            meta_gpu.copy_(meta_cpu, non_blocking=True)
+            prep_end.record(compute_stream)
+            prep_end.synchronize()
+            prep_wall_ms = (time.perf_counter() - t0) * 1000.0
+            torch.cuda.synchronize(device)
+
+            assert prep_wall_ms < d2h_ms * 0.5, (
+                f"compute_stream 定时事件与 3 KiB H2D 疑被后台双流 DMA 阻塞："
+                f"prep_wall_ms={prep_wall_ms:.2f} ms, d2h_ms={d2h_ms:.2f} ms"
+            )
+    finally:
+        worker.close()
+    assert worker.model_runner._output_copy_stream is None
